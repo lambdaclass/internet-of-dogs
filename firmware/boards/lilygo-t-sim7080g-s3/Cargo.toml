@@ -1,0 +1,71 @@
+# ESP32-S3 firmware for the LILYGO T-SIM7080G-S3.
+#
+# A standalone workspace: it builds only for `xtensa-esp32s3-none-elf` with the
+# Espressif Rust toolchain pinned in `firmware/Dockerfile`. Build it with
+# `firmware/scripts/build-esp32s3.sh`.
+#
+# Versions follow the esp-hal 1.2 release train (esp-generate 2.0.0 template).
+# esp-hal 1.3 / esp-rtos 0.5 require Rust 1.100, newer than the latest official
+# `espressif/idf-rust` image (1.95), so they are a deliberate follow-up.
+
+[package]
+name = "lilygo-t-sim7080g-s3"
+description = "pet-tracker collar firmware for the LILYGO T-SIM7080G-S3 (ESP32-S3 + SIM7080G + AXP2101)."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/lambdaclass/pet-tracker"
+publish = false
+
+[[bin]]
+name = "lilygo-t-sim7080g-s3"
+path = "src/main.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+tracker-core = { path = "../../crates/tracker-core" }
+sim7080g = { path = "../../crates/sim7080g" }
+axp2101 = { path = "../../crates/axp2101" }
+storage = { path = "../../crates/storage" }
+
+esp-hal = { version = "~1.2.3", features = ["esp32s3", "log-04"] }
+esp-rtos = { version = "0.4.0", features = ["esp32s3", "embassy", "log-04"] }
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3", "log-04"] }
+esp-println = { version = "0.18.0", features = ["esp32s3", "log-04"] }
+esp-backtrace = { version = "0.20.0", features = ["esp32s3", "panic-handler", "println"] }
+embassy-executor = { version = "0.10.0", features = ["log"] }
+embassy-time = { version = "0.5.0", features = ["log"] }
+log = "0.4.27"
+
+[profile.dev]
+# Unoptimised Xtensa code is too slow and too large to be useful on target.
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2 # Kept in the ELF for backtraces and size analysis; not flashed.
+lto = "fat"
+opt-level = "s"
+
+# Same embedded robustness policy as the portable workspace.
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+mem_forget = "deny"
+large_stack_frames = "deny"
+
+# Standalone workspace root: keeps this crate out of the host workspace.
+[workspace]

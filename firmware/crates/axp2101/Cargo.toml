@@ -1,0 +1,18 @@
+[package]
+name = "axp2101"
+description = "Register map, guarded rail model and read-only async driver for the AXP2101 PMU on the LILYGO T-SIM7080G-S3."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+embedded-hal-async = "1.0"
+
+[dev-dependencies]
+embassy-futures = "0.1"
+
+[lints]
+workspace = true

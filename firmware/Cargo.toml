@@ -1,0 +1,50 @@
+# Host / portable workspace for the pet-tracker collar firmware.
+#
+# Everything here builds and tests on the development host (`cargo test --workspace`).
+# The ESP32-S3 board crate lives in `boards/lilygo-t-sim7080g-s3` as a separate
+# workspace because it only builds for `xtensa-esp32s3-none-elf` with the Espressif
+# Rust toolchain (see `Dockerfile` and `scripts/build-esp32s3.sh`).
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/tracker-core",
+    "crates/sim7080g",
+    "crates/axp2101",
+    "crates/storage",
+    "tools/host-sim",
+]
+exclude = ["boards/lilygo-t-sim7080g-s3"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The portable crates are also compiled by the Xtensa toolchain pinned in
+# `Dockerfile` (Rust 1.95), so they must not require a newer compiler.
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/lambdaclass/pet-tracker"
+publish = false
+
+[workspace.dependencies]
+tracker-core = { path = "crates/tracker-core" }
+sim7080g = { path = "crates/sim7080g" }
+axp2101 = { path = "crates/axp2101" }
+storage = { path = "crates/storage" }
+
+# Embedded robustness policy. Firmware must never abort on a recoverable
+# condition: every fallible path returns a typed error instead. Unit and
+# integration tests are exempted from the panic-family lints via `clippy.toml`.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

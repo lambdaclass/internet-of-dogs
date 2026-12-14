@@ -1,0 +1,21 @@
+[build]
+target = "xtensa-esp32s3-none-elf"
+
+[target.xtensa-esp32s3-none-elf]
+# Flash from the host (Docker on macOS cannot reach USB serial devices).
+# Partition table and flash size come from `espflash.toml` in this directory.
+runner = "espflash flash --monitor --chip esp32s3"
+rustflags = [
+    # esp-hal provides the startup code.
+    "-C", "link-arg=-nostartfiles",
+    # esp-hal's top-level linker script.
+    "-C", "link-arg=-Tlinkall.x",
+]
+
+[env]
+# esp-println log filter; override with `ESP_LOG=debug` in the environment.
+ESP_LOG = "info"
+
+[unstable]
+# No prebuilt standard library exists for Xtensa: build `core` from source.
+build-std = ["core"]

@@ -1,0 +1,7 @@
+# Keep the Docker build context small and deterministic.
+**/target
+**/*.rs.bk
+**/.DS_Store
+.git
+.vscode
+.idea

@@ -1,0 +1,7 @@
+# Tests may assert with unwrap/expect/panic/indexing; production code may not
+# (see `[workspace.lints.clippy]` in Cargo.toml and `[lints.clippy]` in the
+# board crate).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

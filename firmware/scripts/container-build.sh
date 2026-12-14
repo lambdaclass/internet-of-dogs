@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Release build of one board crate. Runs INSIDE the Docker `build` stage
+# (see ../Dockerfile); from the host, use scripts/build-esp32s3.sh instead.
+#
+# Usage: container-build.sh <board> <out-dir>
+#   Runs clippy (-D warnings) and a warning-free release build, validates the
+#   app image against partitions.csv with espflash, and writes
+#   <board>.elf, <board>.app.bin and build-report.txt to <out-dir>.
+set -euo pipefail
+
+board="$1"
+out="$2"
+
+# The Espressif image exports the Xtensa linker only for interactive shells.
+# shellcheck source=/dev/null
+source "$HOME/export-esp.sh"
+cd "/work/boards/$board"
+
+echo "==> cargo clippy --release -- -D warnings"
+cargo clippy --release --locked -- -D warnings
+
+echo "==> cargo build --release"
+cargo build --release --locked 2>&1 | tee /tmp/cargo-build.log
+if grep -E '^(warning|error)' /tmp/cargo-build.log; then
+    echo "error: the build emitted warnings; treating them as errors" >&2
+    exit 1
+fi
+
+mkdir -p "$out"
+elf="$out/$board.elf"
+bin="$out/$board.app.bin"
+cp "target/xtensa-esp32s3-none-elf/release/$board" "$elf"
+
+echo "==> espflash save-image (checks the app fits its partitions.csv slot)"
+espflash save-image --skip-update-check --chip esp32s3 --flash-size 16mb \
+    --partition-table partitions.csv "$elf" "$bin" >/tmp/save-image.log 2>&1 || {
+    cat /tmp/save-image.log >&2
+    exit 1
+}
+
+{
+    echo "board:      $board"
+    echo "toolchain:  $(rustc --version)"
+    echo "linker:     $(xtensa-esp32s3-elf-gcc --version | head -n 1)"
+    echo "espflash:   $(espflash --version)"
+    echo
+    echo "== ELF header"
+    xtensa-esp32s3-elf-readelf -h "$elf" | grep -E 'Class|Data|Type|Machine|Entry'
+    echo
+    echo "== Section sizes (xtensa-esp32s3-elf-size -A)"
+    xtensa-esp32s3-elf-size -A "$elf"
+    echo "== Totals (xtensa-esp32s3-elf-size -B)"
+    xtensa-esp32s3-elf-size -B "$elf"
+    echo
+    echo "== espflash save-image"
+    cat /tmp/save-image.log
+    echo
+    echo "== Artifacts"
+    (cd "$out" && ls -l "$board.elf" "$board.app.bin" && sha256sum "$board.elf" "$board.app.bin")
+} >"$out/build-report.txt"
+
+cat "$out/build-report.txt"

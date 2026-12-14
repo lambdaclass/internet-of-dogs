@@ -1,0 +1,7 @@
+# espflash project configuration, read from the current directory by
+# `cargo run` (the runner in .cargo/config.toml) and `espflash flash`.
+[idf]
+partition_table = "partitions.csv"
+
+[flash]
+size = "16MB"

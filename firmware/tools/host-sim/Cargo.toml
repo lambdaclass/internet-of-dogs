@@ -1,0 +1,18 @@
+[package]
+name = "host-sim"
+description = "Host-side simulator and smoke harness for the portable pet-tracker firmware crates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracker-core.workspace = true
+sim7080g.workspace = true
+axp2101.workspace = true
+storage.workspace = true
+
+[lints]
+workspace = true

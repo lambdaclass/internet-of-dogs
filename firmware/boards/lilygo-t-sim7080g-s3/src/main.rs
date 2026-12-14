@@ -1,0 +1,258 @@
+//! pet-tracker collar firmware for the LILYGO T-SIM7080G-S3.
+//!
+//! Milestone 0 brings the board up and proves that the portable crates
+//! (`tracker-core`, `sim7080g`, `axp2101`, `storage`) compile and link for
+//! `xtensa-esp32s3-none-elf`:
+//!
+//! 1. Initialise esp-hal, start the esp-rtos scheduler and Embassy executor.
+//! 2. Log the board pin map, power domains and storage format.
+//! 3. Self-test the storage record codec on target.
+//! 4. Probe the AXP2101 PMU **read-only** (chip ID and battery status).
+//! 5. Run an async heartbeat that reports uptime, the user button, the battery
+//!    tier and the effective tracking mode.
+//!
+//! M0 writes no PMU register and drives no modem pin: the modem stays in
+//! whatever state the PMU left it in, and its typestate handle starts in
+//! `PoweredOff`.
+
+#![no_std]
+#![no_main]
+
+mod board;
+
+use axp2101::{Axp2101, BatteryStatus};
+use embassy_executor::Spawner;
+use embassy_time::{Duration, Instant, Timer, with_timeout};
+use esp_backtrace as _;
+use esp_hal::Async;
+use esp_hal::clock::CpuClock;
+use esp_hal::gpio::{Input, InputConfig, Pin, Pull};
+use esp_hal::i2c::master::{Config as I2cConfig, I2c};
+use esp_hal::peripherals::{GPIO7, GPIO15, I2C0};
+use esp_hal::timer::timg::TimerGroup;
+use log::{error, info, warn};
+use sim7080g::Modem;
+use storage::{RecordKind, StoredRecordHeader};
+use tracker_core::{
+    BatteryPercent, BatteryTier, TrackingMode, classify_battery_tier, effective_mode,
+};
+
+// Application descriptor required by the ESP-IDF second-stage bootloader.
+esp_bootloader_esp_idf::esp_app_desc!();
+
+/// Interval between heartbeat log lines.
+const HEARTBEAT_PERIOD: Duration = Duration::from_secs(10);
+
+/// Upper bound for one PMU transaction. The I2C peripheral has no bus timeout
+/// by default, so a stuck bus must not stall the executor.
+const PMU_TIMEOUT: Duration = Duration::from_millis(50);
+
+type Pmu = Axp2101<I2c<'static, Async>>;
+
+#[esp_rtos::main]
+async fn main(_spawner: Spawner) -> ! {
+    esp_println::logger::init_logger_from_env();
+
+    let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    let timg0 = TimerGroup::new(peripherals.TIMG0);
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+
+    log_banner();
+    storage_self_test();
+
+    check_pin_map(&peripherals.GPIO0, board::USER_BUTTON, "user button");
+    let button = Input::new(
+        peripherals.GPIO0,
+        InputConfig::default().with_pull(Pull::Up),
+    );
+    let mut pmu = probe_pmu(peripherals.I2C0, peripherals.GPIO15, peripherals.GPIO7).await;
+
+    // M2 replaces `()` with the UART on board::modem::{UART_RX, UART_TX}.
+    let modem = Modem::new(());
+    let requested_mode = TrackingMode::default();
+
+    let mut beat: u32 = 0;
+    loop {
+        beat = beat.wrapping_add(1);
+        let battery = match pmu.as_mut() {
+            Some(pmu) => read_battery(pmu).await,
+            None => None,
+        };
+        let tier = battery.as_ref().and_then(battery_tier);
+        // Unknown battery state: honour the request rather than guess.
+        let mode = effective_mode(requested_mode, tier.unwrap_or(BatteryTier::Normal));
+
+        info!(
+            "heartbeat #{beat}: uptime={}s button={} battery={} tier={:?} mode={:?} modem={:?}",
+            Instant::now().as_secs(),
+            if button.is_low() {
+                "pressed"
+            } else {
+                "released"
+            },
+            BatteryDisplay(battery.as_ref()),
+            tier,
+            mode,
+            modem.state(),
+        );
+        Timer::after(HEARTBEAT_PERIOD).await;
+    }
+}
+
+fn log_banner() {
+    info!(
+        "pet-tracker firmware v{} on LILYGO T-SIM7080G-S3 (ESP32-S3)",
+        env!("CARGO_PKG_VERSION")
+    );
+    info!("pin map:");
+    for (signal, gpio) in board::SIGNALS {
+        info!("  {signal:<14} GPIO{gpio}");
+    }
+    info!(
+        "  reserved: GPIO{:?} (octal PSRAM), GPIO{:?} (flash/PSRAM bus), GPIO{:?} (USB)",
+        board::reserved::OCTAL_PSRAM,
+        board::reserved::MEMORY_BUS,
+        board::reserved::USB
+    );
+    info!("power domains (AXP2101 @ {:#04x}):", board::pmu::I2C_ADDR);
+    info!("  DC1    ESP32-S3 core (not controllable by firmware)");
+    for (role, rail) in board::power::RAILS {
+        info!(
+            "  {:<6} {role}: {}{}",
+            RailName(rail),
+            rail.load(),
+            if rail.may_disable() {
+                ""
+            } else {
+                " [must stay on]"
+            }
+        );
+    }
+    info!(
+        "  modem {} mV, GNSS antenna {} mV",
+        board::power::MODEM_VOLTAGE.millivolts(),
+        board::power::GNSS_ANTENNA_VOLTAGE.millivolts()
+    );
+    info!(
+        "modem: UART {} baud, HTTP body budget {}/{} B, AT+SHREQ POST={}",
+        board::modem::UART_BAUD,
+        sim7080g::SAFE_BATCH_BODY_BYTES,
+        sim7080g::MAX_HTTP_BODY_BYTES,
+        sim7080g::HttpMethod::Post.shreq_code()
+    );
+    info!(
+        "storage: format v{}, partitions `{}` + `{}`",
+        storage::FORMAT_VERSION,
+        storage::CONFIG_PARTITION_LABEL,
+        storage::TELEMETRY_PARTITION_LABEL
+    );
+}
+
+/// Round-trips a record header through the codec on the target.
+fn storage_self_test() {
+    let result = StoredRecordHeader::new(RecordKind::Telemetry, 32).and_then(|header| {
+        StoredRecordHeader::decode(&header.encode()).map(|decoded| (header, decoded))
+    });
+    match result {
+        Ok((header, decoded)) if header == decoded => info!("storage codec self-test: ok"),
+        Ok(_) => error!("storage codec self-test: round trip mismatch"),
+        Err(error) => error!("storage codec self-test: {error}"),
+    }
+}
+
+/// Logs an error if the peripheral handed to a driver is not the GPIO the pin
+/// map assigns to `signal` (catches edits that update only one side).
+fn check_pin_map(pin: &impl Pin, expected: board::Gpio, signal: &str) {
+    if pin.number() != expected {
+        error!(
+            "pin map mismatch: {signal} is GPIO{expected} in board.rs, firmware uses GPIO{}",
+            pin.number()
+        );
+    }
+}
+
+/// Brings up I2C0 on the PMU pins and identifies the AXP2101. Read-only.
+async fn probe_pmu(i2c: I2C0<'static>, sda: GPIO15<'static>, scl: GPIO7<'static>) -> Option<Pmu> {
+    check_pin_map(&sda, board::pmu::SDA, "PMU I2C SDA");
+    check_pin_map(&scl, board::pmu::SCL, "PMU I2C SCL");
+
+    let bus = match I2c::new(i2c, I2cConfig::default()) {
+        Ok(bus) => bus.with_sda(sda).with_scl(scl).into_async(),
+        Err(error) => {
+            error!("PMU I2C configuration failed: {error:?}");
+            return None;
+        }
+    };
+    let mut pmu = Axp2101::new(bus);
+    match with_timeout(PMU_TIMEOUT, pmu.verify_chip_id()).await {
+        Ok(Ok(())) => {
+            info!("AXP2101 detected (chip id {:#04x})", axp2101::CHIP_ID);
+            Some(pmu)
+        }
+        Ok(Err(error)) => {
+            error!("AXP2101 probe failed: {error}");
+            None
+        }
+        Err(_) => {
+            error!("AXP2101 probe timed out");
+            None
+        }
+    }
+}
+
+async fn read_battery(pmu: &mut Pmu) -> Option<BatteryStatus> {
+    match with_timeout(PMU_TIMEOUT, pmu.battery_status()).await {
+        Ok(Ok(status)) => Some(status),
+        Ok(Err(error)) => {
+            warn!("battery status read failed: {error}");
+            None
+        }
+        Err(_) => {
+            warn!("battery status read timed out");
+            None
+        }
+    }
+}
+
+fn battery_tier(status: &BatteryStatus) -> Option<BatteryTier> {
+    let level = status.percent.and_then(BatteryPercent::new)?;
+    Some(classify_battery_tier(level, status.is_charging()))
+}
+
+/// `Display` adapter for an optional battery snapshot.
+struct BatteryDisplay<'a>(Option<&'a BatteryStatus>);
+
+impl core::fmt::Display for BatteryDisplay<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            None => f.write_str("unknown"),
+            Some(status) if !status.battery_present => f.write_str("absent"),
+            Some(status) => {
+                match status.percent {
+                    Some(percent) => write!(f, "{percent}%")?,
+                    None => f.write_str("?%")?,
+                }
+                write!(f, " {:?}", status.charge_state)?;
+                if status.vbus_good {
+                    f.write_str(" (USB)")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Upper-case rail name for the banner, e.g. `DC3`.
+struct RailName(axp2101::ControllableRail);
+
+impl core::fmt::Display for RailName {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use axp2101::ControllableRail as Rail;
+        f.pad(match self.0 {
+            Rail::Dc3 => "DC3",
+            Rail::Bldo1 => "BLDO1",
+            Rail::Bldo2 => "BLDO2",
+            Rail::Aldo3 => "ALDO3",
+        })
+    }
+}

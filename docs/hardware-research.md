@@ -4,6 +4,8 @@ Phase 1 hardware research, component trade-offs, power budgets, and prototyping 
 
 > **Status:** working research document. No final hardware selection has been locked in yet; figures below are datasheet typicals and first-order estimates to guide Phase 1 decisions and Phase 2 dev-kit benchmarks.
 
+For how these targets compare with commercial trackers (Tractive, Fi, PitPat, Garmin, AirTag) on weight, battery, cost, and lock-in, see [COMPARISONS.md](COMPARISONS.md).
+
 ## 1. Physical and mechanical constraints
 
 A pet collar imposes tighter size, weight, and durability limits than vehicle or industrial asset trackers:

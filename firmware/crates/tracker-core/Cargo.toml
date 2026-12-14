@@ -11,7 +11,8 @@ publish.workspace = true
 [dependencies]
 
 [dev-dependencies]
-embassy-futures = "0.1"
+embassy-futures.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

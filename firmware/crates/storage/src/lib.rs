@@ -1,20 +1,45 @@
-//! Versioned on-flash record envelope shared by the configuration store and
-//! the telemetry queue.
+//! Power-loss-safe, wear-levelled persistence for the pet-tracker collar.
 //!
-//! From M1 on, records are persisted with `sequential-storage` (power-loss
-//! safe, wear-levelled, CRC-protected items) in two raw data partitions
-//! declared in the board's `partitions.csv`:
+//! Two raw data partitions declared in the board's `partitions.csv` are
+//! managed with [`sequential_storage`] (CRC-protected items, page-based wear
+//! levelling, automatic repair after an interrupted write or erase):
 //!
-//! - [`CONFIG_PARTITION_LABEL`]: key/value device configuration.
-//! - [`TELEMETRY_PARTITION_LABEL`]: FIFO queue of fixes awaiting upload.
+//! - [`CONFIG_PARTITION_LABEL`]: [`ConfigStore`], a key/value map holding
+//!   the [`tracker_core::DeviceConfig`].
+//! - [`TELEMETRY_PARTITION_LABEL`]: [`TelemetryQueue`], a FIFO ring of
+//!   [`tracker_core::TelemetryFix`]es awaiting upload. It implements
+//!   [`tracker_core::ports::TelemetryQueuePort`]; when full it evicts the
+//!   oldest fixes, so a collar offline for weeks never wedges.
 //!
 //! Every item starts with a [`StoredRecordHeader`] so that a firmware update
-//! can recognise, migrate, or safely discard records written by an older
-//! format instead of misinterpreting them.
+//! (or an OTA rollback) can recognise, migrate, or safely discard records
+//! written by another format instead of misinterpreting them. Payloads are
+//! compact little-endian layouts ([`codec`]) and decoding re-validates every
+//! field, so corrupted or foreign bytes can never produce an invalid fix or
+//! configuration.
+//!
+//! [`sim_flash::SimNorFlash`] is an in-memory NOR flash with ESP32-S3
+//! geometry and power-cut injection, used by the power-loss tests, the host
+//! simulator, and the board's on-target storage self-test.
+//!
+//! The crate is `#![no_std]`, allocation-free and free of `unsafe`.
 
 #![no_std]
 
+pub mod codec;
+mod config_store;
+mod queue;
+pub mod sim_flash;
+
 use core::fmt;
+use core::ops::Range;
+
+use embedded_storage_async::nor_flash::{NorFlash, NorFlashError, NorFlashErrorKind};
+use tracker_core::{ConfigError, FixError};
+
+pub use codec::{decode_config, decode_fix, encode_config, encode_fix};
+pub use config_store::ConfigStore;
+pub use queue::{QueueStats, TelemetryQueue};
 
 /// Current on-flash format version. Bump on any incompatible payload change.
 pub const FORMAT_VERSION: u8 = 1;
@@ -187,6 +212,47 @@ pub enum StorageError {
         /// Largest allowed payload in bytes.
         max: usize,
     },
+    /// An output buffer is too small for the encoded record.
+    BufferTooSmall {
+        /// Bytes required.
+        needed: usize,
+        /// Bytes available.
+        available: usize,
+    },
+    /// The record holds another kind of data than requested.
+    UnexpectedRecordKind {
+        /// Requested kind.
+        expected: RecordKind,
+        /// Stored kind.
+        found: RecordKind,
+    },
+    /// The payload length does not match its header or its own layout.
+    LengthMismatch {
+        /// Length required.
+        expected: usize,
+        /// Length found.
+        found: usize,
+    },
+    /// A payload field holds a value its layout does not allow.
+    InvalidEncoding(&'static str),
+    /// The stored fix fails [`tracker_core::TelemetryFix`] validation.
+    InvalidFix(FixError),
+    /// The stored configuration fails [`tracker_core::DeviceConfig::validate`].
+    InvalidConfig(ConfigError),
+    /// The flash range is not usable: misaligned to erase pages, fewer than
+    /// two pages, or beyond the device.
+    InvalidRegion,
+    /// The flash driver failed.
+    Flash(NorFlashErrorKind),
+    /// The flash contents are corrupted beyond `sequential-storage`'s
+    /// automatic repair.
+    Corrupted,
+    /// No space left (the queue evicts instead; the map should never fill).
+    Full,
+    /// An item is larger than one flash page can hold.
+    ItemTooBig,
+    /// `sequential-storage` reported an internal inconsistency.
+    Internal,
 }
 
 impl fmt::Display for StorageError {
@@ -203,11 +269,113 @@ impl fmt::Display for StorageError {
             Self::PayloadTooLarge { len, max } => {
                 write!(f, "payload of {len} bytes exceeds the {max}-byte limit")
             }
+            Self::BufferTooSmall { needed, available } => {
+                write!(f, "buffer too small: need {needed} bytes, have {available}")
+            }
+            Self::UnexpectedRecordKind { expected, found } => {
+                write!(f, "expected a {expected:?} record, found {found:?}")
+            }
+            Self::LengthMismatch { expected, found } => {
+                write!(
+                    f,
+                    "payload length {found} does not match the expected {expected}"
+                )
+            }
+            Self::InvalidEncoding(what) => write!(f, "invalid encoding: {what}"),
+            Self::InvalidFix(error) => write!(f, "stored fix is invalid: {error}"),
+            Self::InvalidConfig(error) => write!(f, "stored configuration is invalid: {error}"),
+            Self::InvalidRegion => f.write_str("flash region is misaligned or too small"),
+            Self::Flash(kind) => write!(f, "flash driver error: {kind:?}"),
+            Self::Corrupted => f.write_str("flash contents are corrupted"),
+            Self::Full => f.write_str("storage is full"),
+            Self::ItemTooBig => f.write_str("item does not fit in a flash page"),
+            Self::Internal => f.write_str("internal storage inconsistency"),
         }
     }
 }
 
 impl core::error::Error for StorageError {}
+
+impl From<FixError> for StorageError {
+    fn from(error: FixError) -> Self {
+        Self::InvalidFix(error)
+    }
+}
+
+impl From<ConfigError> for StorageError {
+    fn from(error: ConfigError) -> Self {
+        Self::InvalidConfig(error)
+    }
+}
+
+impl<E: NorFlashError> From<sequential_storage::Error<E>> for StorageError {
+    fn from(error: sequential_storage::Error<E>) -> Self {
+        use sequential_storage::Error;
+        match error {
+            Error::Storage { value, .. } => Self::Flash(value.kind()),
+            Error::FullStorage => Self::Full,
+            Error::Corrupted { .. } => Self::Corrupted,
+            Error::ItemTooBig => Self::ItemTooBig,
+            // The stores always lend `MAX_RECORD_LEN`-byte scratch buffers.
+            Error::BufferTooSmall(needed) => Self::BufferTooSmall {
+                needed,
+                available: MAX_RECORD_LEN,
+            },
+            // LogicBug, BufferTooBig, SerializationError and future variants.
+            _ => Self::Internal,
+        }
+    }
+}
+
+/// `true` for `sequential-storage` errors that only an erase of the region
+/// recovers from: corruption its automatic repair could not fix, an internal
+/// inconsistency, or an item too large for any scratch buffer (which could
+/// never be read, and so never popped).
+fn needs_format<E>(error: &sequential_storage::Error<E>) -> bool {
+    matches!(
+        error,
+        sequential_storage::Error::Corrupted { .. }
+            | sequential_storage::Error::LogicBug { .. }
+            | sequential_storage::Error::BufferTooSmall(_)
+    )
+}
+
+/// Checks that `range` is a usable `sequential-storage` region of `flash`:
+/// aligned to erase pages, at least two pages long, inside the device.
+fn check_region<F: NorFlash>(flash: &F, range: &Range<u32>) -> Result<(), StorageError> {
+    let page = u32::try_from(F::ERASE_SIZE).map_err(|_| StorageError::InvalidRegion)?;
+    let end = usize::try_from(range.end).map_err(|_| StorageError::InvalidRegion)?;
+    let aligned = page > 0 && range.start.is_multiple_of(page) && range.end.is_multiple_of(page);
+    let pages = range
+        .end
+        .saturating_sub(range.start)
+        .checked_div(page)
+        .unwrap_or(0);
+    if aligned && pages >= 2 && end <= flash.capacity() {
+        Ok(())
+    } else {
+        Err(StorageError::InvalidRegion)
+    }
+}
+
+/// A 4-byte-aligned scratch buffer: some flash drivers (and the simulator)
+/// require word-aligned source buffers for writes.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(4))]
+struct AlignedBuf<const N: usize>([u8; N]);
+
+impl<const N: usize> AlignedBuf<N> {
+    const fn new() -> Self {
+        Self([0; N])
+    }
+}
+
+/// Largest record either store accepts: header plus [`MAX_PAYLOAD_LEN`],
+/// rounded up to the 4-byte flash word. Scratch buffers use this size so a
+/// record written by a newer firmware (e.g. after an OTA rollback) can still
+/// be read and skipped instead of wedging the store.
+const MAX_RECORD_LEN: usize =
+    (StoredRecordHeader::ENCODED_LEN + MAX_PAYLOAD_LEN).next_multiple_of(4);
 
 #[cfg(test)]
 mod tests {

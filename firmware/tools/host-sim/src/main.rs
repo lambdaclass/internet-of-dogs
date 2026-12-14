@@ -1,13 +1,34 @@
-//! `host-sim`: prints the M0 summary of the portable firmware crates and
-//! validates the board partition table.
+//! `host-sim`: prints the summary of the portable firmware crates, runs the
+//! milestone 1 multi-wake fault scenario and validates the board partition
+//! table. Exits non-zero if the scenario loses a durably queued fix or the
+//! partition table is invalid.
 
 use std::process::ExitCode;
 
 use host_sim::partitions::{self, BOARD_PARTITIONS_CSV, FLASH_SIZE};
 use host_sim::report::Summary;
+use host_sim::scenario;
 
 fn main() -> ExitCode {
     print!("{Summary}");
+
+    println!();
+    match scenario::run() {
+        Ok(outcome) => {
+            print!("{outcome}");
+            if !outcome
+                .deliverable_fixes()
+                .is_subset(&outcome.backend_fixes)
+            {
+                eprintln!("[scenario] a durably queued fix never reached the backend");
+                return ExitCode::FAILURE;
+            }
+        }
+        Err(error) => {
+            eprintln!("[scenario] storage error: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let required = [
         storage::CONFIG_PARTITION_LABEL,

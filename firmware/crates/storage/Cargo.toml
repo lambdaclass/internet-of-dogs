@@ -1,6 +1,6 @@
 [package]
 name = "storage"
-description = "Versioned on-flash record envelope for the pet-tracker configuration store and telemetry queue."
+description = "Power-loss-safe, wear-levelled flash persistence (telemetry queue, device configuration) for the pet-tracker collar."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+tracker-core.workspace = true
+sequential-storage.workspace = true
+embedded-storage-async.workspace = true
+
+[dev-dependencies]
+embassy-futures.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

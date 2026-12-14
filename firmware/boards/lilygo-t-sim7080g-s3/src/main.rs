@@ -1,24 +1,31 @@
 //! pet-tracker collar firmware for the LILYGO T-SIM7080G-S3.
 //!
-//! Milestone 0 brings the board up and proves that the portable crates
-//! (`tracker-core`, `sim7080g`, `axp2101`, `storage`) compile and link for
-//! `xtensa-esp32s3-none-elf`:
+//! Milestone 1 runs the hardware-agnostic collar logic (`tracker-core`
+//! wake-cycle controller, `storage` flash queue and config store) on the
+//! target, still without powering any radio:
 //!
 //! 1. Initialise esp-hal, start the esp-rtos scheduler and Embassy executor.
 //! 2. Log the board pin map, power domains and storage format.
-//! 3. Self-test the storage record codec on target.
+//! 3. Self-test on target: the RTC state CRC (round trip, every bit flip
+//!    rejected) and the fix and configuration record codecs.
 //! 4. Probe the AXP2101 PMU **read-only** (chip ID and battery status).
-//! 5. Run an async heartbeat that reports uptime, the user button, the battery
-//!    tier and the effective tracking mode.
+//! 5. Dry-run one complete wake cycle ([`self_test::dry_run_wake`]): real
+//!    PMU battery reading, canned GNSS fix, loopback uplink, and the flash
+//!    queue and config store on RAM-backed NOR flash.
+//! 6. Run an async heartbeat that reports uptime, the user button, the battery
+//!    tier (with hysteresis) and the effective tracking mode.
 //!
-//! M0 writes no PMU register and drives no modem pin: the modem stays in
-//! whatever state the PMU left it in, and its typestate handle starts in
-//! `PoweredOff`.
+//! The firmware writes no PMU register, drives no modem pin and does not
+//! touch the SPI flash: the modem stays in whatever state the PMU left it in,
+//! and its typestate handle starts in `PoweredOff`. M2 replaces the stubs
+//! with the SIM7080G driver and esp-storage, and the heartbeat with deep
+//! sleep.
 
 #![no_std]
 #![no_main]
 
 mod board;
+mod self_test;
 
 use axp2101::{Axp2101, BatteryStatus};
 use embassy_executor::Spawner;
@@ -33,8 +40,11 @@ use esp_hal::timer::timg::TimerGroup;
 use log::{error, info, warn};
 use sim7080g::Modem;
 use storage::{RecordKind, StoredRecordHeader};
+use tracker_core::cycle::FlushStatus;
+use tracker_core::ports::BatteryReader;
 use tracker_core::{
-    BatteryPercent, BatteryTier, TrackingMode, classify_battery_tier, effective_mode,
+    BatteryPercent, BatterySnapshot, BatteryTier, TrackingMode,
+    classify_battery_tier_with_hysteresis, effective_mode,
 };
 
 // Application descriptor required by the ESP-IDF second-stage bootloader.
@@ -59,6 +69,8 @@ async fn main(_spawner: Spawner) -> ! {
 
     log_banner();
     storage_self_test();
+    report_self_test("RTC state", self_test::rtc_state());
+    report_self_test("record codecs", self_test::record_codecs());
 
     check_pin_map(&peripherals.GPIO0, board::USER_BUTTON, "user button");
     let button = Input::new(
@@ -66,6 +78,8 @@ async fn main(_spawner: Spawner) -> ! {
         InputConfig::default().with_pull(Pull::Up),
     );
     let mut pmu = probe_pmu(peripherals.I2C0, peripherals.GPIO15, peripherals.GPIO7).await;
+
+    let mut tier = dry_run_wake(&mut PmuBattery(pmu.as_mut())).await;
 
     // M2 replaces `()` with the UART on board::modem::{UART_RX, UART_TX}.
     let modem = Modem::new(());
@@ -75,12 +89,14 @@ async fn main(_spawner: Spawner) -> ! {
     loop {
         beat = beat.wrapping_add(1);
         let battery = match pmu.as_mut() {
-            Some(pmu) => read_battery(pmu).await,
+            Some(pmu) => read_pmu_battery(pmu).await,
             None => None,
         };
-        let tier = battery.as_ref().and_then(battery_tier);
-        // Unknown battery state: honour the request rather than guess.
-        let mode = effective_mode(requested_mode, tier.unwrap_or(BatteryTier::Normal));
+        // Unknown battery state: keep the last tier rather than guess.
+        if let Some(snapshot) = battery.as_ref().and_then(battery_snapshot) {
+            tier = classify_battery_tier_with_hysteresis(snapshot.level, snapshot.charging, tier);
+        }
+        let mode = effective_mode(requested_mode, tier);
 
         info!(
             "heartbeat #{beat}: uptime={}s button={} battery={} tier={:?} mode={:?} modem={:?}",
@@ -148,6 +164,57 @@ fn log_banner() {
     );
 }
 
+fn report_self_test(name: &str, result: Result<(), &'static str>) {
+    match result {
+        Ok(()) => info!("{name} self-test: ok"),
+        Err(reason) => error!("{name} self-test: {reason}"),
+    }
+}
+
+/// Runs [`self_test::dry_run_wake`] and logs what the controller did.
+/// Returns the battery tier it settled on, to seed the heartbeat.
+async fn dry_run_wake(battery: &mut PmuBattery<'_>) -> BatteryTier {
+    match self_test::dry_run_wake(battery).await {
+        Ok(run) => {
+            let summary = &run.summary;
+            info!(
+                "wake-cycle dry run: tier={:?} mode={:?} gnss={:?} queue={:?} flush={:?} \
+                 accepted={} queued_after={} next_sleep={}s config v{} device {}",
+                summary.tier,
+                summary.mode,
+                summary.gnss,
+                summary.queue_write,
+                summary.flush.status,
+                summary.flush.accepted,
+                run.queued_after,
+                summary.next_sleep_s,
+                run.config.config_version,
+                run.config.device_uuid(),
+            );
+            // The loopback uplink accepts everything, so whatever was queued
+            // (nothing on a critical battery) must have been drained.
+            let drained = run.queued_after == 0
+                && matches!(
+                    summary.flush.status,
+                    FlushStatus::Drained | FlushStatus::QueueEmpty
+                );
+            report_self_test(
+                "wake-cycle dry run",
+                if drained {
+                    Ok(())
+                } else {
+                    Err("queue not drained")
+                },
+            );
+            summary.tier
+        }
+        Err(error) => {
+            error!("wake-cycle dry run: storage error: {error}");
+            BatteryTier::Normal
+        }
+    }
+}
+
 /// Round-trips a record header through the codec on the target.
 fn storage_self_test() {
     let result = StoredRecordHeader::new(RecordKind::Telemetry, 32).and_then(|header| {
@@ -200,7 +267,7 @@ async fn probe_pmu(i2c: I2C0<'static>, sda: GPIO15<'static>, scl: GPIO7<'static>
     }
 }
 
-async fn read_battery(pmu: &mut Pmu) -> Option<BatteryStatus> {
+async fn read_pmu_battery(pmu: &mut Pmu) -> Option<BatteryStatus> {
     match with_timeout(PMU_TIMEOUT, pmu.battery_status()).await {
         Ok(Ok(status)) => Some(status),
         Ok(Err(error)) => {
@@ -214,9 +281,35 @@ async fn read_battery(pmu: &mut Pmu) -> Option<BatteryStatus> {
     }
 }
 
-fn battery_tier(status: &BatteryStatus) -> Option<BatteryTier> {
+/// The policy view of a PMU reading: `None` without a battery or a fuel
+/// gauge estimate. USB power counts as charging (the collar never throttles
+/// on external power, even once the battery is full).
+fn battery_snapshot(status: &BatteryStatus) -> Option<BatterySnapshot> {
+    if !status.battery_present {
+        return None;
+    }
     let level = status.percent.and_then(BatteryPercent::new)?;
-    Some(classify_battery_tier(level, status.is_charging()))
+    Some(BatterySnapshot {
+        level,
+        charging: status.is_charging() || status.vbus_good,
+    })
+}
+
+/// Read-only [`BatteryReader`] over the AXP2101.
+struct PmuBattery<'a>(Option<&'a mut Pmu>);
+
+/// The PMU is absent, or a read failed or timed out (already logged).
+#[derive(Debug)]
+struct PmuUnavailable;
+
+impl BatteryReader for PmuBattery<'_> {
+    type Error = PmuUnavailable;
+
+    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, PmuUnavailable> {
+        let pmu = self.0.as_deref_mut().ok_or(PmuUnavailable)?;
+        let status = read_pmu_battery(pmu).await.ok_or(PmuUnavailable)?;
+        Ok(battery_snapshot(&status))
+    }
 }
 
 /// `Display` adapter for an optional battery snapshot.

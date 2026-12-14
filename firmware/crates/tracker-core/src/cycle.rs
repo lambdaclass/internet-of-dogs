@@ -1,6 +1,20 @@
-//! Tracking modes, battery protection, and the actions of one wake cycle.
+//! Tracking modes, battery protection, and the wake-cycle controller.
+//!
+//! [`run_wake_cycle`] is the whole firmware "brain" for one wake: it reads
+//! the battery, acquires a fix, queues it durably, flushes the queue to the
+//! backend, and returns how long to deep-sleep. It is hardware-agnostic: the
+//! board, the host simulator and the tests drive it through
+//! [`crate::ports`].
 
-use crate::battery::BatteryTier;
+use crate::backoff::UploadOutcome;
+use crate::battery::{BatterySnapshot, BatteryTier, classify_battery_tier_with_hysteresis};
+use crate::config::DeviceConfig;
+use crate::policy::{compute_sleep_seconds, next_stationary_state};
+use crate::ports::{
+    BatteryReader, PositionSource, QueuePushOutcome, TelemetryQueuePort, TelemetryUplink, WakeClock,
+};
+use crate::rtc_state::{BOOT_LOOP_SLEEP_S, RtcState};
+use crate::telemetry::{Coordinates, TelemetryFix, UnixTime};
 
 /// User-selected tracking mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -48,6 +62,509 @@ pub enum CycleAction {
         /// Sleep duration in seconds.
         seconds: u32,
     },
+}
+
+/// Largest upload batch the wake cycle can buffer (the effective batch size
+/// is `min(TelemetryUplink::MAX_BATCH_FIXES, MAX_BATCH_FIXES)`).
+pub const MAX_BATCH_FIXES: usize = 8;
+
+/// Inert value used to fill batch buffers before they are overwritten.
+const PLACEHOLDER_FIX: TelemetryFix =
+    TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(0));
+
+/// The ports one wake cycle needs, borrowed for its duration.
+#[derive(Debug)]
+pub struct WakePorts<'a, G, U, Q, B, C> {
+    /// GNSS receiver.
+    pub gnss: &'a mut G,
+    /// Cellular uplink to the backend.
+    pub uplink: &'a mut U,
+    /// Durable telemetry queue.
+    pub queue: &'a mut Q,
+    /// Battery fuel gauge.
+    pub battery: &'a mut B,
+    /// Time elapsed within this wake.
+    pub clock: &'a mut C,
+}
+
+/// Why a phase of the wake cycle was skipped on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SkipReason {
+    /// The boot-loop breaker is tripped: no peripheral is touched.
+    BootLoop,
+    /// The battery is critical: GNSS is skipped to save energy.
+    CriticalBattery,
+}
+
+/// What happened to GNSS this wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GnssOutcome {
+    /// Not attempted.
+    Skipped(SkipReason),
+    /// A fix was acquired within `timeout_s`.
+    Fixed {
+        /// Timeout that was granted (warm or cold).
+        timeout_s: u32,
+    },
+    /// No fix within `timeout_s` (or a driver error).
+    Failed {
+        /// Timeout that was granted (warm or cold).
+        timeout_s: u32,
+    },
+}
+
+/// What happened when queuing this wake's fix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QueueWrite {
+    /// No fix to queue.
+    NoFix,
+    /// Queued (possibly after evicting the oldest fixes).
+    Stored(QueuePushOutcome),
+    /// The storage failed; the fix is lost.
+    Failed,
+}
+
+/// How the upload flush ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FlushStatus {
+    /// Not attempted.
+    Skipped(SkipReason),
+    /// The upload backoff has not expired yet.
+    BackoffActive {
+        /// Seconds until uploads are allowed again.
+        remaining_s: u32,
+    },
+    /// Nothing was queued.
+    QueueEmpty,
+    /// Every queued fix was acknowledged or dropped.
+    Drained,
+    /// `max_batches_per_wake` requests were sent; fixes remain queued.
+    BatchLimit,
+    /// The backend rejected the device or its credentials: long backoff.
+    AuthRejected,
+    /// The backend failed transiently (`5xx`, `429`...): exponential backoff.
+    TransientFailure,
+    /// No HTTP status was obtained: exponential backoff.
+    TransportError,
+    /// The queue failed to read or pop; the flush stopped.
+    QueueError,
+}
+
+/// Upload activity of one wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FlushReport {
+    /// How the flush ended.
+    pub status: FlushStatus,
+    /// Upload requests sent.
+    pub requests: u8,
+    /// Fixes acknowledged with `2xx`.
+    pub accepted: u32,
+    /// Fixes acknowledged with `409` (already stored by the backend).
+    pub duplicates: u32,
+    /// Fixes dropped as malformed.
+    pub dropped_malformed: u32,
+}
+
+impl FlushReport {
+    const fn new(status: FlushStatus) -> Self {
+        Self {
+            status,
+            requests: 0,
+            accepted: 0,
+            duplicates: 0,
+            dropped_malformed: 0,
+        }
+    }
+}
+
+/// Everything one wake did, for logging, telemetry and tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WakeSummary {
+    /// [`RtcState::boot_count`] of this wake.
+    pub boot_count: u32,
+    /// Monotonic time at which the wake started.
+    pub started_at_s: u32,
+    /// `true` if the boot-loop breaker kept this wake inert.
+    pub boot_loop: bool,
+    /// `true` if the supplied configuration was invalid and
+    /// [`DeviceConfig::DEFAULT`] was used instead.
+    pub config_fallback: bool,
+    /// Battery reading, if one was obtained.
+    pub battery: Option<BatterySnapshot>,
+    /// `true` if the fuel gauge returned an error (the previous tier was kept).
+    pub battery_read_failed: bool,
+    /// Battery tier after hysteresis.
+    pub tier: BatteryTier,
+    /// Tracking mode after battery protection.
+    pub mode: TrackingMode,
+    /// GNSS activity.
+    pub gnss: GnssOutcome,
+    /// The fix acquired this wake, as queued.
+    pub fix: Option<TelemetryFix>,
+    /// Queue write for that fix.
+    pub queue_write: QueueWrite,
+    /// Stationary streak after this wake.
+    pub stationary_streak: u16,
+    /// Upload activity.
+    pub flush: FlushReport,
+    /// A newer, valid configuration received from the backend. The board
+    /// persists it (`storage::ConfigStore::save`) and applies it next wake.
+    pub config_update: Option<DeviceConfig>,
+    /// Configuration updates that were received but rejected.
+    pub config_updates_rejected: u8,
+    /// Seconds to deep-sleep before the next wake.
+    pub next_sleep_s: u32,
+}
+
+impl WakeSummary {
+    /// The action that ends this wake.
+    #[must_use]
+    pub const fn next_action(&self) -> CycleAction {
+        CycleAction::Sleep {
+            seconds: self.next_sleep_s,
+        }
+    }
+
+    const fn new(
+        boot_count: u32,
+        started_at_s: u32,
+        tier: BatteryTier,
+        mode: TrackingMode,
+    ) -> Self {
+        Self {
+            boot_count,
+            started_at_s,
+            boot_loop: false,
+            config_fallback: false,
+            battery: None,
+            battery_read_failed: false,
+            tier,
+            mode,
+            gnss: GnssOutcome::Skipped(SkipReason::BootLoop),
+            fix: None,
+            queue_write: QueueWrite::NoFix,
+            stationary_streak: 0,
+            flush: FlushReport::new(FlushStatus::Skipped(SkipReason::BootLoop)),
+            config_update: None,
+            config_updates_rejected: 0,
+            next_sleep_s: BOOT_LOOP_SLEEP_S,
+        }
+    }
+}
+
+/// Runs one wake of the collar.
+///
+/// 1. Increments [`RtcState::boot_count`].
+/// 2. Boot-loop guard: if [`RtcState::is_boot_looping`], touches no port and
+///    sleeps [`BOOT_LOOP_SLEEP_S`].
+/// 3. Reads the battery and applies tier hysteresis
+///    ([`classify_battery_tier_with_hysteresis`]) against
+///    [`RtcState::last_battery_tier`]. A failed read keeps the previous tier.
+/// 4. [`BatteryTier::Critical`]: skips GNSS and allows a single upload
+///    request, then sleeps [`crate::policy::CRITICAL_SLEEP_S`] (or until the
+///    backoff expires, if later).
+/// 5. Otherwise:
+///    - **GNSS** with the warm timeout if a previous fix is known, cold
+///      otherwise. A fix gets the battery level attached, updates
+///      [`RtcState::last_known_utc`] and the stationary tracker, and is
+///      pushed to the durable queue (evictions are counted in
+///      [`RtcState::dropped_queue_full`]). A GNSS failure does not abort the
+///      wake: older fixes are still flushed.
+///    - **Upload**, strictly after GNSS (the SIM7080G shares one RF front end
+///      between GNSS and LTE), only if the backoff has expired and the queue
+///      is not empty, for at most `max_batches_per_wake` requests:
+///      - `Accepted` / `DuplicateAccepted`: pop the batch, reset the backoff.
+///      - `MalformedRejected`: a multi-fix batch is retried one fix at a
+///        time to isolate the offender; a rejected single fix is popped and
+///        counted in [`RtcState::dropped_malformed`]. Nothing blocks the
+///        queue and no backoff is applied.
+///      - `AuthOrDeviceRejected`: keep the data, long backoff, stop.
+///      - `TransientFailure` or a transport error: keep the data,
+///        exponential backoff, stop.
+/// 6. Computes the next sleep ([`compute_sleep_seconds`]) and advances
+///    [`RtcState::monotonic_secs`] to the projected start of the next wake
+///    (`now + sleep`).
+///
+/// An invalid `config` is replaced by [`DeviceConfig::DEFAULT`] (flagged in
+/// [`WakeSummary::config_fallback`]); the cycle itself never fails.
+pub async fn run_wake_cycle<G, U, Q, B, C>(
+    rtc: &mut RtcState,
+    config: &DeviceConfig,
+    ports: WakePorts<'_, G, U, Q, B, C>,
+) -> WakeSummary
+where
+    G: PositionSource,
+    U: TelemetryUplink,
+    Q: TelemetryQueuePort,
+    B: BatteryReader,
+    C: WakeClock,
+{
+    let WakePorts {
+        gnss,
+        uplink,
+        queue,
+        battery,
+        clock,
+    } = ports;
+
+    rtc.boot_count = rtc.boot_count.wrapping_add(1);
+    let wake_start = rtc.monotonic_secs;
+    let mut now = Now { wake_start, clock };
+
+    let mut summary = WakeSummary::new(
+        rtc.boot_count,
+        wake_start,
+        rtc.last_battery_tier,
+        TrackingMode::Eco,
+    );
+
+    // 2. Boot-loop guard: touch nothing, not even the PMU.
+    if rtc.is_boot_looping(now.get()) {
+        summary.boot_loop = true;
+        summary.next_sleep_s = BOOT_LOOP_SLEEP_S;
+        rtc.monotonic_secs = now.get().saturating_add(BOOT_LOOP_SLEEP_S);
+        return summary;
+    }
+
+    let config = if config.validate().is_ok() {
+        config
+    } else {
+        summary.config_fallback = true;
+        &DeviceConfig::DEFAULT
+    };
+
+    // 3. Battery tier with hysteresis.
+    match battery.read_battery().await {
+        Ok(Some(snapshot)) => {
+            summary.battery = Some(snapshot);
+            rtc.last_battery_tier = classify_battery_tier_with_hysteresis(
+                snapshot.level,
+                snapshot.charging,
+                rtc.last_battery_tier,
+            );
+        }
+        Ok(None) => {}
+        Err(_) => summary.battery_read_failed = true,
+    }
+    let tier = rtc.last_battery_tier;
+    let mode = effective_mode(config.tracking_mode, tier);
+    summary.tier = tier;
+    summary.mode = mode;
+
+    let max_requests = if tier == BatteryTier::Critical {
+        // 4. Survival: no GNSS, a single upload request at most.
+        summary.gnss = GnssOutcome::Skipped(SkipReason::CriticalBattery);
+        1
+    } else {
+        // 5a. GNSS first: LTE and GNSS share the SIM7080G RF front end.
+        acquire_and_queue(rtc, config, gnss, queue, summary.battery, &mut summary).await;
+        config.max_batches_per_wake
+    };
+    summary.stationary_streak = rtc.stationary_streak;
+
+    // 5b. Upload, strictly after GNSS.
+    flush_queue(
+        rtc,
+        uplink,
+        queue,
+        &mut now,
+        max_requests,
+        config,
+        &mut summary,
+    )
+    .await;
+
+    // 6. Next sleep; project the monotonic clock to the next wake.
+    let end = now.get();
+    summary.next_sleep_s = compute_sleep_seconds(
+        mode,
+        config,
+        rtc.stationary_streak,
+        tier,
+        rtc.backoff.remaining_s(end),
+    );
+    rtc.monotonic_secs = end.saturating_add(summary.next_sleep_s);
+    summary
+}
+
+/// Monotonic time within a wake: wake start plus elapsed seconds.
+struct Now<'c, C> {
+    wake_start: u32,
+    clock: &'c mut C,
+}
+
+impl<C: WakeClock> Now<'_, C> {
+    fn get(&mut self) -> u32 {
+        self.wake_start.saturating_add(self.clock.elapsed_s())
+    }
+}
+
+async fn acquire_and_queue<G, Q>(
+    rtc: &mut RtcState,
+    config: &DeviceConfig,
+    gnss: &mut G,
+    queue: &mut Q,
+    battery: Option<BatterySnapshot>,
+    summary: &mut WakeSummary,
+) where
+    G: PositionSource,
+    Q: TelemetryQueuePort,
+{
+    let timeout_s = u32::from(if rtc.last_fix.is_some() {
+        config.gnss_timeout_warm_s
+    } else {
+        config.gnss_timeout_cold_s
+    });
+    let mut fix = match gnss.acquire_fix(timeout_s).await {
+        Ok(fix) => fix,
+        Err(_) => {
+            summary.gnss = GnssOutcome::Failed { timeout_s };
+            return;
+        }
+    };
+    summary.gnss = GnssOutcome::Fixed { timeout_s };
+
+    if fix.battery().is_none()
+        && let Some(snapshot) = battery
+    {
+        fix = fix.with_battery(snapshot.level);
+    }
+    rtc.last_known_utc = Some(fix.recorded_at());
+    let (anchor, streak) = next_stationary_state(
+        rtc.last_fix,
+        rtc.stationary_streak,
+        fix.coordinates(),
+        config.stationary_radius_m,
+    );
+    rtc.last_fix = Some(anchor);
+    rtc.stationary_streak = streak;
+    summary.fix = Some(fix);
+
+    summary.queue_write = match queue.push(&fix).await {
+        Ok(outcome) => {
+            rtc.dropped_queue_full = rtc.dropped_queue_full.saturating_add(outcome.evicted());
+            QueueWrite::Stored(outcome)
+        }
+        Err(_) => QueueWrite::Failed,
+    };
+}
+
+async fn flush_queue<U, Q, C>(
+    rtc: &mut RtcState,
+    uplink: &mut U,
+    queue: &mut Q,
+    now: &mut Now<'_, C>,
+    max_requests: u8,
+    config: &DeviceConfig,
+    summary: &mut WakeSummary,
+) where
+    U: TelemetryUplink,
+    Q: TelemetryQueuePort,
+    C: WakeClock,
+{
+    let report = &mut summary.flush;
+    *report = FlushReport::new(FlushStatus::QueueEmpty);
+
+    let start = now.get();
+    if !rtc.backoff.is_due(start) {
+        report.status = FlushStatus::BackoffActive {
+            remaining_s: rtc.backoff.remaining_s(start),
+        };
+        return;
+    }
+
+    let full_batch = U::MAX_BATCH_FIXES.clamp(1, MAX_BATCH_FIXES);
+    // Fixes of a rejected multi-fix batch still to be retried one at a time.
+    let mut isolating: usize = 0;
+    let mut buffer = [PLACEHOLDER_FIX; MAX_BATCH_FIXES];
+
+    loop {
+        let limit = if isolating > 0 { 1 } else { full_batch };
+        let window = buffer.get_mut(..limit).unwrap_or_default();
+        let count = match queue.peek_batch(window).await {
+            Ok(count) => count.min(limit),
+            Err(_) => {
+                report.status = FlushStatus::QueueError;
+                return;
+            }
+        };
+        if count == 0 {
+            report.status = if report.requests == 0 {
+                FlushStatus::QueueEmpty
+            } else {
+                FlushStatus::Drained
+            };
+            return;
+        }
+        if report.requests >= max_requests {
+            report.status = FlushStatus::BatchLimit;
+            return;
+        }
+        let batch = buffer.get(..count).unwrap_or_default();
+
+        report.requests = report.requests.saturating_add(1);
+        let result = uplink.upload(batch).await;
+        let at = now.get();
+        let response = match result {
+            Ok(response) => response,
+            Err(_) => {
+                rtc.backoff.record_transient_failure(at, rtc.boot_count);
+                report.status = FlushStatus::TransportError;
+                return;
+            }
+        };
+
+        if let Some(candidate) = response.config_update {
+            let newest = summary.config_update.as_ref().unwrap_or(config);
+            if newest.check_update(&candidate).is_ok() {
+                summary.config_update = Some(candidate);
+            } else {
+                summary.config_updates_rejected = summary.config_updates_rejected.saturating_add(1);
+            }
+        }
+
+        match response.outcome {
+            UploadOutcome::Accepted | UploadOutcome::DuplicateAccepted => {
+                if queue.pop_batch(count).await.is_err() {
+                    // Acknowledged but still queued: the next wake re-sends
+                    // it and the backend answers 409, which is harmless.
+                    report.status = FlushStatus::QueueError;
+                    return;
+                }
+                rtc.backoff.reset();
+                let count = u32::try_from(count).unwrap_or(u32::MAX);
+                if response.outcome == UploadOutcome::Accepted {
+                    report.accepted = report.accepted.saturating_add(count);
+                } else {
+                    report.duplicates = report.duplicates.saturating_add(count);
+                }
+                isolating = isolating.saturating_sub(1);
+            }
+            UploadOutcome::MalformedRejected if count > 1 => {
+                // Find the offender(s) without discarding the good fixes.
+                isolating = count;
+            }
+            UploadOutcome::MalformedRejected => {
+                if queue.pop_batch(1).await.is_err() {
+                    report.status = FlushStatus::QueueError;
+                    return;
+                }
+                rtc.dropped_malformed = rtc.dropped_malformed.saturating_add(1);
+                report.dropped_malformed = report.dropped_malformed.saturating_add(1);
+                isolating = isolating.saturating_sub(1);
+            }
+            UploadOutcome::AuthOrDeviceRejected => {
+                rtc.backoff.record_auth_failure(at, rtc.boot_count);
+                report.status = FlushStatus::AuthRejected;
+                return;
+            }
+            UploadOutcome::TransientFailure => {
+                rtc.backoff.record_transient_failure(at, rtc.boot_count);
+                report.status = FlushStatus::TransientFailure;
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

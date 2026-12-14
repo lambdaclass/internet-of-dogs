@@ -10,8 +10,22 @@ pub const LOW_BATTERY_PCT: u8 = 20;
 /// [`BatteryTier::Critical`].
 pub const CRITICAL_BATTERY_PCT: u8 = 10;
 
+/// A [`BatteryTier::Low`] battery (not charging) returns to
+/// [`BatteryTier::Normal`] only at or above this state of charge.
+pub const LOW_EXIT_PCT: u8 = 25;
+
+/// A [`BatteryTier::Critical`] battery (not charging) returns to
+/// [`BatteryTier::Low`] only at or above this state of charge.
+pub const CRITICAL_EXIT_PCT: u8 = 15;
+
 const _: () = assert!(CRITICAL_BATTERY_PCT < LOW_BATTERY_PCT);
 const _: () = assert!(LOW_BATTERY_PCT <= 100);
+// Hysteresis bands: every exit threshold lies strictly above its entry
+// threshold, and the Critical exit never skips past the Low entry.
+const _: () = assert!(CRITICAL_BATTERY_PCT < CRITICAL_EXIT_PCT);
+const _: () = assert!(CRITICAL_EXIT_PCT <= LOW_BATTERY_PCT);
+const _: () = assert!(LOW_BATTERY_PCT < LOW_EXIT_PCT);
+const _: () = assert!(LOW_EXIT_PCT <= 100);
 
 /// Battery state of charge in percent, guaranteed to be within `0..=100`.
 ///
@@ -85,6 +99,61 @@ pub const fn classify_battery_tier(level: BatteryPercent, charging: bool) -> Bat
     }
 }
 
+/// Classifies the battery like [`classify_battery_tier`], with hysteresis
+/// against the tier chosen on the previous wake.
+///
+/// Fuel-gauge readings jitter by a few percent (load, temperature), so a
+/// battery sitting near a threshold would otherwise flip tiers, and with them
+/// the duty cycle, on every wake. The rule:
+///
+/// - Charging: always [`BatteryTier::Normal`].
+/// - Getting worse is immediate and uses the entry thresholds
+///   ([`LOW_BATTERY_PCT`], [`CRITICAL_BATTERY_PCT`]).
+/// - Getting better requires crossing the exit thresholds:
+///   `Critical -> Low` at `>=` [`CRITICAL_EXIT_PCT`],
+///   `Low | Critical -> Normal` at `>=` [`LOW_EXIT_PCT`].
+#[must_use]
+pub const fn classify_battery_tier_with_hysteresis(
+    level: BatteryPercent,
+    charging: bool,
+    previous: BatteryTier,
+) -> BatteryTier {
+    if charging {
+        return BatteryTier::Normal;
+    }
+    let entry = classify_battery_tier(level, false);
+    match previous {
+        BatteryTier::Normal => entry,
+        BatteryTier::Low => {
+            if level.0 <= CRITICAL_BATTERY_PCT {
+                BatteryTier::Critical
+            } else if level.0 >= LOW_EXIT_PCT {
+                BatteryTier::Normal
+            } else {
+                BatteryTier::Low
+            }
+        }
+        BatteryTier::Critical => {
+            if level.0 >= LOW_EXIT_PCT {
+                BatteryTier::Normal
+            } else if level.0 >= CRITICAL_EXIT_PCT {
+                BatteryTier::Low
+            } else {
+                BatteryTier::Critical
+            }
+        }
+    }
+}
+
+/// One battery reading from the power-management IC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BatterySnapshot {
+    /// State of charge.
+    pub level: BatteryPercent,
+    /// `true` while external power is charging the battery.
+    pub charging: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +210,81 @@ mod tests {
                 value + 1
             );
         }
+    }
+
+    const TIERS: [BatteryTier; 3] = [BatteryTier::Normal, BatteryTier::Low, BatteryTier::Critical];
+
+    fn hysteresis(level: u8, previous: BatteryTier) -> BatteryTier {
+        classify_battery_tier_with_hysteresis(pct(level), false, previous)
+    }
+
+    #[test]
+    fn hysteresis_from_normal_matches_plain_classification() {
+        for value in 0..=100 {
+            assert_eq!(
+                hysteresis(value, BatteryTier::Normal),
+                classify_battery_tier(pct(value), false),
+                "at {value}%"
+            );
+        }
+    }
+
+    #[test]
+    fn hysteresis_exit_thresholds() {
+        // Low -> Normal only at LOW_EXIT_PCT.
+        assert_eq!(hysteresis(24, BatteryTier::Low), BatteryTier::Low);
+        assert_eq!(hysteresis(25, BatteryTier::Low), BatteryTier::Normal);
+        // Low -> Critical still immediate.
+        assert_eq!(hysteresis(11, BatteryTier::Low), BatteryTier::Low);
+        assert_eq!(hysteresis(10, BatteryTier::Low), BatteryTier::Critical);
+        // Critical -> Low at CRITICAL_EXIT_PCT, Critical -> Normal at LOW_EXIT_PCT.
+        assert_eq!(hysteresis(14, BatteryTier::Critical), BatteryTier::Critical);
+        assert_eq!(hysteresis(15, BatteryTier::Critical), BatteryTier::Low);
+        assert_eq!(hysteresis(24, BatteryTier::Critical), BatteryTier::Low);
+        assert_eq!(hysteresis(25, BatteryTier::Critical), BatteryTier::Normal);
+    }
+
+    #[test]
+    fn hysteresis_charging_always_normal() {
+        for previous in TIERS {
+            for value in 0..=100 {
+                assert_eq!(
+                    classify_battery_tier_with_hysteresis(pct(value), true, previous),
+                    BatteryTier::Normal
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hysteresis_suppresses_chatter_around_thresholds() {
+        // A gauge wobbling between 19 % and 22 % used to flip Normal/Low each wake.
+        let mut tier = BatteryTier::Normal;
+        let mut changes = 0;
+        for level in [22, 19, 22, 19, 22, 21, 20, 22, 19, 23] {
+            let next = hysteresis(level, tier);
+            if next != tier {
+                changes += 1;
+            }
+            tier = next;
+        }
+        assert_eq!(
+            changes, 1,
+            "only the first drop below 20 % changes the tier"
+        );
+        assert_eq!(tier, BatteryTier::Low);
+
+        // Same around the Critical threshold (9 % .. 13 %).
+        let mut tier = BatteryTier::Low;
+        let mut changes = 0;
+        for level in [12, 9, 13, 9, 12, 10, 14] {
+            let next = hysteresis(level, tier);
+            if next != tier {
+                changes += 1;
+            }
+            tier = next;
+        }
+        assert_eq!(changes, 1);
+        assert_eq!(tier, BatteryTier::Critical);
     }
 }

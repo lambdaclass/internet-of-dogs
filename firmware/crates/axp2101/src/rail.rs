@@ -238,9 +238,11 @@ impl TsPinRegisters {
     ///
     /// The T-SIM7080G-S3 has no battery NTC. With TS measurement enabled the
     /// charger sees an invalid temperature and refuses to charge, so this must
-    /// be applied at PMU initialisation (M1). Mirrors XPowersLib
-    /// `disableTSPinMeasure()`: TS function = external fixed input (`0x10` in
-    /// the low nibble), ADC channel bit 1 cleared.
+    /// be applied at PMU initialisation. Mirrors XPowersLib
+    /// `disableTSPinMeasure()`: in [`Register::TsPinCtrl`], bits 3:0 are
+    /// cleared (`& 0xF0`) and bit 4 (`0x10`, TS pin function = external
+    /// fixed input) is set, keeping bits 7:5; in [`Register::AdcChannelCtrl`],
+    /// bit 1 (TS channel enable) is cleared.
     #[must_use]
     pub const fn with_ts_measurement_disabled(self) -> Self {
         Self {

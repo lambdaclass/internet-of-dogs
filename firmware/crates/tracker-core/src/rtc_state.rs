@@ -1,0 +1,539 @@
+//! Hot state retained in ESP32-S3 RTC memory across deep sleep and software
+//! resets, protected by a CRC32, plus the boot-loop breaker.
+//!
+//! RTC slow memory survives deep sleep, panics and watchdog resets, but not
+//! a power cycle, and it powers up with arbitrary contents. The board copies
+//! [`RtcState::encode`] into a `static [u8; RtcState::ENCODED_LEN]` in RTC
+//! RAM before sleeping and runs [`RtcState::decode`] on every boot; any
+//! error (cold boot garbage, bit rot, a firmware update that changed the
+//! layout) falls back to [`RtcState::DEFAULT`]. The codec is explicit
+//! little-endian with no `unsafe` transmutes, so layout does not depend on
+//! the compiler.
+//!
+//! Wire layout ([`RtcState::ENCODED_LEN`] bytes, little-endian):
+//!
+//! | Offset | Size | Field                                         |
+//! | ------ | ---- | --------------------------------------------- |
+//! | 0      | 4    | magic [`RTC_STATE_MAGIC`]                     |
+//! | 4      | 1    | version [`RTC_STATE_VERSION`]                 |
+//! | 5      | 4    | `boot_count`                                  |
+//! | 9      | 4    | `monotonic_secs`                              |
+//! | 13     | 1    | `panic_count_window`                          |
+//! | 14     | 4    | `panic_window_start_s`                        |
+//! | 18     | 2    | `last_panic_code`                             |
+//! | 20     | 1    | `last_battery_tier` (0 Normal, 1 Low, 2 Critical) |
+//! | 21     | 1    | `last_fix` present (0/1)                      |
+//! | 22     | 4    | `last_fix` latitude, µ° (0 when absent)       |
+//! | 26     | 4    | `last_fix` longitude, µ° (0 when absent)      |
+//! | 30     | 2    | `stationary_streak`                           |
+//! | 32     | 2    | backoff consecutive failures                  |
+//! | 34     | 4    | backoff next attempt, monotonic s             |
+//! | 38     | 1    | `last_known_utc` present (0/1)                |
+//! | 39     | 4    | `last_known_utc` (0 when absent)              |
+//! | 43     | 4    | `dropped_malformed`                           |
+//! | 47     | 4    | `dropped_queue_full`                          |
+//! | 51     | 4    | `modem_hard_resets`                           |
+//! | 55     | 4    | IEEE CRC32 of bytes `0..55`                   |
+
+use core::fmt;
+
+use crate::backoff::BackoffState;
+use crate::battery::BatteryTier;
+use crate::telemetry::{Coordinates, MicroDegrees, UnixTime};
+use crate::wire::{ByteReader, ByteWriter};
+
+/// Magic opening an encoded [`RtcState`] (`"PTRT"`: pet-tracker RTC).
+pub const RTC_STATE_MAGIC: [u8; 4] = *b"PTRT";
+
+/// Layout version. Bump on any change to the wire layout.
+pub const RTC_STATE_VERSION: u8 = 1;
+
+/// Panics closer together than this count towards the boot-loop breaker.
+pub const BOOT_LOOP_WINDOW_S: u32 = 120;
+
+/// This many panics within [`BOOT_LOOP_WINDOW_S`] trip the breaker.
+pub const BOOT_LOOP_PANIC_THRESHOLD: u8 = 3;
+
+/// While the breaker is tripped the wake cycle touches no peripheral and
+/// sleeps this long, so a crash loop cannot drain the battery in minutes.
+pub const BOOT_LOOP_SLEEP_S: u32 = 900;
+
+/// IEEE 802.3 CRC32 (reflected polynomial `0xEDB8_8320`, init and final XOR
+/// `0xFFFF_FFFF`), the same CRC as zlib, PNG and Ethernet.
+///
+/// Bitwise and table-free: the state is ~60 bytes, so speed is irrelevant and
+/// 1 KiB of lookup table in flash is not worth it.
+#[must_use]
+pub const fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    let mut rest = bytes;
+    while let [byte, tail @ ..] = rest {
+        crc ^= *byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        rest = tail;
+    }
+    !crc
+}
+
+/// State carried from one wake to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RtcState {
+    /// Wakes since the state was (re)initialised; incremented at the start
+    /// of every wake cycle. Also seeds the backoff jitter.
+    pub boot_count: u32,
+    /// Monotonic seconds since the state was initialised, accumulating
+    /// active and deep-sleep time (see [`crate::cycle::run_wake_cycle`]).
+    /// Drives backoff and the boot-loop window without needing UTC.
+    pub monotonic_secs: u32,
+    /// Panics recorded in the current boot-loop window.
+    pub panic_count_window: u8,
+    /// Monotonic start of the current boot-loop window.
+    pub panic_window_start_s: u32,
+    /// Board-defined code of the most recent panic or reset reason.
+    pub last_panic_code: u16,
+    /// Battery tier chosen on the previous wake (hysteresis input).
+    pub last_battery_tier: BatteryTier,
+    /// Anchor of the current stationary period: the position where the pet
+    /// was when it last moved (see [`crate::policy::next_stationary_state`]).
+    pub last_fix: Option<Coordinates>,
+    /// Consecutive fixes within the stationary radius of `last_fix`.
+    pub stationary_streak: u16,
+    /// Upload retry state.
+    pub backoff: BackoffState,
+    /// UTC time of the most recent GNSS fix.
+    pub last_known_utc: Option<UnixTime>,
+    /// Fixes dropped because the backend rejected them as malformed.
+    pub dropped_malformed: u32,
+    /// Fixes evicted from a full telemetry queue.
+    pub dropped_queue_full: u32,
+    /// Modem power-cycles forced by the board (maintained from M2 on).
+    pub modem_hard_resets: u32,
+}
+
+impl RtcState {
+    /// Size of the encoded form in bytes.
+    pub const ENCODED_LEN: usize = 59;
+
+    /// Fresh state after a cold boot or an undecodable RTC image.
+    pub const DEFAULT: Self = Self {
+        boot_count: 0,
+        monotonic_secs: 0,
+        panic_count_window: 0,
+        panic_window_start_s: 0,
+        last_panic_code: 0,
+        last_battery_tier: BatteryTier::Normal,
+        last_fix: None,
+        stationary_streak: 0,
+        backoff: BackoffState::IDLE,
+        last_known_utc: None,
+        dropped_malformed: 0,
+        dropped_queue_full: 0,
+        modem_hard_resets: 0,
+    };
+
+    /// Records a panic (or watchdog reset) observed at boot, at monotonic
+    /// time `now_s`. Panics within [`BOOT_LOOP_WINDOW_S`] of the window start
+    /// accumulate; a later one opens a new window.
+    ///
+    /// A panic reset skips the end-of-cycle clock update, so consecutive
+    /// crash timestamps can only look closer together than they really were:
+    /// detection errs on the side of tripping.
+    pub fn record_panic(&mut self, now_s: u32, code: u16) {
+        let in_window = self.panic_count_window > 0
+            && now_s >= self.panic_window_start_s
+            && now_s - self.panic_window_start_s < BOOT_LOOP_WINDOW_S;
+        if in_window {
+            self.panic_count_window = self.panic_count_window.saturating_add(1);
+        } else {
+            self.panic_count_window = 1;
+            self.panic_window_start_s = now_s;
+        }
+        self.last_panic_code = code;
+    }
+
+    /// `true` while at least [`BOOT_LOOP_PANIC_THRESHOLD`] panics fell within
+    /// the window that is still open at `now_s`.
+    #[must_use]
+    pub const fn is_boot_looping(&self, now_s: u32) -> bool {
+        self.panic_count_window >= BOOT_LOOP_PANIC_THRESHOLD
+            && now_s.saturating_sub(self.panic_window_start_s) < BOOT_LOOP_WINDOW_S
+    }
+
+    /// Serialises the state (see the module docs for the layout).
+    #[must_use]
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0_u8; Self::ENCODED_LEN];
+        let mut writer = ByteWriter::new(&mut out);
+        writer.put(&RTC_STATE_MAGIC);
+        writer.put_u8(RTC_STATE_VERSION);
+        writer.put_u32(self.boot_count);
+        writer.put_u32(self.monotonic_secs);
+        writer.put_u8(self.panic_count_window);
+        writer.put_u32(self.panic_window_start_s);
+        writer.put_u16(self.last_panic_code);
+        writer.put_u8(tier_code(self.last_battery_tier));
+        match self.last_fix {
+            Some(fix) => {
+                writer.put_u8(1);
+                writer.put_i32(fix.latitude().get());
+                writer.put_i32(fix.longitude().get());
+            }
+            None => {
+                writer.put_u8(0);
+                writer.put_i32(0);
+                writer.put_i32(0);
+            }
+        }
+        writer.put_u16(self.stationary_streak);
+        writer.put_u16(self.backoff.consecutive_failures());
+        writer.put_u32(self.backoff.next_attempt_s());
+        match self.last_known_utc {
+            Some(utc) => {
+                writer.put_u8(1);
+                writer.put_u32(utc.as_secs());
+            }
+            None => {
+                writer.put_u8(0);
+                writer.put_u32(0);
+            }
+        }
+        writer.put_u32(self.dropped_malformed);
+        writer.put_u32(self.dropped_queue_full);
+        writer.put_u32(self.modem_hard_resets);
+        // The fields fill exactly `ENCODED_LEN - 4` bytes (a layout mistake
+        // fails the round-trip tests); the CRC covers them and takes the rest.
+        let _ = writer.finish();
+        if let Some((body, tail)) = out.split_last_chunk_mut::<4>() {
+            *tail = crc32(body).to_le_bytes();
+        }
+        out
+    }
+
+    /// Parses and validates an encoded state.
+    ///
+    /// # Errors
+    ///
+    /// [`RtcStateError::BadMagic`], [`RtcStateError::CrcMismatch`],
+    /// [`RtcStateError::UnsupportedVersion`], or
+    /// [`RtcStateError::InvalidField`] (a CRC-valid image whose fields are
+    /// out of range: only possible with a buggy or foreign encoder).
+    pub fn decode(bytes: &[u8; Self::ENCODED_LEN]) -> Result<Self, RtcStateError> {
+        let Some((body, stored_crc)) = bytes.split_last_chunk::<4>() else {
+            return Err(RtcStateError::InvalidField("length"));
+        };
+        if body.first_chunk::<4>() != Some(&RTC_STATE_MAGIC) {
+            return Err(RtcStateError::BadMagic);
+        }
+        let stored = u32::from_le_bytes(*stored_crc);
+        let computed = crc32(body);
+        if stored != computed {
+            return Err(RtcStateError::CrcMismatch { stored, computed });
+        }
+
+        let mut reader = ByteReader::new(body);
+        let field = |name| RtcStateError::InvalidField(name);
+        let _magic = reader.take::<4>().ok_or(field("magic"))?;
+        let version = reader.u8().ok_or(field("version"))?;
+        if version != RTC_STATE_VERSION {
+            return Err(RtcStateError::UnsupportedVersion(version));
+        }
+        let boot_count = reader.u32().ok_or(field("boot_count"))?;
+        let monotonic_secs = reader.u32().ok_or(field("monotonic_secs"))?;
+        let panic_count_window = reader.u8().ok_or(field("panic_count_window"))?;
+        let panic_window_start_s = reader.u32().ok_or(field("panic_window_start_s"))?;
+        let last_panic_code = reader.u16().ok_or(field("last_panic_code"))?;
+        let last_battery_tier = reader
+            .u8()
+            .and_then(tier_from_code)
+            .ok_or(field("last_battery_tier"))?;
+        let fix_present = reader.u8().and_then(flag).ok_or(field("last_fix flag"))?;
+        let latitude = reader.i32().ok_or(field("last_fix latitude"))?;
+        let longitude = reader.i32().ok_or(field("last_fix longitude"))?;
+        let last_fix = if fix_present {
+            Some(
+                Coordinates::new(MicroDegrees::new(latitude), MicroDegrees::new(longitude))
+                    .map_err(|_| field("last_fix"))?,
+            )
+        } else if latitude == 0 && longitude == 0 {
+            None
+        } else {
+            return Err(field("last_fix padding"));
+        };
+        let stationary_streak = reader.u16().ok_or(field("stationary_streak"))?;
+        let failures = reader.u16().ok_or(field("backoff failures"))?;
+        let next_attempt_s = reader.u32().ok_or(field("backoff next attempt"))?;
+        let utc_present = reader
+            .u8()
+            .and_then(flag)
+            .ok_or(field("last_known_utc flag"))?;
+        let utc = reader.u32().ok_or(field("last_known_utc"))?;
+        let last_known_utc = match (utc_present, utc) {
+            (true, secs) => Some(UnixTime::from_secs(secs)),
+            (false, 0) => None,
+            (false, _) => return Err(field("last_known_utc padding")),
+        };
+        let dropped_malformed = reader.u32().ok_or(field("dropped_malformed"))?;
+        let dropped_queue_full = reader.u32().ok_or(field("dropped_queue_full"))?;
+        let modem_hard_resets = reader.u32().ok_or(field("modem_hard_resets"))?;
+        if !reader.is_empty() {
+            return Err(field("trailing bytes"));
+        }
+
+        Ok(Self {
+            boot_count,
+            monotonic_secs,
+            panic_count_window,
+            panic_window_start_s,
+            last_panic_code,
+            last_battery_tier,
+            last_fix,
+            stationary_streak,
+            backoff: BackoffState::from_parts(failures, next_attempt_s),
+            last_known_utc,
+            dropped_malformed,
+            dropped_queue_full,
+            modem_hard_resets,
+        })
+    }
+
+    /// Decodes `bytes`, falling back to [`Self::DEFAULT`] on any error.
+    /// Returns the state and the error that forced the fallback, if any.
+    #[must_use]
+    pub fn decode_or_default(bytes: &[u8; Self::ENCODED_LEN]) -> (Self, Option<RtcStateError>) {
+        match Self::decode(bytes) {
+            Ok(state) => (state, None),
+            Err(error) => (Self::DEFAULT, Some(error)),
+        }
+    }
+}
+
+impl Default for RtcState {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+const fn tier_code(tier: BatteryTier) -> u8 {
+    match tier {
+        BatteryTier::Normal => 0,
+        BatteryTier::Low => 1,
+        BatteryTier::Critical => 2,
+    }
+}
+
+const fn tier_from_code(code: u8) -> Option<BatteryTier> {
+    match code {
+        0 => Some(BatteryTier::Normal),
+        1 => Some(BatteryTier::Low),
+        2 => Some(BatteryTier::Critical),
+        _ => None,
+    }
+}
+
+const fn flag(byte: u8) -> Option<bool> {
+    match byte {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Reasons an RTC image is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RtcStateError {
+    /// The image does not start with [`RTC_STATE_MAGIC`] (typically cold-boot
+    /// garbage).
+    BadMagic,
+    /// The CRC32 does not match: the image is corrupted.
+    CrcMismatch {
+        /// CRC stored in the image.
+        stored: u32,
+        /// CRC computed over the image.
+        computed: u32,
+    },
+    /// Written by a firmware with another layout version.
+    UnsupportedVersion(u8),
+    /// A CRC-valid image with an out-of-range field.
+    InvalidField(&'static str),
+}
+
+impl fmt::Display for RtcStateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadMagic => f.write_str("RTC state magic mismatch"),
+            Self::CrcMismatch { stored, computed } => write!(
+                f,
+                "RTC state CRC mismatch (stored {stored:#010x}, computed {computed:#010x})"
+            ),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "unsupported RTC state version {version}")
+            }
+            Self::InvalidField(field) => write!(f, "invalid RTC state field `{field}`"),
+        }
+    }
+}
+
+impl core::error::Error for RtcStateError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> RtcState {
+        RtcState {
+            boot_count: 0x0102_0304,
+            monotonic_secs: 86_400,
+            panic_count_window: 2,
+            panic_window_start_s: 86_000,
+            last_panic_code: 0xBEEF,
+            last_battery_tier: BatteryTier::Low,
+            last_fix: Some(
+                Coordinates::new(
+                    MicroDegrees::new(-34_603_700),
+                    MicroDegrees::new(-58_381_600),
+                )
+                .unwrap(),
+            ),
+            stationary_streak: 7,
+            backoff: BackoffState::from_parts(3, 90_000),
+            last_known_utc: Some(UnixTime::from_secs(1_767_225_600)),
+            dropped_malformed: 1,
+            dropped_queue_full: 2,
+            modem_hard_resets: 3,
+        }
+    }
+
+    #[test]
+    fn crc32_matches_the_standard_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(&[0]), 0xD202_EF8D);
+    }
+
+    #[test]
+    fn wire_layout_is_stable() {
+        let encoded = sample().encode();
+        assert_eq!(&encoded[..4], b"PTRT");
+        assert_eq!(encoded[4], RTC_STATE_VERSION);
+        assert_eq!(encoded[5..9], 0x0102_0304_u32.to_le_bytes());
+        assert_eq!(encoded[20], 1, "Low tier");
+        assert_eq!(encoded[51..55], 3_u32.to_le_bytes(), "modem_hard_resets");
+        assert_eq!(
+            encoded[55..],
+            crc32(&encoded[..55]).to_le_bytes(),
+            "CRC32 trails the 55-byte body"
+        );
+    }
+
+    #[test]
+    fn round_trips() {
+        for state in [RtcState::DEFAULT, sample()] {
+            assert_eq!(RtcState::decode(&state.encode()), Ok(state));
+        }
+    }
+
+    #[test]
+    fn every_single_bit_flip_is_detected() {
+        let encoded = sample().encode();
+        for index in 0..RtcState::ENCODED_LEN {
+            for bit in 0..8 {
+                let mut corrupted = encoded;
+                corrupted[index] ^= 1 << bit;
+                assert!(
+                    RtcState::decode(&corrupted).is_err(),
+                    "flip of byte {index} bit {bit} went unnoticed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cold_boot_garbage_falls_back_to_default() {
+        for fill in [0x00, 0xFF, 0xA5] {
+            let (state, error) = RtcState::decode_or_default(&[fill; RtcState::ENCODED_LEN]);
+            assert_eq!(state, RtcState::DEFAULT);
+            assert!(error.is_some());
+        }
+    }
+
+    /// Re-signs a tampered body so that only field validation can reject it.
+    fn resign(mut bytes: [u8; RtcState::ENCODED_LEN]) -> [u8; RtcState::ENCODED_LEN] {
+        let crc = crc32(&bytes[..RtcState::ENCODED_LEN - 4]);
+        bytes[RtcState::ENCODED_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn crc_valid_but_out_of_range_fields_are_rejected() {
+        let good = sample().encode();
+
+        let mut bad_version = good;
+        bad_version[4] = 2;
+        assert_eq!(
+            RtcState::decode(&resign(bad_version)),
+            Err(RtcStateError::UnsupportedVersion(2))
+        );
+
+        let mut bad_tier = good;
+        bad_tier[20] = 3;
+        assert_eq!(
+            RtcState::decode(&resign(bad_tier)),
+            Err(RtcStateError::InvalidField("last_battery_tier"))
+        );
+
+        let mut bad_flag = good;
+        bad_flag[21] = 2;
+        assert!(RtcState::decode(&resign(bad_flag)).is_err());
+
+        let mut bad_latitude = good;
+        bad_latitude[22..26].copy_from_slice(&91_000_000_i32.to_le_bytes());
+        assert_eq!(
+            RtcState::decode(&resign(bad_latitude)),
+            Err(RtcStateError::InvalidField("last_fix"))
+        );
+
+        let mut dirty_padding = RtcState::DEFAULT.encode();
+        dirty_padding[39] = 1;
+        assert!(RtcState::decode(&resign(dirty_padding)).is_err());
+    }
+
+    #[test]
+    fn boot_loop_breaker_trips_on_three_panics_within_the_window() {
+        let mut state = RtcState::DEFAULT;
+        state.record_panic(1_000, 1);
+        state.record_panic(1_030, 2);
+        assert!(!state.is_boot_looping(1_030));
+        state.record_panic(1_119, 3);
+        assert_eq!(state.panic_count_window, 3);
+        assert_eq!(state.last_panic_code, 3);
+        assert!(state.is_boot_looping(1_119));
+        // The window closes 120 s after it opened.
+        assert!(!state.is_boot_looping(1_000 + BOOT_LOOP_WINDOW_S));
+    }
+
+    #[test]
+    fn panics_spread_out_never_trip_the_breaker() {
+        let mut state = RtcState::DEFAULT;
+        for index in 0..10 {
+            let now = 1_000 + index * BOOT_LOOP_WINDOW_S;
+            state.record_panic(now, 9);
+            assert_eq!(state.panic_count_window, 1);
+            assert!(!state.is_boot_looping(now));
+        }
+    }
+
+    #[test]
+    fn panic_counter_saturates() {
+        let mut state = RtcState::DEFAULT;
+        for _ in 0..300 {
+            state.record_panic(5, 0);
+        }
+        assert_eq!(state.panic_count_window, u8::MAX);
+        assert!(state.is_boot_looping(5));
+    }
+}

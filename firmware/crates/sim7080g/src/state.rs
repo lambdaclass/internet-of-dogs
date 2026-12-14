@@ -46,6 +46,17 @@ impl sealed::Sealed for Idle {}
 impl sealed::Sealed for GnssActive {}
 impl sealed::Sealed for CellularActive {}
 
+/// States in which the modem is running and answers AT commands
+/// ([`Idle`], [`GnssActive`], [`CellularActive`]). Operations that do not
+/// depend on the RF owner (signal quality, certificate provisioning) are
+/// available in all of them. Cannot be implemented outside this crate
+/// (its supertrait is sealed).
+pub trait Booted: ModemState {}
+
+impl Booted for Idle {}
+impl Booted for GnssActive {}
+impl Booted for CellularActive {}
+
 impl ModemState for PoweredOff {
     const KIND: StateKind = StateKind::PoweredOff;
 }

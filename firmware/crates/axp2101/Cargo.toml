@@ -1,6 +1,6 @@
 [package]
 name = "axp2101"
-description = "Register map, guarded rail model and read-only async driver for the AXP2101 PMU on the LILYGO T-SIM7080G-S3."
+description = "Register map, guarded rail model and async driver for the AXP2101 PMU on the LILYGO T-SIM7080G-S3."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,11 +8,18 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `sim`: an in-memory AXP2101 register file (`axp2101::sim::SimPmu`) that
+# records every write and flags DC1 violations. Used by the host simulator
+# and the on-target self-test.
+sim = []
+
 [dependencies]
-embedded-hal-async = "1.0"
+embedded-hal-async.workspace = true
 
 [dev-dependencies]
-embassy-futures = "0.1"
+embassy-futures.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

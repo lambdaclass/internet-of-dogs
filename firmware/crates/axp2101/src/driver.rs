@@ -1,12 +1,35 @@
-//! Read-only async driver over any `embedded-hal-async` I2C bus.
+//! Async driver over any `embedded-hal-async` I2C bus.
+//!
+//! Reads are unrestricted. Every write goes through one guarded
+//! read-modify-write path ([`Axp2101::modify`]) that:
+//!
+//! * can only address a [`Register`] variant, so DC1's voltage register
+//!   (`0x82`) is unreachable;
+//! * refuses (before writing) any new [`Register::DcdcEnable`] value whose
+//!   DC1 bit differs from the value just read;
+//! * skips the write entirely when the value would not change.
+//!
+//! Policy checks that do not depend on register contents (BLDO1 may not be
+//! disabled, DC3 is not an LDO) run before any bus traffic.
 
 use core::fmt;
 
 use embedded_hal_async::i2c::I2c;
 
-use crate::battery::BatteryStatus;
+use crate::battery::{BatteryStatus, decode_battery_voltage_mv};
+use crate::rail::{
+    ControllableRail, DC1_ENABLE_MASK, Dc3VoltageMv, LdoVoltageMv, RailError, TsPinRegisters,
+    rail_enable_value,
+};
 use crate::register::Register;
 use crate::{CHIP_ID, I2C_ADDR};
+
+/// Battery-voltage ADC channel enable bit in [`Register::AdcChannelCtrl`]
+/// (XPowersLib `enableBattVoltageMeasure()`).
+const ADC_VBAT_ENABLE: u8 = 1 << 0;
+
+/// `STATUS1` bit 3: battery connected.
+const STATUS1_BATTERY_PRESENT: u8 = 1 << 3;
 
 /// Driver failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +38,14 @@ pub enum Error<E> {
     Bus(E),
     /// The device at [`I2C_ADDR`] is not an AXP2101.
     UnexpectedChipId(u8),
+    /// The requested rail operation is not allowed. No register was written.
+    Rail(RailError),
+}
+
+impl<E> From<RailError> for Error<E> {
+    fn from(error: RailError) -> Self {
+        Self::Rail(error)
+    }
 }
 
 impl<E: fmt::Debug> fmt::Display for Error<E> {
@@ -27,14 +58,14 @@ impl<E: fmt::Debug> fmt::Display for Error<E> {
                     "unexpected AXP2101 chip id {id:#04x} (expected {CHIP_ID:#04x})"
                 )
             }
+            Self::Rail(error) => write!(f, "AXP2101 rail operation rejected: {error}"),
         }
     }
 }
 
 impl<E: fmt::Debug> core::error::Error for Error<E> {}
 
-/// AXP2101 driver. In Milestone 0 it only reads registers; it never changes
-/// PMU state.
+/// AXP2101 driver.
 #[derive(Debug)]
 pub struct Axp2101<I> {
     i2c: I,
@@ -53,16 +84,17 @@ impl<I: I2c> Axp2101<I> {
         self.i2c
     }
 
+    // ------------------------------------------------------------------
+    // Reads
+    // ------------------------------------------------------------------
+
     /// Reads the IC type register.
     ///
     /// # Errors
     ///
     /// [`Error::Bus`] if the transfer fails.
     pub async fn chip_id(&mut self) -> Result<u8, Error<I::Error>> {
-        let mut id = [0_u8; 1];
-        self.read(Register::ChipId, &mut id).await?;
-        let [id] = id;
-        Ok(id)
+        self.read_byte(Register::ChipId).await
     }
 
     /// Confirms that the device answering at [`I2C_ADDR`] is an AXP2101.
@@ -86,12 +118,227 @@ impl<I: I2c> Axp2101<I> {
         // STATUS1 and STATUS2 are adjacent: read both in one transfer.
         let mut status = [0_u8; 2];
         self.read(Register::Status1, &mut status).await?;
-        let mut percent = [0_u8; 1];
-        self.read(Register::BatteryPercent, &mut percent).await?;
+        let percent = self.read_byte(Register::BatteryPercent).await?;
 
         let [status1, status2] = status;
-        let [percent] = percent;
         Ok(BatteryStatus::decode(status1, status2, percent))
+    }
+
+    /// Battery voltage in millivolts, or `None` when no battery is connected
+    /// (mirrors XPowersLib `getBattVoltage()`, which returns 0 in that case).
+    ///
+    /// The value is the 13-bit ADC result in [`Register::BatteryVoltageHigh`]
+    /// / [`Register::BatteryVoltageLow`] (see
+    /// [`decode_battery_voltage_mv`]). It is only refreshed while the
+    /// battery-voltage ADC channel is enabled, which
+    /// [`Self::init_t_sim7080g_s3`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if any transfer fails.
+    pub async fn battery_voltage_mv(&mut self) -> Result<Option<u16>, Error<I::Error>> {
+        let status1 = self.read_byte(Register::Status1).await?;
+        if status1 & STATUS1_BATTERY_PRESENT == 0 {
+            return Ok(None);
+        }
+        // The two result registers are adjacent: read both in one transfer
+        // so the halves come from the same conversion.
+        let mut raw = [0_u8; 2];
+        self.read(Register::BatteryVoltageHigh, &mut raw).await?;
+        let [high, low] = raw;
+        Ok(Some(decode_battery_voltage_mv(high, low)))
+    }
+
+    /// Whether `rail` is currently switched on.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if the transfer fails.
+    pub async fn rail_enabled(&mut self, rail: ControllableRail) -> Result<bool, Error<I::Error>> {
+        let value = self.read_byte(rail.enable_register()).await?;
+        Ok(value & rail.enable_mask() != 0)
+    }
+
+    // ------------------------------------------------------------------
+    // Guarded writes
+    // ------------------------------------------------------------------
+
+    /// Disables TS-pin (NTC) measurement so the charger works without a
+    /// battery thermistor. Mirrors XPowersLib `disableTSPinMeasure()`; see
+    /// [`TsPinRegisters::with_ts_measurement_disabled`] for the bit layout.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if any transfer fails.
+    pub async fn disable_ts_pin_measure(&mut self) -> Result<(), Error<I::Error>> {
+        // Same order as the reference driver: TS pin function, then the ADC
+        // channel. Each register keeps every bit the helper does not own.
+        self.modify(Register::TsPinCtrl, |ts_pin_ctrl| {
+            Ok(TsPinRegisters {
+                ts_pin_ctrl,
+                adc_channel_ctrl: 0,
+            }
+            .with_ts_measurement_disabled()
+            .ts_pin_ctrl)
+        })
+        .await?;
+        self.modify(Register::AdcChannelCtrl, |adc_channel_ctrl| {
+            Ok(TsPinRegisters {
+                ts_pin_ctrl: 0,
+                adc_channel_ctrl,
+            }
+            .with_ts_measurement_disabled()
+            .adc_channel_ctrl)
+        })
+        .await
+    }
+
+    /// Enables the battery-voltage ADC channel used by
+    /// [`Self::battery_voltage_mv`] (XPowersLib `enableBattVoltageMeasure()`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if any transfer fails.
+    pub async fn enable_battery_voltage_measure(&mut self) -> Result<(), Error<I::Error>> {
+        self.modify(
+            Register::AdcChannelCtrl,
+            |value| Ok(value | ADC_VBAT_ENABLE),
+        )
+        .await
+    }
+
+    /// Switches `rail` on or off, changing only that rail's enable bit.
+    ///
+    /// Disabling a rail that must stay on (BLDO1, the UART level shifter) is
+    /// rejected **before any I2C traffic**.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Rail`] for a protected rail, [`Error::Bus`] if a transfer
+    /// fails.
+    pub async fn set_rail_enabled(
+        &mut self,
+        rail: ControllableRail,
+        enable: bool,
+    ) -> Result<(), Error<I::Error>> {
+        if !enable && !rail.may_disable() {
+            return Err(Error::Rail(RailError::Protected(rail)));
+        }
+        self.modify(rail.enable_register(), |current| {
+            rail_enable_value(current, rail, enable)
+        })
+        .await
+    }
+
+    /// Sets the DC3 (SIM7080G) output voltage, preserving reserved bit 7.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if any transfer fails.
+    pub async fn set_dc3_voltage(&mut self, voltage: Dc3VoltageMv) -> Result<(), Error<I::Error>> {
+        self.modify(Register::Dc3Voltage, |current| {
+            Ok(voltage.register_value(current))
+        })
+        .await
+    }
+
+    /// Sets an LDO's output voltage, preserving reserved bits 7:5.
+    ///
+    /// Rejected before any I2C traffic for [`ControllableRail::Dc3`] (not an
+    /// LDO; use [`Self::set_dc3_voltage`]) and for any BLDO1 voltage other
+    /// than [`LdoVoltageMv::LEVEL_SHIFTER`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Rail`] for a rejected request, [`Error::Bus`] if a transfer
+    /// fails.
+    pub async fn set_ldo_voltage(
+        &mut self,
+        rail: ControllableRail,
+        voltage: LdoVoltageMv,
+    ) -> Result<(), Error<I::Error>> {
+        rail.check_ldo_voltage(voltage)?;
+        self.modify(rail.voltage_register(), |current| {
+            Ok(voltage.register_value(current))
+        })
+        .await
+    }
+
+    /// Brings the PMU into the T-SIM7080G-S3 baseline state.
+    ///
+    /// In order:
+    ///
+    /// 1. verify the chip ID (nothing is written to an unknown device);
+    /// 2. disable TS-pin measurement (no NTC on this board; otherwise the
+    ///    charger refuses to charge) and enable the battery-voltage ADC;
+    /// 3. ensure BLDO1 (UART level shifter) is on;
+    /// 4. switch DC3 (SIM7080G) off, then set it to 3000 mV;
+    /// 5. switch BLDO2 (GNSS antenna) off, then set it to 3300 mV;
+    /// 6. switch ALDO3 (microSD) off.
+    ///
+    /// Afterwards the modem and antenna rails are off and preset, matching
+    /// `sim7080g::Modem<PoweredOff>`. Each rail is switched off *before* its
+    /// voltage changes, so a supply left running by a previous boot is never
+    /// retuned live (LILYGO's examples likewise power-cycle DC3 on a cold
+    /// boot). DC1 is never touched. Idempotent: a second call writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnexpectedChipId`] before any write, or [`Error::Bus`].
+    #[doc(alias = "init_board_defaults")]
+    pub async fn init_t_sim7080g_s3(&mut self) -> Result<(), Error<I::Error>> {
+        self.verify_chip_id().await?;
+
+        self.disable_ts_pin_measure().await?;
+        self.enable_battery_voltage_measure().await?;
+
+        self.set_rail_enabled(ControllableRail::Bldo1, true).await?;
+
+        self.set_rail_enabled(ControllableRail::Dc3, false).await?;
+        self.set_dc3_voltage(Dc3VoltageMv::SIM7080G_NOMINAL).await?;
+
+        self.set_rail_enabled(ControllableRail::Bldo2, false)
+            .await?;
+        self.set_ldo_voltage(ControllableRail::Bldo2, LdoVoltageMv::GNSS_ANTENNA)
+            .await?;
+
+        self.set_rail_enabled(ControllableRail::Aldo3, false).await
+    }
+
+    // ------------------------------------------------------------------
+    // Bus plumbing
+    // ------------------------------------------------------------------
+
+    /// The only write path. Reads `register`, computes the new value with
+    /// `update`, and writes it back unless it is unchanged.
+    ///
+    /// Refuses to write a [`Register::DcdcEnable`] value whose DC1 bit
+    /// differs from the value just read. The rail helpers already guarantee
+    /// this; the check is defence in depth against a future bug.
+    async fn modify(
+        &mut self,
+        register: Register,
+        update: impl FnOnce(u8) -> Result<u8, RailError>,
+    ) -> Result<(), Error<I::Error>> {
+        let current = self.read_byte(register).await?;
+        let next = update(current)?;
+        if next == current {
+            return Ok(());
+        }
+        if register == Register::DcdcEnable && (next ^ current) & DC1_ENABLE_MASK != 0 {
+            return Err(Error::Rail(RailError::Dc1Protected));
+        }
+        self.i2c
+            .write(I2C_ADDR, &[register.addr(), next])
+            .await
+            .map_err(Error::Bus)
+    }
+
+    async fn read_byte(&mut self, register: Register) -> Result<u8, Error<I::Error>> {
+        let mut value = [0_u8; 1];
+        self.read(register, &mut value).await?;
+        let [value] = value;
+        Ok(value)
     }
 
     async fn read(&mut self, first: Register, buffer: &mut [u8]) -> Result<(), Error<I::Error>> {
@@ -103,98 +350,4 @@ impl<I: I2c> Axp2101<I> {
 }
 
 #[cfg(test)]
-mod tests {
-    use embassy_futures::block_on;
-    use embedded_hal_async::i2c::{ErrorKind, ErrorType, Operation};
-
-    use super::*;
-    use crate::battery::ChargeState;
-
-    /// In-memory AXP2101 register file. Panics on any write that is not a
-    /// bare register pointer, which proves the driver is read-only.
-    struct FakePmu {
-        registers: [u8; 256],
-        fail: bool,
-    }
-
-    impl FakePmu {
-        fn new() -> Self {
-            let mut registers = [0; 256];
-            registers[Register::ChipId.addr() as usize] = CHIP_ID;
-            Self {
-                registers,
-                fail: false,
-            }
-        }
-    }
-
-    impl ErrorType for FakePmu {
-        type Error = ErrorKind;
-    }
-
-    impl I2c for FakePmu {
-        async fn transaction(
-            &mut self,
-            address: u8,
-            operations: &mut [Operation<'_>],
-        ) -> Result<(), ErrorKind> {
-            assert_eq!(address, I2C_ADDR);
-            if self.fail {
-                return Err(ErrorKind::Other);
-            }
-            let mut pointer = 0_usize;
-            for operation in operations {
-                match operation {
-                    Operation::Write(bytes) => {
-                        assert_eq!(bytes.len(), 1, "driver must only write register pointers");
-                        pointer = usize::from(bytes[0]);
-                    }
-                    Operation::Read(buffer) => {
-                        for byte in buffer.iter_mut() {
-                            *byte = self.registers[pointer];
-                            pointer += 1;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn verifies_chip_id() {
-        let mut pmu = Axp2101::new(FakePmu::new());
-        assert_eq!(block_on(pmu.verify_chip_id()), Ok(()));
-
-        let mut bus = pmu.release();
-        bus.registers[Register::ChipId.addr() as usize] = 0x47;
-        let mut pmu = Axp2101::new(bus);
-        assert_eq!(
-            block_on(pmu.verify_chip_id()),
-            Err(Error::UnexpectedChipId(0x47))
-        );
-    }
-
-    #[test]
-    fn reads_battery_status() {
-        let mut bus = FakePmu::new();
-        bus.registers[Register::Status1.addr() as usize] = 0b0010_1000;
-        bus.registers[Register::Status2.addr() as usize] = 0b0010_0000;
-        bus.registers[Register::BatteryPercent.addr() as usize] = 64;
-        let mut pmu = Axp2101::new(bus);
-
-        let status = block_on(pmu.battery_status()).unwrap();
-        assert!(status.battery_present);
-        assert!(status.vbus_good);
-        assert_eq!(status.charge_state, ChargeState::Charging);
-        assert_eq!(status.percent, Some(64));
-    }
-
-    #[test]
-    fn surfaces_bus_errors() {
-        let mut bus = FakePmu::new();
-        bus.fail = true;
-        let mut pmu = Axp2101::new(bus);
-        assert_eq!(block_on(pmu.chip_id()), Err(Error::Bus(ErrorKind::Other)));
-    }
-}
+mod tests;

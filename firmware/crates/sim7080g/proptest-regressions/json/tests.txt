@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 4b6675bdd485f35fcb864f64fe7618c4a3c68d3cad41c9b55b9a914963c33e9d # shrinks to fix = TelemetryFix { coordinates: Coordinates { latitude: MicroDegrees(0), longitude: MicroDegrees(0) }, recorded_at: UnixTime(0), altitude_m: None, accuracy_m: None, speed_mps: None, battery: None, signal_rssi_dbm: None }

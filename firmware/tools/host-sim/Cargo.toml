@@ -10,8 +10,8 @@ publish.workspace = true
 
 [dependencies]
 tracker-core.workspace = true
-sim7080g.workspace = true
-axp2101.workspace = true
+sim7080g = { workspace = true, features = ["sim"] }
+axp2101 = { workspace = true, features = ["sim"] }
 storage.workspace = true
 embassy-futures.workspace = true
 

@@ -1,8 +1,10 @@
-//! Milestone 1 on-target self-tests.
+//! On-target self-tests.
 //!
-//! They run the hardware-agnostic M1 code on the Xtensa target, so the real
-//! toolchain compiles, links and executes it before M2 wires it to the radio
-//! and the SPI flash:
+//! They run the hardware-agnostic code on the Xtensa target, so the real
+//! toolchain compiles, links and executes it before later milestones wire it
+//! to the radio, the PMU rails and the SPI flash.
+//!
+//! Milestone 1:
 //!
 //! - [`rtc_state`]: CRC32-protected RTC state round trip, and rejection of
 //!   every single-bit flip.
@@ -11,11 +13,32 @@
 //!   and a [`ConfigStore`] on RAM-backed NOR flash ([`SimNorFlash`]), with a
 //!   canned GNSS fix, a loopback uplink and the caller's battery reader. No
 //!   RF is powered and the SPI flash is not touched.
+//!
+//! Milestone 2 (drivers against simulators; no modem pin or PMU register of
+//! the real board is touched):
+//!
+//! - [`gnss_json`]: a literal `+CGNSINF` line through [`parse_cgnsinf`], the
+//!   fix-quality gates and [`encode_telemetry_json`], compared byte for byte
+//!   with the expected backend JSON (exercises the Xtensa float formatting).
+//! - [`modem_round_trip`]: one complete duty cycle through the `Modem`
+//!   typestate over the simulated SIM7080G (`sim7080g::sim::SimModem`):
+//!   power on, GNSS fix, LTE-M attach, HTTPS POST, detach, power off.
+//! - [`pmu_bring_up`]: `init_t_sim7080g_s3` on the simulated AXP2101
+//!   register file (`axp2101::sim::SimPmu`), checking that DC1 is never
+//!   touched and that a BLDO1 disable is refused before any I2C traffic.
 
 use core::convert::Infallible;
 use core::ops::Range;
 
+use axp2101::register::DC1_VOLTAGE_ADDR;
+use axp2101::sim::SimPmu;
+use axp2101::{Axp2101, ControllableRail, RailError};
 use embassy_time::Instant;
+use sim7080g::sim::{SimConfig, SimModem};
+use sim7080g::{
+    CellularConfig, GnssCriteria, HttpEndpoint, Modem, SAFE_BATCH_BODY_BYTES, TELEMETRY_PATH,
+    TlsConfig, encode_telemetry_json, parse_cgnsinf,
+};
 use storage::codec::{CONFIG_RECORD_LEN, FIX_RECORD_MAX_LEN};
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash};
 use storage::{ConfigStore, StorageError, TelemetryQueue};
@@ -185,4 +208,171 @@ impl WakeClock for UptimeClock {
     fn elapsed_s(&mut self) -> u32 {
         u32::try_from(self.0.elapsed().as_secs()).unwrap_or(u32::MAX)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 2
+// ---------------------------------------------------------------------------
+
+/// Device UUID used by the M2 self-tests.
+const SELF_TEST_DEVICE_ID: [u8; 16] = [
+    0x3f, 0x2a, 0x6c, 0x1e, 0x9b, 0x4d, 0x4f, 0x8a, 0xa1, 0x52, 0x0e, 0x7c, 0x45, 0xd3, 0x90, 0x6b,
+];
+
+/// A 3D fix as the SIM7080G reports it (HDOP 1.1, 9 satellites used).
+const CGNSINF_LINE: &str = "+CGNSINF: 1,1,20261214143000.000,-34.603700,-58.381600,25.500,\
+                            4.500,90.0,1,,1.1,1.6,1.2,,12,9,,,38,,";
+
+/// The `POST /api/v1/telemetry` body expected for [`CGNSINF_LINE`].
+const EXPECTED_JSON: &str = concat!(
+    r#"{"device_id":"3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b","#,
+    r#""recorded_at":"2026-12-14T14:30:00Z","#,
+    r#""latitude":-34.603700,"longitude":-58.381600,"#,
+    r#""altitude_m":25.5,"accuracy_m":5.5,"speed_mps":1.25}"#
+);
+
+/// Endpoint used against the simulated modem (nothing leaves the board).
+const SELF_TEST_ENDPOINT: HttpEndpoint<'static> = HttpEndpoint {
+    base_url: "https://api.pet-tracker.test",
+    tls: TlsConfig::Tls12 {
+        ca_cert_name: "ca.pem",
+    },
+    bearer_token: Some("self-test"),
+};
+
+/// Parses [`CGNSINF_LINE`], gates the fix and encodes it; the JSON must
+/// equal [`EXPECTED_JSON`]. Returns the body length.
+///
+/// # Errors
+///
+/// The first mismatch.
+pub fn gnss_json() -> Result<usize, &'static str> {
+    let sample = parse_cgnsinf(CGNSINF_LINE).map_err(|_| "+CGNSINF parse failed")?;
+    let fix = GnssCriteria::DEFAULT
+        .evaluate(&sample)
+        .map_err(|_| "fix rejected by the quality gates")?;
+    let coordinates = fix.coordinates();
+    if coordinates.latitude().get() != -34_603_700 || coordinates.longitude().get() != -58_381_600 {
+        return Err("coordinates mismatch");
+    }
+    if fix.recorded_at() != UnixTime::from_secs(1_797_258_600) {
+        return Err("UTC conversion mismatch");
+    }
+
+    let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let len = encode_telemetry_json(&SELF_TEST_DEVICE_ID, &fix, &mut out)
+        .map_err(|_| "JSON encode failed")?;
+    if out.get(..len) != Some(EXPECTED_JSON.as_bytes()) {
+        return Err("JSON mismatch");
+    }
+    Ok(len)
+}
+
+/// Outcome of [`modem_round_trip`].
+pub struct ModemRun {
+    /// HTTP status returned by the simulated backend.
+    pub http_status: u16,
+    /// Bytes POSTed.
+    pub body_len: usize,
+    /// AT command lines the simulator received.
+    pub at_commands: u32,
+    /// Virtual time the cycle took, milliseconds.
+    pub virtual_ms: u64,
+}
+
+/// Runs one duty cycle through the `Modem` typestate over the simulated
+/// SIM7080G and checks the uploaded body and the final power state.
+///
+/// # Errors
+///
+/// The failing step.
+pub async fn modem_round_trip() -> Result<ModemRun, &'static str> {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let off = Modem::new(sim.uart(), sim.control());
+
+    let idle = off.power_on().await.map_err(|_| "power_on failed")?;
+    let mut gnss = idle.start_gnss().await.map_err(|_| "start_gnss failed")?;
+    let fix = gnss
+        .acquire_fix(&GnssCriteria::DEFAULT, 30_000)
+        .await
+        .map_err(|_| "acquire_fix failed")?;
+    let idle = gnss.stop_gnss().await.map_err(|_| "stop_gnss failed")?;
+    let (mut cellular, _attach) = idle
+        .attach_cellular(&CellularConfig::new("iot.example"))
+        .await
+        .map_err(|_| "attach_cellular failed")?;
+
+    let mut body = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let len = encode_telemetry_json(&SELF_TEST_DEVICE_ID, &fix, &mut body)
+        .map_err(|_| "JSON encode failed")?;
+    let body = body.get(..len).ok_or("JSON length out of range")?;
+    let response = cellular
+        .http_post_json(&SELF_TEST_ENDPOINT, TELEMETRY_PATH, body, &mut [])
+        .await
+        .map_err(|_| "http_post_json failed")?;
+    let mut sent = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let sent_len = sim.last_body(&mut sent);
+    if sent.get(..sent_len) != Some(body) {
+        return Err("uploaded body differs from the encoded one");
+    }
+
+    let idle = cellular
+        .detach_cellular()
+        .await
+        .map_err(|_| "detach_cellular failed")?;
+    let (_off, shutdown) = idle.power_off().await;
+    let snapshot = sim.snapshot();
+    if !(shutdown.graceful && shutdown.rails_off) || snapshot.dc3 || snapshot.antenna {
+        return Err("modem not powered down cleanly");
+    }
+    Ok(ModemRun {
+        http_status: response.status,
+        body_len: len,
+        at_commands: sim.stats().commands,
+        virtual_ms: snapshot.now_ms,
+    })
+}
+
+/// Runs the board bring-up on the simulated AXP2101. Returns the number of
+/// register writes it made.
+///
+/// # Errors
+///
+/// The violated invariant.
+pub async fn pmu_bring_up() -> Result<usize, &'static str> {
+    let mut pmu = Axp2101::new(SimPmu::new());
+    pmu.init_t_sim7080g_s3()
+        .await
+        .map_err(|_| "init_t_sim7080g_s3 failed")?;
+    let mut bus = pmu.release();
+    let writes = bus.write_count();
+    if bus.writes().iter().any(|w| w.addr == DC1_VOLTAGE_ADDR) || bus.dc1_violated() {
+        return Err("DC1 touched");
+    }
+
+    bus.clear_log();
+    let mut pmu = Axp2101::new(bus);
+    let refused = matches!(
+        pmu.set_rail_enabled(ControllableRail::Bldo1, false).await,
+        Err(axp2101::Error::Rail(RailError::Protected(
+            ControllableRail::Bldo1
+        )))
+    );
+    let bldo1_on = pmu
+        .rail_enabled(ControllableRail::Bldo1)
+        .await
+        .map_err(|_| "rail read failed")?;
+    let dc3_on = pmu
+        .rail_enabled(ControllableRail::Dc3)
+        .await
+        .map_err(|_| "rail read failed")?;
+    let bus = pmu.release();
+    // Two reads (BLDO1, DC3) and nothing for the refused disable.
+    if !refused || bus.transactions() != 2 || bus.write_count() != 0 {
+        return Err("BLDO1 disable not refused before I2C");
+    }
+    if !bldo1_on || dc3_on {
+        return Err("unexpected rail state after bring-up");
+    }
+    Ok(writes)
 }

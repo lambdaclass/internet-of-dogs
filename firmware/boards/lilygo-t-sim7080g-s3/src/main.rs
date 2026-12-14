@@ -1,24 +1,30 @@
 //! pet-tracker collar firmware for the LILYGO T-SIM7080G-S3.
 //!
-//! Milestone 1 runs the hardware-agnostic collar logic (`tracker-core`
-//! wake-cycle controller, `storage` flash queue and config store) on the
-//! target, still without powering any radio:
+//! Milestone 2 adds the async SIM7080G and AXP2101 drivers and proves them on
+//! the target against simulators, still without powering any radio:
 //!
 //! 1. Initialise esp-hal, start the esp-rtos scheduler and Embassy executor.
 //! 2. Log the board pin map, power domains and storage format.
-//! 3. Self-test on target: the RTC state CRC (round trip, every bit flip
+//! 3. M1 self-tests on target: the RTC state CRC (round trip, every bit flip
 //!    rejected) and the fix and configuration record codecs.
-//! 4. Probe the AXP2101 PMU **read-only** (chip ID and battery status).
-//! 5. Dry-run one complete wake cycle ([`self_test::dry_run_wake`]): real
+//! 4. M2 self-tests on target ([`self_test`]): `+CGNSINF` parsing and the
+//!    backend JSON encoder (byte-exact), a complete simulated duty cycle
+//!    through the `sim7080g::Modem` typestate (power on, GNSS fix, LTE-M
+//!    attach, HTTPS POST, detach, power off) over `SimModem`, and the
+//!    AXP2101 bring-up sequence on `SimPmu`.
+//! 5. Probe the AXP2101 PMU **read-only** (chip ID, battery status and
+//!    battery voltage).
+//! 6. Dry-run one complete wake cycle ([`self_test::dry_run_wake`]): real
 //!    PMU battery reading, canned GNSS fix, loopback uplink, and the flash
 //!    queue and config store on RAM-backed NOR flash.
-//! 6. Run an async heartbeat that reports uptime, the user button, the battery
+//! 7. Run an async heartbeat that reports uptime, the user button, the battery
 //!    tier (with hysteresis) and the effective tracking mode.
 //!
-//! The firmware writes no PMU register, drives no modem pin and does not
-//! touch the SPI flash: the modem stays in whatever state the PMU left it in,
-//! and its typestate handle starts in `PoweredOff`. M2 replaces the stubs
-//! with the SIM7080G driver and esp-storage, and the heartbeat with deep
+//! The firmware still writes no PMU register, drives no modem pin and does
+//! not touch the SPI flash. A compile-time check below proves that the
+//! esp-hal async UART satisfies [`sim7080g::Transport`]; M3 wires the real
+//! UART, PWRKEY and PMU rails into the driver (`ModemControl`), runs
+//! `init_t_sim7080g_s3` on the real PMU, and replaces the heartbeat with deep
 //! sleep.
 
 #![no_std]
@@ -38,7 +44,6 @@ use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 use esp_hal::peripherals::{GPIO7, GPIO15, I2C0};
 use esp_hal::timer::timg::TimerGroup;
 use log::{error, info, warn};
-use sim7080g::Modem;
 use storage::{RecordKind, StoredRecordHeader};
 use tracker_core::cycle::FlushStatus;
 use tracker_core::ports::BatteryReader;
@@ -59,6 +64,14 @@ const PMU_TIMEOUT: Duration = Duration::from_millis(50);
 
 type Pmu = Axp2101<I2c<'static, Async>>;
 
+// The SIM7080G driver is generic over `embedded-io-async` 0.7; esp-hal 1.2.3
+// implements those traits for its async UART (feature `unstable`). This
+// fails to compile if the versions ever diverge.
+const _: () = {
+    const fn assert_transport<T: sim7080g::Transport>() {}
+    assert_transport::<esp_hal::uart::Uart<'static, Async>>();
+};
+
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
@@ -71,6 +84,7 @@ async fn main(_spawner: Spawner) -> ! {
     storage_self_test();
     report_self_test("RTC state", self_test::rtc_state());
     report_self_test("record codecs", self_test::record_codecs());
+    m2_self_tests().await;
 
     check_pin_map(&peripherals.GPIO0, board::USER_BUTTON, "user button");
     let button = Input::new(
@@ -81,8 +95,6 @@ async fn main(_spawner: Spawner) -> ! {
 
     let mut tier = dry_run_wake(&mut PmuBattery(pmu.as_mut())).await;
 
-    // M2 replaces `()` with the UART on board::modem::{UART_RX, UART_TX}.
-    let modem = Modem::new(());
     let requested_mode = TrackingMode::default();
 
     let mut beat: u32 = 0;
@@ -99,7 +111,7 @@ async fn main(_spawner: Spawner) -> ! {
         let mode = effective_mode(requested_mode, tier);
 
         info!(
-            "heartbeat #{beat}: uptime={}s button={} battery={} tier={:?} mode={:?} modem={:?}",
+            "heartbeat #{beat}: uptime={}s button={} battery={} tier={:?} mode={:?}",
             Instant::now().as_secs(),
             if button.is_low() {
                 "pressed"
@@ -109,7 +121,6 @@ async fn main(_spawner: Spawner) -> ! {
             BatteryDisplay(battery.as_ref()),
             tier,
             mode,
-            modem.state(),
         );
         Timer::after(HEARTBEAT_PERIOD).await;
     }
@@ -162,6 +173,28 @@ fn log_banner() {
         storage::CONFIG_PARTITION_LABEL,
         storage::TELEMETRY_PARTITION_LABEL
     );
+}
+
+/// Runs the M2 driver self-tests (simulated modem and PMU) and logs them.
+async fn m2_self_tests() {
+    match self_test::gnss_json() {
+        Ok(len) => info!("+CGNSINF -> JSON self-test: ok ({len} B body)"),
+        Err(reason) => error!("+CGNSINF -> JSON self-test: {reason}"),
+    }
+    match self_test::modem_round_trip().await {
+        Ok(run) => info!(
+            "SIM7080G typestate self-test (simulated modem): ok (HTTP {}, {} B, {} AT commands, \
+             {} ms virtual)",
+            run.http_status, run.body_len, run.at_commands, run.virtual_ms
+        ),
+        Err(reason) => error!("SIM7080G typestate self-test (simulated modem): {reason}"),
+    }
+    match self_test::pmu_bring_up().await {
+        Ok(writes) => {
+            info!("AXP2101 bring-up self-test (simulated PMU): ok ({writes} writes, DC1 untouched)")
+        }
+        Err(reason) => error!("AXP2101 bring-up self-test (simulated PMU): {reason}"),
+    }
 }
 
 fn report_self_test(name: &str, result: Result<(), &'static str>) {
@@ -254,6 +287,7 @@ async fn probe_pmu(i2c: I2C0<'static>, sda: GPIO15<'static>, scl: GPIO7<'static>
     match with_timeout(PMU_TIMEOUT, pmu.verify_chip_id()).await {
         Ok(Ok(())) => {
             info!("AXP2101 detected (chip id {:#04x})", axp2101::CHIP_ID);
+            log_battery_voltage(&mut pmu).await;
             Some(pmu)
         }
         Ok(Err(error)) => {
@@ -264,6 +298,18 @@ async fn probe_pmu(i2c: I2C0<'static>, sda: GPIO15<'static>, scl: GPIO7<'static>
             error!("AXP2101 probe timed out");
             None
         }
+    }
+}
+
+/// Logs the battery voltage ADC reading (read-only: the VBAT channel is
+/// enabled by the M3 bring-up, so until then this may read 0 or a stale
+/// value left by a previous firmware).
+async fn log_battery_voltage(pmu: &mut Pmu) {
+    match with_timeout(PMU_TIMEOUT, pmu.battery_voltage_mv()).await {
+        Ok(Ok(Some(mv))) => info!("battery voltage ADC: {mv} mV"),
+        Ok(Ok(None)) => info!("battery voltage ADC: no battery"),
+        Ok(Err(error)) => warn!("battery voltage read failed: {error}"),
+        Err(_) => warn!("battery voltage read timed out"),
     }
 }
 

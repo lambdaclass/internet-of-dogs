@@ -2,9 +2,8 @@
 
 use std::fmt;
 
+use crate::drivers::{self, DEMO_APN, DEMO_ENDPOINT, register_name};
 use axp2101::{ControllableRail, Dc3VoltageMv, LdoVoltageMv};
-use sim7080g::Modem;
-use sim7080g::state::StateKind;
 use storage::{RecordKind, StoredRecordHeader, codec};
 use tracker_core::backoff::BackoffPolicy;
 use tracker_core::battery::{
@@ -30,28 +29,9 @@ const SAMPLE_LEVELS: [u8; 6] = [
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Summary;
 
-/// Walks the modem through one full duty cycle and records each state.
-#[must_use]
-pub fn modem_duty_cycle() -> [StateKind; 7] {
-    let off = Modem::new(());
-    let s0 = off.state();
-    let idle = off.power_on();
-    let s1 = idle.state();
-    let gnss = idle.start_gnss();
-    let s2 = gnss.state();
-    let idle = gnss.stop_gnss();
-    let s3 = idle.state();
-    let cellular = idle.attach_cellular();
-    let s4 = cellular.state();
-    let idle = cellular.detach_cellular();
-    let s5 = idle.state();
-    let off = idle.power_off();
-    [s0, s1, s2, s3, s4, s5, off.state()]
-}
-
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "pet-tracker firmware host simulator (milestone 1)")?;
+        writeln!(f, "pet-tracker firmware host simulator (milestone 2)")?;
         write_tracker_core(f)?;
         write_sim7080g(f)?;
         write_axp2101(f)?;
@@ -122,22 +102,93 @@ fn write_tracker_core(f: &mut fmt::Formatter<'_>) -> fmt::Result {
 
 fn write_sim7080g(f: &mut fmt::Formatter<'_>) -> fmt::Result {
     writeln!(f)?;
-    let walk: Vec<String> = modem_duty_cycle()
-        .iter()
-        .map(|state| format!("{state:?}"))
-        .collect();
     writeln!(
         f,
-        "[sim7080g] RF typestate duty cycle: {}",
-        walk.join(" -> ")
-    )?;
-    writeln!(
-        f,
-        "  HTTP: max body {} B, telemetry batch budget {} B, AT+SHREQ POST = {}",
+        "[sim7080g] async AT/URC driver over embedded-io-async; HTTP: max body {} B, \
+         telemetry batch budget {} B, AT+SHREQ POST = {}",
         sim7080g::MAX_HTTP_BODY_BYTES,
         sim7080g::SAFE_BATCH_BODY_BYTES,
         sim7080g::HttpMethod::Post.shreq_code()
-    )
+    )?;
+
+    match drivers::gnss_pipeline() {
+        Ok(gnss) => {
+            writeln!(f, "  {}", gnss.line)?;
+            let sample = &gnss.sample;
+            writeln!(
+                f,
+                "    -> fix={} sats used {} HDOP {} accuracy {} m speed {} m/s",
+                sample.fix,
+                show(sample.satellites_used),
+                show(sample.hdop),
+                show(sample.accuracy_m()),
+                show(sample.speed_mps),
+            )?;
+            writeln!(
+                f,
+                "    -> TelemetryFix {} {} at {}",
+                gnss.fix.coordinates().latitude(),
+                gnss.fix.coordinates().longitude(),
+                gnss.fix.recorded_at().as_secs()
+            )?;
+            writeln!(f, "    -> JSON {}", gnss.json)?;
+            match gnss.no_fix {
+                Ok(_) => writeln!(f, "  no-fix report: unexpectedly accepted")?,
+                Err(rejection) => writeln!(f, "  no-fix report rejected: {rejection}")?,
+            }
+            let (bytes, packed, offered) = gnss.batch;
+            writeln!(
+                f,
+                "  batch: {packed} of {offered} full fixes packed into {bytes} B (budget {} B)",
+                sim7080g::SAFE_BATCH_BODY_BYTES
+            )?;
+        }
+        Err(error) => writeln!(f, "  +CGNSINF pipeline FAILED: {error}")?,
+    }
+
+    match drivers::modem_duty_cycle() {
+        Ok(cycle) => {
+            let walk: Vec<String> = cycle
+                .states
+                .iter()
+                .map(|state| format!("{state:?}"))
+                .collect();
+            writeln!(f, "  simulated wake: {}", walk.join(" -> "))?;
+            writeln!(
+                f,
+                "    attach ({DEMO_APN}): {:?}, RSSI {} dBm",
+                cycle.attach.registration,
+                show(cycle.attach.rssi_dbm)
+            )?;
+            writeln!(
+                f,
+                "    POST {}{} ({} B, TLS 1.2 + SNI) -> {} {:?} {}",
+                DEMO_ENDPOINT.base_url,
+                sim7080g::TELEMETRY_PATH,
+                cycle.body.len(),
+                cycle.response.status,
+                cycle.response.outcome,
+                cycle.response_body
+            )?;
+            writeln!(
+                f,
+                "    power-off: graceful {}, rails off {}; {} AT commands, {} PWRKEY pulse(s), \
+                 {}.{} s virtual",
+                cycle.shutdown.graceful,
+                cycle.shutdown.rails_off,
+                cycle.stats.commands,
+                cycle.stats.pwrkey_pulses,
+                cycle.virtual_ms / 1000,
+                cycle.virtual_ms % 1000 / 100
+            )
+        }
+        Err(error) => writeln!(f, "  simulated wake FAILED: {error}"),
+    }
+}
+
+/// Formats an optional value, `-` when absent.
+fn show<T: fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
 fn write_axp2101(f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -167,7 +218,51 @@ fn write_axp2101(f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Dc3VoltageMv::SIM7080G_NOMINAL.code(),
         LdoVoltageMv::GNSS_ANTENNA.millivolts(),
         LdoVoltageMv::GNSS_ANTENNA.code()
-    )
+    )?;
+    match drivers::pmu_bring_up() {
+        Ok(bring_up) => {
+            writeln!(
+                f,
+                "  bring-up (init_t_sim7080g_s3 on SimPmu): {} writes",
+                bring_up.writes.len()
+            )?;
+            for write in &bring_up.writes {
+                writeln!(
+                    f,
+                    "    {:#04x} {:<15} {:#04x} -> {:#04x}",
+                    write.addr,
+                    register_name(write.addr),
+                    write.before,
+                    write.after
+                )?;
+            }
+            let rails: Vec<String> = bring_up
+                .rails
+                .iter()
+                .map(|(rail, on)| format!("{rail:?} {}", if *on { "on" } else { "off" }))
+                .collect();
+            writeln!(f, "    rails: {}", rails.join(", "))?;
+            writeln!(
+                f,
+                "    DC1 untouched: {}; 0x82 written: {}; re-run writes: {}; BLDO1 disable \
+                 rejected: {} ({} I2C transactions)",
+                !bring_up.dc1_violated,
+                bring_up.dc1_voltage_written,
+                bring_up.rerun_writes,
+                bring_up.bldo1_disable_rejected,
+                bring_up.bldo1_disable_transactions
+            )?;
+            writeln!(
+                f,
+                "    battery {} mV, {} %, {:?}, VBUS good {}",
+                show(bring_up.battery_mv),
+                show(bring_up.battery.percent),
+                bring_up.battery.charge_state,
+                bring_up.battery.vbus_good
+            )
+        }
+        Err(error) => writeln!(f, "  bring-up FAILED: {error}"),
+    }
 }
 
 fn write_storage(f: &mut fmt::Formatter<'_>) -> fmt::Result {

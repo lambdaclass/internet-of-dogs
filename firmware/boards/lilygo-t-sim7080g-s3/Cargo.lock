@@ -1508,6 +1508,10 @@ dependencies = [
 [[package]]
 name = "sim7080g"
 version = "0.1.0"
+dependencies = [
+ "embedded-io-async 0.7.0",
+ "tracker-core",
+]
 
 [[package]]
 name = "smallvec"

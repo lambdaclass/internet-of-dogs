@@ -1,0 +1,57 @@
+name: pet-tracker
+
+services:
+  db:
+    image: timescale/timescaledb-ha:pg17-all
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pet_tracker}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pet_tracker_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-pet_tracker}
+      TZ: UTC
+    ports:
+      - "${DB_EXTERNAL_PORT:-5432}:5432"
+    volumes:
+      # timescaledb-ha keeps its data directory under /home/postgres.
+      - timescaledb_data:/home/postgres/pgdata/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # Probe over TCP: during first-run initialisation the entrypoint runs a
+      # temporary server that only listens on the Unix socket, so this check
+      # stays unhealthy until the init scripts have finished.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: 8080
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-pet_tracker}
+      DB_USER: ${POSTGRES_USER:-pet_tracker}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-pet_tracker_dev}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+      # Development default only. Set a long random value in any shared or
+      # production environment.
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:-dev-only-insecure-secret-key-base-0123456789abcdef0123456789abcdef}
+    ports:
+      - "${API_PORT:-8080}:8080"
+    healthcheck:
+      # busybox wget; 127.0.0.1 avoids resolving localhost to ::1 (the server
+      # listens on IPv4 only).
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  timescaledb_data:

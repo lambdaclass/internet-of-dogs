@@ -1,0 +1,63 @@
+import gleam/dynamic/decode
+import gleam/json
+import gleam/option.{None}
+import gleam/time/timestamp
+import pet_tracker/domain/alert.{Alert, EnteredSafeZone, ExitedSafeZone}
+import pet_tracker/domain/uuid
+
+pub fn type_string_round_trip_test() {
+  assert alert.type_to_string(ExitedSafeZone) == "exited_safe_zone"
+  assert alert.type_to_string(EnteredSafeZone) == "entered_safe_zone"
+  assert alert.type_from_string("exited_safe_zone") == Ok(ExitedSafeZone)
+  assert alert.type_from_string("entered_safe_zone") == Ok(EnteredSafeZone)
+  assert alert.type_from_string("low_battery") == Error(Nil)
+}
+
+pub fn message_test() {
+  assert alert.message(
+      ExitedSafeZone,
+      device_name: "Luna",
+      zone_name: "Home Yard",
+      distance_m: 312.46,
+    )
+    == "Luna left safe zone 'Home Yard' (312.5 m from center)"
+  assert alert.message(
+      EnteredSafeZone,
+      device_name: "Luna",
+      zone_name: "Home Yard",
+      distance_m: 42.0,
+    )
+    == "Luna entered safe zone 'Home Yard' (42.0 m from center)"
+}
+
+pub fn to_json_with_deleted_zone_test() {
+  let assert Ok(id) = uuid.parse("11111111-2222-4333-8444-555555555555")
+  let assert Ok(device_id) = uuid.parse("0f8fad5b-d9cb-469f-a165-70867728950e")
+  let created = timestamp.from_unix_seconds(1_767_225_600)
+  let encoded =
+    Alert(
+      id:,
+      device_id:,
+      safe_zone_id: None,
+      alert_type: ExitedSafeZone,
+      message: "Luna left safe zone 'Home Yard' (312.5 m from center)",
+      latitude: -34.6,
+      longitude: -58.38,
+      recorded_at: created,
+      created_at: created,
+    )
+    |> alert.to_json
+    |> json.to_string
+
+  let decoder = {
+    use safe_zone_id <- decode.field(
+      "safe_zone_id",
+      decode.optional(decode.string),
+    )
+    use alert_type <- decode.field("alert_type", decode.string)
+    use recorded_at <- decode.field("recorded_at", decode.string)
+    decode.success(#(safe_zone_id, alert_type, recorded_at))
+  }
+  assert json.parse(encoded, decoder)
+    == Ok(#(None, "exited_safe_zone", "2026-01-01T00:00:00Z"))
+}

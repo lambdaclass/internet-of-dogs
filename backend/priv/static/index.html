@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!--
+      Defense in depth on top of the DOM-only rendering in app.js: scripts and
+      styles only from this server and the pinned Leaflet build, images only
+      from OpenStreetMap tiles. WebSocket schemes are listed explicitly because
+      older browsers do not match them with 'self'.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; img-src 'self' data: https://unpkg.com https://tile.openstreetmap.org; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>pet-tracker · Live map</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='%232563eb' stroke='white' stroke-width='4'/%3E%3C/svg%3E"
+    />
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar" aria-label="Devices and alerts">
+        <header class="sidebar__header">
+          <h1 class="brand">
+            <span class="brand__mark" aria-hidden="true"></span>pet-tracker
+          </h1>
+          <div
+            id="connection"
+            class="connection"
+            data-state="connecting"
+            role="status"
+            aria-live="polite"
+          >
+            <span class="connection__dot" aria-hidden="true"></span>
+            <span id="connection-label">Connecting...</span>
+          </div>
+        </header>
+
+        <section class="panel panel--devices" aria-labelledby="devices-title">
+          <div class="panel__header">
+            <h2 id="devices-title">
+              Devices <span id="device-count" class="count"></span>
+            </h2>
+            <label
+              class="switch"
+              title="Keep the map centered on the selected device"
+            >
+              <input id="follow" type="checkbox" checked />
+              <span class="switch__track" aria-hidden="true"></span>
+              <span>Follow</span>
+            </label>
+          </div>
+          <div id="devices" class="device-list"></div>
+          <div id="empty-state" class="empty" hidden>
+            <p class="empty__title">No devices yet</p>
+            <p>
+              Start the collar simulator from the <code>backend/</code>
+              directory and watch it appear here live:
+            </p>
+            <pre><code>python3 scripts/simulate_collar.py --interval 1</code></pre>
+          </div>
+        </section>
+
+        <section class="panel panel--alerts" aria-labelledby="alerts-title">
+          <div class="panel__header">
+            <h2 id="alerts-title">Live alerts</h2>
+          </div>
+          <ol id="alerts" class="alert-list" aria-live="polite"></ol>
+          <p id="alerts-empty" class="muted">
+            No alerts yet. Alerts appear when a pet leaves or re-enters a safe
+            zone.
+          </p>
+        </section>
+      </aside>
+
+      <main class="map-area">
+        <div id="map" role="region" aria-label="Live map"></div>
+        <div id="toast" class="toast" role="alert" hidden></div>
+      </main>
+    </div>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>

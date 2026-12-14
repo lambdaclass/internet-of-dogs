@@ -1,0 +1,12 @@
+# Gleam build output
+/build/
+erl_crash.dump
+*.beam
+*.ez
+
+# Local environment overrides
+.env
+
+# Python
+__pycache__/
+*.pyc

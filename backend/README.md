@@ -30,8 +30,10 @@ cd backend
 docker compose up --build        # add -d to run in the background
 ```
 
-On the first start, `db/init/001_schema.sql` creates the schema. When both
-services are healthy:
+On startup the API applies any pending database migrations (see
+[Database migrations](#database-migrations)) before it starts listening, so the
+schema is always current once it reports healthy. When both services are
+healthy:
 
 ```sh
 curl http://localhost:8080/health
@@ -60,8 +62,9 @@ The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
 
 ## Unit tests
 
-The `test` stage of the Dockerfile checks formatting and runs `gleam test`.
-The build fails if either step fails:
+The `test` stage of the Dockerfile checks formatting, compiles with
+`--warnings-as-errors`, and runs `gleam test`. The build fails if any step
+fails:
 
 ```sh
 docker build --target test .
@@ -72,6 +75,11 @@ To iterate faster, mount the source tree into the Gleam image:
 ```sh
 docker run --rm -v "$PWD":/app -w /app ghcr.io/gleam-lang/gleam:v1.15.2-erlang-alpine gleam test
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs this build on every pull
+request and push to `main`. It also runs an end-to-end job that starts the
+Compose stack, checks the migrated schema, runs the collar simulator with
+`--verify-ws`, and restarts the API to confirm that migrations are idempotent.
 
 ## Collar simulator
 
@@ -374,15 +382,103 @@ For alerts, `limit` must be in `1..500` (default `50`).
 In query strings, either use the `Z` suffix or percent-encode `+` as `%2B` in
 UTC offsets. An unencoded `+` is decoded as a space.
 
-## Schema notes
+## Database migrations
 
-`db/init/001_schema.sql` is idempotent. It runs automatically only when the
-`timescaledb_data` volume is first created. To re-apply it to an existing
-database:
+The schema is managed by versioned SQL files in `priv/migrations/`, applied by
+the API itself (`src/pet_tracker/db/migrations.gleam`) at every startup. The
+files are bundled into the release, so no separate migration tool or init
+script is needed:
+
+1. The API starts the connection pool, then reads `priv/migrations/*.sql` in
+   file name order.
+2. In one transaction, it takes the advisory lock
+   `pg_advisory_xact_lock(0x7065745F6D696772)` (the bytes spell `pet_migr`).
+   It then creates the `schema_migrations` table if needed and applies every
+   migration not yet recorded there, statement by statement. Each applied
+   migration is recorded as `(version, checksum, applied_at)`, where `version`
+   is the file name without `.sql` and `checksum` is the SHA-256 of the file.
+3. Only after that transaction commits does the HTTP server start. Until then,
+   `/health` does not answer and no request is served.
+
+The log shows what happened:
+
+```text
+INFO Applied migration 001_initial_schema
+INFO Applied migration 002_drop_redundant_telemetry_index
+INFO Database schema is up to date: 2 migration(s) applied now, 0 already applied
+```
+
+Safety properties:
+
+- **Concurrent startups** wait on the lock, so exactly one instance applies
+  each migration. The lock is transaction-scoped, so PostgreSQL releases it on
+  commit or rollback. It can never stay behind on a pooled connection the way
+  a session-level `pg_advisory_lock` could.
+- **All or nothing:** if any statement fails, the whole run rolls back.
+  Nothing is recorded, and the API exits with status 1 after printing the
+  migration, statement number, and PostgreSQL error to stderr. Compose then
+  restarts it.
+- **Applied migrations are immutable:** if an applied file's checksum no longer
+  matches the recorded one, startup fails with `ChecksumMismatch`. Startup
+  also fails when a pending file reuses the number of a different applied
+  migration (for example, a renamed file). Fix the file instead of editing
+  `schema_migrations`.
+- **Validation before touching the database:** file names must match
+  `NNN_description.sql` (three digits, an underscore, then lowercase letters,
+  digits, or underscores). Numbers must be unique, and files must contain at
+  least one statement. A missing or empty directory is an error. Files that do
+  not end in `.sql` are ignored.
+- If no database connection is available at startup, the API makes 30
+  attempts, one second apart, before giving up.
+
+### Adding a migration
+
+1. Create the next file, for example `priv/migrations/003_add_device_notes.sql`:
+
+   ```sql
+   -- 003: free-form notes per device.
+   ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
+   ```
+
+2. Run `docker build --target test .`. The unit tests load and parse every
+   bundled migration, so malformed names and duplicate numbers fail here.
+3. Rebuild and restart the API (`docker compose up --build -d`). The log
+   reports `Applied migration 003_add_device_notes`.
+
+Rules for migration files:
+
+- Never edit, rename, or delete a migration that has been applied anywhere.
+  Add a new one instead.
+- Plain SQL only, no `psql` meta-commands. Statements are split on top-level
+  semicolons. Semicolons inside quotes, `$$`/`$tag$` bodies, and comments are
+  handled, but SQL-standard `BEGIN ATOMIC ... END` bodies are not, so use a
+  dollar-quoted body.
+- Do not use `BEGIN`, `COMMIT`, `ROLLBACK`, or other transaction control
+  statements (they are rejected). Every run is already one transaction, so
+  statements that cannot run inside a transaction block, such as
+  `CREATE INDEX CONCURRENTLY` or `VACUUM`, are not supported.
+- A top-level statement must not return a column type the driver cannot
+  decode, such as `void`. Call those functions as
+  `SELECT 1 FROM set_chunk_time_interval(...)` or with `PERFORM` inside a `DO`
+  block. Otherwise the run fails without committing anything.
+
+Inspect the applied migrations:
 
 ```sh
-docker compose exec -T db psql -U pet_tracker -d pet_tracker < db/init/001_schema.sql
+docker compose exec -T db psql -U pet_tracker -d pet_tracker \
+  -c "SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version;"
 ```
+
+### Upgrading a database created before migrations
+
+Earlier versions created the schema with a first-boot script,
+`db/init/001_schema.sql`. That script ran only when the data volume was
+created, and `docker-compose.yml` no longer mounts it. Its statements are now
+`001_initial_schema.sql`, unchanged and still idempotent, so no manual step is
+needed. On first startup against such a database, the API re-applies `001` as
+a no-op, applies `002`, and records both. Existing data is untouched.
+
+## Schema notes
 
 Tables:
 
@@ -390,8 +486,10 @@ Tables:
 - **`telemetry`**: a TimescaleDB hypertable partitioned by `recorded_at`, with
   primary key `(device_id, recorded_at)`. Each row stores raw `latitude` and
   `longitude` for cheap reads, plus a `GEOGRAPHY(POINT, 4326)` `location` with
-  a GiST index for spatial queries. A `(device_id, recorded_at DESC)` index
-  serves latest-position and history lookups.
+  a GiST index for spatial queries. The primary key index serves both
+  latest-position lookups (scanned backwards) and history lookups. Migration
+  `002` dropped the redundant `idx_telemetry_device_recorded_desc` index on
+  `(device_id, recorded_at DESC)`.
 - **`safe_zones`**: circular zones defined by a `GEOGRAPHY` center and
   `radius_m`. There is a GiST index on `center` and a partial index on active
   zones per device.
@@ -399,6 +497,8 @@ Tables:
   zone. `updated_at` is the `recorded_at` of the newest point that set it.
 - **`alerts`**: boundary crossings, kept when their zone is deleted
   (`safe_zone_id` is set to `NULL`).
+- **`schema_migrations`**: applied migrations (see
+  [Database migrations](#database-migrations)).
 
 PostGIS points are always built as `ST_MakePoint(longitude, latitude)`.
 
@@ -416,15 +516,17 @@ docker compose exec -T db psql -U pet_tracker -d pet_tracker \
 backend/
 ├── Dockerfile                 # builder → test (opt-in) → runtime (erlang:28.4.1-alpine, non-root)
 ├── docker-compose.yml         # db (TimescaleDB + PostGIS) and api services
-├── db/init/001_schema.sql     # idempotent schema
 ├── scripts/simulate_collar.py # end-to-end simulator (+ --verify-ws WebSocket checks)
-├── priv/static/               # live map: index.html, styles.css, app.js (Leaflet + OSM)
+├── priv/
+│   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
+│   └── static/                # live map: index.html, styles.css, app.js (Leaflet + OSM)
 ├── src/
-│   ├── pet_tracker.gleam      # entrypoint: config, supervision tree (pog pool, PubSub, mist)
+│   ├── pet_tracker.gleam      # entrypoint: config, pog pool, migrations, then PubSub and mist
 │   └── pet_tracker/
 │       ├── config.gleam       # environment variables
 │       ├── domain/            # pure types, validation, JSON encoding, geofence state machine
 │       ├── db.gleam, db/      # parameterised SQL queries per table
+│       │   └── migrations.gleam  # migration runner: discovery, statement splitter, checksums, lock
 │       ├── ingest.gleam       # transactional telemetry + geofence pipeline
 │       ├── pubsub.gleam       # supervised PubSub actor: events, filters, subscriber monitors
 │       ├── ws.gleam           # WebSocket routes in front of wisp (mist.websocket)

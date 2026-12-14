@@ -1,0 +1,389 @@
+import gleam/dict
+import gleam/list
+import gleam/string
+import pet_tracker/db/migrations.{type Migration}
+import simplifile
+import wisp
+
+// split_statements ------------------------------------------------------------
+
+pub fn split_single_statement_test() {
+  assert migrations.split_statements("SELECT 1") == ["SELECT 1"]
+}
+
+pub fn split_trailing_semicolon_test() {
+  assert migrations.split_statements("SELECT 1;") == ["SELECT 1"]
+  assert migrations.split_statements("  SELECT 1 ;  \n") == ["SELECT 1"]
+}
+
+pub fn split_multiple_statements_test() {
+  assert migrations.split_statements("SELECT 1; SELECT 2;\nSELECT 3")
+    == ["SELECT 1", "SELECT 2", "SELECT 3"]
+}
+
+pub fn split_keeps_multiline_statement_intact_test() {
+  let sql = "CREATE TABLE t (\n    id INT,\n    name TEXT\n);\n"
+  assert migrations.split_statements(sql)
+    == ["CREATE TABLE t (\n    id INT,\n    name TEXT\n)"]
+}
+
+pub fn split_drops_empty_statements_test() {
+  assert migrations.split_statements("") == []
+  assert migrations.split_statements(" \n\t ") == []
+  assert migrations.split_statements(";;\n ; SELECT 1;; ;") == ["SELECT 1"]
+}
+
+pub fn split_handles_crlf_line_endings_test() {
+  assert migrations.split_statements("SELECT 1;\r\nSELECT 2;\r\n")
+    == ["SELECT 1", "SELECT 2"]
+}
+
+pub fn split_comment_only_input_test() {
+  assert migrations.split_statements("-- only a comment; nothing else\n") == []
+  assert migrations.split_statements("/* block; comment */") == []
+  assert migrations.split_statements("-- a;\n/* b; */\n-- c") == []
+}
+
+pub fn split_line_comment_with_semicolon_test() {
+  assert migrations.split_statements("SELECT 1 -- not; a split\n+ 1; SELECT 2")
+    == ["SELECT 1 -- not; a split\n+ 1", "SELECT 2"]
+}
+
+pub fn split_drops_leading_and_trailing_comments_test() {
+  let sql = "-- header;\n/* block; */\nSELECT 1; -- trailing; comment"
+  assert migrations.split_statements(sql) == ["SELECT 1"]
+}
+
+pub fn split_block_comment_with_semicolon_test() {
+  assert migrations.split_statements("SELECT /* a; b */ 1; SELECT 2")
+    == ["SELECT /* a; b */ 1", "SELECT 2"]
+}
+
+pub fn split_nested_block_comment_test() {
+  let sql = "SELECT /* outer /* inner; */ still a comment; */ 1; SELECT 2"
+  assert migrations.split_statements(sql)
+    == ["SELECT /* outer /* inner; */ still a comment; */ 1", "SELECT 2"]
+}
+
+pub fn split_single_quoted_string_test() {
+  assert migrations.split_statements("SELECT 'a;b'; SELECT 'it''s; fine'")
+    == ["SELECT 'a;b'", "SELECT 'it''s; fine'"]
+}
+
+pub fn split_comment_markers_inside_string_test() {
+  assert migrations.split_statements("SELECT '-- no; /* comment'; SELECT 2")
+    == ["SELECT '-- no; /* comment'", "SELECT 2"]
+}
+
+pub fn split_backslash_is_literal_in_standard_string_test() {
+  // With standard_conforming_strings (the default), '\' is a complete string.
+  assert migrations.split_statements("SELECT 'C:\\'; SELECT 2")
+    == ["SELECT 'C:\\'", "SELECT 2"]
+}
+
+pub fn split_escape_string_with_backslash_quote_test() {
+  assert migrations.split_statements("SELECT E'it\\'s; fine'; SELECT 2")
+    == ["SELECT E'it\\'s; fine'", "SELECT 2"]
+  assert migrations.split_statements("SELECT e'a\\\\'; SELECT 2")
+    == ["SELECT e'a\\\\'", "SELECT 2"]
+}
+
+pub fn split_double_quoted_identifier_test() {
+  let sql = "CREATE TABLE \"odd;\"\"name\" (id INT); SELECT 1"
+  assert migrations.split_statements(sql)
+    == ["CREATE TABLE \"odd;\"\"name\" (id INT)", "SELECT 1"]
+}
+
+pub fn split_dollar_quoted_body_test() {
+  let function =
+    "CREATE FUNCTION one() RETURNS INT AS $$ SELECT 1; $$ LANGUAGE sql"
+  assert migrations.split_statements(function <> "; SELECT 2")
+    == [function, "SELECT 2"]
+}
+
+pub fn split_tagged_dollar_quoted_body_test() {
+  // The tagged body contains `$$`, quotes and comments that must not end it.
+  let block =
+    "DO $body$\nBEGIN\n  PERFORM 1; -- it's fine\n  RAISE NOTICE '$$;';\nEND\n$body$"
+  assert migrations.split_statements(block <> ";\nSELECT 2;")
+    == [block, "SELECT 2"]
+}
+
+pub fn split_dollar_quote_with_other_tag_inside_test() {
+  let sql = "SELECT $fn$ a $x$ ; $x$ b $fn$; SELECT 2"
+  assert migrations.split_statements(sql)
+    == ["SELECT $fn$ a $x$ ; $x$ b $fn$", "SELECT 2"]
+}
+
+pub fn split_dollar_outside_quotes_test() {
+  // `$1` is a parameter and `$` inside an identifier opens no quote.
+  assert migrations.split_statements("SELECT $1; SELECT 2")
+    == ["SELECT $1", "SELECT 2"]
+  assert migrations.split_statements("SELECT price$usd$ FROM t; SELECT 2")
+    == ["SELECT price$usd$ FROM t", "SELECT 2"]
+}
+
+pub fn split_preserves_utf8_test() {
+  assert migrations.split_statements("SELECT 'ñandú; 🐕'; SELECT \"café\"")
+    == ["SELECT 'ñandú; 🐕'", "SELECT \"café\""]
+}
+
+pub fn split_keeps_unterminated_constructs_test() {
+  // They run to the end of the script and are sent to PostgreSQL, which
+  // rejects them, instead of being silently dropped.
+  assert migrations.split_statements("SELECT 1; SELECT 'oops; SELECT 2")
+    == ["SELECT 1", "SELECT 'oops; SELECT 2"]
+  assert migrations.split_statements("SELECT 1; /* oops; SELECT 2")
+    == ["SELECT 1", "/* oops; SELECT 2"]
+  assert migrations.split_statements("SELECT 1; SELECT $$ oops; SELECT 2")
+    == ["SELECT 1", "SELECT $$ oops; SELECT 2"]
+}
+
+// File names, ordering and validation -----------------------------------------
+
+pub fn parse_file_name_test() {
+  assert migrations.parse_file_name("001_initial_schema.sql")
+    == Ok(#("001", "001_initial_schema"))
+  assert migrations.parse_file_name("042_add_index_2.sql")
+    == Ok(#("042", "042_add_index_2"))
+}
+
+pub fn parse_file_name_rejects_malformed_names_test() {
+  [
+    "", ".sql", "001.sql", "001_.sql", "1_short.sql", "0001_long.sql",
+    "abc_letters.sql", "001-dash.sql", "001_Upper.sql", "001_with space.sql",
+    "001_with-dash.sql", "001_x.SQL", "001_x.sql.bak", "001_x",
+  ]
+  |> list.each(fn(name) {
+    assert migrations.parse_file_name(name)
+      == Error(migrations.InvalidFileName(file_name: name))
+  })
+}
+
+pub fn from_files_sorts_by_file_name_test() {
+  let assert Ok(loaded) =
+    migrations.from_files([
+      #("010_c.sql", "SELECT 10"),
+      #("002_b.sql", "SELECT 2"),
+      #("001_a.sql", "SELECT 1"),
+    ])
+  assert versions(loaded) == ["001_a", "002_b", "010_c"]
+  assert list.map(loaded, fn(migration) { migration.number })
+    == ["001", "002", "010"]
+}
+
+pub fn from_files_splits_statements_test() {
+  let assert Ok([migration]) =
+    migrations.from_files([#("001_a.sql", "-- note\nSELECT 1;\nSELECT 2;\n")])
+  assert migration.statements == ["SELECT 1", "SELECT 2"]
+  assert migration.checksum
+    == migrations.checksum("-- note\nSELECT 1;\nSELECT 2;\n")
+}
+
+pub fn from_files_rejects_duplicate_numbers_test() {
+  assert migrations.from_files([
+      #("002_b.sql", "SELECT 2"),
+      #("001_x.sql", "SELECT 1"),
+      #("001_a.sql", "SELECT 1"),
+    ])
+    == Error(migrations.DuplicateNumber(
+      number: "001",
+      first: "001_a",
+      second: "001_x",
+    ))
+}
+
+pub fn from_files_rejects_invalid_file_name_test() {
+  assert migrations.from_files([
+      #("001_a.sql", "SELECT 1"),
+      #("2_b.sql", "SELECT 2"),
+    ])
+    == Error(migrations.InvalidFileName(file_name: "2_b.sql"))
+}
+
+pub fn from_files_rejects_empty_migration_test() {
+  assert migrations.from_files([#("001_a.sql", "-- nothing yet;\n")])
+    == Error(migrations.EmptyMigration(version: "001_a"))
+}
+
+pub fn from_files_rejects_transaction_control_test() {
+  assert migrations.from_files([
+      #("001_a.sql", "BEGIN;\nCREATE TABLE t (id INT);\nCOMMIT;"),
+    ])
+    == Error(migrations.TransactionControl(version: "001_a", statement: "BEGIN"))
+  assert migrations.from_files([
+      #("001_a.sql", "CREATE TABLE t (id INT);\ncommit work;"),
+    ])
+    == Error(migrations.TransactionControl(
+      version: "001_a",
+      statement: "commit work",
+    ))
+}
+
+pub fn from_files_allows_transaction_words_inside_bodies_test() {
+  let sql = "DO $$ BEGIN PERFORM 1; END $$;\nCREATE TABLE begin_log (id INT);"
+  let assert Ok([migration]) = migrations.from_files([#("001_a.sql", sql)])
+  assert list.length(migration.statements) == 2
+}
+
+// Checksums -------------------------------------------------------------------
+
+pub fn checksum_is_lowercase_sha256_hex_test() {
+  assert migrations.checksum("")
+    == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  assert migrations.checksum("abc")
+    == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+pub fn checksum_is_deterministic_and_sensitive_test() {
+  let sql = "CREATE TABLE t (id INT);\n"
+  assert migrations.checksum(sql) == migrations.checksum(sql)
+  // Any edit, even whitespace, changes the checksum.
+  assert migrations.checksum(sql) != migrations.checksum(sql <> "\n")
+}
+
+// Planning --------------------------------------------------------------------
+
+fn fixture() -> List(Migration) {
+  let assert Ok(loaded) =
+    migrations.from_files([
+      #("001_a.sql", "SELECT 1"),
+      #("002_b.sql", "SELECT 2"),
+      #("003_c.sql", "SELECT 3"),
+    ])
+  loaded
+}
+
+fn recorded(loaded: List(Migration)) -> dict.Dict(String, String) {
+  loaded
+  |> list.map(fn(migration) { #(migration.version, migration.checksum) })
+  |> dict.from_list
+}
+
+pub fn pending_on_empty_database_test() {
+  let loaded = fixture()
+  let assert Ok(to_apply) = migrations.pending(loaded, dict.new())
+  assert versions(to_apply) == ["001_a", "002_b", "003_c"]
+}
+
+pub fn pending_when_all_applied_test() {
+  let loaded = fixture()
+  assert migrations.pending(loaded, recorded(loaded)) == Ok([])
+}
+
+pub fn pending_after_partial_apply_test() {
+  let loaded = fixture()
+  let assert Ok(to_apply) =
+    migrations.pending(loaded, recorded(list.take(loaded, 1)))
+  assert versions(to_apply) == ["002_b", "003_c"]
+}
+
+pub fn pending_ignores_unknown_applied_versions_test() {
+  // A newer build may have applied migrations this build does not have.
+  let loaded = fixture()
+  let applied = recorded(loaded) |> dict.insert("004_newer", "abc")
+  assert migrations.pending(loaded, applied) == Ok([])
+}
+
+pub fn pending_detects_modified_applied_migration_test() {
+  let loaded = fixture()
+  let tampered =
+    recorded(loaded)
+    |> dict.insert("002_b", migrations.checksum("SELECT 2 -- original"))
+  assert migrations.pending(loaded, tampered)
+    == Error(migrations.ChecksumMismatch(
+      version: "002_b",
+      expected: migrations.checksum("SELECT 2 -- original"),
+      actual: migrations.checksum("SELECT 2"),
+    ))
+}
+
+pub fn pending_detects_renamed_applied_migration_test() {
+  let loaded = fixture()
+  let applied =
+    dict.from_list([
+      #("001_a", migrations.checksum("SELECT 1")),
+      #("002_old_name", migrations.checksum("SELECT 2")),
+    ])
+  assert migrations.pending(loaded, applied)
+    == Error(migrations.NumberAlreadyApplied(
+      version: "002_b",
+      applied_version: "002_old_name",
+    ))
+}
+
+pub fn describe_checksum_mismatch_test() {
+  let message =
+    migrations.describe_error(migrations.ChecksumMismatch(
+      version: "001_a",
+      expected: "aaa",
+      actual: "bbb",
+    ))
+  assert string.contains(message, "001_a")
+  assert string.contains(message, "aaa")
+  assert string.contains(message, "bbb")
+}
+
+// Loading from disk -----------------------------------------------------------
+
+pub fn load_bundled_migrations_test() {
+  let assert Ok(priv) = wisp.priv_directory("pet_tracker")
+  let directory = priv <> "/migrations"
+  let assert Ok(loaded) = migrations.load(directory)
+
+  assert versions(loaded)
+    == ["001_initial_schema", "002_drop_redundant_telemetry_index"]
+
+  list.each(loaded, fn(migration) {
+    let assert Ok(contents) =
+      simplifile.read(directory <> "/" <> migration.version <> ".sql")
+    assert migration.checksum == migrations.checksum(contents)
+    assert string.length(migration.checksum) == 64
+    assert migration.statements != []
+    list.each(migration.statements, fn(statement) {
+      assert string.trim(statement) == statement
+      assert statement != ""
+    })
+  })
+
+  let assert [initial, drop_index] = loaded
+  // 3 extensions, 5 tables, the hypertable and 5 indexes.
+  assert list.length(initial.statements) == 14
+  assert list.first(initial.statements)
+    == Ok("CREATE EXTENSION IF NOT EXISTS timescaledb")
+  assert list.contains(
+    initial.statements,
+    "SELECT create_hypertable('telemetry', by_range('recorded_at'), if_not_exists => TRUE)",
+  )
+  assert drop_index.statements
+    == ["DROP INDEX IF EXISTS idx_telemetry_device_recorded_desc"]
+}
+
+pub fn load_missing_directory_test() {
+  let assert Error(migrations.DirectoryUnreadable(path: "does/not/exist", ..)) =
+    migrations.load("does/not/exist")
+}
+
+pub fn load_ignores_other_files_and_requires_sql_test() {
+  let directory = "build/migrations_test_tmp"
+  let _ = simplifile.delete(directory)
+  let assert Ok(Nil) = simplifile.create_directory_all(directory)
+  let assert Ok(Nil) = simplifile.write(directory <> "/README.md", "notes")
+
+  assert migrations.load(directory)
+    == Error(migrations.NoMigrations(path: directory))
+
+  let assert Ok(Nil) =
+    simplifile.write(directory <> "/002_second.sql", "SELECT 2;")
+  let assert Ok(Nil) =
+    simplifile.write(directory <> "/001_first.sql", "SELECT 1;")
+  let loaded = migrations.load(directory)
+  let assert Ok(Nil) = simplifile.delete(directory)
+
+  let assert Ok(loaded) = loaded
+  assert versions(loaded) == ["001_first", "002_second"]
+}
+
+fn versions(loaded: List(Migration)) -> List(String) {
+  list.map(loaded, fn(migration) { migration.version })
+}

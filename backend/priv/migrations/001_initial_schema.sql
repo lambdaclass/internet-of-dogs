@@ -1,10 +1,14 @@
--- pet-tracker database schema.
+-- 001: initial pet-tracker schema.
 --
--- Executed automatically by the PostgreSQL entrypoint the first time the data
--- volume is initialised. Every statement is idempotent, so the file can also
--- be re-applied manually:
+-- Applied automatically at API startup by the migration runner
+-- (src/pet_tracker/db/migrations.gleam), which records this file's SHA-256
+-- checksum in schema_migrations. Applied migrations are immutable: change the
+-- schema by adding a new numbered file instead of editing this one.
 --
---   docker compose exec -T db psql -U pet_tracker -d pet_tracker < db/init/001_schema.sql
+-- Every statement is idempotent (IF NOT EXISTS / if_not_exists => TRUE). The
+-- statements are the same as in the former first-boot script
+-- db/init/001_schema.sql, so databases created by that script upgrade in place:
+-- the runner re-applies this file as a no-op and records it.
 --
 -- PostGIS reminder: points are built as ST_MakePoint(longitude, latitude).
 

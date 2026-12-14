@@ -1,6 +1,5 @@
 build/
 scripts/
-db/
 .env
 *.md
 docker-compose.yml

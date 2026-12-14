@@ -12,8 +12,9 @@ RUN gleam deps download
 
 COPY src ./src
 COPY test ./test
-# priv/static holds the live map; it must be present before the export so it is
-# bundled into the shipment, where wisp.priv_directory("pet_tracker") finds it.
+# priv/static holds the live map and priv/migrations the SQL migrations applied
+# at startup. Both must be present before the export so they are bundled into
+# the shipment, where wisp.priv_directory("pet_tracker") finds them.
 COPY priv ./priv
 RUN gleam build --warnings-as-errors \
  && gleam export erlang-shipment

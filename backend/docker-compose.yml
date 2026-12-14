@@ -14,11 +14,11 @@ services:
     volumes:
       # timescaledb-ha keeps its data directory under /home/postgres.
       - timescaledb_data:/home/postgres/pgdata/data
-      - ./db/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # Probe over TCP: during first-run initialisation the entrypoint runs a
       # temporary server that only listens on the Unix socket, so this check
-      # stays unhealthy until the init scripts have finished.
+      # stays unhealthy until initialisation has finished. The schema itself is
+      # managed by the api service, which applies priv/migrations at startup.
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s

@@ -1,6 +1,6 @@
 [package]
 name = "sim7080g"
-description = "Typestate model and protocol constants for the SIMCom SIM7080G LTE-M/NB-IoT + GNSS modem."
+description = "Async, allocation-free driver for the SIMCom SIM7080G LTE-M/NB-IoT + GNSS modem: AT/URC engine, RF-exclusive typestate, GNSS, HTTPS and the backend JSON codec."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,20 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `sim`: an in-memory SIM7080G simulator (`sim7080g::sim`) that answers the
+# AT command set used by this driver, with fault injection. Used by the host
+# simulator and by the on-target self-test; never by production code paths.
+sim = []
+
 [dependencies]
+tracker-core.workspace = true
+embedded-io-async.workspace = true
+
+[dev-dependencies]
+embassy-futures.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

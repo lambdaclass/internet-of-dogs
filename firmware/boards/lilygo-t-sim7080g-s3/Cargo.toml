@@ -27,11 +27,16 @@ bench = false
 
 [dependencies]
 tracker-core = { path = "../../crates/tracker-core" }
-sim7080g = { path = "../../crates/sim7080g" }
-axp2101 = { path = "../../crates/axp2101" }
+# `sim`: the in-memory SIM7080G and AXP2101 used by the on-target M2
+# self-tests (no real modem pin or PMU register is touched).
+sim7080g = { path = "../../crates/sim7080g", features = ["sim"] }
+axp2101 = { path = "../../crates/axp2101", features = ["sim"] }
 storage = { path = "../../crates/storage" }
 
-esp-hal = { version = "~1.2.3", features = ["esp32s3", "log-04"] }
+# `unstable`: esp-hal's `embedded-io-async` 0.7 impls for the async UART
+# (`sim7080g::Transport`). Already enabled transitively by esp-rtos; named
+# here because the board depends on it directly.
+esp-hal = { version = "~1.2.3", features = ["esp32s3", "log-04", "unstable"] }
 esp-rtos = { version = "0.4.0", features = ["esp32s3", "embassy", "log-04"] }
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3", "log-04"] }
 esp-println = { version = "0.18.0", features = ["esp32s3", "log-04"] }

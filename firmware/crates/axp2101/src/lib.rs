@@ -10,7 +10,7 @@
 //! | Rail    | Load on this board                          | Policy                        |
 //! | ------- | ------------------------------------------- | ----------------------------- |
 //! | `DC1`   | ESP32-S3 core supply (3.3 V)                | **not representable**         |
-//! | `BLDO1` | ESP32-S3 ↔ SIM7080G UART level shifter      | may be enabled, never disabled |
+//! | `BLDO1` | ESP32-S3 ↔ SIM7080G UART level shifter      | never disabled, pinned 3.3 V  |
 //! | `DC3`   | SIM7080G main supply (3.0 V)                | voltage limited to 2.7–3.4 V  |
 //! | `BLDO2` | Active GNSS antenna (3.3 V)                 | free                          |
 //! | `ALDO3` | microSD card                                | free (off by default)         |
@@ -20,18 +20,30 @@
 //! DC1's enable bit shares register `0x80` with DC3; [`rail::rail_enable_value`]
 //! computes read-modify-write values that change exactly one rail bit.
 //!
-//! **Current scope:** the [`driver::Axp2101`] driver is read-only (chip
-//! identification and battery status). Rail bring-up and TS-pin
-//! configuration use the pure helpers in [`rail`] from M2 onwards.
+//! # Driver
+//!
+//! [`driver::Axp2101`] reads chip ID, battery status and battery voltage,
+//! and performs **guarded** writes: TS-pin disable, rail enable/disable, DC3
+//! and LDO voltages, and the [`Axp2101::init_t_sim7080g_s3`] bring-up
+//! sequence. Every write is a read-modify-write through one function that
+//! refuses to change DC1's enable bit, and policy violations (disabling
+//! BLDO1, an LDO voltage for DC3, retuning BLDO1) are rejected before any
+//! I2C traffic. The `sim` feature adds `sim::SimPmu`, an in-memory register
+//! file that logs writes and flags DC1 violations.
 
 #![no_std]
+
+#[cfg(test)]
+extern crate std;
 
 pub mod battery;
 pub mod driver;
 pub mod rail;
 pub mod register;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 
-pub use battery::{BatteryStatus, ChargeState};
+pub use battery::{BatteryStatus, ChargeState, decode_battery_voltage_mv};
 pub use driver::{Axp2101, Error};
 pub use rail::{ControllableRail, Dc3VoltageMv, LdoVoltageMv, RailError};
 pub use register::Register;

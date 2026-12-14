@@ -2,6 +2,7 @@
 //!
 //! Deliberately incomplete: only registers with a known use are listed, and the
 //! DC1 voltage register (`0x82`) is omitted on purpose (see the crate docs).
+//! Addresses match XPowersLib `src/REG/AXP2101Constants.h`.
 
 /// An AXP2101 register address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -13,8 +14,14 @@ pub enum Register {
     Status2 = 0x01,
     /// IC type; reads [`crate::CHIP_ID`] on an AXP2101.
     ChipId = 0x03,
-    /// ADC channel enable. Bit 1 enables TS-pin (NTC) measurement.
+    /// ADC channel enable. Bit 0 enables battery-voltage measurement, bit 1
+    /// TS-pin (NTC) measurement.
     AdcChannelCtrl = 0x30,
+    /// Battery voltage ADC result, high bits (`ADC_DATA_RELUST0`; only bits
+    /// 4:0 are significant).
+    BatteryVoltageHigh = 0x34,
+    /// Battery voltage ADC result, low byte (`ADC_DATA_RELUST1`).
+    BatteryVoltageLow = 0x35,
     /// TS-pin function control.
     TsPinCtrl = 0x50,
     /// DC-DC enable bits. Bit 0 is DC1 (ESP32-S3 core): never clear it.
@@ -32,6 +39,11 @@ pub enum Register {
     /// Fuel-gauge state of charge, percent.
     BatteryPercent = 0xA4,
 }
+
+/// The DC1 (ESP32-S3 core) output voltage register. Not a [`Register`]
+/// variant, so the driver cannot address it; exported only so tests and the
+/// simulator can prove it is never written.
+pub const DC1_VOLTAGE_ADDR: u8 = 0x82;
 
 impl Register {
     /// The register address on the I2C bus.

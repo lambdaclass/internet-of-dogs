@@ -1,6 +1,36 @@
-//! Limits and codes of the SIM7080G built-in HTTP(S) client (`AT+SH*`).
+//! The SIM7080G built-in HTTP(S) client (`AT+SH*`) and TLS configuration.
+//!
+//! One telemetry upload ([`Modem::http_post_json`]):
+//!
+//! ```text
+//! AT+SHDISC                                  (best effort: clear a stale session)
+//! AT+SHCONF="URL","https://api.example.com"
+//! AT+SHCONF="BODYLEN",1024
+//! AT+SHCONF="HEADERLEN",350
+//! AT+CSSLCFG="sslversion",1,3                (TLS 1.2; HTTPS only)
+//! AT+CSSLCFG="sni",1,"api.example.com"       (best effort; HTTPS only)
+//! AT+SHSSL=1,"<ca>"                          (or AT+SHSSL=0,"" for plain HTTP, best effort)
+//! AT+SHCONN
+//! AT+SHCHEAD
+//! AT+SHAHEAD="Content-Type","application/json"
+//! AT+SHAHEAD="Authorization","Bearer <token>"   (optional; wiped from RAM after use)
+//! AT+SHBOD=<len>,10000   > <body>   OK
+//! AT+SHREQ="<path>",3    OK   +SHREQ: "POST",<status>,<len>
+//! AT+SHREAD=0,<n>        OK   +SHREAD: <n> <bytes>     (when a buffer is given)
+//! AT+SHDISC                                  (always attempted)
+//! ```
+//!
+//! Every caller-provided string (URL, path, token, certificate name) is
+//! validated before the first byte is sent, so no input can inject a quote,
+//! CR or LF into an AT command or an HTTP header.
 
+use tracker_core::UploadOutcome;
+
+use crate::at::{CmdBuf, Prompt, check_quoted_arg};
 use crate::error::ModemError;
+use crate::modem::Modem;
+use crate::platform::{ModemControl, Transport};
+use crate::state::{Booted, CellularActive};
 
 /// Largest request body the modem accepts: the ceiling of
 /// `AT+SHCONF="BODYLEN",<len>` and of `AT+SHBOD`.
@@ -15,6 +45,33 @@ pub const MAX_HTTP_BODY_BYTES: usize = 1024;
 pub const SAFE_BATCH_BODY_BYTES: usize = 960;
 
 const _: () = assert!(SAFE_BATCH_BODY_BYTES < MAX_HTTP_BODY_BYTES);
+
+/// Header budget configured with `AT+SHCONF="HEADERLEN"` (modem maximum).
+pub const HTTP_HEADER_LEN: usize = 350;
+
+/// Longest base URL (`scheme://host[:port]`) accepted.
+pub const MAX_URL_LEN: usize = 128;
+
+/// Longest request path accepted.
+pub const MAX_PATH_LEN: usize = 128;
+
+/// Longest bearer token accepted.
+pub const MAX_TOKEN_LEN: usize = 200;
+
+/// Longest certificate file name accepted.
+pub const MAX_CERT_NAME_LEN: usize = 32;
+
+/// Largest certificate `AT+CFSWFILE` writes in one go.
+pub const MAX_CA_CERT_BYTES: usize = 10_240;
+
+/// SSL context used for HTTPS.
+pub const SSL_CONTEXT: u8 = 1;
+
+/// `AT+CFSWFILE` directory index of `/customer/`, where certificates live.
+pub const CUSTOMER_DIR: u8 = 3;
+
+/// Timeout argument of `AT+SHBOD` and `AT+CFSWFILE`, milliseconds.
+const DATA_INPUT_TIMEOUT_MS: u32 = 10_000;
 
 /// Request method codes of `AT+SHREQ=<url>,<type>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,6 +93,9 @@ impl HttpMethod {
     }
 }
 
+/// Backend telemetry ingestion path (`POST`, one `TelemetryRequest` object).
+pub const TELEMETRY_PATH: &str = "/api/v1/telemetry";
+
 /// Checks that a telemetry batch body fits [`SAFE_BATCH_BODY_BYTES`].
 ///
 /// # Errors
@@ -49,6 +109,360 @@ pub const fn check_batch_body_len(len: usize) -> Result<(), ModemError> {
         })
     } else {
         Ok(())
+    }
+}
+
+/// Transport security of an endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TlsConfig<'a> {
+    /// Plain HTTP, for local development only.
+    PlainHttp,
+    /// HTTPS with TLS 1.2, verifying the server against a CA certificate
+    /// stored in the modem with [`Modem::provision_ca_cert`].
+    Tls12 {
+        /// File name of the CA certificate in the modem's `/customer/` dir.
+        ca_cert_name: &'a str,
+    },
+}
+
+/// Where uploads go.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HttpEndpoint<'a> {
+    /// `https://host[:port]` (or `http://` with [`TlsConfig::PlainHttp`]),
+    /// without a path.
+    pub base_url: &'a str,
+    /// Transport security; must match the URL scheme.
+    pub tls: TlsConfig<'a>,
+    /// Device bearer token sent as `Authorization: Bearer <token>`.
+    pub bearer_token: Option<&'a str>,
+}
+
+impl core::fmt::Debug for HttpEndpoint<'_> {
+    /// Never prints the bearer token.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HttpEndpoint")
+            .field("base_url", &self.base_url)
+            .field("tls", &self.tls)
+            .field("bearer_token", &self.bearer_token.map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+impl HttpEndpoint<'_> {
+    /// Validates every field (see the module docs).
+    ///
+    /// # Errors
+    ///
+    /// [`ModemError::InvalidArgument`] naming the offending field.
+    pub fn validate(&self) -> Result<(), ModemError> {
+        let (scheme_ok, authority) = match (self.tls, self.base_url.split_once("://")) {
+            (TlsConfig::Tls12 { .. }, Some(("https", authority))) => (true, authority),
+            (TlsConfig::PlainHttp, Some(("http", authority))) => (true, authority),
+            _ => (false, ""),
+        };
+        check_quoted_arg("base_url", self.base_url, MAX_URL_LEN)?;
+        let authority_ok = !authority.is_empty()
+            && authority
+                .bytes()
+                .all(|byte| !matches!(byte, b'/' | b'?' | b'#' | b'@' | b' '));
+        if !scheme_ok || !authority_ok {
+            return Err(ModemError::InvalidArgument("base_url"));
+        }
+        if let TlsConfig::Tls12 { ca_cert_name } = self.tls {
+            check_file_name(ca_cert_name)?;
+        }
+        if let Some(token) = self.bearer_token {
+            check_quoted_arg("bearer_token", token, MAX_TOKEN_LEN)?;
+            if token.is_empty() || token.contains(' ') {
+                return Err(ModemError::InvalidArgument("bearer_token"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The host part of the URL (for TLS SNI).
+    fn host(&self) -> &str {
+        let authority = self
+            .base_url
+            .split_once("://")
+            .map_or(self.base_url, |(_, authority)| authority);
+        authority
+            .rsplit_once(':')
+            .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
+            .map_or(authority, |(host, _)| host)
+    }
+}
+
+/// Checks a request path: starts with `/`, visible ASCII without `"` or `\`.
+///
+/// # Errors
+///
+/// [`ModemError::InvalidArgument`].
+pub fn check_path(path: &str) -> Result<(), ModemError> {
+    check_quoted_arg("path", path, MAX_PATH_LEN)?;
+    if !path.starts_with('/') || path.contains(' ') {
+        return Err(ModemError::InvalidArgument("path"));
+    }
+    Ok(())
+}
+
+/// Checks a modem file name: `[A-Za-z0-9._-]{1,32}`.
+///
+/// # Errors
+///
+/// [`ModemError::InvalidArgument`].
+pub fn check_file_name(name: &str) -> Result<(), ModemError> {
+    let safe = !name.is_empty()
+        && name.len() <= MAX_CERT_NAME_LEN
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if safe {
+        Ok(())
+    } else {
+        Err(ModemError::InvalidArgument("ca_cert_name"))
+    }
+}
+
+/// The backend's answer to one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HttpResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response body length reported by the modem, bytes.
+    pub content_length: u32,
+    /// Bytes of the body copied into the caller's buffer.
+    pub body_len: usize,
+    /// What the status means for the upload queue.
+    pub outcome: UploadOutcome,
+}
+
+impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
+    /// Stores a PEM CA certificate in the modem file system and converts it
+    /// for TLS: `AT+CFSINIT`, `AT+CFSWFILE=3,"<name>",0,<len>,10000`
+    /// (`DOWNLOAD` prompt, raw bytes, `OK`), `AT+CFSTERM`,
+    /// `AT+CSSLCFG="convert",2,"<name>"`.
+    ///
+    /// Needs no network; typically run once at provisioning.
+    ///
+    /// # Errors
+    ///
+    /// [`ModemError::InvalidArgument`] for an unsafe name or an empty
+    /// certificate, [`ModemError::BodyTooLarge`] above
+    /// [`MAX_CA_CERT_BYTES`], or the failing AT command.
+    pub async fn provision_ca_cert(&mut self, name: &str, pem: &[u8]) -> Result<(), ModemError> {
+        check_file_name(name)?;
+        if pem.is_empty() {
+            return Err(ModemError::InvalidArgument("pem"));
+        }
+        if pem.len() > MAX_CA_CERT_BYTES {
+            return Err(ModemError::BodyTooLarge {
+                len: pem.len(),
+                max: MAX_CA_CERT_BYTES,
+            });
+        }
+        let timeout_ms = self.config.command_timeout_ms;
+        self.exec_ok(b"AT+CFSINIT").await?;
+        let written = match CmdBuf::format(format_args!(
+            "AT+CFSWFILE={CUSTOMER_DIR},\"{name}\",0,{},{DATA_INPUT_TIMEOUT_MS}",
+            pem.len()
+        )) {
+            Ok(command) => {
+                self.exec_payload(
+                    command.as_bytes(),
+                    Prompt::Download,
+                    pem,
+                    timeout_ms.saturating_add(DATA_INPUT_TIMEOUT_MS),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        // The file system session is closed even if the write failed.
+        let closed = self.exec_ok(b"AT+CFSTERM").await;
+        written?;
+        closed?;
+        self.exec_fmt(
+            timeout_ms,
+            format_args!("AT+CSSLCFG=\"convert\",2,\"{name}\""),
+        )
+        .await
+    }
+}
+
+impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
+    /// POSTs `body` (`application/json`) to `endpoint` + `path` and returns
+    /// the status, copying up to `response.len()` bytes of the response body
+    /// into `response` (pass `&mut []` to skip reading it).
+    ///
+    /// `AT+SHDISC` is always attempted before returning, success or not.
+    ///
+    /// # Errors
+    ///
+    /// Validation errors before any I/O ([`ModemError::BodyTooLarge`] above
+    /// [`MAX_HTTP_BODY_BYTES`], [`ModemError::InvalidArgument`]);
+    /// [`ModemError::PdpDeactivated`] when the network dropped the data
+    /// session before or during the request; otherwise the failing step.
+    pub async fn http_post_json(
+        &mut self,
+        endpoint: &HttpEndpoint<'_>,
+        path: &str,
+        body: &[u8],
+        response: &mut [u8],
+    ) -> Result<HttpResponse, ModemError> {
+        if body.len() > MAX_HTTP_BODY_BYTES {
+            return Err(ModemError::BodyTooLarge {
+                len: body.len(),
+                max: MAX_HTTP_BODY_BYTES,
+            });
+        }
+        endpoint.validate()?;
+        check_path(path)?;
+        if self.pdp_dropped() {
+            return Err(ModemError::PdpDeactivated);
+        }
+
+        // A session left open by an earlier failure makes SHCONF fail.
+        let _ = self.exec_ok(b"AT+SHDISC").await;
+        let result = self.post_steps(endpoint, path, body, response).await;
+        let _ = self.exec_ok(b"AT+SHDISC").await;
+        match result {
+            Err(_) if self.pdp_dropped() => Err(ModemError::PdpDeactivated),
+            other => other,
+        }
+    }
+
+    async fn post_steps(
+        &mut self,
+        endpoint: &HttpEndpoint<'_>,
+        path: &str,
+        body: &[u8],
+        response: &mut [u8],
+    ) -> Result<HttpResponse, ModemError> {
+        let config = self.config;
+        let timeout_ms = config.command_timeout_ms;
+        self.exec_fmt(
+            timeout_ms,
+            format_args!("AT+SHCONF=\"URL\",\"{}\"", endpoint.base_url),
+        )
+        .await?;
+        self.exec_fmt(
+            timeout_ms,
+            format_args!("AT+SHCONF=\"BODYLEN\",{MAX_HTTP_BODY_BYTES}"),
+        )
+        .await?;
+        self.exec_fmt(
+            timeout_ms,
+            format_args!("AT+SHCONF=\"HEADERLEN\",{HTTP_HEADER_LEN}"),
+        )
+        .await?;
+        match endpoint.tls {
+            TlsConfig::Tls12 { ca_cert_name } => {
+                self.exec_fmt(
+                    timeout_ms,
+                    format_args!("AT+CSSLCFG=\"sslversion\",{SSL_CONTEXT},3"),
+                )
+                .await?;
+                // SNI is required by most CDN-fronted hosts; older modem
+                // firmware lacks the option, so it is best effort.
+                let _ = self
+                    .exec_fmt(
+                        timeout_ms,
+                        format_args!("AT+CSSLCFG=\"sni\",{SSL_CONTEXT},\"{}\"", endpoint.host()),
+                    )
+                    .await;
+                self.exec_fmt(
+                    timeout_ms,
+                    format_args!("AT+SHSSL={SSL_CONTEXT},\"{ca_cert_name}\""),
+                )
+                .await?;
+            }
+            TlsConfig::PlainHttp => {
+                // The URL scheme already selects plain TCP; clearing the SSL
+                // binding is belt and braces and may be rejected.
+                let _ = self.exec_ok(b"AT+SHSSL=0,\"\"").await;
+            }
+        }
+        self.exec_fmt(config.http_connect_timeout_ms, format_args!("AT+SHCONN"))
+            .await?;
+        self.exec_ok(b"AT+SHCHEAD").await?;
+        self.exec_ok(b"AT+SHAHEAD=\"Content-Type\",\"application/json\"")
+            .await?;
+        if let Some(token) = endpoint.bearer_token {
+            // `CmdBuf` wipes the token from RAM when dropped.
+            self.exec_fmt(
+                timeout_ms,
+                format_args!("AT+SHAHEAD=\"Authorization\",\"Bearer {token}\""),
+            )
+            .await?;
+        }
+        if !body.is_empty() {
+            let command = CmdBuf::format(format_args!(
+                "AT+SHBOD={},{DATA_INPUT_TIMEOUT_MS}",
+                body.len()
+            ))?;
+            self.exec_payload(
+                command.as_bytes(),
+                Prompt::Data,
+                body,
+                timeout_ms.saturating_add(DATA_INPUT_TIMEOUT_MS),
+            )
+            .await?;
+        }
+
+        self.at.urcs_mut().http_response = None;
+        self.exec_fmt(
+            timeout_ms,
+            format_args!("AT+SHREQ=\"{path}\",{}", HttpMethod::Post.shreq_code()),
+        )
+        .await?;
+        let result = match self.at.urcs().http_response {
+            Some(result) => result,
+            None => {
+                let urc = self
+                    .wait_urc(config.http_request_timeout_ms, &mut |urc| {
+                        matches!(urc, crate::urc::Urc::HttpResponse(_))
+                            || *urc == crate::urc::Urc::PdpDeactive { context: 0 }
+                    })
+                    .await?;
+                match urc {
+                    crate::urc::Urc::HttpResponse(result) => result,
+                    _ => return Err(ModemError::PdpDeactivated),
+                }
+            }
+        };
+
+        let mut body_len = 0;
+        if result.data_len > 0 && !response.is_empty() {
+            let wanted = usize::try_from(result.data_len)
+                .unwrap_or(usize::MAX)
+                .min(response.len());
+            let command = CmdBuf::format(format_args!("AT+SHREAD=0,{wanted}"))?;
+            body_len = self.read_body(command.as_bytes(), response).await?;
+        }
+        Ok(HttpResponse {
+            status: result.status,
+            content_length: result.data_len,
+            body_len,
+            outcome: UploadOutcome::from_http_status(result.status),
+        })
+    }
+
+    async fn read_body(&mut self, command: &[u8], out: &mut [u8]) -> Result<usize, ModemError> {
+        let Self {
+            transport,
+            control,
+            at,
+            config,
+            ..
+        } = self;
+        control
+            .with_timeout(
+                config.command_timeout_ms,
+                at.read_http_body(transport, command, out),
+            )
+            .await
+            .unwrap_or(Err(ModemError::Timeout))
     }
 }
 
@@ -75,5 +489,90 @@ mod tests {
             })
         );
         assert!(check_batch_body_len(MAX_HTTP_BODY_BYTES).is_err());
+    }
+
+    fn https(base_url: &str) -> HttpEndpoint<'_> {
+        HttpEndpoint {
+            base_url,
+            tls: TlsConfig::Tls12 {
+                ca_cert_name: "isrg-root-x1.pem",
+            },
+            bearer_token: Some("tok_abc.123-XYZ"),
+        }
+    }
+
+    #[test]
+    fn endpoint_validation() {
+        assert_eq!(https("https://api.example.com").validate(), Ok(()));
+        assert_eq!(https("https://api.example.com:8443").validate(), Ok(()));
+        for bad in [
+            "http://api.example.com",
+            "https://",
+            "https://api.example.com/v1",
+            "https://user@api.example.com",
+            "https://api.example.com\r\nX: y",
+            "https://api\".example.com",
+            "ftp://api.example.com",
+            "api.example.com",
+        ] {
+            assert_eq!(
+                https(bad).validate(),
+                Err(ModemError::InvalidArgument("base_url")),
+                "{bad:?}"
+            );
+        }
+        let plain = HttpEndpoint {
+            base_url: "http://192.168.1.10:8000",
+            tls: TlsConfig::PlainHttp,
+            bearer_token: None,
+        };
+        assert_eq!(plain.validate(), Ok(()));
+
+        let mut endpoint = https("https://api.example.com");
+        endpoint.bearer_token = Some("abc\r\nX-Evil: 1");
+        assert_eq!(
+            endpoint.validate(),
+            Err(ModemError::InvalidArgument("bearer_token"))
+        );
+        endpoint.bearer_token = Some("abc\"def");
+        assert!(endpoint.validate().is_err());
+        endpoint.bearer_token = Some("");
+        assert!(endpoint.validate().is_err());
+        endpoint.bearer_token = None;
+        endpoint.tls = TlsConfig::Tls12 {
+            ca_cert_name: "../etc/passwd",
+        };
+        assert_eq!(
+            endpoint.validate(),
+            Err(ModemError::InvalidArgument("ca_cert_name"))
+        );
+    }
+
+    #[test]
+    fn host_extraction_for_sni() {
+        assert_eq!(https("https://api.example.com").host(), "api.example.com");
+        assert_eq!(
+            https("https://api.example.com:8443").host(),
+            "api.example.com"
+        );
+    }
+
+    #[test]
+    fn path_and_file_name_validation() {
+        assert_eq!(check_path(TELEMETRY_PATH), Ok(()));
+        for bad in ["api/v1", "/a b", "/a\"b", "/a\r\nb", ""] {
+            assert!(check_path(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(check_file_name("ca.pem"), Ok(()));
+        for bad in ["", "a\"b", "a/b", "a b", "a\r", &"x".repeat(33)] {
+            assert!(check_file_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn debug_never_prints_the_token() {
+        let rendered = format!("{:?}", https("https://api.example.com"));
+        assert!(!rendered.contains("tok_abc"), "{rendered}");
+        assert!(rendered.contains("<redacted>"));
     }
 }

@@ -8,9 +8,10 @@ use core::fmt;
 
 use crate::register::Register;
 
-/// DC1's enable bit in [`Register::DcdcEnable`]. Used only to prove, at
-/// compile time and in tests, that no rail operation can touch it.
-const DC1_ENABLE_MASK: u8 = 1 << 0;
+/// DC1's enable bit in [`Register::DcdcEnable`]. Used only to prove (at
+/// compile time, in tests, and by the driver's write guard) that no rail
+/// operation can touch it.
+pub const DC1_ENABLE_MASK: u8 = 1 << 0;
 
 /// A rail the firmware may switch or adjust. There is intentionally no DC1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -75,6 +76,32 @@ impl ControllableRail {
     #[must_use]
     pub const fn may_disable(self) -> bool {
         !matches!(self, Self::Bldo1)
+    }
+
+    /// Whether this rail is an LDO (voltage set with [`LdoVoltageMv`]).
+    #[must_use]
+    pub const fn is_ldo(self) -> bool {
+        !matches!(self, Self::Dc3)
+    }
+
+    /// Checks that `voltage` may be applied to this rail: it must be an LDO,
+    /// and BLDO1 (the level shifter, which must match the ESP32-S3's 3.3 V
+    /// I/O) is pinned at [`LdoVoltageMv::LEVEL_SHIFTER`], since a low voltage
+    /// would disable it as surely as switching it off.
+    ///
+    /// # Errors
+    ///
+    /// [`RailError::NotAnLdo`] or [`RailError::Protected`].
+    pub const fn check_ldo_voltage(self, voltage: LdoVoltageMv) -> Result<(), RailError> {
+        if !self.is_ldo() {
+            Err(RailError::NotAnLdo(self))
+        } else if matches!(self, Self::Bldo1)
+            && voltage.millivolts() != LdoVoltageMv::LEVEL_SHIFTER.millivolts()
+        {
+            Err(RailError::Protected(self))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -181,6 +208,8 @@ impl LdoVoltageMv {
     pub const GNSS_ANTENNA: Self = Self(3300);
     /// microSD supply (ALDO3).
     pub const SD_CARD: Self = Self(3300);
+    /// UART level shifter supply (BLDO1): the ESP32-S3 I/O voltage.
+    pub const LEVEL_SHIFTER: Self = Self(3300);
 
     /// Validates `millivolts` against the LDO range and 100 mV grid.
     ///
@@ -273,6 +302,11 @@ pub enum RailError {
         /// Regulator step.
         step: u16,
     },
+    /// An LDO voltage was requested for a DC-DC rail.
+    NotAnLdo(ControllableRail),
+    /// A write would have changed DC1 (the ESP32-S3 core supply). Only
+    /// reachable through a driver bug; the write was not issued.
+    Dc1Protected,
 }
 
 impl fmt::Display for RailError {
@@ -287,6 +321,8 @@ impl fmt::Display for RailError {
             Self::VoltageOffStep { millivolts, step } => {
                 write!(f, "{millivolts} mV is not a multiple of {step} mV")
             }
+            Self::NotAnLdo(rail) => write!(f, "{rail:?} is not an LDO"),
+            Self::Dc1Protected => f.write_str("refusing to modify DC1 (ESP32-S3 core supply)"),
         }
     }
 }
@@ -376,6 +412,23 @@ mod tests {
         assert!(LdoVoltageMv::new(3600).is_err());
         assert!(LdoVoltageMv::new(3310).is_err());
         assert_eq!(LdoVoltageMv::GNSS_ANTENNA.register_value(0xFF), 0xE0 | 28);
+    }
+
+    #[test]
+    fn ldo_voltage_guards() {
+        let v3300 = LdoVoltageMv::GNSS_ANTENNA;
+        let v1800 = LdoVoltageMv::new(1800).unwrap();
+        assert_eq!(
+            ControllableRail::Dc3.check_ldo_voltage(v3300),
+            Err(RailError::NotAnLdo(ControllableRail::Dc3))
+        );
+        assert_eq!(ControllableRail::Bldo1.check_ldo_voltage(v3300), Ok(()));
+        assert_eq!(
+            ControllableRail::Bldo1.check_ldo_voltage(v1800),
+            Err(RailError::Protected(ControllableRail::Bldo1))
+        );
+        assert_eq!(ControllableRail::Bldo2.check_ldo_voltage(v1800), Ok(()));
+        assert_eq!(ControllableRail::Aldo3.check_ldo_voltage(v1800), Ok(()));
     }
 
     #[test]

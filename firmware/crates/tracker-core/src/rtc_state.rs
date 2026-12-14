@@ -158,10 +158,16 @@ impl RtcState {
 
     /// `true` while at least [`BOOT_LOOP_PANIC_THRESHOLD`] panics fell within
     /// the window that is still open at `now_s`.
+    ///
+    /// Uses the same window test as [`Self::record_panic`]: a `now_s` before
+    /// the window start (the monotonic clock was reset, e.g. after a power
+    /// loss) is outside the window, so a stale count cannot hold the breaker
+    /// open.
     #[must_use]
     pub const fn is_boot_looping(&self, now_s: u32) -> bool {
         self.panic_count_window >= BOOT_LOOP_PANIC_THRESHOLD
-            && now_s.saturating_sub(self.panic_window_start_s) < BOOT_LOOP_WINDOW_S
+            && now_s >= self.panic_window_start_s
+            && now_s - self.panic_window_start_s < BOOT_LOOP_WINDOW_S
     }
 
     /// Serialises the state (see the module docs for the layout).
@@ -514,6 +520,23 @@ mod tests {
         assert!(state.is_boot_looping(1_119));
         // The window closes 120 s after it opened.
         assert!(!state.is_boot_looping(1_000 + BOOT_LOOP_WINDOW_S));
+    }
+
+    #[test]
+    fn clock_before_window_start_is_not_a_boot_loop() {
+        let mut state = RtcState::DEFAULT;
+        for code in 1..=3 {
+            state.record_panic(10_000, code);
+        }
+        assert!(state.is_boot_looping(10_000));
+        // The clock restarted below the window start: the window is not open.
+        assert!(!state.is_boot_looping(9_999));
+        assert!(!state.is_boot_looping(0));
+        // It agrees with record_panic, which opens a fresh window here.
+        state.record_panic(5, 4);
+        assert_eq!(state.panic_count_window, 1);
+        assert_eq!(state.panic_window_start_s, 5);
+        assert!(!state.is_boot_looping(5));
     }
 
     #[test]

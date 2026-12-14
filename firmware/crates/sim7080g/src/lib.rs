@@ -1,5 +1,18 @@
-//! Typestate model and protocol constants for the SIMCom SIM7080G modem
-//! (LTE Cat-M / NB-IoT + GNSS).
+//! Async, allocation-free driver for the SIMCom SIM7080G modem
+//! (LTE Cat-M / NB-IoT + GNSS) on the LILYGO T-SIM7080G-S3.
+//!
+//! - [`at`]: AT command engine with interleaved-URC capture ([`urc`]).
+//! - [`Modem`]: RF-exclusive typestate with fallible, ownership-preserving
+//!   transitions, power sequencing and escalating recovery.
+//! - [`gnss`]: the `+CGNSINF` parser, fix quality gates and acquisition.
+//! - [`cellular`]: LTE-M / NB-IoT attach, signal quality, PDP context.
+//! - [`http`]: HTTPS (TLS 1.2) POST through the modem's `AT+SH*` client.
+//! - [`json`]: the backend `TelemetryRequest` JSON codec.
+//! - [`platform`]: the traits the board implements (UART, PWRKEY, rails,
+//!   delays, deadlines); [`sim`] (feature `sim`) implements them with a
+//!   deterministic simulated modem.
+//!
+//! # RF exclusivity
 //!
 //! The SIM7080G has a single RF front end shared by GNSS and LTE: it cannot
 //! track satellites while a cellular session is up (LILYGO T-SIM7080G README,
@@ -9,33 +22,98 @@
 //! (`E0599`: no such method):
 //!
 //! ```compile_fail,E0599
-//! use sim7080g::Modem;
+//! use sim7080g::{CellularConfig, Modem, ModemControl, Transport, state::GnssActive};
 //!
-//! let gnss = Modem::new(()).power_on().start_gnss();
-//! let _ = gnss.attach_cellular(); // no such method on Modem<_, GnssActive>
+//! async fn attach_while_tracking<T: Transport, C: ModemControl>(gnss: Modem<T, C, GnssActive>) {
+//!     // No such method on Modem<_, _, GnssActive>.
+//!     let _ = gnss.attach_cellular(&CellularConfig::new("iot")).await;
+//! }
 //! ```
 //!
-//! The legal path goes back through `Idle`:
+//! and neither does starting GNSS during a data session:
+//!
+//! ```compile_fail,E0599
+//! use sim7080g::{Modem, ModemControl, Transport, state::CellularActive};
+//!
+//! async fn track_while_uploading<T: Transport, C: ModemControl>(
+//!     cellular: Modem<T, C, CellularActive>,
+//! ) {
+//!     // No such method on Modem<_, _, CellularActive>.
+//!     let _ = cellular.start_gnss().await;
+//! }
+//! ```
+//!
+//! The legal path goes back through `Idle`. Every transition is fallible and
+//! a failure hands the modem back (in a safe state) inside a
+//! [`TransitionError`], so the UART and control lines are never lost:
 //!
 //! ```
-//! use sim7080g::{Modem, state::StateKind};
+//! use sim7080g::state::{Idle, PoweredOff};
+//! use sim7080g::{CellularConfig, GnssCriteria, Modem, ModemControl, Transport};
 //!
-//! let idle = Modem::new(()).power_on().start_gnss().stop_gnss();
-//! let cellular = idle.attach_cellular();
-//! assert_eq!(cellular.state(), StateKind::CellularActive);
+//! async fn duty_cycle<T: Transport, C: ModemControl>(
+//!     off: Modem<T, C, PoweredOff>,
+//! ) -> Modem<T, C, PoweredOff> {
+//!     let idle: Modem<T, C, Idle> = match off.power_on().await {
+//!         Ok(idle) => idle,
+//!         Err(failed) => return failed.modem, // still owns UART + control
+//!     };
+//!     let idle = match idle.start_gnss().await {
+//!         Ok(mut gnss) => {
+//!             let _fix = gnss.acquire_fix(&GnssCriteria::DEFAULT, 60_000).await;
+//!             match gnss.stop_gnss().await {
+//!                 Ok(idle) => idle,
+//!                 Err(failed) => match failed.modem.recover_to_idle().await {
+//!                     Ok((idle, _report)) => idle,
+//!                     Err(failed) => return failed.modem,
+//!                 },
+//!             }
+//!         }
+//!         Err(failed) => failed.modem,
+//!     };
+//!     let idle = match idle.attach_cellular(&CellularConfig::new("iot.example")).await {
+//!         Ok((cellular, _info)) => match cellular.detach_cellular().await {
+//!             Ok(idle) => idle,
+//!             Err(failed) => return failed.modem.force_power_off().await.0,
+//!         },
+//!         Err(failed) => failed.modem,
+//!     };
+//!     idle.power_off().await.0
+//! }
 //! ```
-//!
-//! **Milestone 0 scope:** transitions only update the typestate. The AT
-//! command layer (PWRKEY sequencing, `AT+CGNSPWR`, `AT+CNACT`, `AT+SH*`)
-//! arrives in M2, at which point transitions become async and fallible.
 
 #![no_std]
 
-pub mod error;
-pub mod http;
-mod modem;
-pub mod state;
+#[cfg(test)]
+#[macro_use]
+extern crate std;
 
+pub mod at;
+pub mod cellular;
+pub mod civil;
+pub mod error;
+pub mod gnss;
+pub mod http;
+pub mod json;
+mod modem;
+mod parse;
+pub mod platform;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
+pub mod state;
+pub mod urc;
+
+pub use cellular::{AttachInfo, CellularConfig, NetworkMode};
+pub use civil::MIN_VALID_UNIX_TIME;
 pub use error::ModemError;
-pub use http::{HttpMethod, MAX_HTTP_BODY_BYTES, SAFE_BATCH_BODY_BYTES};
-pub use modem::Modem;
+pub use gnss::{FixRejection, GnssCriteria, GnssParseError, GnssSample, parse_cgnsinf};
+pub use http::{
+    HttpEndpoint, HttpMethod, HttpResponse, MAX_HTTP_BODY_BYTES, SAFE_BATCH_BODY_BYTES,
+    TELEMETRY_PATH, TlsConfig,
+};
+pub use json::{encode_telemetry_batch_json, encode_telemetry_json, format_rfc3339_utc};
+pub use modem::{
+    Modem, ModemConfig, RecoveryLevel, RecoveryReport, ShutdownReport, TransitionError,
+};
+pub use platform::{AsyncTimeout, ModemControl, TimedOut, Transport};
+pub use urc::{RegistrationStatus, Urc, UrcState};

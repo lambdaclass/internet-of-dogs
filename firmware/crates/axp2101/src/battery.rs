@@ -26,6 +26,16 @@ impl ChargeState {
     }
 }
 
+/// Decodes the battery voltage ADC registers into millivolts.
+///
+/// Mirrors XPowersLib `getBattVoltage()`, which reads
+/// `readRegisterH5L8(ADC_DATA_RELUST0, ADC_DATA_RELUST1)`:
+/// `((high & 0x1F) << 8) | low`, a 13-bit value in mV (0..=8191).
+#[must_use]
+pub const fn decode_battery_voltage_mv(high: u8, low: u8) -> u16 {
+    (((high & 0x1F) as u16) << 8) | low as u16
+}
+
 /// One snapshot of battery and charger state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BatteryStatus {
@@ -98,6 +108,18 @@ mod tests {
     fn impossible_gauge_readings_are_dropped() {
         assert_eq!(BatteryStatus::decode(0b1000, 0, 101).percent, None);
         assert_eq!(BatteryStatus::decode(0b1000, 0, 0xFF).percent, None);
+    }
+
+    #[test]
+    fn battery_voltage_uses_five_high_bits() {
+        assert_eq!(decode_battery_voltage_mv(0x0F, 0xAC), 4012);
+        assert_eq!(
+            decode_battery_voltage_mv(0xEF, 0xAC),
+            4012,
+            "bits 7:5 ignored"
+        );
+        assert_eq!(decode_battery_voltage_mv(0x1F, 0xFF), 8191);
+        assert_eq!(decode_battery_voltage_mv(0, 0), 0);
     }
 
     #[test]

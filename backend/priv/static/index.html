@@ -2,18 +2,25 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <!--
       Defense in depth on top of the DOM-only rendering in app.js: scripts and
-      styles only from this server and the pinned Leaflet build, images only
-      from OpenStreetMap tiles. WebSocket schemes are listed explicitly because
-      older browsers do not match them with 'self'.
+      styles only from this server and the pinned Leaflet build (with SRI),
+      images only from OpenStreetMap tiles, Leaflet and inline data: SVGs, and
+      the web app manifest only from this server. WebSocket schemes are listed
+      explicitly because older browsers do not match them with 'self'.
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; img-src 'self' data: https://unpkg.com https://tile.openstreetmap.org; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; form-action 'none'"
+      content="default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; img-src 'self' data: https://unpkg.com https://tile.openstreetmap.org; connect-src 'self' ws: wss:; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
+    <meta name="description" content="Live GPS tracking, safe zones and alerts for your pets." />
+    <meta name="theme-color" content="#2563eb" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="pet-tracker" />
     <title>pet-tracker · Live map</title>
+    <link rel="manifest" href="/static/manifest.webmanifest" />
     <link
       rel="icon"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='%232563eb' stroke='white' stroke-width='4'/%3E%3C/svg%3E"
@@ -27,66 +34,406 @@
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
-    <div class="app">
-      <aside class="sidebar" aria-label="Devices and alerts">
-        <header class="sidebar__header">
+    <div id="app" class="app" data-sheet="closed">
+      <aside id="sidebar" class="sidebar" aria-label="Devices, safe zones and alerts">
+        <button
+          id="sheet-handle"
+          class="sheet-handle"
+          type="button"
+          aria-controls="sidebar-body"
+          aria-expanded="false"
+          aria-label="Expand or collapse the panel"
+        >
+          <span aria-hidden="true"></span>
+        </button>
+
+        <header id="sidebar-header" class="sidebar__header">
           <h1 class="brand">
             <span class="brand__mark" aria-hidden="true"></span>pet-tracker
           </h1>
-          <div
-            id="connection"
-            class="connection"
-            data-state="connecting"
-            role="status"
-            aria-live="polite"
-          >
-            <span class="connection__dot" aria-hidden="true"></span>
-            <span id="connection-label">Connecting...</span>
+          <div class="header-actions">
+            <button
+              id="notify-toggle"
+              class="icon-btn icon-btn--lg notify-toggle"
+              type="button"
+              aria-pressed="false"
+              aria-label="Turn on alert notifications"
+            ></button>
+            <div id="connection" class="connection" data-state="connecting" role="status" aria-live="polite">
+              <span class="connection__dot" aria-hidden="true"></span>
+              <span id="connection-label">Connecting...</span>
+            </div>
           </div>
         </header>
 
-        <section class="panel panel--devices" aria-labelledby="devices-title">
-          <div class="panel__header">
-            <h2 id="devices-title">
-              Devices <span id="device-count" class="count"></span>
-            </h2>
-            <label
-              class="switch"
-              title="Keep the map centered on the selected device"
-            >
-              <input id="follow" type="checkbox" checked />
-              <span class="switch__track" aria-hidden="true"></span>
-              <span>Follow</span>
-            </label>
-          </div>
-          <div id="devices" class="device-list"></div>
-          <div id="empty-state" class="empty" hidden>
-            <p class="empty__title">No devices yet</p>
-            <p>
-              Start the collar simulator from the <code>backend/</code>
-              directory and watch it appear here live:
-            </p>
-            <pre><code>python3 scripts/simulate_collar.py --interval 1</code></pre>
-          </div>
-        </section>
+        <div id="sidebar-body" class="sidebar__body">
+          <!-- Devices ------------------------------------------------------ -->
+          <section class="panel" aria-labelledby="devices-title">
+            <div class="panel__header">
+              <h2 id="devices-title">Devices <span id="device-count" class="count"></span></h2>
+              <div class="panel__actions">
+                <label class="switch" title="Keep the map centered on the selected device">
+                  <input id="follow" type="checkbox" checked />
+                  <span class="switch__track" aria-hidden="true"></span>
+                  <span>Follow</span>
+                </label>
+                <button id="add-device" class="btn btn--primary btn--sm" type="button" data-icon="plus">
+                  Add device
+                </button>
+              </div>
+            </div>
+            <div id="devices" class="device-list"></div>
+            <div id="empty-state" class="empty" hidden>
+              <p class="empty__title">No devices yet</p>
+              <p>
+                Click <strong>Add device</strong> to register a collar and get its one-time token, or
+                start the collar simulator from the <code>backend/</code> directory:
+              </p>
+              <pre><code>python3 scripts/simulate_collar.py --interval 1</code></pre>
+            </div>
+          </section>
 
-        <section class="panel panel--alerts" aria-labelledby="alerts-title">
-          <div class="panel__header">
-            <h2 id="alerts-title">Live alerts</h2>
-          </div>
-          <ol id="alerts" class="alert-list" aria-live="polite"></ol>
-          <p id="alerts-empty" class="muted">
-            No alerts yet. Alerts appear when a pet leaves or re-enters a safe
-            zone.
-          </p>
-        </section>
+          <!-- Selected device inspector ---------------------------------- -->
+          <section id="inspector" class="panel inspector" aria-labelledby="inspector-title" hidden>
+            <div class="inspector__head">
+              <span id="inspector-color" class="device__color" aria-hidden="true"></span>
+              <div class="inspector__titles">
+                <h2 id="inspector-title" class="inspector__name"></h2>
+                <div class="inspector__sub">
+                  <span id="inspector-hardware" class="inspector__hardware"></span>
+                  <span id="inspector-meta" class="inspector__meta"></span>
+                </div>
+              </div>
+            </div>
+
+            <div id="live-banner" class="live-banner" role="status" hidden>
+              <span class="live-banner__pulse" aria-hidden="true"></span>
+              <div>
+                <strong>LIVE TRACKING</strong>
+                <span id="live-banner-text">Lost Pet Mode engaged</span>
+              </div>
+            </div>
+
+            <div class="field">
+              <div id="mode-label" class="field__label">Tracking mode</div>
+              <div id="mode-control" class="segmented" role="group" aria-labelledby="mode-label">
+                <button type="button" data-mode="eco" aria-pressed="false" data-icon="leaf">Eco</button>
+                <button type="button" data-mode="normal" aria-pressed="false" data-icon="gauge">Normal</button>
+                <button type="button" data-mode="live" aria-pressed="false" data-icon="radio">
+                  Live (Lost Pet)
+                </button>
+              </div>
+              <div id="mode-status" class="mode-status" aria-live="polite"></div>
+            </div>
+
+            <details class="advanced">
+              <summary>Advanced intervals</summary>
+              <form id="intervals-form" class="intervals" novalidate>
+                <label class="interval">
+                  <span class="interval__label">Live <small>15–300 s</small></span>
+                  <span class="input-suffix">
+                    <input id="interval-live" type="number" min="15" max="300" step="1" inputmode="numeric" />
+                    <span>s</span>
+                  </span>
+                </label>
+                <label class="interval">
+                  <span class="interval__label">Normal <small>60–3600 s</small></span>
+                  <span class="input-suffix">
+                    <input id="interval-normal" type="number" min="60" max="3600" step="1" inputmode="numeric" />
+                    <span>s</span>
+                  </span>
+                </label>
+                <label class="interval">
+                  <span class="interval__label">Eco <small>300–7200 s</small></span>
+                  <span class="input-suffix">
+                    <input id="interval-eco" type="number" min="300" max="7200" step="1" inputmode="numeric" />
+                    <span>s</span>
+                  </span>
+                </label>
+                <p id="intervals-error" class="form-error" role="alert" hidden></p>
+                <div class="intervals__actions">
+                  <button id="intervals-reset" class="btn btn--ghost btn--sm" type="button" hidden>Reset</button>
+                  <button id="intervals-save" class="btn btn--primary btn--sm" type="submit" disabled>
+                    Save intervals
+                  </button>
+                </div>
+              </form>
+            </details>
+
+            <div class="subsection__header">
+              <h3>Safe zones <span id="zone-count" class="count"></span></h3>
+              <button id="add-zone" class="btn btn--soft btn--sm" type="button" data-icon="plus">Safe Zone</button>
+            </div>
+            <ul id="zone-list" class="zone-list"></ul>
+            <p id="zones-empty" class="muted muted--tight">
+              No safe zones yet. Add one and draw it right on the map.
+            </p>
+
+            <div class="device-actions">
+              <button id="rotate-token" class="btn btn--sm" type="button" data-icon="key">Rotate token</button>
+              <button id="delete-device" class="btn btn--danger-ghost btn--sm" type="button" data-icon="trash">
+                Delete device
+              </button>
+            </div>
+          </section>
+
+          <!-- Alerts ------------------------------------------------------- -->
+          <section class="panel panel--alerts" aria-labelledby="alerts-title">
+            <div class="panel__header">
+              <h2 id="alerts-title">
+                Live alerts <span id="alerts-unread" class="count count--alert" hidden></span>
+              </h2>
+              <button id="ack-all" class="btn btn--ghost btn--sm" type="button" data-icon="check" hidden>
+                Ack all
+              </button>
+            </div>
+            <ol id="alerts" class="alert-list" aria-live="polite"></ol>
+            <p id="alerts-empty" class="muted">
+              No alerts yet. Alerts appear when a pet leaves or re-enters a safe zone, or when its battery runs
+              low.
+            </p>
+          </section>
+        </div>
       </aside>
 
-      <main class="map-area">
-        <div id="map" role="region" aria-label="Live map"></div>
-        <div id="toast" class="toast" role="alert" hidden></div>
+      <main id="map-area" class="map-area" data-mode="live">
+        <div id="map" role="region" aria-label="Map"></div>
+
+        <div class="map-top">
+          <div class="view-switch" role="group" aria-label="Map mode">
+            <button id="view-live" type="button" aria-pressed="true">
+              <span class="view-switch__dot" aria-hidden="true"></span>Live
+            </button>
+            <button id="view-history" type="button" aria-pressed="false" data-icon="history" disabled>History</button>
+          </div>
+          <button id="live-chip" class="live-chip" type="button" hidden>
+            <span class="live-chip__pulse" aria-hidden="true"></span>
+            <span class="live-chip__label">LIVE<span class="live-chip__label-rest"> TRACKING</span></span>
+            <span id="live-chip-name" class="live-chip__name"></span>
+          </button>
+        </div>
+
+        <button
+          id="sheet-toggle"
+          class="sheet-toggle"
+          type="button"
+          aria-controls="sidebar-body"
+          aria-expanded="false"
+          data-icon="menu"
+          data-icon-size="18"
+        >
+          <span id="sheet-toggle-label">Devices</span>
+          <span id="sheet-badge" class="sheet-toggle__badge" hidden></span>
+        </button>
+
+        <div class="map-cards">
+          <!-- History explorer ------------------------------------------- -->
+          <section id="history-card" class="map-card history-card" aria-labelledby="history-title" hidden>
+            <header class="map-card__header">
+              <div>
+                <h2 id="history-title">History</h2>
+                <span id="history-device" class="map-card__sub"></span>
+              </div>
+              <button id="history-close" class="icon-btn" type="button" aria-label="Back to the live map" data-icon="x"></button>
+            </header>
+            <div id="history-presets" class="presets" role="group" aria-label="Time range">
+              <button type="button" data-range="1h" aria-pressed="false">1h</button>
+              <button type="button" data-range="6h" aria-pressed="false">6h</button>
+              <button type="button" data-range="24h" aria-pressed="false">24h</button>
+              <button type="button" data-range="7d" aria-pressed="false">7d</button>
+            </div>
+            <details id="history-custom" class="custom-range" open>
+              <summary>Custom range</summary>
+              <form id="history-form" class="custom-range__form" novalidate>
+                <label class="input-group">
+                  <span>From</span>
+                  <input id="history-from" type="datetime-local" />
+                </label>
+                <label class="input-group">
+                  <span>To</span>
+                  <input id="history-to" type="datetime-local" />
+                </label>
+                <button id="history-load" class="btn btn--primary btn--sm" type="submit">Load</button>
+              </form>
+            </details>
+            <dl class="stats">
+              <div class="stat"><dt>Points</dt><dd id="stat-points">—</dd></div>
+              <div class="stat"><dt>Distance</dt><dd id="stat-distance">—</dd></div>
+              <div class="stat"><dt>Duration</dt><dd id="stat-duration">—</dd></div>
+              <div class="stat"><dt>Avg speed</dt><dd id="stat-avg">—</dd></div>
+              <div class="stat"><dt>Max speed</dt><dd id="stat-max">—</dd></div>
+            </dl>
+            <p id="history-note" class="history-note" role="status" hidden></p>
+          </section>
+
+          <!-- Safe zone editor ------------------------------------------- -->
+          <section id="zone-editor" class="map-card zone-editor" aria-labelledby="zone-editor-title" hidden>
+            <header class="map-card__header">
+              <div>
+                <h2 id="zone-editor-title">New safe zone</h2>
+                <span id="zone-editor-device" class="map-card__sub"></span>
+              </div>
+            </header>
+            <form id="zone-form" class="zone-form" novalidate>
+              <label class="input-group">
+                <span>Zone name</span>
+                <input id="zone-name" type="text" maxlength="80" autocomplete="off" required />
+              </label>
+              <div class="input-group">
+                <div class="input-group__row">
+                  <label for="zone-radius-range">Radius</label>
+                  <output id="zone-radius-value" for="zone-radius-range zone-radius" class="radius-value"></output>
+                </div>
+                <input id="zone-radius-range" class="range" type="range" min="25" max="2000" step="5" />
+                <div class="range-scale" aria-hidden="true"><span>25 m</span><span>2 km</span></div>
+                <label class="input-suffix input-suffix--block">
+                  <input
+                    id="zone-radius"
+                    type="number"
+                    min="1"
+                    max="100000"
+                    step="1"
+                    inputmode="decimal"
+                    aria-label="Radius in meters (up to 100000)"
+                  />
+                  <span>m</span>
+                </label>
+              </div>
+              <div class="zone-form__coords">
+                <span>Center</span>
+                <code id="zone-coords">—</code>
+              </div>
+              <p id="zone-error" class="form-error" role="alert" hidden></p>
+              <div class="map-card__footer">
+                <button id="zone-cancel" class="btn" type="button">Cancel</button>
+                <button id="zone-save" class="btn btn--primary" type="submit">Save zone</button>
+              </div>
+            </form>
+          </section>
+        </div>
+
+        <div class="map-bottom">
+          <div id="draw-banner" class="draw-banner" role="status" hidden>
+            <span class="draw-banner__icon" data-icon="focus" data-icon-size="18" aria-hidden="true"></span>
+            <span class="draw-banner__text"
+              ><span id="draw-banner-text"></span><span class="draw-banner__hint"> (Esc to cancel)</span></span
+            >
+            <button id="draw-center" class="btn btn--sm btn--on-dark" type="button">Use map center</button>
+            <button id="draw-cancel" class="btn btn--sm btn--on-dark" type="button">Cancel</button>
+          </div>
+
+          <!-- History playback ------------------------------------------- -->
+          <section id="playback" class="playback" aria-label="Route playback" hidden>
+            <div class="playback__controls">
+              <button id="play-toggle" class="play-btn" type="button" aria-label="Play"></button>
+              <div
+                id="playback-speed"
+                class="speed"
+                role="group"
+                aria-label="Playback speed"
+                title="At 1x the whole route replays in about a minute"
+              >
+                <button type="button" data-speed="1" aria-pressed="true">1x</button>
+                <button type="button" data-speed="4" aria-pressed="false">4x</button>
+                <button type="button" data-speed="10" aria-pressed="false">10x</button>
+              </div>
+              <input id="scrubber" class="range scrubber" type="range" min="0" max="0" step="1" value="0" aria-label="Playback position" />
+              <span id="playback-index" class="playback__index">0 / 0</span>
+            </div>
+            <dl class="playback__readout">
+              <div><dt>Time</dt><dd id="pb-time">—</dd></div>
+              <div><dt>Position</dt><dd id="pb-coords">—</dd></div>
+              <div><dt>Speed</dt><dd id="pb-speed">—</dd></div>
+              <div><dt>Battery</dt><dd id="pb-battery">—</dd></div>
+            </dl>
+          </section>
+        </div>
+
+        <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
       </main>
     </div>
+
+    <!-- Add device ------------------------------------------------------- -->
+    <dialog id="device-dialog" class="dialog" aria-labelledby="device-dialog-title">
+      <form id="device-form" class="dialog__body" novalidate>
+        <header class="dialog__header">
+          <h2 id="device-dialog-title">Add device</h2>
+          <button class="icon-btn" type="button" data-close aria-label="Close" data-icon="x"></button>
+        </header>
+        <p class="dialog__lead">Register a collar. You will get a one-time device token to provision it.</p>
+        <label class="input-group">
+          <span>Pet name</span>
+          <input id="device-name" type="text" maxlength="80" autocomplete="off" placeholder="Luna" required />
+        </label>
+        <div class="input-group">
+          <label for="device-hardware">Hardware ID</label>
+          <div class="input-row">
+            <input
+              id="device-hardware"
+              type="text"
+              maxlength="120"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="collar-001"
+              required
+            />
+            <button id="generate-hardware" class="btn" type="button" data-icon="dice">Generate ID</button>
+          </div>
+        </div>
+        <p id="device-form-error" class="form-error" role="alert" hidden></p>
+        <footer class="dialog__footer">
+          <button class="btn" type="button" data-close>Cancel</button>
+          <button id="device-submit" class="btn btn--primary" type="submit">Create device</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- One-time token ---------------------------------------------------- -->
+    <dialog id="token-dialog" class="dialog dialog--wide" aria-labelledby="token-dialog-title">
+      <div class="dialog__body">
+        <header class="dialog__header">
+          <h2 id="token-dialog-title">Device token</h2>
+        </header>
+        <p id="token-lead" class="dialog__lead"></p>
+        <div class="notice notice--warning" role="note">
+          <span data-icon="key" aria-hidden="true"></span>
+          <p>
+            <strong>This token is shown only once.</strong> Copy it now: it cannot be retrieved later. If it is
+            lost, rotate the token to issue a new one.
+          </p>
+        </div>
+        <label class="field__label" for="token-value">Device token</label>
+        <div class="copy-row">
+          <input id="token-value" class="mono" type="text" readonly spellcheck="false" autocomplete="off" />
+          <button id="token-copy" class="btn btn--primary" type="button">Copy token</button>
+        </div>
+        <div class="field__label">Simulator command <span class="field__hint">run from <code>backend/</code></span></div>
+        <div class="command">
+          <pre id="token-command" class="command__text"></pre>
+          <button id="token-command-copy" class="btn btn--on-dark btn--sm" type="button">Copy command</button>
+        </div>
+        <footer class="dialog__footer">
+          <button class="btn btn--primary" type="button" data-close>I have saved the token</button>
+        </footer>
+      </div>
+    </dialog>
+
+    <!-- Confirmation ------------------------------------------------------ -->
+    <dialog
+      id="confirm-dialog"
+      class="dialog dialog--compact"
+      aria-labelledby="confirm-title"
+      aria-describedby="confirm-message"
+    >
+      <div class="dialog__body">
+        <h2 id="confirm-title" class="dialog__title"></h2>
+        <p id="confirm-message" class="dialog__lead"></p>
+        <footer class="dialog__footer">
+          <button id="confirm-cancel" class="btn" type="button">Cancel</button>
+          <button id="confirm-ok" class="btn btn--danger" type="button">Confirm</button>
+        </footer>
+      </div>
+    </dialog>
 
     <script
       src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"

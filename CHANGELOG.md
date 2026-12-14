@@ -30,7 +30,7 @@ Everything on `main` from `08fe8f9` to `ce4866b` (2026-12-11 to 2026-12-14).
   6-30 mW for wearable-class receivers versus 65-120 mW for older modules,
   real-world budget factors (A-GNSS, active antennas, buck versus LDO), and
   LiPo battery-life estimates ([#1]).
-- [docs/hardware-research.md](docs/hardware-research.md): collar physical
+- [research/hardware-research.md](research/hardware-research.md): collar physical
   constraints; connectivity trade-offs (LTE-M/NB-IoT, LTE Cat-1 bis with the
   Latin America roaming caveat, LoRa/LoRaWAN, BLE/Wi-Fi as a companion radio);
   GNSS architectures; the two-mode duty-cycled power strategy; antenna,

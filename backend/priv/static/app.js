@@ -1,157 +1,186 @@
-// pet-tracker live map.
+// pet-tracker web app: live map, device and safe zone management, tracking
+// mode control, history playback and alerts.
 //
-// Plain browser JavaScript with no build step. Data comes from the REST API on
-// (re)connect and is then kept up to date by the `/api/v1/ws` WebSocket.
+// Plain browser ES modules with no build step, served by the backend at `/`
+// and `/static/*`. Data comes from the REST API on every (re)connect and is
+// then kept up to date by the `/api/v1/ws` WebSocket.
 //
 // Security: strings from the API are only ever rendered with `textContent`
 // (via the `h` helper) or handed to Leaflet as DOM nodes. Nothing from the
 // API is ever assigned to `innerHTML` or passed to Leaflet as an HTML string.
+
+import { api } from "./api.js";
+import { copyText, h, hydrateIcons, icon, randomHex } from "./dom.js";
+import * as fmt from "./format.js";
+import { createHistory } from "./history.js";
+import { notifications } from "./notify.js";
+import { createZoneEditor } from "./zone-editor.js";
 
 const OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 // Static, trusted markup required by the OpenStreetMap tile usage policy.
 const OSM_ATTRIBUTION =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
-const HISTORY_WINDOW_MS = 6 * 60 * 60 * 1000;
-const HISTORY_LIMIT = 5000;
+const APP_TITLE = "pet-tracker · Live map";
+const LIVE_TRAIL_WINDOW_MS = 6 * 60 * 60 * 1000;
+const LIVE_TRAIL_LIMIT = 5000;
 const ALERTS_PER_DEVICE = 50;
 const MAX_ALERTS = 100;
 const MAX_TRAIL_POINTS = 5000;
 const FIX_ZOOM = 17;
+const ALERT_ZOOM = 16;
+const BATTERY_LOW_PCT = 20;
 const RECONNECT_MIN_MS = 500;
 const RECONNECT_MAX_MS = 10_000;
 const PING_INTERVAL_MS = 25_000;
 const STALE_SOCKET_MS = 60_000;
 const SNAPSHOT_RETRY_MS = 3_000;
+const ACK_CONCURRENCY = 6;
+const DEFAULT_SIMULATOR_ORIGIN = "http://localhost:8080";
 
 // Device colors avoid green and red, which are reserved for zone status.
-const DEVICE_COLORS = [
-  "#2563eb",
-  "#9333ea",
-  "#db2777",
-  "#ea580c",
-  "#0891b2",
-  "#4f46e5",
-  "#ca8a04",
-  "#0d9488",
-];
-const ZONE_COLORS = { inside: "#16a34a", outside: "#dc2626", unknown: "#64748b" };
-const ALERT_LABELS = {
-  exited_safe_zone: "Left safe zone",
-  entered_safe_zone: "Back in safe zone",
-};
+const DEVICE_COLORS = ["#2563eb", "#9333ea", "#db2777", "#ea580c", "#0891b2", "#4f46e5", "#ca8a04", "#0d9488"];
+const ZONE_COLORS = { inside: "#16a34a", outside: "#dc2626", unknown: "#64748b", paused: "#94a3b8" };
+const LIVE_COLOR = "#e11d48";
 
-// DOM ------------------------------------------------------------------------
+const ALERT_KINDS = {
+  exited_safe_zone: { label: "Left safe zone", tone: "danger", icon: "shieldX", color: "#dc2626" },
+  entered_safe_zone: { label: "Back in safe zone", tone: "success", icon: "shieldCheck", color: "#16a34a" },
+  low_battery: { label: "Low battery", tone: "warning", icon: "batteryLow", color: "#d97706" },
+  critical_battery: { label: "Critical battery", tone: "danger", icon: "batteryAlert", color: "#dc2626" },
+};
+/** Fresh alerts of these types trigger a desktop notification and chime. */
+const NOTIFY_ALERT_TYPES = new Set(["exited_safe_zone", "critical_battery"]);
+
+const TRACKING_MODES = {
+  eco: { label: "Eco", intervalKey: "eco_interval_s" },
+  normal: { label: "Normal", intervalKey: "normal_interval_s" },
+  live: { label: "Live (Lost Pet)", intervalKey: "live_interval_s" },
+};
+const INTERVAL_FIELDS = [
+  { key: "live_interval_s", label: "Live", min: 15, max: 300 },
+  { key: "normal_interval_s", label: "Normal", min: 60, max: 3600 },
+  { key: "eco_interval_s", label: "Eco", min: 300, max: 7200 },
+];
+const ZONE_NAME_SUGGESTIONS = ["Home Yard", "Park", "Daycare", "Grandma's House", "Beach"];
+
+// DOM ------------------------------------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
 
 const ui = {
-  connection: document.getElementById("connection"),
-  connectionLabel: document.getElementById("connection-label"),
-  devices: document.getElementById("devices"),
-  deviceCount: document.getElementById("device-count"),
-  empty: document.getElementById("empty-state"),
-  follow: document.getElementById("follow"),
-  alerts: document.getElementById("alerts"),
-  alertsEmpty: document.getElementById("alerts-empty"),
-  toast: document.getElementById("toast"),
+  app: $("app"),
+  sidebarBody: $("sidebar-body"),
+  sidebarHeader: $("sidebar-header"),
+  sheetHandle: $("sheet-handle"),
+  sheetToggle: $("sheet-toggle"),
+  sheetToggleLabel: $("sheet-toggle-label"),
+  sheetBadge: $("sheet-badge"),
+  connection: $("connection"),
+  connectionLabel: $("connection-label"),
+  notifyToggle: $("notify-toggle"),
+
+  devices: $("devices"),
+  deviceCount: $("device-count"),
+  empty: $("empty-state"),
+  follow: $("follow"),
+  addDevice: $("add-device"),
+
+  inspector: $("inspector"),
+  inspectorColor: $("inspector-color"),
+  inspectorName: $("inspector-title"),
+  inspectorHardware: $("inspector-hardware"),
+  inspectorMeta: $("inspector-meta"),
+  liveBanner: $("live-banner"),
+  liveBannerText: $("live-banner-text"),
+  modeControl: $("mode-control"),
+  modeButtons: [...document.querySelectorAll("#mode-control [data-mode]")],
+  modeStatus: $("mode-status"),
+  intervalsForm: $("intervals-form"),
+  intervalInputs: {
+    live_interval_s: $("interval-live"),
+    normal_interval_s: $("interval-normal"),
+    eco_interval_s: $("interval-eco"),
+  },
+  intervalsError: $("intervals-error"),
+  intervalsSave: $("intervals-save"),
+  intervalsReset: $("intervals-reset"),
+  addZone: $("add-zone"),
+  zoneCount: $("zone-count"),
+  zoneList: $("zone-list"),
+  zonesEmpty: $("zones-empty"),
+  rotateToken: $("rotate-token"),
+  deleteDevice: $("delete-device"),
+
+  alerts: $("alerts"),
+  alertsEmpty: $("alerts-empty"),
+  alertsUnread: $("alerts-unread"),
+  ackAll: $("ack-all"),
+
+  mapArea: $("map-area"),
+  viewLive: $("view-live"),
+  viewHistory: $("view-history"),
+  liveChip: $("live-chip"),
+  liveChipName: $("live-chip-name"),
+  toast: $("toast"),
+
+  deviceDialog: $("device-dialog"),
+  deviceForm: $("device-form"),
+  deviceName: $("device-name"),
+  deviceHardware: $("device-hardware"),
+  generateHardware: $("generate-hardware"),
+  deviceFormError: $("device-form-error"),
+  deviceSubmit: $("device-submit"),
+
+  tokenDialog: $("token-dialog"),
+  tokenTitle: $("token-dialog-title"),
+  tokenLead: $("token-lead"),
+  tokenValue: $("token-value"),
+  tokenCopy: $("token-copy"),
+  tokenCommand: $("token-command"),
+  tokenCommandCopy: $("token-command-copy"),
+
+  confirmDialog: $("confirm-dialog"),
+  confirmTitle: $("confirm-title"),
+  confirmMessage: $("confirm-message"),
+  confirmOk: $("confirm-ok"),
+  confirmCancel: $("confirm-cancel"),
 };
 
-/**
- * Create an element. Children that are not nodes become text nodes, so API
- * strings are never parsed as HTML.
- */
-function h(tag, props = {}, ...children) {
-  const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(props)) {
-    if (value === null || value === undefined || value === false) continue;
-    if (key === "className") node.className = value;
-    else if (key === "style") Object.assign(node.style, value);
-    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-    else node.setAttribute(key, value === true ? "" : String(value));
-  }
-  for (const child of children.flat()) {
-    if (child === null || child === undefined || child === false) continue;
-    node.append(child instanceof Node ? child : String(child));
-  }
-  return node;
-}
+hydrateIcons();
 
-// Formatting -------------------------------------------------------------------
+const mobileQuery = window.matchMedia("(max-width: 860px)");
+const isCompact = () => mobileQuery.matches;
 
-const pad = (n) => String(n).padStart(2, "0");
-
-function formatTime(iso) {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return String(iso);
-  return (
-    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
-    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
-  );
-}
-
-function formatAgo(iso) {
-  const seconds = Math.round((Date.now() - Date.parse(iso)) / 1000);
-  if (!Number.isFinite(seconds)) return "—";
-  if (seconds < 5) return "just now";
-  if (seconds < 60) return `${seconds} s ago`;
-  const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return `${minutes} min ago`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 48) return `${hours} h ago`;
-  return formatTime(iso).slice(0, 10);
-}
-
-function formatDistance(meters) {
-  if (typeof meters !== "number" || !Number.isFinite(meters)) return "—";
-  if (meters < 1000) return `${Math.round(meters)} m`;
-  return `${(meters / 1000).toFixed(meters < 10_000 ? 2 : 1)} km`;
-}
-
-function formatCoordinates(point) {
-  return `${point.latitude.toFixed(6)}, ${point.longitude.toFixed(6)}`;
-}
-
-function formatBattery(point) {
-  return point && typeof point.battery_pct === "number" ? `${point.battery_pct}%` : "—";
-}
-
-function formatSpeed(point) {
-  if (!point || typeof point.speed_mps !== "number") return "—";
-  return `${point.speed_mps.toFixed(1)} m/s (${(point.speed_mps * 3.6).toFixed(1)} km/h)`;
-}
-
-function formatAccuracy(point) {
-  return point && typeof point.accuracy_m === "number" ? `±${point.accuracy_m.toFixed(1)} m` : "—";
-}
-
-/** Great-circle distance in meters, used until the server reports a status. */
-function distanceMeters(lat1, lng1, lat2, lng2) {
-  const toRad = Math.PI / 180;
-  const dLat = (lat2 - lat1) * toRad;
-  const dLng = (lng2 - lng1) * toRad;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLng / 2) ** 2;
-  return 2 * 6_371_008.8 * Math.asin(Math.sqrt(a));
-}
-
-const timeOf = (iso) => Date.parse(iso);
-
-// Map ----------------------------------------------------------------------------
+// Map --------------------------------------------------------------------------------
 
 const map = L.map("map", { worldCopyJump: true }).setView([20, 0], 2);
 L.tileLayer(OSM_TILES, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(map);
 
-// Zones sit below trails and accuracy rings; fixes sit above everything else.
-map.createPane("zones").style.zIndex = "350";
-map.createPane("fixes").style.zIndex = "450";
+// Zones sit below trails; history, the zone editor preview, live fixes and the
+// playback marker stack above them in that order.
+for (const [name, zIndex] of [
+  ["zones", 350],
+  ["history", 420],
+  ["editor", 430],
+  ["fixes", 450],
+  ["playback", 460],
+]) {
+  map.createPane(name).style.zIndex = String(zIndex);
+}
 
-// Application state ------------------------------------------------------------
+/** Live trails, markers and accuracy rings; hidden while exploring history. */
+const liveLayer = L.layerGroup().addTo(map);
+
+// Application state ------------------------------------------------------------------
 
 const state = {
   /** device id -> DeviceView */
   views: new Map(),
   selectedId: null,
   follow: true,
+  /** "live" | "history" */
+  mode: "live",
   /** False until the map has been moved to real data once. */
   viewInitialized: false,
   /** False until the first REST snapshot has loaded. */
@@ -160,32 +189,116 @@ const state = {
   alerts: [],
   alertIds: new Set(),
   freshAlertIds: new Set(),
+  ackPending: new Set(),
   nextColor: 0,
   /** While a REST snapshot loads, WebSocket events are buffered here. */
   loading: false,
   buffered: [],
   snapshotGeneration: 0,
+  /** Tracking mode change in flight: { deviceId, mode } */
+  pendingMode: null,
+  intervalsDirty: false,
+  intervalsSaving: false,
+  intervalsServerError: null,
+  /** Zones with a pause/resume/delete request in flight. */
+  zoneBusy: new Set(),
+  /** Keyed rows of the selected device's zone list: zone id -> row. */
+  zoneRows: new Map(),
+  zoneRowsDeviceId: null,
 };
 
-// Device views -------------------------------------------------------------------
+const selectedView = () => state.views.get(state.selectedId) ?? null;
+const trackingMode = (view) => view?.device.config?.tracking_mode ?? null;
+const isLiveView = (view) => trackingMode(view) === "live";
+const zoneActive = (zone) => zone.active !== false;
+const hasLocation = (item) => fmt.isFiniteNumber(item?.latitude) && fmt.isFiniteNumber(item?.longitude);
+
+/** Drop the one-time token so it is never kept in application state. */
+function sanitizeDevice(device) {
+  const { device_token: _token, ...rest } = device;
+  return rest;
+}
+
+// Controllers --------------------------------------------------------------------------
+
+const zoneEditor = createZoneEditor({
+  map,
+  elements: {
+    banner: $("draw-banner"),
+    bannerText: $("draw-banner-text"),
+    useCenter: $("draw-center"),
+    cancel: $("draw-cancel"),
+    card: $("zone-editor"),
+    title: $("zone-editor-title"),
+    device: $("zone-editor-device"),
+    form: $("zone-form"),
+    name: $("zone-name"),
+    radius: $("zone-radius"),
+    range: $("zone-radius-range"),
+    rangeValue: $("zone-radius-value"),
+    coords: $("zone-coords"),
+    error: $("zone-error"),
+    save: $("zone-save"),
+    cancelCard: $("zone-cancel"),
+  },
+  onSave: saveZone,
+  onChange: onZoneEditorChange,
+});
+
+const historyExplorer = createHistory({
+  map,
+  api,
+  isCompact,
+  onClose: () => setMode("live"),
+  elements: {
+    card: $("history-card"),
+    device: $("history-device"),
+    close: $("history-close"),
+    presets: [...document.querySelectorAll("#history-presets [data-range]")],
+    custom: $("history-custom"),
+    form: $("history-form"),
+    from: $("history-from"),
+    to: $("history-to"),
+    load: $("history-load"),
+    statPoints: $("stat-points"),
+    statDistance: $("stat-distance"),
+    statDuration: $("stat-duration"),
+    statAvg: $("stat-avg"),
+    statMax: $("stat-max"),
+    note: $("history-note"),
+    playback: $("playback"),
+    play: $("play-toggle"),
+    speeds: [...document.querySelectorAll("#playback-speed [data-speed]")],
+    scrubber: $("scrubber"),
+    index: $("playback-index"),
+    time: $("pb-time"),
+    coords: $("pb-coords"),
+    speed: $("pb-speed"),
+    battery: $("pb-battery"),
+  },
+});
+
+// Device views --------------------------------------------------------------------------
 
 function createView(device) {
   const color = DEVICE_COLORS[state.nextColor++ % DEVICE_COLORS.length];
   const view = {
-    device,
+    device: sanitizeDevice(device),
     color,
     /** zone id -> { zone, circle } */
     zones: new Map(),
-    /** zone id -> { inside, distance_m } for the latest fix */
+    /** zone id -> { inside, distance_m } for the latest fix (active zones only) */
     zoneStatus: new Map(),
     latest: null,
     /** Trail points sorted by time: { time, latlng } */
     points: [],
     seen: new Set(),
-    trail: L.polyline([], { color, weight: 3, opacity: 0.75, interactive: false }).addTo(map),
+    trail: L.polyline([], { color, weight: 3, opacity: 0.75, interactive: false }).addTo(liveLayer),
     accuracy: null,
     marker: null,
+    halo: null,
     card: null,
+    configRequested: false,
   };
   view.card = createCard(view);
   return view;
@@ -194,7 +307,8 @@ function createView(device) {
 function createCard(view) {
   const select = () => selectDevice(view.device.id, { focus: true });
   const refs = {
-    name: h("div", { className: "device__name" }, view.device.name),
+    name: h("span", { className: "device__name" }, view.device.name),
+    mode: h("span", { className: "mode-chip", hidden: true }),
     badge: h("span", { className: "badge" }),
     hardware: h("div", { className: "device__hardware" }, view.device.hardware_id),
     battery: h("dd"),
@@ -218,7 +332,7 @@ function createCard(view) {
       },
     },
     h("span", { className: "device__color", style: { background: view.color } }),
-    refs.name,
+    h("div", { className: "device__title" }, refs.name, refs.mode),
     refs.badge,
     refs.hardware,
     h(
@@ -242,17 +356,21 @@ function deviceStatus(view) {
     : { key: "outside", label: "Outside" };
 }
 
-/** The zone whose center is closest to the latest fix. */
+/** The active zone whose center is closest to the latest fix. */
 function nearestZone(view) {
   let nearest = null;
   for (const [zoneId, status] of view.zoneStatus) {
     const entry = view.zones.get(zoneId);
     if (!entry) continue;
-    if (!nearest || status.distance_m < nearest.status.distance_m) {
-      nearest = { zone: entry.zone, status };
-    }
+    if (!nearest || status.distance_m < nearest.status.distance_m) nearest = { zone: entry.zone, status };
   }
   return nearest;
+}
+
+function batteryIsLow(view) {
+  const battery = view.latest?.battery_pct;
+  const tier = view.device.battery_tier;
+  return (fmt.isFiniteNumber(battery) && battery < BATTERY_LOW_PCT) || tier === "low" || tier === "critical";
 }
 
 function renderCard(view) {
@@ -261,14 +379,23 @@ function renderCard(view) {
   refs.badge.textContent = status.label;
   refs.badge.className = `badge badge--${status.key}`;
 
-  refs.battery.textContent = formatBattery(view.latest);
-  const battery = view.latest?.battery_pct;
-  refs.batteryMetric.classList.toggle("metric--low", typeof battery === "number" && battery < 20);
+  const mode = trackingMode(view);
+  refs.mode.hidden = mode !== "live" && mode !== "eco";
+  refs.mode.className = `mode-chip mode-chip--${mode}`;
+  if (mode === "live") refs.mode.replaceChildren(h("span", { className: "mode-chip__dot" }), "LIVE");
+  else refs.mode.replaceChildren(icon("leaf", { size: 11 }), "ECO");
+  root.classList.toggle("device--live", mode === "live");
+
+  refs.battery.textContent = fmt.formatBattery(view.latest);
+  refs.batteryMetric.classList.toggle("metric--low", batteryIsLow(view));
+  const tier = view.device.battery_tier;
+  if (typeof tier === "string" && tier) refs.battery.title = `Battery tier: ${tier}`;
+  else refs.battery.removeAttribute("title");
 
   const nearest = nearestZone(view);
   if (nearest) {
-    refs.distance.textContent = `${formatDistance(nearest.status.distance_m)} · ${nearest.zone.name}`;
-    refs.distance.title = `${formatDistance(nearest.status.distance_m)} from the center of ${nearest.zone.name} (radius ${formatDistance(nearest.zone.radius_m)})`;
+    refs.distance.textContent = `${fmt.formatDistance(nearest.status.distance_m)} · ${nearest.zone.name}`;
+    refs.distance.title = `${fmt.formatDistance(nearest.status.distance_m)} from the center of ${nearest.zone.name} (radius ${fmt.formatDistance(nearest.zone.radius_m)})`;
   } else {
     refs.distance.textContent = "—";
     refs.distance.removeAttribute("title");
@@ -281,49 +408,72 @@ function renderCard(view) {
 function renderLastFix(view) {
   const { lastFix } = view.card.refs;
   if (view.latest) {
-    lastFix.textContent = formatAgo(view.latest.recorded_at);
-    lastFix.title = formatTime(view.latest.recorded_at);
+    lastFix.textContent = fmt.formatAgo(view.latest.recorded_at);
+    lastFix.title = fmt.formatTime(view.latest.recorded_at);
   } else {
     lastFix.textContent = "—";
     lastFix.removeAttribute("title");
   }
 }
 
+function modeSummary(view) {
+  const config = view.device.config;
+  const mode = TRACKING_MODES[config?.tracking_mode];
+  if (!config || !mode) return "—";
+  return `${mode.label} · every ${fmt.formatInterval(config[mode.intervalKey])}`;
+}
+
 function buildPopup(view) {
   const point = view.latest;
   const rows = [
     ["Hardware ID", view.device.hardware_id],
-    ["Coordinates", point ? formatCoordinates(point) : "—"],
-    ["Battery", formatBattery(point)],
-    ["Accuracy", formatAccuracy(point)],
-    ["Speed", formatSpeed(point)],
-    ["Recorded", point ? formatTime(point.recorded_at) : "—"],
+    ["Tracking", modeSummary(view)],
+    ["Coordinates", fmt.formatCoordinates(point)],
+    ["Battery", fmt.formatBattery(point)],
+    ["Accuracy", fmt.formatAccuracy(point)],
+    ["Speed", fmt.formatSpeed(point)],
+    ["Recorded", point ? fmt.formatTime(point.recorded_at) : "—"],
   ];
   return h(
     "div",
     { className: "popup" },
-    h("div", { className: "popup__title" }, view.device.name),
     h(
-      "dl",
-      {},
-      rows.flatMap(([label, value]) => [h("dt", {}, label), h("dd", {}, value)]),
+      "div",
+      { className: "popup__title" },
+      view.device.name,
+      isLiveView(view) ? h("span", { className: "mode-chip mode-chip--live" }, h("span", { className: "mode-chip__dot" }), "LIVE") : null,
     ),
+    h("dl", {}, rows.flatMap(([label, value]) => [h("dt", {}, label), h("dd", {}, value)])),
   );
 }
+
+// Safe zones on the map --------------------------------------------------------------
+
+function zoneStatusKey(view, zone) {
+  if (!zoneActive(zone)) return "paused";
+  const status = view.zoneStatus.get(zone.id);
+  if (!status) return "unknown";
+  return status.inside ? "inside" : "outside";
+}
+
+const ZONE_STATUS_LABELS = { paused: "Paused", inside: "Inside", outside: "Outside", unknown: "No fix yet" };
 
 function zoneTooltip(view, zoneId) {
   const entry = view.zones.get(zoneId);
   if (!entry) return h("span");
   const status = view.zoneStatus.get(zoneId);
-  const detail = status
-    ? `${status.inside ? "Inside" : "Outside"} · ${formatDistance(status.distance_m)} from center`
-    : "No fix yet";
+  const key = zoneStatusKey(view, entry.zone);
+  const detail =
+    key === "paused"
+      ? "Paused · not monitored"
+      : status
+        ? `${status.inside ? "Inside" : "Outside"} · ${fmt.formatDistance(status.distance_m)} from center`
+        : "No fix yet";
   return h(
     "div",
     { className: "zone-tooltip" },
     h("strong", {}, entry.zone.name),
-    h("span", {}, `Radius ${formatDistance(entry.zone.radius_m)} · ${view.device.name}`),
-    h("br"),
+    h("span", {}, `Radius ${fmt.formatDistance(entry.zone.radius_m)} · ${view.device.name}`),
     h("span", {}, detail),
   );
 }
@@ -331,55 +481,84 @@ function zoneTooltip(view, zoneId) {
 function styleZone(view, zoneId) {
   const entry = view.zones.get(zoneId);
   if (!entry) return;
-  const status = view.zoneStatus.get(zoneId);
-  const color = status ? (status.inside ? ZONE_COLORS.inside : ZONE_COLORS.outside) : ZONE_COLORS.unknown;
-  entry.circle.setStyle({ color, fillColor: color });
+  const key = zoneStatusKey(view, entry.zone);
+  const color = ZONE_COLORS[key];
+  const editing = zoneEditor.isEditing(view.device.id, zoneId);
+  const paused = key === "paused";
+  entry.circle.setStyle({
+    color,
+    fillColor: color,
+    dashArray: paused ? "6 6" : null,
+    opacity: editing ? 0.25 : 0.9,
+    fillOpacity: editing ? 0.02 : paused ? 0.05 : 0.12,
+  });
+}
+
+/** Client-side inside/outside estimate, replaced by the server's on the next fix. */
+function localZoneStatus(point, zone) {
+  const distance_m = fmt.distanceMeters(point.latitude, point.longitude, zone.center_lat, zone.center_lng);
+  return { inside: distance_m <= zone.radius_m, distance_m };
+}
+
+function refreshZoneStatus(view, zoneId) {
+  const entry = view.zones.get(zoneId);
+  if (entry && view.latest && zoneActive(entry.zone)) {
+    view.zoneStatus.set(zoneId, localZoneStatus(view.latest, entry.zone));
+  } else {
+    view.zoneStatus.delete(zoneId);
+  }
+}
+
+function recomputeLocalStatuses(view) {
+  view.zoneStatus = new Map();
+  for (const zoneId of view.zones.keys()) refreshZoneStatus(view, zoneId);
 }
 
 function addZone(view, zone) {
-  if (view.zones.has(zone.id)) return false;
+  if (!zone || view.zones.has(zone.id)) return false;
   const circle = L.circle([zone.center_lat, zone.center_lng], {
     radius: zone.radius_m,
     pane: "zones",
     weight: 2,
     opacity: 0.9,
     fillOpacity: 0.12,
-    dashArray: zone.active ? null : "6 6",
   });
   circle.bindTooltip(() => zoneTooltip(view, zone.id), { sticky: true });
-  circle.on("click", () => selectDevice(view.device.id, { focus: false }));
+  circle.on("click", () => {
+    if (!zoneEditor.isActive()) selectDevice(view.device.id, { focus: false });
+  });
   circle.addTo(map);
   view.zones.set(zone.id, { zone, circle });
-  if (view.latest && zone.active) view.zoneStatus.set(zone.id, localZoneStatus(view.latest, zone));
+  refreshZoneStatus(view, zone.id);
+  styleZone(view, zone.id);
+  return true;
+}
+
+function updateZone(view, zone) {
+  const entry = view.zones.get(zone.id);
+  if (!entry) return addZone(view, zone);
+  entry.zone = zone;
+  entry.circle.setLatLng([zone.center_lat, zone.center_lng]);
+  entry.circle.setRadius(zone.radius_m);
+  refreshZoneStatus(view, zone.id);
   styleZone(view, zone.id);
   return true;
 }
 
 function removeZone(view, zoneId) {
   const entry = view.zones.get(zoneId);
-  if (!entry) return;
+  if (!entry) return false;
   entry.circle.remove();
   view.zones.delete(zoneId);
   view.zoneStatus.delete(zoneId);
+  return true;
 }
 
-/** Client-side inside/outside estimate, replaced by the server's on the next fix. */
-function localZoneStatus(point, zone) {
-  const distance_m = distanceMeters(point.latitude, point.longitude, zone.center_lat, zone.center_lng);
-  return { inside: distance_m <= zone.radius_m, distance_m };
-}
-
-function recomputeLocalStatuses(view) {
-  view.zoneStatus = new Map();
-  if (!view.latest) return;
-  for (const { zone } of view.zones.values()) {
-    if (zone.active) view.zoneStatus.set(zone.id, localZoneStatus(view.latest, zone));
-  }
-}
+// Live trail and marker ----------------------------------------------------------------
 
 /** Add a fix to the trail. Returns false if it was already there. */
 function addTrailPoint(view, point) {
-  const time = timeOf(point.recorded_at);
+  const time = fmt.timeOf(point.recorded_at);
   if (!Number.isFinite(time) || view.seen.has(time)) return false;
   view.seen.add(time);
   const entry = { time, latlng: L.latLng(point.latitude, point.longitude) };
@@ -401,7 +580,32 @@ function addTrailPoint(view, point) {
 }
 
 function isNewerThanLatest(view, point) {
-  return !view.latest || timeOf(point.recorded_at) >= timeOf(view.latest.recorded_at);
+  return !view.latest || fmt.timeOf(point.recorded_at) >= fmt.timeOf(view.latest.recorded_at);
+}
+
+/** Show a pulsing halo around devices in Live (Lost Pet) mode. */
+function syncHalo(view) {
+  if (isLiveView(view) && view.latest) {
+    const latlng = [view.latest.latitude, view.latest.longitude];
+    if (!view.halo) {
+      view.halo = L.circleMarker(latlng, {
+        pane: "fixes",
+        radius: 22,
+        className: "live-halo",
+        color: LIVE_COLOR,
+        weight: 2,
+        fillColor: LIVE_COLOR,
+        fillOpacity: 0.2,
+        interactive: false,
+      }).addTo(liveLayer);
+      view.marker?.bringToFront();
+    } else {
+      view.halo.setLatLng(latlng);
+    }
+  } else if (view.halo) {
+    liveLayer.removeLayer(view.halo);
+    view.halo = null;
+  }
 }
 
 /** Move the marker and accuracy ring to `point` and refresh everything shown for it. */
@@ -420,14 +624,16 @@ function setLatest(view, point) {
     });
     view.marker.bindPopup(() => buildPopup(view));
     view.marker.bindTooltip(() => h("span", {}, view.device.name), { direction: "top", offset: [0, -10] });
-    view.marker.on("click", () => selectDevice(view.device.id, { focus: false }));
-    view.marker.addTo(map);
+    view.marker.on("click", () => {
+      if (!zoneEditor.isActive()) selectDevice(view.device.id, { focus: false });
+    });
+    view.marker.addTo(liveLayer);
   } else {
     view.marker.setLatLng(latlng);
   }
   if (view.marker.isPopupOpen()) view.marker.getPopup().update();
 
-  if (typeof point.accuracy_m === "number" && point.accuracy_m > 0) {
+  if (fmt.isFiniteNumber(point.accuracy_m) && point.accuracy_m > 0) {
     if (!view.accuracy) {
       view.accuracy = L.circle(latlng, {
         radius: point.accuracy_m,
@@ -437,17 +643,19 @@ function setLatest(view, point) {
         fillColor: view.color,
         fillOpacity: 0.1,
         interactive: false,
-      }).addTo(map);
+      }).addTo(liveLayer);
     } else {
       view.accuracy.setLatLng(latlng).setRadius(point.accuracy_m);
     }
   } else if (view.accuracy) {
-    view.accuracy.remove();
+    liveLayer.removeLayer(view.accuracy);
     view.accuracy = null;
   }
 
+  syncHalo(view);
   for (const zoneId of view.zones.keys()) styleZone(view, zoneId);
   renderCard(view);
+  if (view.device.id === state.selectedId) renderZoneRows(view);
 }
 
 function addView(view, { prepend }) {
@@ -458,9 +666,11 @@ function addView(view, { prepend }) {
 }
 
 function removeView(view) {
-  view.trail.remove();
-  view.marker?.remove();
-  view.accuracy?.remove();
+  // Layers must leave the group itself: removing them from the map would let
+  // them reappear the next time the live layer is shown.
+  for (const layer of [view.trail, view.marker, view.accuracy, view.halo]) {
+    if (layer) liveLayer.removeLayer(layer);
+  }
   for (const { circle } of view.zones.values()) circle.remove();
   view.card.root.remove();
   state.views.delete(view.device.id);
@@ -472,20 +682,31 @@ function renderDeviceList() {
   ui.empty.hidden = count > 0 || !state.snapshotLoaded;
 }
 
-// Selection and camera -----------------------------------------------------------
+// Selection and camera ------------------------------------------------------------------
 
 function selectDevice(id, { focus }) {
-  if (!state.views.has(id)) return;
+  const view = state.views.get(id);
+  if (!view) return;
+  const changed = state.selectedId !== id;
   state.selectedId = id;
-  setFollow(true);
-  for (const view of state.views.values()) styleSelection(view);
-  if (focus) focusView(state.views.get(id));
+  if (state.mode === "live") setFollow(true);
+  for (const each of state.views.values()) styleSelection(each);
+  if (changed) {
+    state.intervalsDirty = false;
+    state.intervalsServerError = null;
+    if (zoneEditor.isActive() && zoneEditor.deviceId !== id) zoneEditor.close();
+    if (state.mode === "history") historyExplorer.enter(view);
+  }
+  renderInspector();
+  ensureConfig(view);
+  if (focus && state.mode === "live") focusView(view);
 }
 
 /** Emphasise the selected device's card, trail and marker. */
 function styleSelection(view) {
   const selected = view.device.id === state.selectedId;
   view.card.root.classList.toggle("device--selected", selected);
+  view.card.root.setAttribute("aria-pressed", String(selected));
   view.trail.setStyle({ opacity: selected ? 0.9 : 0.4, weight: selected ? 4 : 3 });
   view.marker?.setRadius(selected ? 11 : 8);
   if (selected) view.marker?.bringToFront();
@@ -495,18 +716,23 @@ function styleSelection(view) {
 function ensureSelection() {
   if (state.selectedId && state.views.has(state.selectedId)) {
     for (const view of state.views.values()) styleSelection(view);
+    renderInspector();
     return;
   }
   state.selectedId = null;
   const views = [...state.views.values()];
   const choice = views.find((view) => view.latest) ?? views[0];
   if (choice) selectDevice(choice.device.id, { focus: false });
+  else renderInspector();
 }
 
 function focusView(view) {
   if (!view) return false;
   if (view.latest) {
-    map.setView([view.latest.latitude, view.latest.longitude], Math.max(map.getZoom(), state.viewInitialized ? 15 : FIX_ZOOM));
+    map.setView(
+      [view.latest.latitude, view.latest.longitude],
+      Math.max(map.getZoom(), state.viewInitialized ? 15 : FIX_ZOOM),
+    );
   } else if (view.zones.size > 0) {
     const bounds = L.latLngBounds([]);
     for (const { circle } of view.zones.values()) bounds.extend(circle.getBounds());
@@ -525,25 +751,816 @@ function setFollow(enabled) {
 
 ui.follow.addEventListener("change", () => {
   state.follow = ui.follow.checked;
-  const view = state.views.get(state.selectedId);
-  if (state.follow && view?.latest) map.panTo([view.latest.latitude, view.latest.longitude]);
+  const view = selectedView();
+  if (state.follow && state.mode === "live" && view?.latest) {
+    map.panTo([view.latest.latitude, view.latest.longitude]);
+  }
 });
 
 // Dragging the map means the user wants to look elsewhere.
 map.on("dragstart", () => setFollow(false));
 
-// Alerts ---------------------------------------------------------------------------
+// Live / History map mode ----------------------------------------------------------------
+
+function setMode(mode, { focus = true } = {}) {
+  if (mode === state.mode) return;
+  if (mode === "history") {
+    const view = selectedView();
+    if (!view) {
+      showToast("Select a device to explore its history.");
+      return;
+    }
+    zoneEditor.close();
+    state.mode = "history";
+    liveLayer.remove();
+    historyExplorer.enter(view);
+    collapseSheet();
+  } else {
+    state.mode = "live";
+    historyExplorer.exit();
+    liveLayer.addTo(map);
+    for (const view of state.views.values()) styleSelection(view);
+    setFollow(true);
+    if (focus) focusView(selectedView());
+  }
+  renderModeSwitch();
+}
+
+function renderModeSwitch() {
+  const history = state.mode === "history";
+  ui.viewLive.setAttribute("aria-pressed", String(!history));
+  ui.viewHistory.setAttribute("aria-pressed", String(history));
+  ui.viewHistory.disabled = !selectedView();
+  ui.mapArea.dataset.mode = state.mode;
+  ui.follow.disabled = history;
+  renderLiveChip();
+}
+
+ui.viewLive.addEventListener("click", () => setMode("live"));
+ui.viewHistory.addEventListener("click", () => setMode("history"));
+
+/** Map badge listing devices in Live (Lost Pet) mode. */
+function renderLiveChip() {
+  const live = [...state.views.values()].filter(isLiveView);
+  ui.liveChip.hidden = live.length === 0 || state.mode !== "live";
+  if (live.length === 0) return;
+  const selectedLive = live.find((view) => view.device.id === state.selectedId) ?? live[0];
+  ui.liveChipName.textContent =
+    live.length === 1 ? selectedLive.device.name : `${selectedLive.device.name} +${live.length - 1}`;
+  ui.liveChip.title = `Live tracking: ${live.map((view) => view.device.name).join(", ")}`;
+}
+
+ui.liveChip.addEventListener("click", () => {
+  const live = [...state.views.values()].filter(isLiveView);
+  if (live.length === 0) return;
+  // Cycle through live devices on repeated clicks.
+  const index = live.findIndex((view) => view.device.id === state.selectedId);
+  const next = live[(index + 1) % live.length];
+  selectDevice(next.device.id, { focus: true });
+});
+
+// Inspector: selected device -------------------------------------------------------------
+
+function renderInspector() {
+  const view = selectedView();
+  ui.inspector.hidden = !view;
+  renderModeSwitch();
+  if (!view) {
+    state.zoneRows.clear();
+    state.zoneRowsDeviceId = null;
+    ui.zoneList.replaceChildren();
+    return;
+  }
+  ui.inspectorColor.style.background = view.color;
+  ui.inspectorName.textContent = view.device.name;
+  ui.inspectorHardware.textContent = view.device.hardware_id;
+  renderInspectorMeta(view);
+  renderModeControl(view);
+  renderIntervals(view);
+  renderZoneRows(view);
+}
+
+function renderInspectorMeta(view) {
+  const parts = [];
+  if (view.device.created_at) parts.push(`Added ${fmt.formatTime(view.device.created_at).slice(0, 10)}`);
+  if (view.device.has_token === true) parts.push("Token provisioned");
+  else if (view.device.has_token === false) parts.push("No token: rotate to issue one");
+  ui.inspectorMeta.textContent = parts.join(" · ");
+}
+
+/** Fetch the tracking config of devices listed without one. */
+function ensureConfig(view) {
+  if (!view || view.device.config || view.configRequested) return;
+  view.configRequested = true;
+  const id = view.device.id;
+  api
+    .getConfig(id)
+    .then((config) => applyConfig(withDeviceId(config, id)))
+    .catch(() => {
+      // Older backends have no config endpoint; the controls stay neutral.
+    });
+}
+
+function withDeviceId(config, deviceId) {
+  if (!config || typeof config !== "object") return null;
+  return { ...config, device_id: config.device_id ?? deviceId };
+}
+
+/**
+ * Apply a DeviceConfig from REST or the `config_updated` event. Older
+ * versions are ignored, so out-of-order delivery cannot roll the UI back.
+ */
+function applyConfig(config) {
+  if (!config) return;
+  const view = state.views.get(config.device_id);
+  if (!view) return;
+  const current = view.device.config;
+  if (
+    current &&
+    Number.isFinite(current.config_version) &&
+    Number.isFinite(config.config_version) &&
+    config.config_version < current.config_version
+  ) {
+    return;
+  }
+  const previousMode = current?.tracking_mode;
+  view.device = { ...view.device, config };
+  renderCard(view);
+  syncHalo(view);
+  renderLiveChip();
+  if (view.marker?.isPopupOpen()) view.marker.getPopup().update();
+  if (view.device.id === state.selectedId) {
+    renderModeControl(view);
+    renderIntervals(view);
+  }
+  if (previousMode && previousMode !== config.tracking_mode) announceMode(view, config);
+}
+
+function announceMode(view, config) {
+  const mode = TRACKING_MODES[config.tracking_mode];
+  if (!mode) return;
+  const interval = fmt.formatInterval(config[mode.intervalKey]);
+  const name = view.device.name;
+  if (config.tracking_mode === "live") {
+    showToast(`Lost Pet Mode engaged: ${name} will report every ${interval}.`, { tone: "live" });
+  } else if (config.tracking_mode === "eco") {
+    showToast(`${name} switched to Eco mode (every ${interval}) to save battery.`, { tone: "success" });
+  } else {
+    showToast(`${name} is back to Normal tracking (every ${interval}).`, { tone: "success" });
+  }
+}
+
+function renderModeControl(view) {
+  const config = view.device.config;
+  const mode = config?.tracking_mode ?? null;
+  const pending = state.pendingMode?.deviceId === view.device.id ? state.pendingMode.mode : null;
+  const shown = pending ?? mode;
+  for (const button of ui.modeButtons) {
+    const buttonMode = button.dataset.mode;
+    button.setAttribute("aria-pressed", String(shown === buttonMode));
+    button.classList.toggle("is-pending", pending === buttonMode);
+  }
+  ui.modeControl.dataset.mode = shown ?? "";
+  ui.modeControl.setAttribute("aria-busy", String(Boolean(pending)));
+
+  const live = mode === "live";
+  ui.liveBanner.hidden = !live;
+  ui.inspector.classList.toggle("inspector--live", live);
+  if (live) {
+    ui.liveBannerText.textContent = `Lost Pet Mode engaged · reporting every ${fmt.formatInterval(config.live_interval_s)}`;
+  }
+
+  if (!config) {
+    ui.modeStatus.textContent = "Tracking configuration not available yet.";
+    return;
+  }
+  const interval = config[TRACKING_MODES[mode]?.intervalKey];
+  ui.modeStatus.replaceChildren(
+    h("span", { className: "version-pill", title: "Configuration version" }, `v${config.config_version ?? "?"}`),
+    h("span", {}, `${fmt.formatInterval(interval)} interval`),
+    h("span", { className: "mode-status__hint" }, pending ? "Applying..." : "Collar applies it at its next check-in"),
+  );
+}
+
+async function setTrackingMode(mode) {
+  const view = selectedView();
+  if (!view || state.pendingMode || !TRACKING_MODES[mode]) return;
+  if (trackingMode(view) === mode) return;
+  const deviceId = view.device.id;
+  state.pendingMode = { deviceId, mode };
+  renderModeControl(view);
+  try {
+    const config = await api.patchConfig(deviceId, { tracking_mode: mode });
+    applyConfig(withDeviceId(config, deviceId));
+  } catch (error) {
+    showToast(`Could not switch ${view.device.name} to ${TRACKING_MODES[mode].label}: ${error.message}`, {
+      tone: "danger",
+    });
+  } finally {
+    state.pendingMode = null;
+    const current = state.views.get(deviceId);
+    if (current && deviceId === state.selectedId) renderModeControl(current);
+  }
+}
+
+ui.modeControl.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-mode]");
+  if (button) setTrackingMode(button.dataset.mode);
+});
+
+// Advanced intervals ------------------------------------------------------------------------
+
+function readIntervals() {
+  const values = {};
+  let error = null;
+  for (const field of INTERVAL_FIELDS) {
+    const input = ui.intervalInputs[field.key];
+    const raw = input.value.trim();
+    const value = Number(raw);
+    let message = null;
+    if (raw === "" || !Number.isInteger(value)) {
+      message = `${field.label} interval must be a whole number of seconds.`;
+    } else if (value < field.min || value > field.max) {
+      message = `${field.label} interval must be between ${field.min} and ${field.max} s.`;
+    }
+    if (message) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+    error ??= message;
+    values[field.key] = value;
+  }
+  if (!error && values.live_interval_s > values.normal_interval_s) {
+    error = "The Live interval cannot be longer than the Normal interval.";
+  } else if (!error && values.normal_interval_s > values.eco_interval_s) {
+    error = "The Normal interval cannot be longer than the Eco interval.";
+  }
+  return { values, error };
+}
+
+function renderIntervals(view) {
+  const config = view?.device.config;
+  for (const field of INTERVAL_FIELDS) {
+    const input = ui.intervalInputs[field.key];
+    input.disabled = !config || state.intervalsSaving;
+    if (!state.intervalsDirty) input.value = config && config[field.key] != null ? String(config[field.key]) : "";
+  }
+  updateIntervalsValidity();
+}
+
+function updateIntervalsValidity() {
+  const config = selectedView()?.device.config;
+  if (!config) {
+    ui.intervalsSave.disabled = true;
+    ui.intervalsReset.hidden = true;
+    ui.intervalsError.hidden = true;
+    return;
+  }
+  const { values, error } = readIntervals();
+  const changed = INTERVAL_FIELDS.some((field) => values[field.key] !== config[field.key]);
+  const message = error ?? state.intervalsServerError;
+  ui.intervalsError.textContent = message ?? "";
+  ui.intervalsError.hidden = !message;
+  ui.intervalsSave.disabled = Boolean(error) || !changed || state.intervalsSaving;
+  ui.intervalsSave.textContent = state.intervalsSaving ? "Saving..." : "Save intervals";
+  ui.intervalsReset.hidden = !state.intervalsDirty;
+}
+
+for (const input of Object.values(ui.intervalInputs)) {
+  input.addEventListener("input", () => {
+    state.intervalsDirty = true;
+    state.intervalsServerError = null;
+    updateIntervalsValidity();
+  });
+}
+
+ui.intervalsReset.addEventListener("click", () => {
+  state.intervalsDirty = false;
+  state.intervalsServerError = null;
+  renderIntervals(selectedView());
+});
+
+ui.intervalsForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const view = selectedView();
+  const config = view?.device.config;
+  if (!config || state.intervalsSaving) return;
+  const { values, error } = readIntervals();
+  if (error) return;
+  const patch = {};
+  for (const field of INTERVAL_FIELDS) {
+    if (values[field.key] !== config[field.key]) patch[field.key] = values[field.key];
+  }
+  if (Object.keys(patch).length === 0) return;
+
+  const deviceId = view.device.id;
+  state.intervalsSaving = true;
+  state.intervalsServerError = null;
+  renderIntervals(view);
+  try {
+    const updated = await api.patchConfig(deviceId, patch);
+    state.intervalsDirty = false;
+    applyConfig(withDeviceId(updated, deviceId));
+    showToast(`Intervals saved for ${view.device.name} (v${updated?.config_version ?? "?"}).`, { tone: "success" });
+  } catch (saveError) {
+    state.intervalsServerError = saveError.message;
+  } finally {
+    state.intervalsSaving = false;
+    if (deviceId === state.selectedId) renderIntervals(selectedView());
+  }
+});
+
+// Inspector: safe zone list ------------------------------------------------------------------
+
+function iconButton(name, label, onClick, { danger = false } = {}) {
+  return h(
+    "button",
+    {
+      type: "button",
+      className: danger ? "icon-btn icon-btn--danger" : "icon-btn",
+      title: label,
+      "aria-label": label,
+      onclick: (event) => {
+        event.stopPropagation();
+        onClick();
+      },
+    },
+    icon(name),
+  );
+}
+
+function createZoneRow(deviceId, zoneId) {
+  const withView = (action) => () => {
+    const view = state.views.get(deviceId);
+    if (view?.zones.has(zoneId)) action(view, zoneId);
+  };
+  const refs = {
+    dot: h("span", { className: "zone-row__dot", "aria-hidden": "true" }),
+    name: h("div", { className: "zone-row__name" }),
+    meta: h("div", { className: "zone-row__meta" }),
+    focus: iconButton("focus", "Focus on map", withView(focusZone)),
+    edit: iconButton("pencil", "Edit", withView(editZone)),
+    toggle: iconButton("pause", "Pause", withView(toggleZone)),
+    remove: iconButton("trash", "Delete", withView(deleteZone), { danger: true }),
+  };
+  const root = h(
+    "li",
+    { className: "zone-row" },
+    refs.dot,
+    h("div", { className: "zone-row__body" }, refs.name, refs.meta),
+    h("div", { className: "zone-row__actions" }, refs.focus, refs.edit, refs.toggle, refs.remove),
+  );
+  return { root, refs };
+}
+
+function setButtonLabel(button, label) {
+  button.title = label;
+  button.setAttribute("aria-label", label);
+}
+
+function updateZoneRow(row, view, zone) {
+  const { root, refs } = row;
+  const key = zoneStatusKey(view, zone);
+  const status = view.zoneStatus.get(zone.id);
+  const busy = state.zoneBusy.has(zone.id);
+  const editing = zoneEditor.isEditing(view.device.id, zone.id);
+  const active = zoneActive(zone);
+
+  root.className = `zone-row zone-row--${key}${editing ? " zone-row--editing" : ""}`;
+  root.setAttribute("aria-busy", String(busy));
+  refs.dot.title = ZONE_STATUS_LABELS[key];
+  refs.name.textContent = zone.name;
+  let meta = `${fmt.formatDistance(zone.radius_m)} radius · ${ZONE_STATUS_LABELS[key]}`;
+  if (status && active) meta += ` · ${fmt.formatDistance(status.distance_m)} from center`;
+  if (editing) meta += " · editing";
+  refs.meta.textContent = meta;
+  refs.meta.title = meta;
+  refs.name.title = zone.name;
+
+  setButtonLabel(refs.focus, `Focus ${zone.name} on the map`);
+  setButtonLabel(refs.edit, `Edit ${zone.name}`);
+  setButtonLabel(refs.toggle, active ? `Pause ${zone.name}` : `Resume ${zone.name}`);
+  setButtonLabel(refs.remove, `Delete ${zone.name}`);
+  const toggleIcon = active ? "pause" : "play";
+  if (refs.toggle.dataset.icon !== toggleIcon) {
+    refs.toggle.dataset.icon = toggleIcon;
+    refs.toggle.replaceChildren(icon(toggleIcon));
+  }
+  refs.edit.disabled = busy;
+  refs.toggle.disabled = busy;
+  refs.remove.disabled = busy;
+}
+
+/** Keyed update of the zone list, so rows (and focus) survive live updates. */
+function renderZoneRows(view) {
+  if (!view || view.device.id !== state.selectedId) return;
+  if (state.zoneRowsDeviceId !== view.device.id) {
+    state.zoneRows.clear();
+    state.zoneRowsDeviceId = view.device.id;
+    ui.zoneList.replaceChildren();
+  }
+  const zones = [...view.zones.values()]
+    .map((entry) => entry.zone)
+    .sort(
+      (a, b) =>
+        (fmt.timeOf(a.created_at) || 0) - (fmt.timeOf(b.created_at) || 0) || a.name.localeCompare(b.name),
+    );
+
+  for (const zoneId of [...state.zoneRows.keys()]) {
+    if (!view.zones.has(zoneId)) {
+      state.zoneRows.get(zoneId).root.remove();
+      state.zoneRows.delete(zoneId);
+    }
+  }
+  const ordered = zones.map((zone) => {
+    let row = state.zoneRows.get(zone.id);
+    if (!row) {
+      row = createZoneRow(view.device.id, zone.id);
+      state.zoneRows.set(zone.id, row);
+    }
+    updateZoneRow(row, view, zone);
+    return row.root;
+  });
+  const current = [...ui.zoneList.children];
+  if (ordered.length !== current.length || ordered.some((node, index) => node !== current[index])) {
+    ui.zoneList.replaceChildren(...ordered);
+  }
+  ui.zoneCount.textContent = zones.length > 0 ? String(zones.length) : "";
+  ui.zonesEmpty.hidden = zones.length > 0;
+}
+
+function focusZone(view, zoneId) {
+  const entry = view.zones.get(zoneId);
+  if (!entry) return;
+  setFollow(false);
+  map.fitBounds(entry.circle.getBounds(), { padding: [60, 60], maxZoom: FIX_ZOOM });
+  collapseSheet();
+}
+
+function suggestZoneName(view) {
+  const used = new Set([...view.zones.values()].map((entry) => entry.zone.name.toLowerCase()));
+  return (
+    ZONE_NAME_SUGGESTIONS.find((name) => !used.has(name.toLowerCase())) ?? `Safe zone ${view.zones.size + 1}`
+  );
+}
+
+function startZoneDraw() {
+  const view = selectedView();
+  if (!view) return;
+  if (state.mode === "history") setMode("live", { focus: false });
+  setFollow(false);
+  zoneEditor.open({
+    mode: "create",
+    deviceId: view.device.id,
+    deviceName: view.device.name,
+    color: view.color,
+    suggestedName: suggestZoneName(view),
+  });
+  collapseSheet();
+}
+
+function editZone(view, zoneId) {
+  const entry = view.zones.get(zoneId);
+  if (!entry) return;
+  if (state.mode === "history") setMode("live", { focus: false });
+  setFollow(false);
+  zoneEditor.open({
+    mode: "edit",
+    deviceId: view.device.id,
+    deviceName: view.device.name,
+    color: view.color,
+    zone: entry.zone,
+  });
+  collapseSheet();
+}
+
+/** Persist the editor's zone; errors propagate to the editor card. */
+async function saveZone({ mode, deviceId, zoneId, payload }) {
+  if (mode === "create") {
+    const zone = await api.createZone(deviceId, payload);
+    onSafeZoneCreated(zone);
+    showToast(`Safe zone "${zone?.name ?? payload.name}" created.`, { tone: "success" });
+  } else {
+    const zone = await api.patchZone(deviceId, zoneId, payload);
+    onSafeZoneUpdated(zone);
+    showToast(`Safe zone "${zone?.name ?? payload.name ?? "zone"}" updated.`, { tone: "success" });
+  }
+}
+
+/** Dim the zone being edited and refresh the list while the editor is open. */
+function onZoneEditorChange(session, closed) {
+  const target = session ?? closed;
+  ui.mapArea.toggleAttribute("data-drawing", Boolean(session));
+  ui.addZone.disabled = Boolean(session);
+  const view = target ? state.views.get(target.deviceId) : null;
+  if (view && target.zoneId) styleZone(view, target.zoneId);
+  if (view) renderZoneRows(view);
+}
+
+async function toggleZone(view, zoneId) {
+  const entry = view.zones.get(zoneId);
+  if (!entry || state.zoneBusy.has(zoneId)) return;
+  const deviceId = view.device.id;
+  const active = zoneActive(entry.zone);
+  state.zoneBusy.add(zoneId);
+  renderZoneRows(view);
+  try {
+    const zone = await api.patchZone(deviceId, zoneId, { active: !active });
+    onSafeZoneUpdated(zone);
+    showToast(`${entry.zone.name} ${active ? "paused" : "resumed"}.`);
+  } catch (error) {
+    showToast(`Could not ${active ? "pause" : "resume"} ${entry.zone.name}: ${error.message}`, { tone: "danger" });
+  } finally {
+    state.zoneBusy.delete(zoneId);
+    const current = state.views.get(deviceId);
+    if (current) renderZoneRows(current);
+  }
+}
+
+async function deleteZone(view, zoneId) {
+  const entry = view.zones.get(zoneId);
+  if (!entry || state.zoneBusy.has(zoneId)) return;
+  const deviceId = view.device.id;
+  const name = entry.zone.name;
+  const confirmed = await confirmAction({
+    title: `Delete "${name}"?`,
+    message: `${view.device.name} will no longer be monitored in this safe zone. This cannot be undone.`,
+    confirmLabel: "Delete zone",
+  });
+  if (!confirmed) return;
+  state.zoneBusy.add(zoneId);
+  renderZoneRows(state.views.get(deviceId));
+  try {
+    await api.deleteZone(deviceId, zoneId);
+    onSafeZoneDeleted(deviceId, zoneId);
+    showToast(`Safe zone "${name}" deleted.`);
+  } catch (error) {
+    showToast(`Could not delete ${name}: ${error.message}`, { tone: "danger" });
+  } finally {
+    state.zoneBusy.delete(zoneId);
+    const current = state.views.get(deviceId);
+    if (current) renderZoneRows(current);
+  }
+}
+
+ui.addZone.addEventListener("click", startZoneDraw);
+
+// Device management ----------------------------------------------------------------------------
+
+function setFormError(message) {
+  ui.deviceFormError.textContent = message ?? "";
+  ui.deviceFormError.hidden = !message;
+}
+
+function setInvalid(input, invalid) {
+  if (invalid) input.setAttribute("aria-invalid", "true");
+  else input.removeAttribute("aria-invalid");
+}
+
+function openDeviceDialog() {
+  ui.deviceForm.reset();
+  setFormError(null);
+  ui.deviceName.removeAttribute("aria-invalid");
+  ui.deviceHardware.removeAttribute("aria-invalid");
+  ui.deviceSubmit.disabled = false;
+  ui.deviceSubmit.textContent = "Create device";
+  ui.deviceDialog.showModal();
+  ui.deviceName.focus();
+}
+
+ui.addDevice.addEventListener("click", openDeviceDialog);
+ui.generateHardware.addEventListener("click", () => {
+  ui.deviceHardware.value = `collar-${randomHex(3)}`;
+  ui.deviceHardware.removeAttribute("aria-invalid");
+});
+
+ui.deviceForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const name = ui.deviceName.value.trim();
+  const hardwareId = ui.deviceHardware.value.trim();
+  setInvalid(ui.deviceName, !name);
+  setInvalid(ui.deviceHardware, !hardwareId);
+  if (!name || !hardwareId) {
+    setFormError(!name ? "Enter the pet's name." : "Enter a hardware ID, or generate one.");
+    (!name ? ui.deviceName : ui.deviceHardware).focus();
+    return;
+  }
+  setFormError(null);
+  ui.deviceSubmit.disabled = true;
+  ui.deviceSubmit.textContent = "Creating...";
+  try {
+    const created = await api.createDevice(name, hardwareId);
+    const token = created?.device_token;
+    const device = sanitizeDevice(created ?? {});
+    ui.deviceDialog.close();
+    if (device.id) {
+      onDeviceCreated(device);
+      if (state.mode === "history") setMode("live", { focus: false });
+      selectDevice(device.id, { focus: true });
+    }
+    showTokenDialog({
+      title: "Device created",
+      lead: `${name} is registered. Provision the collar with this token, or run the simulator with it.`,
+      deviceId: device.id,
+      token,
+    });
+  } catch (error) {
+    if (error.status === 409) {
+      ui.deviceHardware.setAttribute("aria-invalid", "true");
+      setFormError(error.message || "This hardware ID is already registered.");
+      ui.deviceHardware.focus();
+    } else {
+      setFormError(error.status === 400 ? error.message : `Could not create the device: ${error.message}`);
+    }
+  } finally {
+    ui.deviceSubmit.disabled = false;
+    ui.deviceSubmit.textContent = "Create device";
+  }
+});
+
+/** Quote a shell argument unless it is plainly safe. */
+function shellArg(value) {
+  const text = String(value ?? "");
+  return /^[A-Za-z0-9._:/=@+-]+$/.test(text) ? text : `'${text.replace(/'/g, "'\\''")}'`;
+}
+
+function simulatorCommand(deviceId, token) {
+  const parts = [
+    "python3 scripts/simulate_collar.py",
+    `--device-id ${shellArg(deviceId)}`,
+    `--device-token ${shellArg(token)}`,
+    "--interval 1",
+  ];
+  if (location.origin !== DEFAULT_SIMULATOR_ORIGIN) parts.push(`--base-url ${shellArg(location.origin)}`);
+  return parts.join(" ");
+}
+
+function resetCopyButton(button, label) {
+  button.replaceChildren(icon("copy"), label);
+  button.classList.remove("is-copied");
+}
+
+function showTokenDialog({ title, lead, deviceId, token }) {
+  ui.tokenTitle.textContent = title;
+  ui.tokenLead.textContent = lead;
+  const hasToken = typeof token === "string" && token.length > 0;
+  ui.tokenValue.value = hasToken ? token : "The server did not return a token.";
+  ui.tokenCommand.textContent = hasToken ? simulatorCommand(deviceId, token) : "";
+  ui.tokenCopy.disabled = !hasToken;
+  ui.tokenCommandCopy.disabled = !hasToken;
+  resetCopyButton(ui.tokenCopy, "Copy token");
+  resetCopyButton(ui.tokenCommandCopy, "Copy command");
+  ui.tokenDialog.showModal();
+  if (hasToken) ui.tokenCopy.focus();
+}
+
+async function copyWithFeedback(button, text, label, fallbackTarget) {
+  const copied = await copyText(text);
+  if (copied) {
+    button.replaceChildren(icon("check"), "Copied");
+    button.classList.add("is-copied");
+    setTimeout(() => resetCopyButton(button, label), 2000);
+  } else {
+    // Let the user copy manually.
+    if (fallbackTarget instanceof HTMLInputElement) fallbackTarget.select();
+    else window.getSelection()?.selectAllChildren(fallbackTarget);
+    showToast("Copy is blocked here: the text is selected, press Ctrl+C / Cmd+C.", { tone: "warning" });
+  }
+}
+
+ui.tokenCopy.addEventListener("click", () =>
+  copyWithFeedback(ui.tokenCopy, ui.tokenValue.value, "Copy token", ui.tokenValue),
+);
+ui.tokenCommandCopy.addEventListener("click", () =>
+  copyWithFeedback(ui.tokenCommandCopy, ui.tokenCommand.textContent, "Copy command", ui.tokenCommand),
+);
+// Do not keep the secret in the DOM once the dialog is dismissed.
+ui.tokenDialog.addEventListener("close", () => {
+  ui.tokenValue.value = "";
+  ui.tokenCommand.textContent = "";
+});
+
+ui.rotateToken.addEventListener("click", async () => {
+  const view = selectedView();
+  if (!view) return;
+  const deviceId = view.device.id;
+  const name = view.device.name;
+  const confirmed = await confirmAction({
+    title: `Rotate the token for ${name}?`,
+    message: "The current token stops working immediately. The collar must be re-provisioned with the new token.",
+    confirmLabel: "Rotate token",
+    tone: "primary",
+  });
+  if (!confirmed) return;
+  ui.rotateToken.disabled = true;
+  try {
+    const result = await api.rotateToken(deviceId);
+    const current = state.views.get(deviceId);
+    if (current) {
+      current.device = { ...current.device, has_token: true };
+      if (deviceId === state.selectedId) renderInspectorMeta(current);
+    }
+    showTokenDialog({
+      title: "New device token",
+      lead: `The previous token for ${name} no longer works.`,
+      deviceId: result?.device_id ?? deviceId,
+      token: result?.device_token,
+    });
+  } catch (error) {
+    showToast(`Could not rotate the token: ${error.message}`, { tone: "danger" });
+  } finally {
+    ui.rotateToken.disabled = false;
+  }
+});
+
+ui.deleteDevice.addEventListener("click", async () => {
+  const view = selectedView();
+  if (!view) return;
+  const deviceId = view.device.id;
+  const name = view.device.name;
+  const confirmed = await confirmAction({
+    title: `Delete ${name}?`,
+    message: `This removes ${name} with its safe zones, location history and alerts, and its token stops working. This cannot be undone.`,
+    confirmLabel: "Delete device",
+  });
+  if (!confirmed) return;
+  ui.deleteDevice.disabled = true;
+  try {
+    await api.deleteDevice(deviceId);
+    onDeviceDeleted(deviceId);
+    showToast(`${name} deleted.`);
+  } catch (error) {
+    if (error.status === 404) onDeviceDeleted(deviceId);
+    else showToast(`Could not delete ${name}: ${error.message}`, { tone: "danger" });
+  } finally {
+    ui.deleteDevice.disabled = false;
+  }
+});
+
+// Dialogs -------------------------------------------------------------------------------------------
+
+/** Accessible confirmation dialog. Resolves true when confirmed. */
+function confirmAction({ title, message, confirmLabel, tone = "danger" }) {
+  const dialog = ui.confirmDialog;
+  if (dialog.open) return Promise.resolve(false);
+  ui.confirmTitle.textContent = title;
+  ui.confirmMessage.textContent = message;
+  ui.confirmOk.textContent = confirmLabel;
+  ui.confirmOk.className = `btn btn--${tone}`;
+  dialog.returnValue = "";
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+    dialog.showModal();
+    ui.confirmCancel.focus();
+  });
+}
+
+ui.confirmOk.addEventListener("click", () => ui.confirmDialog.close("confirm"));
+ui.confirmCancel.addEventListener("click", () => ui.confirmDialog.close("cancel"));
+
+for (const button of document.querySelectorAll("[data-close]")) {
+  button.addEventListener("click", () => button.closest("dialog")?.close());
+}
+// A click on the backdrop closes dialogs, except the one-time token dialog,
+// which must be dismissed explicitly so the token is not lost by accident.
+for (const dialog of [ui.deviceDialog, ui.confirmDialog]) {
+  dialog.addEventListener("click", (event) => {
+    if (event.target === dialog) dialog.close();
+  });
+}
+
+// Alerts ---------------------------------------------------------------------------------------------
+
+function alertKind(alert) {
+  return (
+    ALERT_KINDS[alert.alert_type] ?? {
+      label: String(alert.alert_type ?? "Alert").replace(/_/g, " "),
+      tone: "neutral",
+      icon: "info",
+      color: "#475569",
+    }
+  );
+}
 
 function insertAlert(alert, { fresh }) {
-  if (state.alertIds.has(alert.id)) return;
+  if (!alert || typeof alert.id !== "string" || state.alertIds.has(alert.id)) return false;
   state.alertIds.add(alert.id);
   if (fresh) state.freshAlertIds.add(alert.id);
   state.alerts.push(alert);
+  return true;
+}
+
+/** Merge an updated alert (e.g. acknowledged) into the list. */
+function updateAlert(alert) {
+  if (!alert || typeof alert.id !== "string") return false;
+  const index = state.alerts.findIndex((existing) => existing.id === alert.id);
+  if (index === -1) return false;
+  state.alerts[index] = { ...state.alerts[index], ...alert };
+  return true;
 }
 
 function renderAlerts() {
   state.alerts.sort(
-    (a, b) => timeOf(b.recorded_at) - timeOf(a.recorded_at) || timeOf(b.created_at) - timeOf(a.created_at),
+    (a, b) =>
+      fmt.timeOf(b.recorded_at) - fmt.timeOf(a.recorded_at) || fmt.timeOf(b.created_at) - fmt.timeOf(a.created_at),
   );
   if (state.alerts.length > MAX_ALERTS) {
     for (const dropped of state.alerts.splice(MAX_ALERTS)) {
@@ -554,25 +1571,150 @@ function renderAlerts() {
   ui.alerts.replaceChildren(...state.alerts.map(alertItem));
   ui.alertsEmpty.hidden = state.alerts.length > 0;
   state.freshAlertIds.clear();
+  renderUnread();
+}
+
+function renderUnread() {
+  const unread = state.alerts.filter((alert) => !alert.acknowledged_at).length;
+  const label = unread > 99 ? "99+" : String(unread);
+  ui.alertsUnread.textContent = label;
+  ui.alertsUnread.hidden = unread === 0;
+  ui.alertsUnread.setAttribute("aria-label", `${unread} unacknowledged`);
+  ui.ackAll.hidden = unread < 2;
+  ui.sheetBadge.textContent = label;
+  ui.sheetBadge.hidden = unread === 0;
+  document.title = unread > 0 ? `(${label}) ${APP_TITLE}` : APP_TITLE;
 }
 
 function alertItem(alert) {
-  const known = Object.hasOwn(ALERT_LABELS, alert.alert_type);
-  const classes = ["alert"];
-  if (known) classes.push(`alert--${alert.alert_type}`);
-  if (state.freshAlertIds.has(alert.id)) classes.push("alert--fresh");
+  const kind = alertKind(alert);
+  const acknowledged = Boolean(alert.acknowledged_at);
   const device = state.views.get(alert.device_id)?.device;
-  return h(
-    "li",
-    { className: classes.join(" ") },
-    h("div", { className: "alert__title" }, known ? ALERT_LABELS[alert.alert_type] : String(alert.alert_type)),
-    h("div", { className: "alert__message" }, alert.message),
+  const classes = ["alert", `alert--${kind.tone}`];
+  if (acknowledged) classes.push("alert--acked");
+  if (state.freshAlertIds.has(alert.id)) classes.push("alert--fresh");
+
+  const meta = [fmt.formatTime(alert.recorded_at)];
+  if (device) meta.push(device.hardware_id);
+  if (acknowledged) meta.push("Acknowledged");
+
+  const main = h(
+    "button",
+    {
+      type: "button",
+      className: "alert__main",
+      title: hasLocation(alert) ? "Show on the map" : "Show the device",
+      onclick: () => focusAlert(alert),
+    },
+    h("span", { className: "alert__icon" }, icon(kind.icon, { size: 16 })),
     h(
-      "div",
-      { className: "alert__meta" },
-      `${formatTime(alert.recorded_at)}${device ? ` · ${device.hardware_id}` : ""}`,
+      "span",
+      { className: "alert__content" },
+      h(
+        "span",
+        { className: "alert__title" },
+        h("span", {}, kind.label),
+        device ? h("span", { className: "alert__device" }, device.name) : null,
+      ),
+      h("span", { className: "alert__message" }, alert.message),
+      h("span", { className: "alert__meta" }, meta.join(" · ")),
     ),
   );
+  const ack = acknowledged
+    ? null
+    : h(
+        "button",
+        {
+          type: "button",
+          className: "alert__ack",
+          title: "Acknowledge",
+          "aria-label": `Acknowledge: ${kind.label}${device ? ` for ${device.name}` : ""}`,
+          disabled: state.ackPending.has(alert.id),
+          onclick: () => acknowledge(alert),
+        },
+        icon("check", { size: 15 }),
+      );
+  return h("li", { className: classes.join(" ") }, main, ack);
+}
+
+async function acknowledge(alert, { quiet = false } = {}) {
+  if (state.ackPending.has(alert.id)) return;
+  state.ackPending.add(alert.id);
+  if (!quiet) renderAlerts();
+  try {
+    const updated = await api.ackAlert(alert.device_id, alert.id);
+    updateAlert(updated ?? { ...alert, acknowledged_at: new Date().toISOString() });
+  } catch (error) {
+    if (quiet) throw error;
+    showToast(`Could not acknowledge the alert: ${error.message}`, { tone: "danger" });
+  } finally {
+    state.ackPending.delete(alert.id);
+    if (!quiet) renderAlerts();
+  }
+}
+
+async function acknowledgeAll() {
+  const pending = state.alerts.filter((alert) => !alert.acknowledged_at && !state.ackPending.has(alert.id));
+  if (pending.length === 0) return;
+  ui.ackAll.disabled = true;
+  let failed = 0;
+  for (let i = 0; i < pending.length; i += ACK_CONCURRENCY) {
+    const batch = pending.slice(i, i + ACK_CONCURRENCY);
+    await Promise.all(batch.map((alert) => acknowledge(alert, { quiet: true }).catch(() => failed++)));
+  }
+  ui.ackAll.disabled = false;
+  renderAlerts();
+  if (failed > 0) showToast(`${failed} alert(s) could not be acknowledged.`, { tone: "warning" });
+}
+
+ui.ackAll.addEventListener("click", acknowledgeAll);
+
+/** Temporary pulsing ring that marks an alert's position. */
+function pulseAt(latlng, color) {
+  const ring = L.circleMarker(latlng, {
+    pane: "playback",
+    radius: 16,
+    className: "alert-pulse",
+    color,
+    weight: 3,
+    fill: false,
+    interactive: false,
+  }).addTo(map);
+  setTimeout(() => ring.remove(), 3200);
+}
+
+function focusAlert(alert) {
+  const view = state.views.get(alert.device_id);
+  if (view && state.mode === "live" && alert.device_id !== state.selectedId) {
+    selectDevice(alert.device_id, { focus: false });
+  }
+  setFollow(false);
+  if (hasLocation(alert)) {
+    const latlng = [alert.latitude, alert.longitude];
+    map.flyTo(latlng, Math.max(map.getZoom(), ALERT_ZOOM), { duration: 0.8 });
+    pulseAt(latlng, alertKind(alert).color);
+  } else if (view) {
+    focusView(view);
+  }
+  collapseSheet();
+}
+
+/** Toast, sound and desktop notification for an alert that just happened. */
+function announceAlert(alert) {
+  const kind = alertKind(alert);
+  const name = state.views.get(alert.device_id)?.device.name ?? "Your pet";
+  showToast(`${kind.label} · ${name}: ${alert.message}`, {
+    tone: kind.tone,
+    action: { label: "Show", onClick: () => focusAlert(alert) },
+  });
+  if (NOTIFY_ALERT_TYPES.has(alert.alert_type)) {
+    notifications.alert({
+      title: `${kind.label}: ${name}`,
+      body: String(alert.message ?? ""),
+      tag: alert.id,
+      onClick: () => focusAlert(alert),
+    });
+  }
 }
 
 function removeAlertsFor(deviceId) {
@@ -583,43 +1725,73 @@ function removeAlertsFor(deviceId) {
   });
 }
 
-// REST snapshot -------------------------------------------------------------------
+// Notifications toggle ---------------------------------------------------------------------------------
 
-class HttpError extends Error {
-  constructor(path, status) {
-    super(`${path} returned HTTP ${status}`);
-    this.status = status;
+function renderNotifyToggle() {
+  const on = notifications.enabled;
+  const blocked = notifications.permission() === "denied";
+  ui.notifyToggle.replaceChildren(icon(on ? "bell" : "bellOff", { size: 18 }));
+  ui.notifyToggle.setAttribute("aria-pressed", String(on));
+  ui.notifyToggle.classList.toggle("is-on", on);
+  const label = on
+    ? blocked
+      ? "Alert sound on (desktop notifications are blocked by the browser)"
+      : "Alert notifications on"
+    : "Turn on alert notifications";
+  ui.notifyToggle.title = label;
+  ui.notifyToggle.setAttribute("aria-label", label);
+}
+
+ui.notifyToggle.addEventListener("click", async () => {
+  if (notifications.enabled) {
+    notifications.disable();
+    renderNotifyToggle();
+    showToast("Alert notifications off.");
+    return;
   }
+  const permission = await notifications.enable();
+  renderNotifyToggle();
+  notifications.chime();
+  if (permission === "granted") {
+    showToast("Notifications on: you will be alerted when a pet leaves a safe zone or its battery is critical.", {
+      tone: "success",
+    });
+  } else if (permission === "unsupported") {
+    showToast("This browser has no desktop notifications; alerts will play a sound instead.", { tone: "warning" });
+  } else {
+    showToast("Desktop notifications are not allowed; alerts will play a sound instead.", { tone: "warning" });
+  }
+});
+
+// Browsers only start audio after a user gesture; resume it on the first one
+// when notifications were left on in a previous session.
+if (notifications.enabled) {
+  window.addEventListener("pointerdown", () => notifications.unlockAudio(), { once: true, capture: true });
 }
 
-async function getJson(path) {
-  const response = await fetch(path, { headers: { Accept: "application/json" } });
-  if (!response.ok) throw new HttpError(path, response.status);
-  return response.json();
-}
+// REST snapshot -------------------------------------------------------------------------------------------
 
 async function loadDeviceDetails(device) {
-  const base = `/api/v1/devices/${encodeURIComponent(device.id)}`;
+  const id = device.id;
   try {
     const [zones, latest, alerts] = await Promise.all([
-      getJson(`${base}/safe-zones`),
-      getJson(`${base}/latest`).catch((error) => (error.status === 404 ? null : Promise.reject(error))),
-      getJson(`${base}/alerts?${new URLSearchParams({ limit: ALERTS_PER_DEVICE })}`),
+      api.listZones(id),
+      api.latest(id).catch((error) => (error.status === 404 ? null : Promise.reject(error))),
+      api.alerts(id, ALERTS_PER_DEVICE),
     ]);
     let points = [];
-    if (latest) {
+    if (latest?.telemetry) {
       // History is returned oldest first, so ask for a window that ends at
       // the latest fix to get the most recent part of the route.
-      const from = new Date(timeOf(latest.telemetry.recorded_at) - HISTORY_WINDOW_MS).toISOString();
-      const query = new URLSearchParams({ from, limit: HISTORY_LIMIT });
-      points = (await getJson(`${base}/history?${query}`)).points;
+      const from = new Date(fmt.timeOf(latest.telemetry.recorded_at) - LIVE_TRAIL_WINDOW_MS).toISOString();
+      points = (await api.history(id, { from, limit: LIVE_TRAIL_LIMIT }))?.points ?? [];
     }
     return {
       device,
-      zones: zones.safe_zones,
-      latest: latest ? latest.telemetry : null,
+      zones: zones?.safe_zones ?? [],
+      latest: latest?.telemetry ?? null,
       points,
-      alerts: alerts.alerts,
+      alerts: alerts?.alerts ?? [],
     };
   } catch (error) {
     // The device was deleted while loading; its device_deleted event follows.
@@ -639,7 +1811,7 @@ async function loadSnapshot() {
   state.loading = true;
   state.buffered = [];
   try {
-    const { devices } = await getJson("/api/v1/devices");
+    const devices = (await api.listDevices())?.devices ?? [];
     const loaded = await Promise.all(devices.map(loadDeviceDetails));
     if (generation !== state.snapshotGeneration) return;
 
@@ -647,6 +1819,8 @@ async function loadSnapshot() {
     state.alerts = [];
     state.alertIds.clear();
     state.nextColor = 0;
+    state.zoneRows.clear();
+    state.zoneRowsDeviceId = null;
 
     // The API lists devices newest first.
     for (const entry of loaded) {
@@ -671,13 +1845,15 @@ async function loadSnapshot() {
     for (const message of buffered) applyEvent(message);
 
     state.snapshotLoaded = true;
+    reconcileAfterSnapshot();
     renderDeviceList();
     renderAlerts();
     ensureSelection();
-    if (!state.viewInitialized) focusView(state.views.get(state.selectedId));
+    renderLiveChip();
+    if (!state.viewInitialized && state.mode === "live") focusView(selectedView());
   } catch (error) {
     if (generation !== state.snapshotGeneration) return;
-    showToast(`Could not load devices (${error.message}). Retrying...`);
+    showToast(`Could not load devices (${error.message}). Retrying...`, { tone: "danger" });
     setTimeout(() => {
       if (generation === state.snapshotGeneration && socket.current?.readyState === WebSocket.OPEN) {
         loadSnapshot();
@@ -686,7 +1862,19 @@ async function loadSnapshot() {
   }
 }
 
-// Live events -----------------------------------------------------------------------
+/** Close overlays that refer to devices or zones that no longer exist. */
+function reconcileAfterSnapshot() {
+  if (zoneEditor.isActive()) {
+    const view = state.views.get(zoneEditor.deviceId);
+    if (!view || (zoneEditor.zoneId && !view.zones.has(zoneEditor.zoneId))) zoneEditor.close();
+    else if (zoneEditor.zoneId) styleZone(view, zoneEditor.zoneId);
+  }
+  if (state.mode === "history" && !state.views.has(historyExplorer.deviceId)) {
+    setMode("live", { focus: false });
+  }
+}
+
+// Live events ------------------------------------------------------------------------------------------------
 
 function applyEvent(message) {
   switch (message.type) {
@@ -694,40 +1882,51 @@ function applyEvent(message) {
       return onDeviceCreated(message.device);
     case "device_deleted":
       return onDeviceDeleted(message.device_id);
+    case "config_updated":
+      return applyConfig(message.config);
     case "safe_zone_created":
       return onSafeZoneCreated(message.safe_zone);
+    case "safe_zone_updated":
+      return onSafeZoneUpdated(message.safe_zone);
     case "safe_zone_deleted":
       return onSafeZoneDeleted(message.device_id, message.safe_zone_id);
     case "telemetry":
       return onTelemetry(message);
+    case "alert_acknowledged":
+      return onAlertAcknowledged(message.alert);
     default:
       return undefined;
   }
 }
 
 function onDeviceCreated(device) {
-  if (state.views.has(device.id)) return;
+  if (!device || typeof device.id !== "string" || state.views.has(device.id)) return;
   const view = createView(device);
   addView(view, { prepend: true });
   renderCard(view);
   renderDeviceList();
   ensureSelection();
+  renderLiveChip();
 }
 
 function onDeviceDeleted(deviceId) {
   const view = state.views.get(deviceId);
   if (!view) return;
+  if (zoneEditor.deviceId === deviceId) zoneEditor.close();
+  if (state.mode === "history" && historyExplorer.deviceId === deviceId) setMode("live", { focus: false });
   removeView(view);
   removeAlertsFor(deviceId);
   renderDeviceList();
   renderAlerts();
   ensureSelection();
+  renderLiveChip();
 }
 
 function onSafeZoneCreated(zone) {
-  const view = state.views.get(zone.device_id);
+  const view = zone ? state.views.get(zone.device_id) : null;
   if (!view || !addZone(view, zone)) return;
   renderCard(view);
+  renderZoneRows(view);
   // Opened before the simulator ran: show the new zone straight away.
   if (!state.viewInitialized) {
     map.fitBounds(view.zones.get(zone.id).circle.getBounds(), { padding: [40, 40], maxZoom: FIX_ZOOM });
@@ -735,17 +1934,35 @@ function onSafeZoneCreated(zone) {
   }
 }
 
+function onSafeZoneUpdated(zone) {
+  const view = zone ? state.views.get(zone.device_id) : null;
+  if (!view) return;
+  updateZone(view, zone);
+  renderCard(view);
+  renderZoneRows(view);
+}
+
 function onSafeZoneDeleted(deviceId, zoneId) {
   const view = state.views.get(deviceId);
   if (!view) return;
-  removeZone(view, zoneId);
+  if (zoneEditor.isEditing(deviceId, zoneId)) {
+    zoneEditor.close();
+    showToast("The safe zone you were editing was deleted.", { tone: "warning" });
+  }
+  if (!removeZone(view, zoneId)) return;
   renderCard(view);
+  renderZoneRows(view);
+}
+
+function onAlertAcknowledged(alert) {
+  if (updateAlert(alert)) renderAlerts();
 }
 
 let resyncTimer = null;
 
 function onTelemetry(message) {
   const point = message.telemetry;
+  if (!point) return;
   const view = state.views.get(point.device_id);
   if (!view) {
     // We missed this device's creation somehow; reload rather than guess.
@@ -758,27 +1975,33 @@ function onTelemetry(message) {
   if (isNewerThanLatest(view, point)) {
     // The server's verdict is authoritative for the zones it evaluated.
     view.zoneStatus = new Map(
-      message.geofence_status
-        .filter((status) => view.zones.has(status.safe_zone_id))
+      (message.geofence_status ?? [])
+        .filter((status) => {
+          const entry = view.zones.get(status.safe_zone_id);
+          return entry && zoneActive(entry.zone);
+        })
         .map((status) => [status.safe_zone_id, { inside: status.inside, distance_m: status.distance_m }]),
     );
     setLatest(view, point);
     const latlng = [point.latitude, point.longitude];
-    if (!state.viewInitialized) {
-      map.setView(latlng, FIX_ZOOM);
-      state.viewInitialized = true;
-    } else if (state.follow && state.selectedId === view.device.id) {
-      map.panTo(latlng, { animate: true, duration: 0.5 });
+    if (state.mode === "live") {
+      if (!state.viewInitialized) {
+        map.setView(latlng, FIX_ZOOM);
+        state.viewInitialized = true;
+      } else if (state.follow && state.selectedId === view.device.id && !zoneEditor.isActive()) {
+        map.panTo(latlng, { animate: true, duration: 0.5 });
+      }
     }
   }
 
-  if (message.alerts_triggered.length > 0) {
-    for (const alert of message.alerts_triggered) insertAlert(alert, { fresh: true });
+  const triggered = (message.alerts_triggered ?? []).filter((alert) => insertAlert(alert, { fresh: true }));
+  if (triggered.length > 0) {
     renderAlerts();
+    for (const alert of triggered) announceAlert(alert);
   }
 }
 
-// WebSocket ------------------------------------------------------------------------
+// WebSocket ----------------------------------------------------------------------------------------------------
 
 const socket = {
   current: null,
@@ -798,7 +2021,7 @@ function connect() {
   clearTimeout(socket.timer);
   if (socket.current) return;
   if (!navigator.onLine) {
-    setConnection("disconnected", "Disconnected", "The browser is offline");
+    setConnection("disconnected", "Offline", "The browser is offline");
     return;
   }
   const scheme = location.protocol === "https:" ? "wss:" : "ws:";
@@ -810,7 +2033,7 @@ function connect() {
     socket.delay = RECONNECT_MIN_MS;
     socket.lastMessageAt = Date.now();
     socket.everConnected = true;
-    setConnection("connected", "Connected");
+    setConnection("connected", "Live");
   });
   ws.addEventListener("message", (event) => {
     socket.lastMessageAt = Date.now();
@@ -826,7 +2049,7 @@ function connect() {
 function scheduleReconnect() {
   clearTimeout(socket.timer);
   if (!navigator.onLine) {
-    setConnection("disconnected", "Disconnected", "The browser is offline");
+    setConnection("disconnected", "Offline", "The browser is offline");
     return;
   }
   // Exponential backoff with a little jitter, capped at RECONNECT_MAX_MS.
@@ -879,31 +2102,100 @@ setInterval(() => {
 window.addEventListener("offline", () => {
   dropSocket();
   clearTimeout(socket.timer);
-  setConnection("disconnected", "Disconnected", "The browser is offline");
+  setConnection("disconnected", "Offline", "The browser is offline");
 });
 window.addEventListener("online", () => {
   socket.delay = RECONNECT_MIN_MS;
   connect();
 });
 
-// Misc ------------------------------------------------------------------------------
+// Mobile bottom sheet ------------------------------------------------------------------------------------------
+
+function setSheet(open) {
+  ui.app.dataset.sheet = open ? "open" : "closed";
+  for (const button of [ui.sheetToggle, ui.sheetHandle]) button.setAttribute("aria-expanded", String(open));
+  ui.sheetToggle.setAttribute("aria-label", open ? "Show the map" : "Show devices and alerts");
+  ui.sheetToggleLabel.textContent = open ? "Map" : "Devices";
+  ui.sheetToggle.querySelector(".icon")?.replaceWith(icon(open ? "map" : "menu", { size: 18 }));
+  // Off-screen sheet content should not be reachable with Tab on mobile.
+  ui.sidebarBody.inert = isCompact() && !open;
+}
+
+function collapseSheet() {
+  if (isCompact()) setSheet(false);
+}
+
+const toggleSheet = () => setSheet(ui.app.dataset.sheet !== "open");
+ui.sheetToggle.addEventListener("click", toggleSheet);
+ui.sheetHandle.addEventListener("click", toggleSheet);
+ui.sidebarHeader.addEventListener("click", (event) => {
+  if (isCompact() && !event.target.closest("button, a, input, label")) toggleSheet();
+});
+mobileQuery.addEventListener("change", () => setSheet(ui.app.dataset.sheet === "open"));
+
+// Keyboard --------------------------------------------------------------------------------------------------------
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+  if (zoneEditor.isActive()) {
+    event.preventDefault();
+    zoneEditor.close();
+  } else if (isCompact() && ui.app.dataset.sheet === "open") {
+    setSheet(false);
+  }
+});
+
+// Toasts -------------------------------------------------------------------------------------------------------------
 
 let toastTimer = null;
 
-function showToast(text) {
-  ui.toast.textContent = text;
+/**
+ * Show a short message over the map.
+ * @param {string} text
+ * @param {{tone?: "info"|"success"|"warning"|"danger"|"live", action?: {label: string, onClick: () => void}}} [options]
+ */
+function showToast(text, { tone = "info", action = null } = {}) {
+  const children = [h("span", { className: "toast__text" }, text)];
+  if (action) {
+    children.push(
+      h(
+        "button",
+        {
+          type: "button",
+          className: "toast__action",
+          onclick: () => {
+            ui.toast.hidden = true;
+            action.onClick();
+          },
+        },
+        action.label,
+      ),
+    );
+  }
+  children.push(
+    h(
+      "button",
+      { type: "button", className: "toast__close", "aria-label": "Dismiss", onclick: () => (ui.toast.hidden = true) },
+      icon("x", { size: 14 }),
+    ),
+  );
+  ui.toast.replaceChildren(...children);
+  ui.toast.dataset.tone = tone;
   ui.toast.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    ui.toast.hidden = true;
-  }, 5000);
+  toastTimer = setTimeout(() => (ui.toast.hidden = true), tone === "info" ? 4500 : 7000);
 }
+
+// Start ----------------------------------------------------------------------------------------------------------------
 
 // Keep "x s ago" labels fresh.
 setInterval(() => {
   for (const view of state.views.values()) renderLastFix(view);
 }, 5000);
 
+setSheet(false);
+renderNotifyToggle();
 renderDeviceList();
 renderAlerts();
+renderInspector();
 connect();

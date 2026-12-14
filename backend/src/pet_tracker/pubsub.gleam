@@ -15,7 +15,9 @@ import gleam/erlang/process.{type Monitor, type Name, type Pid, type Subject}
 import gleam/json.{type Json}
 import gleam/otp/actor
 import gleam/otp/supervision.{type ChildSpecification}
+import pet_tracker/domain/alert.{type Alert}
 import pet_tracker/domain/device.{type Device}
+import pet_tracker/domain/device_config.{type DeviceConfig}
 import pet_tracker/domain/safe_zone.{type SafeZone}
 import pet_tracker/domain/uuid.{type Uuid}
 import pet_tracker/ingest.{type Ingested}
@@ -25,9 +27,15 @@ import wisp
 pub type Event {
   DeviceCreated(Device)
   DeviceDeleted(Uuid)
+  /// A device's remote configuration changed (new `config_version`).
+  ConfigUpdated(DeviceConfig)
   SafeZoneCreated(SafeZone)
+  SafeZoneUpdated(SafeZone)
   SafeZoneDeleted(device_id: Uuid, safe_zone_id: Uuid)
+  /// One stored telemetry point. A batch upload publishes one event per
+  /// accepted point, oldest first.
   TelemetryIngested(Ingested)
+  AlertAcknowledged(Alert)
 }
 
 /// Which events a subscriber receives.
@@ -155,9 +163,11 @@ pub fn event_device_id(event: Event) -> Uuid {
   case event {
     DeviceCreated(created) -> created.id
     DeviceDeleted(id) -> id
-    SafeZoneCreated(zone) -> zone.device_id
+    ConfigUpdated(config) -> config.device_id
+    SafeZoneCreated(zone) | SafeZoneUpdated(zone) -> zone.device_id
     SafeZoneDeleted(device_id:, ..) -> device_id
     TelemetryIngested(ingested) -> ingested.telemetry.device_id
+    AlertAcknowledged(acknowledged) -> acknowledged.device_id
   }
 }
 
@@ -223,7 +233,7 @@ fn send_if_running(pubsub: Subject(Message), message: Message) -> Bool {
 // JSON -----------------------------------------------------------------------
 
 /// Encode an event as the JSON frame sent to WebSocket clients. The `type`
-/// field discriminates the event kind.
+/// field discriminates the event kind. No event ever carries a collar token.
 pub fn event_to_json(event: Event) -> Json {
   case event {
     DeviceCreated(created) ->
@@ -236,9 +246,19 @@ pub fn event_to_json(event: Event) -> Json {
         #("type", json.string("device_deleted")),
         #("device_id", uuid.to_json(id)),
       ])
+    ConfigUpdated(config) ->
+      json.object([
+        #("type", json.string("config_updated")),
+        #("config", device_config.to_json(config)),
+      ])
     SafeZoneCreated(zone) ->
       json.object([
         #("type", json.string("safe_zone_created")),
+        #("safe_zone", safe_zone.to_json(zone)),
+      ])
+    SafeZoneUpdated(zone) ->
+      json.object([
+        #("type", json.string("safe_zone_updated")),
         #("safe_zone", safe_zone.to_json(zone)),
       ])
     SafeZoneDeleted(device_id:, safe_zone_id:) ->
@@ -251,6 +271,12 @@ pub fn event_to_json(event: Event) -> Json {
       json.object([
         #("type", json.string("telemetry")),
         ..ingest.to_json_fields(ingested)
+      ])
+    AlertAcknowledged(acknowledged) ->
+      json.object([
+        #("type", json.string("alert_acknowledged")),
+        #("device_id", uuid.to_json(acknowledged.device_id)),
+        #("alert", alert.to_json(acknowledged)),
       ])
   }
 }

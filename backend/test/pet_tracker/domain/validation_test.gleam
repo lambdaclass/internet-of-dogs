@@ -70,3 +70,27 @@ pub fn number_decoder_reports_float_expectation_test() {
     json.parse("true", validation.number_decoder())
   assert expected == "Float"
 }
+
+pub fn object_keys_are_sorted_test() {
+  assert json.parse(
+      "{\"b\": 1, \"a\": null, \"c\": [1]}",
+      validation.object_keys(),
+    )
+    == Ok(["a", "b", "c"])
+  assert json.parse("{}", validation.object_keys()) == Ok([])
+  let assert Error(_) = json.parse("[]", validation.object_keys())
+}
+
+pub fn check_patch_fields_test() {
+  let check = fn(fields) {
+    validation.check_patch_fields(fields, editable: ["a", "b"], read_only: [
+      "id",
+    ])
+  }
+  assert check(["a"]) == Ok(Nil)
+  assert check(["a", "b", "id"]) == Ok(Nil)
+  assert check(["a", "z"]) == Error("Unknown field: z (allowed: a, b)")
+  assert check([]) == Error("Request body must include at least one of: a, b")
+  assert check(["id"])
+    == Error("Request body must include at least one of: a, b")
+}

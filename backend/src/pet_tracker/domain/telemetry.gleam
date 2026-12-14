@@ -67,8 +67,15 @@ pub type NewTelemetry {
 }
 
 pub fn request_decoder() -> Decoder(TelemetryRequest) {
-  let number = validation.number_decoder()
   use device_id <- decode.field("device_id", decode.string)
+  point_decoder(device_id)
+}
+
+/// Decode the per-point fields of a telemetry payload, everything except
+/// `device_id`, which is supplied by the caller. Batch uploads use this for
+/// each item of `points`.
+pub fn point_decoder(device_id: String) -> Decoder(TelemetryRequest) {
+  let number = validation.number_decoder()
   use latitude <- decode.field("latitude", number)
   use longitude <- decode.field("longitude", number)
   use recorded_at <- optional_field("recorded_at", decode.string)

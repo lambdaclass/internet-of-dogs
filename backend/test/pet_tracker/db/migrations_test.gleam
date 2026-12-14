@@ -332,7 +332,11 @@ pub fn load_bundled_migrations_test() {
   let assert Ok(loaded) = migrations.load(directory)
 
   assert versions(loaded)
-    == ["001_initial_schema", "002_drop_redundant_telemetry_index"]
+    == [
+      "001_initial_schema",
+      "002_drop_redundant_telemetry_index",
+      "003_device_config_auth_and_battery_alerts",
+    ]
 
   list.each(loaded, fn(migration) {
     let assert Ok(contents) =
@@ -346,7 +350,7 @@ pub fn load_bundled_migrations_test() {
     })
   })
 
-  let assert [initial, drop_index] = loaded
+  let assert [initial, drop_index, collar_protocol] = loaded
   // 3 extensions, 5 tables, the hypertable and 5 indexes.
   assert list.length(initial.statements) == 14
   assert list.first(initial.statements)
@@ -357,6 +361,57 @@ pub fn load_bundled_migrations_test() {
   )
   assert drop_index.statements
     == ["DROP INDEX IF EXISTS idx_telemetry_device_recorded_desc"]
+
+  // One ALTER TABLE adding every devices column, three cross-field
+  // constraints (each dropped first so the file is idempotent), the alert
+  // type check swap, and acknowledged_at.
+  assert list.length(collar_protocol.statements) == 10
+  let assert Ok(add_columns) = list.first(collar_protocol.statements)
+  assert string.starts_with(add_columns, "ALTER TABLE devices\n")
+  [
+    "token_hash TEXT", "tracking_mode TEXT NOT NULL DEFAULT 'normal'",
+    "normal_interval_s INTEGER NOT NULL DEFAULT 300",
+    "CHECK (normal_interval_s BETWEEN 60 AND 3600)",
+    "live_interval_s INTEGER NOT NULL DEFAULT 30",
+    "CHECK (live_interval_s BETWEEN 15 AND 300)",
+    "eco_interval_s INTEGER NOT NULL DEFAULT 900",
+    "CHECK (eco_interval_s BETWEEN 300 AND 7200)",
+    "stationary_max_interval_s INTEGER NOT NULL DEFAULT 1800",
+    "CHECK (stationary_max_interval_s BETWEEN 60 AND 7200)",
+    "stationary_radius_m INTEGER NOT NULL DEFAULT 25",
+    "CHECK (stationary_radius_m BETWEEN 5 AND 500)",
+    "gnss_timeout_warm_s INTEGER NOT NULL DEFAULT 45",
+    "CHECK (gnss_timeout_warm_s BETWEEN 10 AND 300)",
+    "gnss_timeout_cold_s INTEGER NOT NULL DEFAULT 90",
+    "CHECK (gnss_timeout_cold_s BETWEEN 10 AND 300)",
+    "max_batches_per_wake SMALLINT NOT NULL DEFAULT 8",
+    "CHECK (max_batches_per_wake BETWEEN 1 AND 32)",
+    "config_version INTEGER NOT NULL DEFAULT 1", "CHECK (config_version >= 0)",
+    "battery_tier TEXT NOT NULL DEFAULT 'normal'",
+    "CHECK (battery_tier IN ('normal', 'low', 'critical'))",
+    "battery_tier_updated_at TIMESTAMPTZ",
+  ]
+  |> list.each(fn(fragment) {
+    assert string.contains(add_columns, fragment)
+  })
+  [
+    "ALTER TABLE devices DROP CONSTRAINT IF EXISTS devices_intervals_order",
+    "ALTER TABLE devices DROP CONSTRAINT IF EXISTS devices_stationary_max_ge_normal",
+    "ALTER TABLE devices DROP CONSTRAINT IF EXISTS devices_gnss_timeouts_order",
+    "ALTER TABLE alerts DROP CONSTRAINT IF EXISTS alerts_alert_type_check",
+    "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS acknowledged_at TIMESTAMPTZ",
+  ]
+  |> list.each(fn(statement) {
+    assert list.contains(collar_protocol.statements, statement)
+  })
+  assert list.contains(
+    collar_protocol.statements,
+    "ALTER TABLE alerts ADD CONSTRAINT alerts_alert_type_check\n    CHECK (alert_type IN ('exited_safe_zone', 'entered_safe_zone', 'low_battery', 'critical_battery'))",
+  )
+  assert list.contains(
+    collar_protocol.statements,
+    "ALTER TABLE devices ADD CONSTRAINT devices_intervals_order\n    CHECK (live_interval_s <= normal_interval_s AND normal_interval_s <= eco_interval_s)",
+  )
 }
 
 pub fn load_missing_directory_test() {

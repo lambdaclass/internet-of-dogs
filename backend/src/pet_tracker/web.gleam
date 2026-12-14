@@ -84,6 +84,11 @@ pub fn conflict(message: String) -> Response {
   error_response(409, message)
 }
 
+/// Mark a response that carries a secret (a collar token) as not cacheable.
+pub fn no_store(response: Response) -> Response {
+  wisp.set_header(response, "cache-control", "no-store")
+}
+
 pub fn method_not_allowed(allowed: List(Method)) -> Response {
   wisp.method_not_allowed(allowed)
   |> wisp.json_body(json.to_string(error_body("Method not allowed")))

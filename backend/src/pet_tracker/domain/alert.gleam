@@ -1,4 +1,5 @@
-//// Alerts raised when a device crosses a safe zone boundary.
+//// Alerts raised when a device crosses a safe zone boundary or its battery
+//// runs low.
 
 import gleam/float
 import gleam/json.{type Json}
@@ -10,13 +11,18 @@ import pet_tracker/domain/uuid.{type Uuid}
 pub type AlertType {
   ExitedSafeZone
   EnteredSafeZone
+  /// The battery dropped into the low tier (see `pet_tracker/domain/battery`).
+  LowBattery
+  /// The battery dropped into the critical tier.
+  CriticalBattery
 }
 
 pub type Alert {
   Alert(
     id: Uuid,
     device_id: Uuid,
-    /// `None` once the safe zone that raised the alert has been deleted.
+    /// The safe zone that raised the alert. `None` for battery alerts, and
+    /// once the safe zone that raised the alert has been deleted.
     safe_zone_id: Option(Uuid),
     alert_type: AlertType,
     message: String,
@@ -24,6 +30,8 @@ pub type Alert {
     longitude: Float,
     recorded_at: Timestamp,
     created_at: Timestamp,
+    /// When a user acknowledged the alert, if they did.
+    acknowledged_at: Option(Timestamp),
   )
 }
 
@@ -32,6 +40,8 @@ pub fn type_to_string(alert_type: AlertType) -> String {
   case alert_type {
     ExitedSafeZone -> "exited_safe_zone"
     EnteredSafeZone -> "entered_safe_zone"
+    LowBattery -> "low_battery"
+    CriticalBattery -> "critical_battery"
   }
 }
 
@@ -39,11 +49,15 @@ pub fn type_from_string(value: String) -> Result(AlertType, Nil) {
   case value {
     "exited_safe_zone" -> Ok(ExitedSafeZone)
     "entered_safe_zone" -> Ok(EnteredSafeZone)
+    "low_battery" -> Ok(LowBattery)
+    "critical_battery" -> Ok(CriticalBattery)
     _ -> Error(Nil)
   }
 }
 
-/// Build the human readable message stored with an alert.
+/// Build the human readable message stored with a safe zone alert: "entered"
+/// for `EnteredSafeZone`, "left" otherwise. Battery alert messages are built
+/// by `battery.alert_message`.
 pub fn message(
   alert_type: AlertType,
   device_name device_name: String,
@@ -51,8 +65,8 @@ pub fn message(
   distance_m distance_m: Float,
 ) -> String {
   let action = case alert_type {
-    ExitedSafeZone -> " left safe zone '"
     EnteredSafeZone -> " entered safe zone '"
+    _ -> " left safe zone '"
   }
   device_name
   <> action
@@ -73,5 +87,6 @@ pub fn to_json(alert: Alert) -> Json {
     #("longitude", json.float(alert.longitude)),
     #("recorded_at", time.to_json(alert.recorded_at)),
     #("created_at", time.to_json(alert.created_at)),
+    #("acknowledged_at", json.nullable(alert.acknowledged_at, time.to_json)),
   ])
 }

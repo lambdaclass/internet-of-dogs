@@ -3,9 +3,12 @@ import gleam/erlang/process.{type Subject}
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/string
 import gleam/time/timestamp
 import pet_tracker/domain/alert.{Alert}
+import pet_tracker/domain/battery
 import pet_tracker/domain/device.{Device}
+import pet_tracker/domain/device_config.{DeviceConfig}
 import pet_tracker/domain/geofence.{ZoneStatus}
 import pet_tracker/domain/safe_zone.{SafeZone}
 import pet_tracker/domain/telemetry.{Telemetry}
@@ -42,6 +45,32 @@ fn make_device(device_id: Uuid) -> device.Device {
     name: "Luna",
     hardware_id: "collar-001",
     created_at: at(0),
+    has_token: True,
+    battery_tier: battery.Normal,
+    config: device_config.default(device_id),
+  )
+}
+
+fn make_config(device_id: Uuid) -> device_config.DeviceConfig {
+  DeviceConfig(
+    ..device_config.default(device_id),
+    config_version: 2,
+    tracking_mode: device_config.Live,
+  )
+}
+
+fn make_acknowledged_alert(device_id: Uuid) -> alert.Alert {
+  Alert(
+    id: id("9b2f4c1e-3d5a-4e6f-8a7b-1c2d3e4f5a6b"),
+    device_id:,
+    safe_zone_id: None,
+    alert_type: alert.LowBattery,
+    message: "Luna battery is low (19%)",
+    latitude: -34.6007,
+    longitude: -58.3806,
+    recorded_at: at(30),
+    created_at: at(31),
+    acknowledged_at: Some(at(90)),
   )
 }
 
@@ -91,6 +120,7 @@ fn make_ingested(device_id: Uuid) -> ingest.Ingested {
         longitude: -58.3806,
         recorded_at: at(30),
         created_at: at(31),
+        acknowledged_at: None,
       ),
     ],
   )
@@ -147,12 +177,15 @@ pub fn all_devices_receives_every_event_test() {
     pubsub.DeviceCreated(make_device(device_a())),
     pubsub.SafeZoneCreated(make_zone(device_a())),
     pubsub.TelemetryIngested(make_ingested(device_a())),
+    pubsub.ConfigUpdated(make_config(device_a())),
+    pubsub.SafeZoneUpdated(make_zone(device_b())),
+    pubsub.AlertAcknowledged(make_acknowledged_alert(device_b())),
     pubsub.SafeZoneDeleted(device_id: device_b(), safe_zone_id: zone_id()),
     pubsub.DeviceDeleted(device_b()),
   ]
   publish_all(bus, published)
 
-  assert receive_n(events, 5) == published
+  assert receive_n(events, 8) == published
   assert_no_event(bus, events)
 }
 
@@ -173,6 +206,28 @@ pub fn device_only_skips_other_devices_test() {
     == [
       pubsub.TelemetryIngested(make_ingested(device_a())),
       pubsub.SafeZoneDeleted(device_id: device_a(), safe_zone_id: zone_id()),
+    ]
+  assert_no_event(bus, events)
+}
+
+pub fn device_only_filters_new_event_types_test() {
+  let bus = start_pubsub()
+  let events = subscribe(bus, DeviceOnly(device_a()))
+
+  publish_all(bus, [
+    pubsub.ConfigUpdated(make_config(device_b())),
+    pubsub.ConfigUpdated(make_config(device_a())),
+    pubsub.SafeZoneUpdated(make_zone(device_b())),
+    pubsub.SafeZoneUpdated(make_zone(device_a())),
+    pubsub.AlertAcknowledged(make_acknowledged_alert(device_b())),
+    pubsub.AlertAcknowledged(make_acknowledged_alert(device_a())),
+  ])
+
+  assert receive_n(events, 3)
+    == [
+      pubsub.ConfigUpdated(make_config(device_a())),
+      pubsub.SafeZoneUpdated(make_zone(device_a())),
+      pubsub.AlertAcknowledged(make_acknowledged_alert(device_a())),
     ]
   assert_no_event(bus, events)
 }
@@ -407,21 +462,118 @@ pub fn telemetry_json_matches_rest_response_test() {
     == "{\"type\":\"telemetry\"," <> rest_fields
 }
 
+pub fn config_updated_json_test() {
+  let decoder = {
+    use event_type <- decode.field("type", decode.string)
+    use config <- decode.field("config", device_config.decoder())
+    decode.success(#(event_type, config))
+  }
+  assert json.parse(
+      encode(pubsub.ConfigUpdated(make_config(device_a()))),
+      decoder,
+    )
+    == Ok(#("config_updated", make_config(device_a())))
+  // The frame is exactly {"type": ..., "config": <DeviceConfig>}.
+  assert encode(pubsub.ConfigUpdated(make_config(device_a())))
+    == "{\"type\":\"config_updated\",\"config\":"
+    <> json.to_string(device_config.to_json(make_config(device_a())))
+    <> "}"
+}
+
+pub fn safe_zone_updated_json_test() {
+  let zone = SafeZone(..make_zone(device_a()), active: False, radius_m: 80.0)
+  assert encode(pubsub.SafeZoneUpdated(zone))
+    == "{\"type\":\"safe_zone_updated\",\"safe_zone\":"
+    <> json.to_string(safe_zone.to_json(zone))
+    <> "}"
+  let decoder = {
+    use active <- decode.subfield(["safe_zone", "active"], decode.bool)
+    use radius_m <- decode.subfield(["safe_zone", "radius_m"], decode.float)
+    decode.success(#(active, radius_m))
+  }
+  assert json.parse(encode(pubsub.SafeZoneUpdated(zone)), decoder)
+    == Ok(#(False, 80.0))
+}
+
+pub fn alert_acknowledged_json_test() {
+  let acknowledged = make_acknowledged_alert(device_a())
+  assert encode(pubsub.AlertAcknowledged(acknowledged))
+    == "{\"type\":\"alert_acknowledged\",\"device_id\":\""
+    <> uuid.to_string(device_a())
+    <> "\",\"alert\":"
+    <> json.to_string(alert.to_json(acknowledged))
+    <> "}"
+  let decoder = {
+    use alert_type <- decode.subfield(["alert", "alert_type"], decode.string)
+    use acknowledged_at <- decode.subfield(
+      ["alert", "acknowledged_at"],
+      decode.string,
+    )
+    decode.success(#(alert_type, acknowledged_at))
+  }
+  assert json.parse(encode(pubsub.AlertAcknowledged(acknowledged)), decoder)
+    == Ok(#("low_battery", "2026-01-01T00:01:30Z"))
+}
+
+pub fn telemetry_json_carries_battery_alerts_test() {
+  let ingested =
+    Ingested(..make_ingested(device_a()), alerts_triggered: [
+      Alert(
+        ..make_acknowledged_alert(device_a()),
+        alert_type: alert.CriticalBattery,
+        acknowledged_at: None,
+      ),
+    ])
+  let decoder =
+    decode.at(
+      ["alerts_triggered"],
+      decode.list({
+        use alert_type <- decode.field("alert_type", decode.string)
+        use safe_zone_id <- decode.field(
+          "safe_zone_id",
+          decode.optional(decode.string),
+        )
+        decode.success(#(alert_type, safe_zone_id))
+      }),
+    )
+  assert json.parse(encode(pubsub.TelemetryIngested(ingested)), decoder)
+    == Ok([#("critical_battery", None)])
+}
+
+pub fn device_created_json_never_carries_a_token_test() {
+  let encoded = encode(pubsub.DeviceCreated(make_device(device_a())))
+  assert !string.contains(encoded, "device_token")
+  assert !string.contains(encoded, "token_hash")
+  assert json.parse(encoded, decode.at(["device", "has_token"], decode.bool))
+    == Ok(True)
+  assert json.parse(
+      encoded,
+      decode.at(["device", "config", "config_version"], decode.int),
+    )
+    == Ok(1)
+}
+
 pub fn every_event_has_a_type_test() {
   let types = [
     pubsub.DeviceCreated(make_device(device_a())),
     pubsub.DeviceDeleted(device_a()),
+    pubsub.ConfigUpdated(make_config(device_a())),
     pubsub.SafeZoneCreated(make_zone(device_a())),
+    pubsub.SafeZoneUpdated(make_zone(device_a())),
     pubsub.SafeZoneDeleted(device_id: device_a(), safe_zone_id: zone_id()),
     pubsub.TelemetryIngested(make_ingested(device_a())),
+    pubsub.AlertAcknowledged(make_acknowledged_alert(device_a())),
   ]
   assert list.map(types, fn(event) { json.parse(encode(event), type_field()) })
     == [
       Ok("device_created"),
       Ok("device_deleted"),
+      Ok("config_updated"),
       Ok("safe_zone_created"),
+      Ok("safe_zone_updated"),
       Ok("safe_zone_deleted"),
       Ok("telemetry"),
+      Ok("alert_acknowledged"),
     ]
 }
 
@@ -432,4 +584,12 @@ pub fn event_device_id_test() {
       pubsub.TelemetryIngested(make_ingested(device_a())),
     )
     == device_a()
+  assert pubsub.event_device_id(pubsub.ConfigUpdated(make_config(device_b())))
+    == device_b()
+  assert pubsub.event_device_id(pubsub.SafeZoneUpdated(make_zone(device_b())))
+    == device_b()
+  assert pubsub.event_device_id(
+      pubsub.AlertAcknowledged(make_acknowledged_alert(device_b())),
+    )
+    == device_b()
 }

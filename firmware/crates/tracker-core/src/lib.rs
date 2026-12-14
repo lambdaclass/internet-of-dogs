@@ -1,24 +1,46 @@
 //! Portable, hardware-agnostic core of the pet-tracker collar firmware.
 //!
-//! The crate is `#![no_std]`, allocation-free and free of `unsafe`. It holds the
-//! domain model shared by the ESP32-S3 board firmware and the host simulator:
+//! The crate is `#![no_std]`, allocation-free and free of `unsafe`. It holds
+//! the domain model and the decision logic shared by the ESP32-S3 board
+//! firmware and the host simulator:
 //!
-//! - [`battery`]: validated state of charge and the power-saving tier policy.
-//! - [`cycle`]: tracking modes, battery protection, and wake-cycle actions.
 //! - [`telemetry`]: validated GNSS fixes, shaped after the backend
 //!   `POST /api/v1/telemetry` payload.
+//! - [`battery`]: validated state of charge and the power-saving tier policy,
+//!   with hysteresis.
+//! - [`config`]: the validated, backend-tunable [`DeviceConfig`].
+//! - [`backoff`]: upload outcomes and the jittered exponential backoff.
+//! - [`policy`]: movement detection and the adaptive duty cycle.
+//! - [`rtc_state`]: CRC32-protected state retained across deep sleep, and
+//!   the boot-loop breaker.
+//! - [`cycle`]: tracking modes and the wake-cycle controller
+//!   ([`run_wake_cycle`]).
 //! - [`ports`]: traits through which the core reaches hardware.
+//! - [`wire`]: bounds-checked little-endian cursors for binary layouts.
 //! - [`error`]: the top-level firmware error taxonomy.
 
 #![no_std]
 
+pub mod backoff;
 pub mod battery;
+pub mod config;
 pub mod cycle;
 pub mod error;
+pub mod policy;
 pub mod ports;
+pub mod rtc_state;
 pub mod telemetry;
+pub mod wire;
 
-pub use battery::{BatteryPercent, BatteryTier, classify_battery_tier};
-pub use cycle::{CycleAction, TrackingMode, effective_mode};
+pub use backoff::{BackoffPolicy, BackoffState, UploadOutcome};
+pub use battery::{
+    BatteryPercent, BatterySnapshot, BatteryTier, classify_battery_tier,
+    classify_battery_tier_with_hysteresis,
+};
+pub use config::{ConfigError, DeviceConfig};
+pub use cycle::{
+    CycleAction, TrackingMode, WakePorts, WakeSummary, effective_mode, run_wake_cycle,
+};
 pub use error::FirmwareError;
+pub use rtc_state::{RtcState, RtcStateError};
 pub use telemetry::{Coordinates, FixError, MicroDegrees, TelemetryFix, UnixTime};

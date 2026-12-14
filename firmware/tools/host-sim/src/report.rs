@@ -5,9 +5,16 @@ use std::fmt;
 use axp2101::{ControllableRail, Dc3VoltageMv, LdoVoltageMv};
 use sim7080g::Modem;
 use sim7080g::state::StateKind;
-use storage::{RecordKind, StoredRecordHeader};
-use tracker_core::battery::{CRITICAL_BATTERY_PCT, LOW_BATTERY_PCT};
-use tracker_core::{BatteryPercent, TrackingMode, classify_battery_tier, effective_mode};
+use storage::{RecordKind, StoredRecordHeader, codec};
+use tracker_core::backoff::BackoffPolicy;
+use tracker_core::battery::{
+    CRITICAL_BATTERY_PCT, CRITICAL_EXIT_PCT, LOW_BATTERY_PCT, LOW_EXIT_PCT,
+};
+use tracker_core::rtc_state::{BOOT_LOOP_PANIC_THRESHOLD, BOOT_LOOP_SLEEP_S, BOOT_LOOP_WINDOW_S};
+use tracker_core::{
+    BatteryPercent, Coordinates, DeviceConfig, RtcState, TelemetryFix, TrackingMode, UnixTime,
+    classify_battery_tier, effective_mode,
+};
 
 /// Battery levels shown in the policy table: both sides of each threshold.
 const SAMPLE_LEVELS: [u8; 6] = [
@@ -19,7 +26,7 @@ const SAMPLE_LEVELS: [u8; 6] = [
     0,
 ];
 
-/// The M0 summary report. Render it with `to_string()` or `{}`.
+/// The summary report. Render it with `to_string()` or `{}`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Summary;
 
@@ -44,7 +51,7 @@ pub fn modem_duty_cycle() -> [StateKind; 7] {
 
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "pet-tracker firmware host simulator (milestone 0)")?;
+        writeln!(f, "pet-tracker firmware host simulator (milestone 1)")?;
         write_tracker_core(f)?;
         write_sim7080g(f)?;
         write_axp2101(f)?;
@@ -79,7 +86,38 @@ fn write_tracker_core(f: &mut fmt::Formatter<'_>) -> fmt::Result {
             format!("{tier:?}")
         )?;
     }
-    Ok(())
+    writeln!(
+        f,
+        "  hysteresis: Low exits at >= {LOW_EXIT_PCT}%, Critical exits at >= {CRITICAL_EXIT_PCT}%"
+    )?;
+
+    let policy = BackoffPolicy::DEFAULT;
+    let schedule: Vec<String> = (1..=6)
+        .map(|failures| policy.nominal_transient_delay_s(failures).to_string())
+        .collect();
+    writeln!(
+        f,
+        "  upload backoff: {} s (+-{}% jitter), auth rejection {} s",
+        schedule.join(", "),
+        policy.jitter_pct,
+        policy.auth_failure_s
+    )?;
+    let config = DeviceConfig::DEFAULT;
+    writeln!(
+        f,
+        "  default config: Normal {} s, Live {} s, Eco {} s, stationary <= {} s within {} m",
+        config.normal_interval_s,
+        config.live_interval_s,
+        config.eco_interval_s,
+        config.stationary_max_interval_s,
+        config.stationary_radius_m
+    )?;
+    writeln!(
+        f,
+        "  RTC state {} B + CRC32; boot loop: {BOOT_LOOP_PANIC_THRESHOLD} panics within \
+         {BOOT_LOOP_WINDOW_S} s -> sleep {BOOT_LOOP_SLEEP_S} s",
+        RtcState::ENCODED_LEN
+    )
 }
 
 fn write_sim7080g(f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -148,7 +186,20 @@ fn write_storage(f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f,
             "  telemetry header (32 B payload): {:02x?}",
             header.encode()
+        )?,
+        Err(error) => writeln!(f, "  telemetry header: {error}")?,
+    }
+    let minimal_fix = TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(0));
+    let mut record = [0_u8; codec::FIX_RECORD_MAX_LEN];
+    match storage::encode_fix(&minimal_fix, &mut record) {
+        Ok(len) => writeln!(
+            f,
+            "  records: fix {len}..={} B, config {} B; queue: power-loss-safe ring on `{}`, \
+             drop-oldest when full",
+            codec::FIX_RECORD_MAX_LEN,
+            codec::CONFIG_RECORD_LEN,
+            storage::TELEMETRY_PARTITION_LABEL
         ),
-        Err(error) => writeln!(f, "  telemetry header: {error}"),
+        Err(error) => writeln!(f, "  fix record: {error}"),
     }
 }

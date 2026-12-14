@@ -20,9 +20,9 @@
 //! DC1's enable bit shares register `0x80` with DC3; [`rail::rail_enable_value`]
 //! computes read-modify-write values that change exactly one rail bit.
 //!
-//! **Milestone 0 scope:** the [`driver::Axp2101`] driver is read-only
-//! (chip identification and battery status). Rail bring-up and TS-pin
-//! configuration use the pure helpers in [`rail`] from M1 onwards.
+//! **Current scope:** the [`driver::Axp2101`] driver is read-only (chip
+//! identification and battery status). Rail bring-up and TS-pin
+//! configuration use the pure helpers in [`rail`] from M2 onwards.
 
 #![no_std]
 

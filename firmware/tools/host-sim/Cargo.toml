@@ -13,6 +13,7 @@ tracker-core.workspace = true
 sim7080g.workspace = true
 axp2101.workspace = true
 storage.workspace = true
+embassy-futures.workspace = true
 
 [lints]
 workspace = true

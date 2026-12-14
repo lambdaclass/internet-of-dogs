@@ -32,6 +32,15 @@ sim7080g = { path = "crates/sim7080g" }
 axp2101 = { path = "crates/axp2101" }
 storage = { path = "crates/storage" }
 
+# Persistence. `sequential-storage` is power-loss safe and wear-levelling;
+# no default features: no alloc, no postcard, no heapless.
+sequential-storage = { version = "8.0.2", default-features = false }
+embedded-storage-async = "0.4.2"
+
+# Host-only (dev-dependencies and tools): never built for Xtensa.
+embassy-futures = "0.1"
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+
 # Embedded robustness policy. Firmware must never abort on a recoverable
 # condition: every fallible path returns a typed error instead. Unit and
 # integration tests are exempted from the panic-family lints via `clippy.toml`.

@@ -68,6 +68,12 @@ pub struct Coordinates {
 }
 
 impl Coordinates {
+    /// 0° N, 0° E. Useful as an inert placeholder in fixed-size buffers.
+    pub const ORIGIN: Self = Self {
+        latitude: MicroDegrees(0),
+        longitude: MicroDegrees(0),
+    };
+
     /// Validates latitude within ±90° and longitude within ±180°.
     ///
     /// # Errors

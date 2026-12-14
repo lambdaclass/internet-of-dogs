@@ -33,6 +33,27 @@ pub fn list(context: Context, raw_id: String) -> Response {
   }
 }
 
+/// `PATCH /api/v1/devices/:id/safe-zones/:zone_id`
+pub fn update(
+  request: Request,
+  context: Context,
+  raw_device_id: String,
+  raw_zone_id: String,
+) -> Response {
+  use device_id <- web.require_uuid(raw_device_id, "Device id")
+  use zone_id <- web.require_uuid(raw_zone_id, "Safe zone id")
+  use payload <- web.require_json(request, safe_zone.patch_decoder())
+  use patch <- web.require_valid(safe_zone.validate_patch(payload))
+  case safe_zones.update(context.db, device_id, zone_id, patch) {
+    Ok(zone) -> {
+      pubsub.publish(context.pubsub, pubsub.SafeZoneUpdated(zone))
+      web.json_response(safe_zone.to_json(zone), 200)
+    }
+    Error(db.NotFound) -> web.not_found("Safe zone not found")
+    Error(error) -> web.database_error(error)
+  }
+}
+
 /// `DELETE /api/v1/devices/:id/safe-zones/:zone_id`
 pub fn delete(
   context: Context,

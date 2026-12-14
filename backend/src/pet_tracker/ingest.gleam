@@ -1,24 +1,32 @@
-//// Telemetry ingestion pipeline.
+//// Telemetry ingestion pipeline, shared by single and batch uploads.
 ////
-//// A point is stored and evaluated against the device's safe zones inside a
-//// single transaction, so the telemetry row, the per-zone state and any
+//// Everything an upload does happens in one transaction: lock the device
+//// row, check the collar token, then for each point (oldest first) store
+//// it, evaluate it against the device's safe zones and battery tier, and
+//// record any alerts. The telemetry rows, per-zone state, battery tier and
 //// alerts are committed together or not at all.
 
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/time/timestamp.{type Timestamp}
 import pet_tracker/db.{type DbError}
 import pet_tracker/db/alerts
 import pet_tracker/db/devices
 import pet_tracker/db/geofence as geofence_db
 import pet_tracker/db/telemetry as telemetry_db
 import pet_tracker/domain/alert.{type Alert}
+import pet_tracker/domain/battery.{type BatteryTier}
 import pet_tracker/domain/device.{type Device}
+import pet_tracker/domain/device_config.{type DeviceConfig}
+import pet_tracker/domain/device_token
 import pet_tracker/domain/geofence.{type ZoneStatus, ZoneState}
 import pet_tracker/domain/telemetry.{type NewTelemetry, type Telemetry}
+import pet_tracker/domain/uuid.{type Uuid}
 import pog
 
+/// One stored telemetry point and what it triggered.
 pub type Ingested {
   Ingested(
     telemetry: Telemetry,
@@ -27,9 +35,38 @@ pub type Ingested {
   )
 }
 
-/// The JSON fields describing an ingested point. Shared by the
-/// `POST /api/v1/telemetry` response and the WebSocket `telemetry` event so
-/// both always carry the same shape.
+/// The result of a committed upload.
+pub type Outcome {
+  Outcome(
+    /// Stored points, oldest first.
+    accepted: List(Ingested),
+    /// Points skipped because the device already reported that
+    /// `recorded_at`. Geofences and battery are not evaluated for them.
+    duplicates: Int,
+    /// The device's current configuration, piggybacked on the response.
+    config: DeviceConfig,
+  )
+}
+
+pub type IngestError {
+  /// The device does not exist (`404`).
+  UnknownDevice
+  /// The device has a token and the request carries none (`401`).
+  MissingToken
+  /// The request carries a token that does not match (`403`).
+  InvalidToken
+  /// Any other database failure (`500`).
+  DatabaseFailure(DbError)
+}
+
+/// The battery tier as known while a transaction walks through the points.
+type BatteryState {
+  BatteryState(tier: BatteryTier, updated_at: Option(Timestamp))
+}
+
+/// The JSON fields describing an ingested point. Shared by the REST
+/// ingestion responses and the WebSocket `telemetry` event so both always
+/// carry the same shape.
 pub fn to_json_fields(ingested: Ingested) -> List(#(String, Json)) {
   [
     #("telemetry", telemetry.to_json(ingested.telemetry)),
@@ -41,43 +78,131 @@ pub fn to_json_fields(ingested: Ingested) -> List(#(String, Json)) {
   ]
 }
 
-/// Store a telemetry point and update geofence state.
+/// Store points uploaded by a collar and evaluate geofences and battery tier
+/// for each of them.
 ///
-/// Errors:
-/// - `NotFound` when the device does not exist.
-/// - `Conflict` when the device already reported a point with the same
-///   `recorded_at`; geofences are not evaluated again in that case.
+/// `points` must all belong to `device_id` and are processed in the given
+/// order; batch uploads sort them oldest first beforehand. `token` is the
+/// collar token presented with the request, if any.
 pub fn ingest(
   conn: pog.Connection,
-  point: NewTelemetry,
-) -> Result(Ingested, DbError) {
+  device_id: Uuid,
+  points: List(NewTelemetry),
+  token: Option(String),
+) -> Result(Outcome, IngestError) {
   pog.transaction(conn, fn(tx) {
     // Locking the device row serialises ingestion per device, which makes
-    // the read-decide-write cycle on `safe_zone_states` race free.
-    use device <- result.try(devices.lock(tx, point.device_id))
-    use stored <- result.try(telemetry_db.insert(tx, point))
-    use evaluations <- result.try(geofence_db.evaluate(
-      tx,
-      stored.device_id,
-      stored.recorded_at,
-    ))
-    use alerts_triggered <- result.try(
-      list.try_map(evaluations, apply_evaluation(tx, device, stored, _)),
-    )
-    Ok(Ingested(
-      telemetry: stored,
-      geofence_status: list.map(evaluations, fn(evaluation) {
-        evaluation.status
+    // the read-decide-write cycles on `safe_zone_states` and the battery
+    // tier race free.
+    use locked <- result.try(
+      devices.lock(tx, device_id)
+      |> result.map_error(fn(error) {
+        case error {
+          db.NotFound -> UnknownDevice
+          error -> DatabaseFailure(error)
+        }
       }),
-      alerts_triggered: option.values(alerts_triggered),
-    ))
+    )
+    use _ <- result.try(authorize(locked, token))
+    store_all(tx, locked, points)
+    |> result.map_error(DatabaseFailure)
   })
   |> result.map_error(fn(error) {
     case error {
       pog.TransactionRolledBack(error) -> error
-      pog.TransactionQueryError(error) -> db.QueryFailed(error)
+      pog.TransactionQueryError(error) -> DatabaseFailure(db.QueryFailed(error))
     }
   })
+}
+
+/// Check the collar token against the locked device's stored digest.
+fn authorize(
+  locked: devices.Locked,
+  token: Option(String),
+) -> Result(Nil, IngestError) {
+  case
+    device_token.authorize(expected_hash: locked.token_hash, provided: token)
+  {
+    device_token.Authorized -> Ok(Nil)
+    device_token.MissingToken -> Error(MissingToken)
+    device_token.InvalidToken -> Error(InvalidToken)
+  }
+}
+
+fn store_all(
+  tx: pog.Connection,
+  locked: devices.Locked,
+  points: List(NewTelemetry),
+) -> Result(Outcome, DbError) {
+  let device = locked.device
+  let initial =
+    BatteryState(
+      tier: device.battery_tier,
+      updated_at: locked.battery_tier_updated_at,
+    )
+  use #(battery_state, accepted, duplicates) <- result.try(
+    list.try_fold(points, #(initial, [], 0), fn(acc, point) {
+      let #(battery_state, accepted, duplicates) = acc
+      use stored <- result.try(store_point(tx, device, battery_state, point))
+      case stored {
+        None -> Ok(#(battery_state, accepted, duplicates + 1))
+        Some(#(ingested, battery_state)) ->
+          Ok(#(battery_state, [ingested, ..accepted], duplicates))
+      }
+    }),
+  )
+  // The tier is written once per upload, after the last point moved it.
+  use _ <- result.try(case battery_state == initial, battery_state.updated_at {
+    False, Some(updated_at) ->
+      devices.save_battery_tier(tx, device.id, battery_state.tier, updated_at)
+    _, _ -> Ok(Nil)
+  })
+  Ok(Outcome(
+    accepted: list.reverse(accepted),
+    duplicates:,
+    config: device.config,
+  ))
+}
+
+/// Store one point and evaluate it. Returns `None` for a duplicate.
+fn store_point(
+  tx: pog.Connection,
+  device: Device,
+  battery_state: BatteryState,
+  point: NewTelemetry,
+) -> Result(Option(#(Ingested, BatteryState)), DbError) {
+  case telemetry_db.insert(tx, point) {
+    Error(db.Conflict) -> Ok(None)
+    Error(error) -> Error(error)
+    Ok(stored) -> {
+      use evaluations <- result.try(geofence_db.evaluate(
+        tx,
+        stored.device_id,
+        stored.recorded_at,
+      ))
+      use zone_alerts <- result.try(
+        list.try_map(evaluations, apply_evaluation(tx, device, stored, _)),
+      )
+      use #(battery_alert, battery_state) <- result.try(apply_battery(
+        tx,
+        device,
+        battery_state,
+        stored,
+      ))
+      let ingested =
+        Ingested(
+          telemetry: stored,
+          geofence_status: list.map(evaluations, fn(evaluation) {
+            evaluation.status
+          }),
+          alerts_triggered: list.append(
+            option.values(zone_alerts),
+            option.values([battery_alert]),
+          ),
+        )
+      Ok(Some(#(ingested, battery_state)))
+    }
+  }
 }
 
 fn apply_evaluation(
@@ -111,7 +236,7 @@ fn apply_evaluation(
         tx,
         alerts.NewAlert(
           device_id: device.id,
-          safe_zone_id: status.safe_zone_id,
+          safe_zone_id: Some(status.safe_zone_id),
           alert_type:,
           message: alert.message(
             alert_type,
@@ -125,6 +250,50 @@ fn apply_evaluation(
         ),
       )
       |> result.map(Some)
+    }
+  }
+}
+
+/// Advance the in-memory battery tier for a stored point, recording an alert
+/// when the battery got worse. The tier itself is persisted by `store_all`.
+fn apply_battery(
+  tx: pog.Connection,
+  device: Device,
+  state: BatteryState,
+  point: Telemetry,
+) -> Result(#(Option(Alert), BatteryState), DbError) {
+  let decision =
+    battery.decide(
+      prior_tier: state.tier,
+      prior_updated_at: state.updated_at,
+      battery_pct: point.battery_pct,
+      recorded_at: point.recorded_at,
+    )
+  case decision {
+    battery.Keep -> Ok(#(None, state))
+    battery.Advance(tier:, alert:) -> {
+      let next = BatteryState(tier:, updated_at: Some(point.recorded_at))
+      case alert, point.battery_pct {
+        Some(alert_type), Some(battery_pct) ->
+          alerts.insert(
+            tx,
+            alerts.NewAlert(
+              device_id: device.id,
+              safe_zone_id: None,
+              alert_type:,
+              message: battery.alert_message(
+                tier,
+                device_name: device.name,
+                battery_pct:,
+              ),
+              latitude: point.latitude,
+              longitude: point.longitude,
+              recorded_at: point.recorded_at,
+            ),
+          )
+          |> result.map(fn(created) { #(Some(created), next) })
+        _, _ -> Ok(#(None, next))
+      }
     }
   }
 }

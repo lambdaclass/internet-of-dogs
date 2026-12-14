@@ -1,14 +1,20 @@
 import gleam/dynamic/decode.{type Decoder}
+import gleam/option.{type Option}
 import gleam/time/timestamp.{type Timestamp}
 import pet_tracker/db.{type DbError}
 import pet_tracker/domain/alert.{type Alert, type AlertType, Alert}
 import pet_tracker/domain/uuid.{type Uuid}
 import pog
 
+/// The columns decoded by `decoder`, in order.
+const columns = "id::text, device_id::text, safe_zone_id::text, alert_type,
+  message, latitude, longitude, recorded_at, created_at, acknowledged_at"
+
 pub type NewAlert {
   NewAlert(
     device_id: Uuid,
-    safe_zone_id: Uuid,
+    /// The safe zone that raised the alert; `None` for battery alerts.
+    safe_zone_id: Option(Uuid),
     alert_type: AlertType,
     message: String,
     latitude: Float,
@@ -19,16 +25,13 @@ pub type NewAlert {
 
 pub fn insert(conn: pog.Connection, new: NewAlert) -> Result(Alert, DbError) {
   pog.query(
-    "INSERT INTO alerts (
-       device_id, safe_zone_id, alert_type, message, latitude, longitude,
-       recorded_at
-     )
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
-     RETURNING id::text, device_id::text, safe_zone_id::text, alert_type,
-               message, latitude, longitude, recorded_at, created_at",
+    "INSERT INTO alerts (device_id, safe_zone_id, alert_type, message, "
+    <> "latitude, longitude, recorded_at) "
+    <> "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING "
+    <> columns,
   )
   |> pog.parameter(db.uuid_param(new.device_id))
-  |> pog.parameter(db.uuid_param(new.safe_zone_id))
+  |> pog.parameter(pog.nullable(db.uuid_param, new.safe_zone_id))
   |> pog.parameter(pog.text(alert.type_to_string(new.alert_type)))
   |> pog.parameter(pog.text(new.message))
   |> pog.parameter(pog.float(new.latitude))
@@ -46,18 +49,36 @@ pub fn list_for_device(
   limit: Int,
 ) -> Result(List(Alert), DbError) {
   pog.query(
-    "SELECT id::text, device_id::text, safe_zone_id::text, alert_type,
-            message, latitude, longitude, recorded_at, created_at
-     FROM alerts
-     WHERE device_id = $1
-     ORDER BY recorded_at DESC, created_at DESC
-     LIMIT $2",
+    "SELECT "
+    <> columns
+    <> " FROM alerts WHERE device_id = $1"
+    <> " ORDER BY recorded_at DESC, created_at DESC LIMIT $2",
   )
   |> pog.parameter(db.uuid_param(device_id))
   |> pog.parameter(pog.int(limit))
   |> pog.returning(decoder())
   |> pog.execute(conn)
   |> db.all
+}
+
+/// Mark an alert as acknowledged, scoped to its device so an alert cannot be
+/// acknowledged through another device's URL. Acknowledging again keeps the
+/// original `acknowledged_at`. Returns `NotFound` if no such alert exists.
+pub fn acknowledge(
+  conn: pog.Connection,
+  device_id: Uuid,
+  alert_id: Uuid,
+) -> Result(Alert, DbError) {
+  pog.query(
+    "UPDATE alerts SET acknowledged_at = COALESCE(acknowledged_at, NOW()) "
+    <> "WHERE id = $1 AND device_id = $2 RETURNING "
+    <> columns,
+  )
+  |> pog.parameter(db.uuid_param(alert_id))
+  |> pog.parameter(db.uuid_param(device_id))
+  |> pog.returning(decoder())
+  |> pog.execute(conn)
+  |> db.one(when_empty: db.NotFound)
 }
 
 fn decoder() -> Decoder(Alert) {
@@ -70,6 +91,10 @@ fn decoder() -> Decoder(Alert) {
   use longitude <- decode.field(6, decode.float)
   use recorded_at <- decode.field(7, db.timestamptz_decoder())
   use created_at <- decode.field(8, db.timestamptz_decoder())
+  use acknowledged_at <- decode.field(
+    9,
+    decode.optional(db.timestamptz_decoder()),
+  )
   decode.success(Alert(
     id:,
     device_id:,
@@ -80,6 +105,7 @@ fn decoder() -> Decoder(Alert) {
     longitude:,
     recorded_at:,
     created_at:,
+    acknowledged_at:,
   ))
 }
 

@@ -3,10 +3,15 @@ import gleam/list
 import gleam/time/timestamp
 import pet_tracker/db
 import pet_tracker/db/telemetry as telemetry_db
+import pet_tracker/domain/alert
+import pet_tracker/domain/device_config
+import pet_tracker/domain/device_token
+import pet_tracker/domain/geofence
 import pet_tracker/domain/query_params
 import pet_tracker/domain/telemetry
+import pet_tracker/domain/telemetry_batch
 import pet_tracker/domain/uuid
-import pet_tracker/ingest
+import pet_tracker/ingest.{type Outcome}
 import pet_tracker/pubsub
 import pet_tracker/web.{type Context}
 import wisp.{type Request, type Response}
@@ -18,19 +23,114 @@ pub fn create(request: Request, context: Context) -> Response {
     payload,
     now: timestamp.system_time(),
   ))
-  case ingest.ingest(context.db, point) {
-    Ok(ingested) -> {
+  use outcome <- require_ingested(ingest.ingest(
+    context.db,
+    point.device_id,
+    [point],
+    device_token.from_headers(request.headers),
+  ))
+  let config = #("config", device_config.to_json(outcome.config))
+  case outcome.accepted {
+    [ingested, ..] -> {
       // The transaction has committed, so the point is safe to broadcast.
       pubsub.publish(context.pubsub, pubsub.TelemetryIngested(ingested))
-      json.object(ingest.to_json_fields(ingested))
+      json.object(list.append(ingest.to_json_fields(ingested), [config]))
       |> web.json_response(201)
     }
-    Error(db.NotFound) -> web.not_found("Device not found")
-    Error(db.Conflict) ->
-      web.conflict(
-        "Telemetry for this device and recorded_at has already been received",
+    [] ->
+      json.object([
+        #(
+          "error",
+          json.string(
+            "Telemetry for this device and recorded_at has already been received",
+          ),
+        ),
+        config,
+      ])
+      |> web.json_response(409)
+  }
+}
+
+/// `POST /api/v1/telemetry/batch`
+pub fn create_batch(request: Request, context: Context) -> Response {
+  use payload <- web.require_json(request, telemetry_batch.request_decoder())
+  let now = timestamp.system_time()
+  use batch <- web.require_valid(telemetry_batch.validate(payload, now:))
+  use outcome <- require_ingested(ingest.ingest(
+    context.db,
+    batch.device_id,
+    telemetry_batch.in_chronological_order(batch.points, now:),
+    device_token.from_headers(request.headers),
+  ))
+  let counts = [
+    #("accepted", json.int(list.length(outcome.accepted))),
+    #("duplicates", json.int(outcome.duplicates)),
+  ]
+  let config = #("config", device_config.to_json(outcome.config))
+  case list.last(outcome.accepted) {
+    Error(Nil) ->
+      json.object([
+        #(
+          "error",
+          json.string(
+            "All telemetry points in batch have already been received",
+          ),
+        ),
+        ..list.append(counts, [config])
+      ])
+      |> web.json_response(409)
+    Ok(newest) -> {
+      // Oldest first, so live clients draw the trail and alerts in order.
+      list.each(outcome.accepted, fn(ingested) {
+        pubsub.publish(context.pubsub, pubsub.TelemetryIngested(ingested))
+      })
+      json.object(
+        list.flatten([
+          counts,
+          [
+            #(
+              "telemetry",
+              json.array(outcome.accepted, fn(ingested) {
+                telemetry.to_json(ingested.telemetry)
+              }),
+            ),
+            #(
+              "geofence_status",
+              json.array(newest.geofence_status, geofence.status_to_json),
+            ),
+            #(
+              "alerts_triggered",
+              json.array(
+                list.flat_map(outcome.accepted, fn(ingested) {
+                  ingested.alerts_triggered
+                }),
+                alert.to_json,
+              ),
+            ),
+            config,
+          ],
+        ]),
       )
-    Error(error) -> web.database_error(error)
+      |> web.json_response(201)
+    }
+  }
+}
+
+/// Map ingestion failures to responses. The device is checked before the
+/// token, so an unknown device is `404` whether or not a token was sent.
+fn require_ingested(
+  result: Result(Outcome, ingest.IngestError),
+  next: fn(Outcome) -> Response,
+) -> Response {
+  case result {
+    Ok(outcome) -> next(outcome)
+    Error(ingest.UnknownDevice) -> web.not_found("Device not found")
+    Error(ingest.MissingToken) ->
+      web.error_response(401, "Missing device token")
+      |> wisp.set_header("www-authenticate", "Bearer")
+    Error(ingest.InvalidToken) ->
+      web.error_response(403, "Invalid device token")
+    Error(ingest.DatabaseFailure(error)) -> web.database_error(error)
   }
 }
 

@@ -1,7 +1,10 @@
 import gleam/dynamic/decode
 import gleam/json
+import gleam/option.{None, Some}
 import gleam/time/timestamp
-import pet_tracker/domain/safe_zone.{NewSafeZone, SafeZone, SafeZoneRequest}
+import pet_tracker/domain/safe_zone.{
+  NewSafeZone, SafeZone, SafeZonePatch, SafeZoneRequest,
+}
 import pet_tracker/domain/uuid
 
 fn request(
@@ -117,4 +120,117 @@ pub fn to_json_round_trip_test() {
 
   let encoded = json.to_string(safe_zone.to_json(original))
   assert json.parse(encoded, decoder) == Ok(original)
+}
+
+// Partial updates -----------------------------------------------------------------
+
+fn stored_zone() -> safe_zone.SafeZone {
+  let assert Ok(id) = uuid.parse("11111111-2222-4333-8444-555555555555")
+  let assert Ok(device_id) = uuid.parse("0f8fad5b-d9cb-469f-a165-70867728950e")
+  SafeZone(
+    id:,
+    device_id:,
+    name: "Home Yard",
+    center_lat: -34.6037,
+    center_lng: -58.3816,
+    radius_m: 150.0,
+    active: True,
+    created_at: timestamp.from_unix_seconds(1_767_225_600),
+  )
+}
+
+fn parse_patch(body: String) -> Result(safe_zone.SafeZonePatch, String) {
+  let assert Ok(request) = json.parse(body, safe_zone.patch_decoder())
+  safe_zone.validate_patch(request)
+}
+
+fn no_change() -> safe_zone.SafeZonePatch {
+  SafeZonePatch(
+    name: None,
+    center_lat: None,
+    center_lng: None,
+    radius_m: None,
+    active: None,
+  )
+}
+
+pub fn patch_toggle_active_test() {
+  assert parse_patch("{\"active\": false}")
+    == Ok(SafeZonePatch(..no_change(), active: Some(False)))
+}
+
+pub fn patch_accepts_integer_numbers_and_trims_name_test() {
+  assert parse_patch(
+      "{\"name\": \"  Park \", \"center_lat\": -34, \"center_lng\": -58, \"radius_m\": 200}",
+    )
+    == Ok(SafeZonePatch(
+      name: Some("Park"),
+      center_lat: Some(-34.0),
+      center_lng: Some(-58.0),
+      radius_m: Some(200.0),
+      active: None,
+    ))
+}
+
+pub fn patch_validates_each_field_test() {
+  assert parse_patch("{\"name\": \"  \"}") == Error("name must not be empty")
+  assert parse_patch("{\"center_lat\": 91}")
+    == Error("center_lat must be between -90.0 and 90.0")
+  assert parse_patch("{\"center_lng\": -180.5}")
+    == Error("center_lng must be between -180.0 and 180.0")
+  assert parse_patch("{\"radius_m\": 0}")
+    == Error("radius_m must be greater than 0 and at most 100000")
+  assert parse_patch("{\"radius_m\": 100001}")
+    == Error("radius_m must be greater than 0 and at most 100000")
+  let assert Ok(_) = parse_patch("{\"radius_m\": 100000}")
+}
+
+pub fn patch_rejects_unknown_and_empty_bodies_test() {
+  assert parse_patch("{\"radius\": 10}")
+    == Error(
+      "Unknown field: radius (allowed: name, center_lat, center_lng, radius_m, active)",
+    )
+  assert parse_patch("{}")
+    == Error(
+      "Request body must include at least one of: name, center_lat, center_lng, radius_m, active",
+    )
+  // Read-only fields of the SafeZone JSON may be echoed back but are ignored.
+  assert parse_patch("{\"id\": \"x\", \"created_at\": \"y\"}")
+    == Error(
+      "Request body must include at least one of: name, center_lat, center_lng, radius_m, active",
+    )
+  let body = json.to_string(safe_zone.to_json(stored_zone()))
+  let assert Ok(patch) = parse_patch(body)
+  assert safe_zone.apply_patch(stored_zone(), patch) == stored_zone()
+}
+
+pub fn patch_decoder_rejects_wrong_types_test() {
+  let assert Error(json.UnableToDecode([
+    decode.DecodeError(expected: "Bool", found: "String", path: ["active"]),
+    ..
+  ])) = json.parse("{\"active\": \"no\"}", safe_zone.patch_decoder())
+  let assert Error(json.UnableToDecode([
+    decode.DecodeError(found: "Nil", path: ["name"], ..),
+    ..
+  ])) = json.parse("{\"name\": null}", safe_zone.patch_decoder())
+}
+
+pub fn apply_patch_merges_test() {
+  let zone = stored_zone()
+  assert safe_zone.apply_patch(
+      zone,
+      SafeZonePatch(..no_change(), radius_m: Some(80.0)),
+    )
+    == SafeZone(..zone, radius_m: 80.0)
+  assert safe_zone.apply_patch(zone, no_change()) == zone
+}
+
+pub fn resets_state_only_for_geometry_or_activation_changes_test() {
+  let zone = stored_zone()
+  assert !safe_zone.resets_state(zone, zone)
+  assert !safe_zone.resets_state(zone, SafeZone(..zone, name: "Garden"))
+  assert safe_zone.resets_state(zone, SafeZone(..zone, active: False))
+  assert safe_zone.resets_state(zone, SafeZone(..zone, radius_m: 151.0))
+  assert safe_zone.resets_state(zone, SafeZone(..zone, center_lat: -34.6))
+  assert safe_zone.resets_state(zone, SafeZone(..zone, center_lng: -58.38))
 }

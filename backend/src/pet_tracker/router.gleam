@@ -1,4 +1,4 @@
-import gleam/http.{Delete, Get, Post}
+import gleam/http.{Delete, Get, Patch, Post}
 import gleam/http/request
 import pet_tracker/handlers/alerts
 import pet_tracker/handlers/devices
@@ -43,10 +43,24 @@ pub fn handle_request(request: Request, context: Context) -> Response {
     ["api", "v1", "devices", _, "safe-zones"], _ ->
       web.method_not_allowed([Get, Post])
 
+    ["api", "v1", "devices", id, "safe-zones", zone_id], Patch ->
+      safe_zones.update(request, context, id, zone_id)
     ["api", "v1", "devices", id, "safe-zones", zone_id], Delete ->
       safe_zones.delete(context, id, zone_id)
     ["api", "v1", "devices", _, "safe-zones", _], _ ->
-      web.method_not_allowed([Delete])
+      web.method_not_allowed([Patch, Delete])
+
+    ["api", "v1", "devices", id, "config"], Get ->
+      devices.show_config(context, id)
+    ["api", "v1", "devices", id, "config"], Patch ->
+      devices.update_config(request, context, id)
+    ["api", "v1", "devices", _, "config"], _ ->
+      web.method_not_allowed([Get, Patch])
+
+    ["api", "v1", "devices", id, "rotate-token"], Post ->
+      devices.rotate_token(context, id)
+    ["api", "v1", "devices", _, "rotate-token"], _ ->
+      web.method_not_allowed([Post])
 
     ["api", "v1", "devices", id, "latest"], Get -> telemetry.latest(context, id)
     ["api", "v1", "devices", _, "latest"], _ -> web.method_not_allowed([Get])
@@ -59,8 +73,17 @@ pub fn handle_request(request: Request, context: Context) -> Response {
       alerts.list(request, context, id)
     ["api", "v1", "devices", _, "alerts"], _ -> web.method_not_allowed([Get])
 
+    ["api", "v1", "devices", id, "alerts", alert_id, "ack"], Post ->
+      alerts.acknowledge(context, id, alert_id)
+    ["api", "v1", "devices", _, "alerts", _, "ack"], _ ->
+      web.method_not_allowed([Post])
+
     ["api", "v1", "telemetry"], Post -> telemetry.create(request, context)
     ["api", "v1", "telemetry"], _ -> web.method_not_allowed([Post])
+
+    ["api", "v1", "telemetry", "batch"], Post ->
+      telemetry.create_batch(request, context)
+    ["api", "v1", "telemetry", "batch"], _ -> web.method_not_allowed([Post])
 
     _, _ -> web.not_found("Not found")
   }

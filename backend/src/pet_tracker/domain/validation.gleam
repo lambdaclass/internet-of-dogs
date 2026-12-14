@@ -3,9 +3,11 @@
 //// Every validator returns `Error(message)` with a human readable message
 //// that is safe to return to API clients.
 
+import gleam/dict
 import gleam/dynamic/decode.{type Decoder}
 import gleam/float
 import gleam/int
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
@@ -109,5 +111,51 @@ pub fn rfc3339(value: String, field: String) -> Result(Timestamp, String) {
         field
         <> " must be an RFC 3339 timestamp with timezone, e.g. 2026-01-01T12:00:00Z",
       )
+  }
+}
+
+// Partial updates -------------------------------------------------------------
+
+/// The keys of a JSON object, sorted so error messages are deterministic.
+pub fn object_keys() -> Decoder(List(String)) {
+  decode.dict(decode.string, decode.dynamic)
+  |> decode.map(fn(object) { list.sort(dict.keys(object), string.compare) })
+}
+
+/// A field that may be absent but, when present, must decode with `inner`.
+pub fn present_field(
+  name: String,
+  inner: Decoder(a),
+  next: fn(Option(a)) -> Decoder(b),
+) -> Decoder(b) {
+  decode.optional_field(name, None, decode.map(inner, Some), next)
+}
+
+/// Shared by every partial-update endpoint: every key must be editable or
+/// read-only, and at least one editable key must be present.
+pub fn check_patch_fields(
+  fields: List(String),
+  editable editable: List(String),
+  read_only read_only: List(String),
+) -> Result(Nil, String) {
+  let unknown =
+    list.find(fields, fn(field) {
+      !list.contains(editable, field) && !list.contains(read_only, field)
+    })
+  case unknown, list.any(fields, list.contains(editable, _)) {
+    Ok(field), _ ->
+      Error(
+        "Unknown field: "
+        <> field
+        <> " (allowed: "
+        <> string.join(editable, ", ")
+        <> ")",
+      )
+    Error(Nil), False ->
+      Error(
+        "Request body must include at least one of: "
+        <> string.join(editable, ", "),
+      )
+    Error(Nil), True -> Ok(Nil)
   }
 }

@@ -58,17 +58,21 @@ These are the main decisions to settle in Phase 1. Input is welcome (see [Contri
 - **App platform:** native versus cross-platform, and whether a web client should come first.
 - **Enclosure:** size, weight, ingress protection, collar attachment, and ease of manufacturing.
 
-## Hardware research
+## Research
 
-Early Phase 1 findings and component trade-offs used to inform hardware selection and power budgeting. For the full analysis—including datasheet power tables, battery-life math, regional cellular caveats, antenna/enclosure constraints, and prototyping dev kits—see [docs/hardware-research.md](docs/hardware-research.md).
+Phase 1 findings and trade-offs behind the hardware and backend choices. Each subsection below summarizes a research document in the `research/` directory.
 
-### Target collar constraints
+### Hardware
+
+Early Phase 1 findings and component trade-offs used to inform hardware selection and power budgeting. For the full analysis—including datasheet power tables, battery-life math, regional cellular caveats, antenna/enclosure constraints, and prototyping dev kits—see [research/hardware-research.md](research/hardware-research.md). For how these targets compare with commercial trackers (Tractive, Fi, PitPat, Garmin, AirTag) on weight, battery, cost, and lock-in, see [research/COMPARISONS.md](research/COMPARISONS.md).
+
+#### Target collar constraints
 
 - **Weight & size:** ~25–45 g total (narrow PCB <= 25–30 mm wide to sit cleanly along the collar strap).
 - **Battery:** single-cell 3.7 V LiPo, typically 300 mAh (cats / small dogs) to 500–1000 mAh (medium / large dogs).
 - **Durability:** IP67/IP68 weatherproofing, sealed charging (magnetic pogo pins or gasketed port), and shock resistance.
 
-### Connectivity candidates
+#### Connectivity candidates
 
 | Option | Reference hardware | Power & footprint | Coverage & recurring cost | Main trade-off |
 | --- | --- | --- | --- | --- |
@@ -77,15 +81,19 @@ Early Phase 1 findings and component trade-offs used to inform hardware selectio
 | **LoRa / LoRaWAN** | Semtech SX1262 or LR1110 + nRF52840 | Ultra-low (<2 uA sleep) | No SIM or carrier plan | Depends on gateway coverage or a dedicated receiver; unsuitable as the sole radio in most cities. |
 | **BLE / Wi-Fi scan** *(companion)* | nRF52840 / nRF5340 / nRF7002 | Very low (passive scan) | Short range (home / owner proximity) | Detects "at home" to keep GNSS and cellular off, plus enables last-meter finding (RSSI + buzzer/LED). |
 
-### Power & tracking strategy
+#### Power & tracking strategy
 
 Continuous 1 Hz GNSS tracking (~6–30 mW for wearable-class L1 receivers, ~65–120 mW for older modules) combined with cellular reporting limits a 500 mAh LiPo to roughly **1–1.5 days** (~2 days over LoRaWAN). To reach **1–3+ weeks** of battery life, the collar should default to **duty-cycled tracking**—sleeping at <0.5 mW when stationary (via an ultra-low-power accelerometer) or at home (via known Wi-Fi/BLE), taking periodic A-GNSS hot fixes while moving—and reserve continuous tracking for an on-demand **live / lost-pet mode**.
 
-### Phase 2 prototyping paths
+#### Phase 2 prototyping paths
 
 - **LTE-M + GNSS + Wi-Fi/BLE:** Nordic Thingy:91 X or nRF9151 DK.
 - **LTE Cat-1 bis (immediate 4G testing in LATAM/global):** Quectel EG915U or SIMCom A7670SA dev board + u-blox MAX-M10S + nRF52840 / ESP32-C6.
 - **LoRa / modular:** RAKwireless WisBlock (RAK4631 + GNSS + accelerometer).
+
+### Backend and database
+
+The Phase 1 / MVP backend stack is **Gleam on the BEAM** with **PostgreSQL / TimescaleDB + PostGIS**. TimescaleDB + PostGIS was chosen over ClickHouse, QuestDB, InfluxDB, and VictoriaMetrics because it keeps append-heavy time-series telemetry (hypertables), geodetic geofencing (PostGIS `GEOGRAPHY` on WGS 84), and ACID relational state (devices, safe zones, zone state, and alerts) in a single database, so telemetry ingestion, deduplication, geofence evaluation, and alert creation run in one transaction. The BEAM's lightweight processes and OTP supervision suit concurrent telemetry ingestion and live WebSocket fan-out, and Gleam adds static typing plus a native PostgreSQL driver (`pog`). The stack is validated in the containerized [`backend/`](backend/README.md) prototype; the device ingress protocol, authentication, and scaling remain open. For the full database comparison, runtime evaluation, and open questions, see [research/backend-and-database.md](research/backend-and-database.md).
 
 ## Planned features
 

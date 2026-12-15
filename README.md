@@ -28,7 +28,7 @@ flowchart LR
         power["Battery + power management"]
         gnss --> mcu
         power --> mcu
-        mcu --> radio
+        mcu <--> radio
     end
 
     backend["Backend / telemetry service"]

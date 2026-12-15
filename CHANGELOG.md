@@ -17,8 +17,11 @@ which.
 ## [Unreleased]
 
 Everything on `main` from `08fe8f9` to `c08073b` (2026-12-11 to 2026-12-15),
-plus the V2 protocol entries from [#16], which land on `main` when that pull
-request merges.
+plus the V2 protocol entries from [#16] (merged since, as `b18b977`). [#17]
+(power budget), [#19] (prototype enclosure, listed below as not yet merged)
+and [#18] (M4 firmware) merged after that and are not fully synced here yet.
+The V4 verification entries from [#N] land on `main` when that pull request
+merges.
 
 ### Added
 
@@ -350,6 +353,70 @@ request merges.
   design. Linked from the new "Prototype enclosure" subsection of
   [README.md](README.md#prototype-enclosure).
 
+**Verification, Milestone V4** ([#N], not yet merged; details in [firmware/README.md](firmware/README.md#deterministic-fault-simulation-host-sim-vopr))
+
+- `host-sim vopr` (`firmware/tools/host-sim/src/vopr/`): a seeded,
+  deterministic end-to-end fault simulation in the style of TigerBeetle's
+  VOPR.
+  - It runs the real `run_wake_cycle`, `TelemetryQueue` and `ConfigStore`
+    over `SimNorFlash`, and `ModemSession` over `SimModem`, wake by wake,
+    against the real backend or the in-process mock.
+  - Every upload is a real HTTP request through a seeded fault-injecting
+    TCP reverse proxy. Its actions: drop; `504` after the backend
+    committed; injected `500`/`502`/`503`/`429` (`Retry-After: 30`); hold
+    and deliver after newer requests; a relay `201` with late delivery
+    (stale points for the geofence and battery tiers); late duplicates; and
+    a config `PATCH` before or between uploads.
+  - The schedule adds `5xx`/`429` storms, coverage outages, power cuts at
+    flash operations in all three tear modes, future-dated (malformed)
+    fixes, and eviction from a 2-sector queue pre-filled with a backlog.
+  - Five fault profiles (`mix`, `storm`, `flash-cuts`, `reorder-config`,
+    `eviction-malformed`; `--profile auto` picks `seed % 5`).
+  - A fault-free recovery tail must converge within a bound computed from
+    the queue length, `max_batches_per_wake` and the malformed fixes still
+    queued.
+  - An independent oracle checks the backend's history, alerts and
+    configuration:
+    - exactly-once storage of every durably queued fix that was not evicted
+      or dropped as malformed, with no fabricated rows and equal payloads;
+    - FIFO eviction, and the `RtcState` drop counters;
+    - no 0-to-1 flash bit writes and no queue reformat;
+    - a monotonic `config_version` that converges to the backend's;
+    - exactly one alert per real zone or battery tier transition.
+  - A SHA-256 trace hash with no ids, tokens or wall-clock time, so the same
+    seed gives the same hash against the mock and the real backend.
+    `--check-determinism` re-runs the first seed; `--concurrency-check`
+    races 10 `PATCH` + `POST` pairs.
+  - A failure prints the seed, profile, wake, invariant, details, trace
+    tail and replay command, and exits 1.
+  - xoshiro256** (seeded with SplitMix64) and SHA-256 (checked against the
+    NIST vectors) are written in the module: no new dependency, and neither
+    `Cargo.lock` changed.
+- `BackendApi::get_config` and a `GET /api/v1/devices/:id/config` route in
+  the in-process mock backend.
+- CI job `vopr-e2e` ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
+  - 5 curated seeds (`0x5eed0000` to `0x5eed0004`, one per profile) x 50
+    wakes against `backend/docker-compose.yml`;
+  - the determinism re-run and the concurrency smoke test;
+  - a `psql` check that the database holds exactly the rows and devices
+    the run reported, with no duplicate `(device_id, recorded_at)` and no
+    future-dated row;
+  - seeds and trace hashes in the job summary.
+- [.github/workflows/vopr-nightly.yml](.github/workflows/vopr-nightly.yml):
+  30 random seeds x 60 wakes daily at 04:00 UTC with the same checks.
+  `workflow_dispatch` takes `seeds_count`, `wakes`, and `seed` with
+  `profile` to replay one seed.
+- Tests: 18 library unit tests in `src/vopr/` and 6 integration tests in
+  `tests/vopr_mock.rs` (all five profiles against the mock with every fault
+  class exercised, same seed same hash, different seeds different hashes,
+  the oracle rejecting injected violations, the concurrency smoke test, and
+  the replay command).
+- Finding, not fixed: with `max_batches_per_wake = 1`, or in the Critical
+  tier, a malformed fix in the oldest batch stalls the telemetry queue,
+  because the wake cycle isolates a rejected batch only within one wake
+  ([ROADMAP.md](ROADMAP.md) gap 6). VOPR keeps `max_batches_per_wake` in
+  2 to 6.
+
 ### Changed
 
 - Backend schema management: the first-boot init script was replaced by
@@ -401,6 +468,12 @@ request merges.
   the protocol tests check the real responses. No behavior change ([#16]).
 - [#7]'s 45,360-config grid stays as an auxiliary check; the shared vectors
   are the authoritative parity check ([#16]).
+- [check-host.sh](firmware/scripts/check-host.sh), and so CI
+  `firmware-host`, also runs `host-sim vopr --mock` with the five curated
+  seeds, the determinism re-run and the concurrency smoke test ([#N]).
+- `host-sim` `e2e`: `PlanBattery`, `SimClock`, `cgnsinf` and a few
+  constants became `pub(crate)` so `vopr` reuses them. No behavior change
+  ([#N]).
 
 ### Removed
 
@@ -424,8 +497,9 @@ Rows follow merge order on `main`: [#4] merged before [#2]. [#9] and [#10]
 merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
 `dc4e893`, [#12] (`476661b`) between `dc4e893` and `9379c1d`, and [#14]
 (`33c9fb2`) and [#15] (`c08073b`) after `9379c1d`. They change documentation
-only (no tests, image size, or CI jobs), so they have no rows. The last row
-is [#16] (V2), not yet merged.
+only (no tests, image size, or CI jobs), so they have no rows. [#16] (V2)
+has since merged as `b18b977`; rows for that merge and for [#17], [#18] and
+[#19] are not added yet. The last row is [#N] (V4), not yet merged.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -437,6 +511,7 @@ is [#16] (V2), not yet merged.
 | `dc4e893` | [#8] M2 | 290 + 4 doctests | 40 (19 `tracker-core`, 7 `storage`, 13 `sim7080g`, 1 `axp2101`) | 2 x 6,702 | 225,376 B (7.16 %) | 208 | 3, green |
 | `9379c1d` | [#13] M3 (code + host E2E) | 353 + 8 doctests | 45 (19 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`) | 2 x 6,702 | 463,856 B (14.75 %) | 208 | 3, green |
 | `feat/protocol-v2` (not merged) | [#16] V2 protocol | 375 + 8 doctests | 45 (unchanged) | 2 x 6,702 | unchanged | 229 | 3, green on `ba1ec46` (before the `c08073b` merge) |
+| `feat/vopr-v4` (not merged) | [#N] V4 VOPR | 457 + 8 doctests | 55 (none added) | 2 x 6,702 | unchanged | 229 | 4 plus the nightly workflow; not yet run on GitHub Actions |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
@@ -446,9 +521,66 @@ Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 238,480 B (+7.59 percentage points of `app0`). From the backend prototype to
 migrations, the backend gained 43 tests; B1 added 78 more. V2 ([#16]) adds 22
 firmware tests (the two `protocol_vectors.rs` suites) and 21 backend tests.
+V4 ([#N]) adds 24 firmware tests (18 `host-sim` library units in
+`src/vopr/`, 6 in `tests/vopr_mock.rs`) to the 433 + 8 doctests at its base,
+`7e6d565`.
 
 Where each number comes from:
 
+- **Firmware tests on the V4 branch ([#N]):** measured by running
+  `./firmware/scripts/check-host.sh`: 465 passed (457 tests plus 8
+  doctests), 0 failed, 0 ignored. By crate: `tracker-core` 150, `sim7080g`
+  159, `storage` 41, `axp2101` 42, `host-sim` 65 (34 library units, 18 of
+  them in `src/vopr/`, plus 10 + 2 + 8 + 5 + 6 integration tests); the
+  doctests are 7 in `sim7080g` and 1 in `axp2101`. The VOPR suites are the
+  only new tests, so the base `7e6d565` has 433 + 8 (derived, not re-run
+  separately; it matches [firmware/README.md](firmware/README.md) at that
+  commit). The whole script took 21 s with a warm build cache, and
+  `tests/vopr_mock.rs` 0.39 s. The host toolchain was rustc 1.99.1.
+- **VOPR against the live Compose backend ([#N]):** measured locally (macOS,
+  Docker Compose v5.8.1, debug build) against an isolated Compose project
+  (`-p pet-tracker-v4`, API on port 18084):
+  - The CI command (5 curated seeds x 50 wakes, determinism re-run,
+    concurrency smoke test): all passed, in 1.3 s of suite time on the first
+    run and 1.4 s when the CI job's steps were replayed on a fresh stack.
+    The trace hashes were identical to the mock backend's:
+    - `0x5eed0000` (storm):
+      `aaad290bbf1f995befe65a05b16aeee46cf80231acfdb6548887ab49b29a6466`
+    - `0x5eed0001` (flash-cuts):
+      `6ab0c879c545b9efe233dffb954823ee4fcf3126336c7f199d70629c411d55fd`
+    - `0x5eed0002` (reorder-config):
+      `049fb7e2900c1e2ec40181f5cc0db31ce3d6c89af78c3cdf5783a604628620eb`
+    - `0x5eed0003` (eviction-malformed):
+      `671579ce3ce8ef5cd8fe2784445fd4bab2feef5e69a962eab7f00cbc841e7f99`
+    - `0x5eed0004` (mix):
+      `090c05d984f63d71897ade5c5d9d3542826e4fd2c111d635b215ff0309ef07c5`
+
+    `psql` then found 383 telemetry rows (383 reported), 7 devices, no
+    duplicate `(device_id, recorded_at)`, no future-dated row, and 97 alerts.
+  - The nightly job's steps on a fresh stack (30 random seeds x 60 wakes):
+    all passed in 8.1 s. `psql` found 2,096 rows (2,096 reported), 32
+    devices, no duplicates, no future-dated row, and 517 alerts. Across the
+    30 seeds:
+    - the proxy handled 1,428 requests: 950 forwarded, 60 dropped, 89
+      `504` after commit, 117 injected statuses, 50 held, 30 relayed, 67
+      late duplicates, and 65 patches before forwarding (8 of them between
+      batches), with 147 late releases;
+    - 123 queue and 54 config power cuts hit (tears Before/Midway/After
+      66/54/57), with 177 brown-outs;
+    - 408 fixes were evicted and 49 malformed fixes dropped;
+    - the backend saw 31 stale geofence points, 31 stale battery points,
+      and 360 duplicates.
+  - Also passing: 5 random seeds x 60 wakes (1.2 s), a 30-seed run
+    (7.5 s), and a replay of `0x5eed0003` x 60 wakes through the nightly
+    workflow's `seed` input (307 rows, as reported). After the first three
+    runs on one stack, the database held 2,991 rows: 2,969 from VOPR runs
+    and 22 from the two concurrency smoke tests, over 44 devices, with no
+    duplicates.
+- **VOPR mock sweeps ([#N]):** 400 random seeds x 60 wakes in a release
+  build, all passed (5.7 s of simulation; 3.5 min of wall time on macOS,
+  where every request's TCP connection left a socket in `TIME_WAIT`). After
+  the last code change, 100 random seeds x 60 wakes passed in 1.4 s, using
+  at most 70 % of any run's convergence bound.
 - **Firmware tests on the V2 branch ([#16]):** measured by running
   `./firmware/scripts/check-host.sh` (which runs
   `cargo test --workspace --locked`): 383 passed (375 tests plus 8 doctests),
@@ -517,7 +649,12 @@ Where each number comes from:
   instead.
 - **CI jobs:** all three jobs (`backend-unit`, `backend-e2e`,
   `firmware-host`) are green on `b7b8069`, `ce4866b`, `1ea5c7f`, `dc4e893`,
-  and `9379c1d`. Of the docs-only merges, `2a0f9ec` ([#9]), `4756254` ([#11]),
+  and `9379c1d`. The `vopr-e2e` job and `vopr-nightly.yml` from [#N] have not
+  run on GitHub Actions at the time of writing. Their `run` steps were taken
+  from the YAML and executed locally against the isolated Compose project,
+  with only the project name and port rewritten. The nightly's input
+  validation and its failure summary (on a synthetic failing log) were
+  checked the same way. Of the docs-only merges, `2a0f9ec` ([#9]), `4756254` ([#11]),
   and `476661b` ([#12]) are green. The run for `2f072d2` ([#10]) was
   cancelled while still pending, superseded under the workflow's
   `concurrency` group by the run for `1ea5c7f`, which is green and contains
@@ -541,7 +678,8 @@ Where each number comes from:
   - firmware-encoded requests against the real backend and database in CI
     (they ran only locally, in [#13], through `host-sim e2e --backend-url`;
     V2's shared vectors check decoding and validation, not a running
-    backend);
+    backend; V4's `vopr-e2e` job from [#N] adds this check but has not run
+    in CI yet);
   - owner authentication: there is none, and since [#7] collar tokens cover
     only the two telemetry endpoints.
 
@@ -562,3 +700,7 @@ Where each number comes from:
 [#14]: https://github.com/lambdaclass/pet-tracker/pull/14
 [#15]: https://github.com/lambdaclass/pet-tracker/pull/15
 [#16]: https://github.com/lambdaclass/pet-tracker/pull/16
+[#17]: https://github.com/lambdaclass/pet-tracker/pull/17
+[#18]: https://github.com/lambdaclass/pet-tracker/pull/18
+[#19]: https://github.com/lambdaclass/pet-tracker/pull/19
+[#N]: https://github.com/lambdaclass/pet-tracker/pull/N

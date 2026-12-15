@@ -33,4 +33,11 @@ step "host-sim e2e --mock (in-process HTTP backend on 127.0.0.1, no Docker)"
 #   cargo run -p host-sim -- e2e --backend-url http://localhost:8080
 cargo run --quiet --locked -p host-sim -- e2e --mock
 
+step "host-sim vopr --mock (5 curated seeds x 50 wakes, determinism re-run, concurrency smoke)"
+# The CI job vopr-e2e runs the same seeds against backend/docker-compose.yml:
+#   cargo run -p host-sim -- vopr --backend-url http://localhost:8080 \
+#     --seeds 0x5eed0000,0x5eed0001,0x5eed0002,0x5eed0003,0x5eed0004 \
+#     --wakes 50 --check-determinism --concurrency-check
+cargo run --quiet --locked -p host-sim -- vopr --mock --wakes 50 --check-determinism --concurrency-check
+
 printf '\nAll host checks passed.\n'

@@ -2,7 +2,7 @@
 
 Open-source hardware and app for real-time GPS pet tracking.
 
-> **Status: early development, not yet tested on physical hardware.** `main` has Rust `#![no_std]` collar firmware for the LILYGO T-SIM7080G-S3 dev kit (milestones M0-M2: wake-cycle logic, power-loss-safe storage, SIM7080G and AXP2101 drivers), verified only by host tests and a Docker Xtensa build; a Gleam + TimescaleDB + PostGIS backend with versioned migrations and the collar protocol (B0-B1); an interactive OpenStreetMap PWA served by the backend (F0-F1); GitHub Actions CI; and hardware, backend, and commercial-comparison research under [`research/`](research/). Still pending: physical board bring-up, a custom PCB and enclosure, owner authentication, and field validation. [ROADMAP.md](ROADMAP.md) has what comes next, the trust model, and the known verification gaps; [CHANGELOG.md](CHANGELOG.md) has what has landed.
+> **Status: early development, not yet tested on physical hardware.** `main` has Rust `#![no_std]` collar firmware for the LILYGO T-SIM7080G-S3 dev kit (milestones M0-M2: wake-cycle logic, power-loss-safe storage, SIM7080G and AXP2101 drivers; plus the M3 code for the backend protocol and board wiring), verified only by host tests and a Docker Xtensa build; a Gleam + TimescaleDB + PostGIS backend with versioned migrations and the collar protocol (B0-B1); a single collar-backend protocol specification with golden test vectors that both test suites check ([protocol/](protocol/README.md)); an interactive OpenStreetMap PWA served by the backend (F0-F1); GitHub Actions CI; and hardware, backend, and commercial-comparison research under [`research/`](research/). Still pending: physical board bring-up, a custom PCB and enclosure, owner authentication, and field validation. [ROADMAP.md](ROADMAP.md) has what comes next, the trust model, and the known verification gaps; [CHANGELOG.md](CHANGELOG.md) has what has landed.
 
 ## Why
 
@@ -47,6 +47,8 @@ flowchart LR
 | **Backend / telemetry service** | Ingests and stores location data, evaluates geofences, triggers alerts, and exposes an API for clients. Hosted by the project, with an open-source codebase. | Gleam on the BEAM with TimescaleDB + PostGIS; dashboard endpoints are not authenticated yet. See [backend/README.md](backend/README.md). |
 | **Companion app** | Shows live location and history on a map, manages safe zones, delivers notifications, and configures the device. | A web PWA served by the backend; no native app. See [backend/README.md](backend/README.md#live-map). |
 
+The wire contract between the collar and the backend (telemetry requests, upload responses with the piggybacked configuration, configuration bounds, battery tiers, and status codes) is specified once, in [protocol/README.md](protocol/README.md). Its golden vectors in `protocol/vectors/` are read by both the firmware's `cargo test` and the backend's `gleam test`, so neither side can change the contract alone.
+
 ### Open design questions
 
 The dev-kit prototype settles these provisionally; they remain open for the production design. Input is welcome (see [Contributing](#contributing)).
@@ -54,7 +56,7 @@ The dev-kit prototype settles these provisionally; they remain open for the prod
 - **Connectivity:** cellular (e.g. LTE-M or NB-IoT), LoRaWAN, BLE, or a combination. The trade-offs are range, coverage, power consumption, and recurring cost: cellular requires a SIM and data plan, while LoRaWAN depends on gateway coverage.
 - **Microcontroller and GNSS module:** power profile, time to first fix, availability, and openness of the toolchain.
 - **Power budget:** battery chemistry and capacity versus size and weight, and target battery life at a given reporting interval.
-- **Device protocol:** the prototype sends JSON over HTTPS, but firmware and backend define the format separately and already disagree on batch uploads; a single shared specification is still missing. (The backend stack is chosen; see [Backend and database](#backend-and-database).)
+- **Device protocol:** the prototype sends JSON over HTTPS, specified in [protocol/README.md](protocol/README.md) and enforced on both sides by shared test vectors. Still open: a more compact encoding for constrained links, protocol versioning, and a formal model of the upload protocol. (The backend stack is chosen; see [Backend and database](#backend-and-database).)
 - **App platform:** native versus cross-platform, and whether a web client should come first.
 - **Enclosure:** size, weight, ingress protection, collar attachment, and ease of manufacturing.
 
@@ -121,7 +123,7 @@ The project is at an early stage, which makes this the best time to shape its di
 - Use cases and feature requests from pet owners
 - Prior art and related open-source projects worth learning from
 
-To share ideas, ask questions, or start an architecture discussion, open an issue at [github.com/lambdaclass/pet-tracker/issues](https://github.com/lambdaclass/pet-tracker/issues). To work on the code, start with [backend/README.md](backend/README.md) and [firmware/README.md](firmware/README.md), which explain how to build, test, and run each component, and pick up a `Next` item from [ROADMAP.md](ROADMAP.md). There is no formal contribution guide yet.
+To share ideas, ask questions, or start an architecture discussion, open an issue at [github.com/lambdaclass/pet-tracker/issues](https://github.com/lambdaclass/pet-tracker/issues). To work on the code, start with [backend/README.md](backend/README.md) and [firmware/README.md](firmware/README.md), which explain how to build, test, and run each component, and [protocol/README.md](protocol/README.md) for the contract between them; then pick up a `Next` item from [ROADMAP.md](ROADMAP.md). There is no formal contribution guide yet.
 
 ## License
 

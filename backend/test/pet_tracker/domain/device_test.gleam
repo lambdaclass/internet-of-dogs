@@ -1,12 +1,14 @@
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/json
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import gleam/time/timestamp
 import pet_tracker/domain/battery
 import pet_tracker/domain/device.{Device, DeviceRequest, NewDevice}
 import pet_tracker/domain/device_config.{DeviceConfig}
+import pet_tracker/domain/sharing
 import pet_tracker/domain/uuid
 
 pub fn request_decoder_test() {
@@ -17,7 +19,12 @@ pub fn request_decoder_test() {
     ])
     |> json.to_string
   assert json.parse(body, device.request_decoder())
-    == Ok(DeviceRequest(name: "Luna", hardware_id: "collar-001"))
+    == Ok(DeviceRequest(
+      name: "Luna",
+      hardware_id: "collar-001",
+      map_visibility: None,
+      approximate_location: None,
+    ))
 }
 
 pub fn request_decoder_requires_fields_test() {
@@ -30,16 +37,63 @@ pub fn request_decoder_requires_fields_test() {
     )
 }
 
+fn request(name: String, hardware_id: String) -> device.DeviceRequest {
+  DeviceRequest(
+    name:,
+    hardware_id:,
+    map_visibility: None,
+    approximate_location: None,
+  )
+}
+
 pub fn validate_trims_fields_test() {
-  assert device.validate(DeviceRequest(name: "  Luna ", hardware_id: " c-1 "))
-    == Ok(NewDevice(name: "Luna", hardware_id: "c-1"))
+  assert device.validate(request("  Luna ", " c-1 "))
+    == Ok(NewDevice(
+      name: "Luna",
+      hardware_id: "c-1",
+      map_visibility: sharing.Community,
+      approximate_location: True,
+    ))
 }
 
 pub fn validate_rejects_blank_fields_test() {
-  assert device.validate(DeviceRequest(name: "   ", hardware_id: "c-1"))
+  assert device.validate(request("   ", "c-1"))
     == Error("name must not be empty")
-  assert device.validate(DeviceRequest(name: "Luna", hardware_id: ""))
+  assert device.validate(request("Luna", ""))
     == Error("hardware_id must not be empty")
+}
+
+pub fn request_decoder_accepts_sharing_settings_test() {
+  let body =
+    "{\"name\":\"Luna\",\"hardware_id\":\"c-1\",\"map_visibility\":\"lost_only\",\"approximate_location\":false}"
+  let assert Ok(parsed) = json.parse(body, device.request_decoder())
+  assert parsed.map_visibility == Some("lost_only")
+  assert parsed.approximate_location == Some(False)
+  assert device.validate(parsed)
+    == Ok(NewDevice(
+      name: "Luna",
+      hardware_id: "c-1",
+      map_visibility: sharing.LostOnly,
+      approximate_location: False,
+    ))
+}
+
+pub fn request_decoder_rejects_bad_sharing_settings_test() {
+  // null and wrong types fail decoding; unknown visibilities fail validation.
+  let assert Error(json.UnableToDecode(_)) =
+    json.parse(
+      "{\"name\":\"L\",\"hardware_id\":\"c\",\"map_visibility\":null}",
+      device.request_decoder(),
+    )
+  let assert Error(json.UnableToDecode(_)) =
+    json.parse(
+      "{\"name\":\"L\",\"hardware_id\":\"c\",\"approximate_location\":\"yes\"}",
+      device.request_decoder(),
+    )
+  assert device.validate(
+      DeviceRequest(..request("Luna", "c-1"), map_visibility: Some("public")),
+    )
+    == Error("map_visibility must be one of: community, private, lost_only")
 }
 
 fn sample_device() -> device.Device {
@@ -58,6 +112,9 @@ fn sample_device() -> device.Device {
       tracking_mode: device_config.Live,
       config_version: 3,
     ),
+    owner_id: Some(id),
+    map_visibility: sharing.LostOnly,
+    approximate_location: False,
   )
 }
 
@@ -72,6 +129,14 @@ pub fn to_json_round_trip_test() {
     use has_token <- decode.field("has_token", decode.bool)
     use battery_tier <- decode.field("battery_tier", decode.string)
     use config <- decode.field("config", device_config.decoder())
+    use map_visibility <- decode.field(
+      "map_visibility",
+      sharing.visibility_decoder(),
+    )
+    use approximate_location <- decode.field(
+      "approximate_location",
+      decode.bool,
+    )
     let assert Ok(created_at) = timestamp.parse_rfc3339(created_at)
     let assert Ok(battery_tier) = battery.tier_from_string(battery_tier)
     decode.success(Device(
@@ -82,6 +147,10 @@ pub fn to_json_round_trip_test() {
       has_token:,
       battery_tier:,
       config:,
+      // The owner id is not part of the device JSON.
+      owner_id: original.owner_id,
+      map_visibility:,
+      approximate_location:,
     ))
   }
 

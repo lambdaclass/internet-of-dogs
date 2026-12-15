@@ -3,8 +3,10 @@
 //// Everything an upload does happens in one transaction: lock the device
 //// row, check the collar token, then for each point (oldest first) store
 //// it, evaluate it against the device's safe zones and battery tier, and
-//// record any alerts. The telemetry rows, per-zone state, battery tier and
-//// alerts are committed together or not at all.
+//// record any alerts. Finally the newest stored point becomes the device's
+//// `last_location` if it is newer than the current one. The telemetry rows,
+//// per-zone state, battery tier, alerts and last location are committed
+//// together or not at all.
 
 import gleam/json.{type Json}
 import gleam/list
@@ -18,6 +20,7 @@ import pet_tracker/db/geofence as geofence_db
 import pet_tracker/db/telemetry as telemetry_db
 import pet_tracker/domain/alert.{type Alert}
 import pet_tracker/domain/battery.{type BatteryTier}
+import pet_tracker/domain/community.{type Snapshot, LastLocation, Snapshot}
 import pet_tracker/domain/device.{type Device}
 import pet_tracker/domain/device_config.{type DeviceConfig}
 import pet_tracker/domain/device_token
@@ -45,6 +48,13 @@ pub type Outcome {
     duplicates: Int,
     /// The device's current configuration, piggybacked on the response.
     config: DeviceConfig,
+    /// The device's owner, `None` for devices registered before owners
+    /// existed. Live events go to this owner only.
+    owner_id: Option(Uuid),
+    /// Set when the upload advanced the device's `last_location` and the
+    /// device has an owner: the device as the community map now sees it,
+    /// visible or not.
+    community: Option(Snapshot),
   )
 }
 
@@ -157,11 +167,54 @@ fn store_all(
       devices.save_battery_tier(tx, device.id, battery_state.tier, updated_at)
     _, _ -> Ok(Nil)
   })
+  // `accepted` is newest first, so its head is the newest stored point.
+  use community <- result.try(case accepted {
+    [newest, ..] -> advance_last_location(tx, device, newest.telemetry)
+    [] -> Ok(None)
+  })
   Ok(Outcome(
     accepted: list.reverse(accepted),
     duplicates:,
     config: device.config,
+    owner_id: device.owner_id,
+    community:,
   ))
+}
+
+/// Make `point` the device's last location unless it already has a newer
+/// one, and describe the device for the community map if it moved.
+fn advance_last_location(
+  tx: pog.Connection,
+  device: Device,
+  point: Telemetry,
+) -> Result(Option(Snapshot), DbError) {
+  use update <- result.map(devices.advance_last_location(
+    tx,
+    device.id,
+    point.latitude,
+    point.longitude,
+    point.recorded_at,
+  ))
+  case update, device.owner_id {
+    devices.Advanced(owner_display_name: Some(owner_display_name)),
+      Some(owner_id)
+    ->
+      Some(Snapshot(
+        pet_id: device.id,
+        name: device.name,
+        owner_id:,
+        owner_display_name:,
+        map_visibility: device.map_visibility,
+        approximate_location: device.approximate_location,
+        tracking_mode: device.config.tracking_mode,
+        last_location: Some(LastLocation(
+          latitude: point.latitude,
+          longitude: point.longitude,
+          recorded_at: point.recorded_at,
+        )),
+      ))
+    _, _ -> None
+  }
 }
 
 /// Store one point and evaluate it. Returns `None` for a duplicate.

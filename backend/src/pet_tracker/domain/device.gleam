@@ -2,10 +2,12 @@
 
 import gleam/dynamic/decode.{type Decoder}
 import gleam/json.{type Json}
+import gleam/option.{type Option}
 import gleam/result
 import gleam/time/timestamp.{type Timestamp}
 import pet_tracker/domain/battery.{type BatteryTier}
 import pet_tracker/domain/device_config.{type DeviceConfig}
+import pet_tracker/domain/sharing.{type MapVisibility}
 import pet_tracker/domain/time
 import pet_tracker/domain/uuid.{type Uuid}
 import pet_tracker/domain/validation
@@ -23,36 +25,80 @@ pub type Device {
     /// Battery tier as of the newest telemetry point that carried a reading.
     battery_tier: BatteryTier,
     config: DeviceConfig,
+    /// The owning account. `None` only for devices registered before
+    /// migration 004, which no owner can see.
+    owner_id: Option(Uuid),
+    /// Who else may see the device on the community map.
+    map_visibility: MapVisibility,
+    /// Whether the community map shows an approximate (~150 m) position
+    /// instead of the exact one while the pet is not lost.
+    approximate_location: Bool,
   )
 }
 
 /// The raw body of a `POST /api/v1/devices` request, before validation.
 pub type DeviceRequest {
-  DeviceRequest(name: String, hardware_id: String)
+  DeviceRequest(
+    name: String,
+    hardware_id: String,
+    map_visibility: Option(String),
+    approximate_location: Option(Bool),
+  )
 }
 
 /// A validated device registration with trimmed, non-empty fields.
 pub type NewDevice {
-  NewDevice(name: String, hardware_id: String)
+  NewDevice(
+    name: String,
+    hardware_id: String,
+    map_visibility: MapVisibility,
+    approximate_location: Bool,
+  )
 }
 
+/// `map_visibility` and `approximate_location` are optional; when present
+/// they must have the right type (`null` is rejected).
 pub fn request_decoder() -> Decoder(DeviceRequest) {
   use name <- decode.field("name", decode.string)
   use hardware_id <- decode.field("hardware_id", decode.string)
-  decode.success(DeviceRequest(name:, hardware_id:))
+  use map_visibility <- validation.present_field(
+    "map_visibility",
+    decode.string,
+  )
+  use approximate_location <- validation.present_field(
+    "approximate_location",
+    decode.bool,
+  )
+  decode.success(DeviceRequest(
+    name:,
+    hardware_id:,
+    map_visibility:,
+    approximate_location:,
+  ))
 }
 
+/// New devices are shared with the community, at an approximate position,
+/// unless the request says otherwise.
 pub fn validate(request: DeviceRequest) -> Result(NewDevice, String) {
   use name <- result.try(validation.non_empty(request.name, "name"))
   use hardware_id <- result.try(validation.non_empty(
     request.hardware_id,
     "hardware_id",
   ))
-  Ok(NewDevice(name:, hardware_id:))
+  use map_visibility <- result.try(sharing.parse_optional(
+    request.map_visibility,
+  ))
+  Ok(NewDevice(
+    name:,
+    hardware_id:,
+    map_visibility: option.unwrap(map_visibility, sharing.Community),
+    approximate_location: option.unwrap(request.approximate_location, True),
+  ))
 }
 
 /// The public fields of a device. Never includes the collar token or its
-/// digest, so the result is safe to send over REST and WebSockets.
+/// digest, so the result is safe to send over REST and WebSockets to the
+/// device's owner. Other owners only ever see a `CommunityPet`.
 pub fn to_json_fields(device: Device) -> List(#(String, Json)) {
   [
     #("id", uuid.to_json(device.id)),
@@ -62,6 +108,8 @@ pub fn to_json_fields(device: Device) -> List(#(String, Json)) {
     #("has_token", json.bool(device.has_token)),
     #("battery_tier", battery.tier_to_json(device.battery_tier)),
     #("config", device_config.to_json(device.config)),
+    #("map_visibility", sharing.visibility_to_json(device.map_visibility)),
+    #("approximate_location", json.bool(device.approximate_location)),
   ]
 }
 

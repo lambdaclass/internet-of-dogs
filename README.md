@@ -2,7 +2,7 @@
 
 Open-source hardware and app for real-time GPS pet tracking.
 
-> **Status: early development, not yet tested on physical hardware.** `main` has Rust `#![no_std]` collar firmware for the LILYGO T-SIM7080G-S3 dev kit (milestones M0-M2: wake-cycle logic, power-loss-safe storage, SIM7080G and AXP2101 drivers; plus the M3 code for the backend protocol and board wiring), verified only by host tests and a Docker Xtensa build; a Gleam + TimescaleDB + PostGIS backend with versioned migrations and the collar protocol (B0-B1); a single collar-backend protocol specification with golden test vectors that both test suites check ([protocol/](protocol/README.md)); an interactive OpenStreetMap PWA served by the backend (F0-F1); GitHub Actions CI; and hardware, backend, and commercial-comparison research under [`research/`](research/). Still pending: physical board bring-up, a custom PCB and enclosure, owner authentication, and field validation. [ROADMAP.md](ROADMAP.md) has what comes next, the trust model, and the known verification gaps; [CHANGELOG.md](CHANGELOG.md) has what has landed.
+> **Status: early development, not yet tested on physical hardware.** `main` has Rust `#![no_std]` collar firmware for the LILYGO T-SIM7080G-S3 dev kit (milestones M0-M3: wake-cycle logic, power-loss-safe storage, SIM7080G and AXP2101 drivers, and, from M3, the backend batch/config protocol and ESP32-S3 peripheral wiring), verified by host tests, a `host-sim e2e` run against the live Dockerized backend, and a Docker Xtensa build, but not yet on physical hardware; a Gleam + TimescaleDB + PostGIS backend with versioned migrations and the collar protocol (B0-B1); a single collar-backend protocol specification with golden test vectors that both test suites check ([protocol/](protocol/README.md), V2); an interactive OpenStreetMap PWA served by the backend (F0-F1); GitHub Actions CI; and hardware, firmware architecture, backend, and commercial-comparison research under [`research/`](research/). Still pending: physical board bring-up, a custom PCB and enclosure, owner authentication, and field validation. [ROADMAP.md](ROADMAP.md) has what comes next, the trust model, and the known verification gaps; [CHANGELOG.md](CHANGELOG.md) has what has landed.
 
 ## Why
 
@@ -28,7 +28,7 @@ flowchart LR
         power["Battery + power management"]
         gnss --> mcu
         power --> mcu
-        mcu --> radio
+        mcu <--> radio
     end
 
     backend["Backend / telemetry service"]
@@ -56,13 +56,13 @@ The dev-kit prototype settles these provisionally; they remain open for the prod
 - **Connectivity:** cellular (e.g. LTE-M or NB-IoT), LoRaWAN, BLE, or a combination. The trade-offs are range, coverage, power consumption, and recurring cost: cellular requires a SIM and data plan, while LoRaWAN depends on gateway coverage.
 - **Microcontroller and GNSS module:** power profile, time to first fix, availability, and openness of the toolchain.
 - **Power budget:** battery chemistry and capacity versus size and weight, and target battery life at a given reporting interval.
-- **Device protocol:** the prototype sends JSON over HTTPS, specified in [protocol/README.md](protocol/README.md) and enforced on both sides by shared test vectors. Still open: a more compact encoding for constrained links, protocol versioning, and a formal model of the upload protocol. (The backend stack is chosen; see [Backend and database](#backend-and-database).)
+- **Device protocol:** the prototype sends JSON batches over HTTPS (`POST /api/v1/telemetry/batch`). M3 aligned the firmware's batch wire format with the backend and verified it end to end on the host; V2 now specifies the format once, in [protocol/README.md](protocol/README.md), and enforces it on both sides with shared golden test vectors (`protocol/vectors/`), although the Rust and Gleam types are still written by hand. Still open: a more compact encoding for constrained links, protocol versioning, and a formal model of the upload protocol. (The backend stack is chosen; see [Backend and database](#backend-and-database). The transport rationale is in [Firmware](#firmware).)
 - **App platform:** native versus cross-platform, and whether a web client should come first.
 - **Enclosure:** size, weight, ingress protection, collar attachment, and ease of manufacturing.
 
 ## Research
 
-Phase 1 findings and trade-offs behind the hardware and backend choices. Each subsection below summarizes a research document in the `research/` directory.
+Phase 1 findings and trade-offs behind the hardware, firmware, and backend choices. Each subsection below summarizes a research document in the `research/` directory.
 
 ### Hardware
 
@@ -92,6 +92,15 @@ Continuous 1 Hz GNSS tracking (~6â€“30 mW for wearable-class L1 receivers, ~65â€
 - **LTE-M + GNSS + Wi-Fi/BLE:** Nordic Thingy:91 X or nRF9151 DK.
 - **LTE Cat-1 bis (immediate 4G testing in LATAM/global):** Quectel EG915U or SIMCom A7670SA dev board + u-blox MAX-M10S + nRF52840 / ESP32-C6.
 - **LoRa / modular:** RAKwireless WisBlock (RAK4631 + GNSS + accelerometer).
+
+### Firmware
+
+The collar firmware is Rust `#![no_std]` on **`esp-hal` + `esp-rtos` with the Embassy executor**. It has no heap and no `unsafe`, and the panic-family lints are denied. All domain and driver logic lives in portable crates that build and test on the host; only a thin board crate touches ESP32-S3 peripherals.
+
+- **Transport:** telemetry goes to `POST /api/v1/telemetry/batch` as **JSON batches over HTTPS (TLS 1.2)**, and the backend's current configuration rides back on each response. The SIM7080G shares one RF front end between GNSS and LTE, and the collar sleeps between wakes, so a persistent MQTT session would not survive a wake anyway. Request/response keeps remote mode switching free of a broker.
+- **Offline storage:** fixes are kept in the **internal SPI NOR flash with `sequential-storage`**, not on a microSD card: a drop-oldest queue and a key-value config store, both power-loss safe and wear-leveling.
+
+For the decision records, hardware safety invariants, wake cycle, and the field failure-modes matrix, see [research/firmware-architecture.md](research/firmware-architecture.md).
 
 ### Backend and database
 

@@ -18,10 +18,13 @@ use tracker_core::config::{bounds, format_uuid};
 use tracker_core::policy::{
     CRITICAL_SLEEP_S, MAX_SLEEP_S, MIN_SLEEP_S, approx_distance_m, compute_sleep_seconds,
 };
-use tracker_core::rtc_state::{RTC_STATE_MAGIC, crc32};
+use tracker_core::rtc_state::{
+    BOOT_LOOP_SLEEP_S, BOOT_LOOP_WINDOW_S, RTC_STATE_MAGIC, crc32, panic_code,
+};
 use tracker_core::{
-    BackoffState, BatteryPercent, BatteryTier, Coordinates, DeviceConfig, MicroDegrees, RtcState,
-    TrackingMode, UnixTime, classify_battery_tier_with_hysteresis,
+    BackoffState, BatteryPercent, BatteryTier, Coordinates, DeviceConfig, MicroDegrees, ResetCause,
+    RtcState, SleepMeta, TrackingMode, UnixTime, classify_battery_tier_with_hysteresis,
+    panic_location_code,
 };
 
 /// Mean Earth radius matching `policy::METRES_PER_MICRODEGREE`.
@@ -547,5 +550,186 @@ proptest! {
         }
         let text = format_uuid(&id);
         prop_assert_eq!(text.as_str(), expected.as_str());
+    }
+}
+
+fn arb_sleep_meta() -> impl Strategy<Value = SleepMeta> {
+    (any::<u32>(), any::<u32>(), any::<bool>(), any::<bool>()).prop_map(
+        |(planned_sleep_s, pre_sleep_rtc_s, panic_recorded, deep_sleep_entered)| SleepMeta {
+            planned_sleep_s,
+            pre_sleep_rtc_s,
+            panic_recorded,
+            deep_sleep_entered,
+        },
+    )
+}
+
+// Milestone 4: sleep reconciliation, panic codes, the boot path.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    #[test]
+    fn reconciled_clock_is_pre_sleep_plus_actual_sleep(
+        pre in 0..=u32::MAX / 2,
+        planned in 0..=u32::MAX / 4,
+        actual in 0..=u32::MAX / 4,
+    ) {
+        // A consistent image: the wake ended at `pre` and projected `planned`.
+        let mut state = RtcState { monotonic_secs: pre + planned, ..RtcState::DEFAULT };
+        state.reconcile_sleep(planned, actual);
+        prop_assert_eq!(state.monotonic_secs, pre + actual);
+    }
+
+    #[test]
+    fn reconcile_is_bounded_and_moves_the_right_way(
+        monotonic: u32,
+        planned: u32,
+        actual: u32,
+    ) {
+        let mut state = RtcState { monotonic_secs: monotonic, ..RtcState::DEFAULT };
+        state.reconcile_sleep(planned, actual);
+        let result = state.monotonic_secs;
+        prop_assert!(result >= monotonic.saturating_sub(planned), "below the pre-sleep time");
+        if actual <= planned {
+            prop_assert!(result <= monotonic);
+        }
+        if actual >= planned {
+            prop_assert!(result >= monotonic);
+            prop_assert_eq!(result, monotonic.saturating_add(actual - planned));
+        }
+    }
+
+    #[test]
+    fn early_wakes_never_expire_backoff_or_boot_loop_windows_early(
+        pre in 0..=u32::MAX / 2,
+        planned in 1..=7_200_u32,
+        actual_frac in 0.0..1.0_f64,
+        backoff_delay in 1..=7_200_u32,
+        window_age in 0..BOOT_LOOP_WINDOW_S,
+    ) {
+        let actual = (f64::from(planned) * actual_frac) as u32;
+        let real_now = pre + actual;
+        let window_start = pre.saturating_sub(window_age);
+        let mut state = RtcState {
+            monotonic_secs: pre + planned,
+            backoff: BackoffState::from_parts(1, pre + backoff_delay),
+            panic_count_window: 3,
+            panic_window_start_s: window_start,
+            ..RtcState::DEFAULT
+        };
+        state.reconcile_sleep(planned, actual);
+        prop_assert_eq!(state.backoff.is_due(state.monotonic_secs), real_now >= pre + backoff_delay);
+        prop_assert_eq!(
+            state.is_boot_looping(state.monotonic_secs),
+            real_now - window_start < BOOT_LOOP_WINDOW_S
+        );
+    }
+
+    #[test]
+    fn location_codes_stay_out_of_the_reserved_range(file in ".{0,64}", line: u32) {
+        let code = panic_location_code(&file, line);
+        prop_assert!(code >= panic_code::FIRST_LOCATION_CODE);
+        prop_assert!(code > panic_code::RESERVED_MAX);
+        prop_assert_eq!(code, panic_location_code(&file, line));
+    }
+
+    #[test]
+    fn location_codes_separate_lines_of_one_file(
+        file in "[a-z_/]{1,40}\\.rs",
+        line in 0..=u32::MAX / 2,
+        delta in 1..0xFF00_u32,
+    ) {
+        prop_assert_ne!(panic_location_code(&file, line), panic_location_code(&file, line + delta));
+    }
+
+    #[test]
+    fn three_quick_crashes_trip_the_breaker_and_the_cooldown_clears_it(
+        start in 0..=u32::MAX / 2,
+        uptimes in proptest::array::uniform3(0..40_u32),
+    ) {
+        let mut state = RtcState { monotonic_secs: start, ..RtcState::DEFAULT };
+        for (index, uptime) in uptimes.into_iter().enumerate() {
+            // Before each crash the boot-time check sees no loop yet.
+            prop_assert!(!state.is_boot_looping(state.monotonic_secs));
+            let count = state.record_panic_at_uptime(uptime, 0x0B01);
+            prop_assert_eq!(usize::from(count), index + 1);
+        }
+        prop_assert!(state.is_boot_looping(state.monotonic_secs));
+        prop_assert_eq!(state.begin_boot_loop_cooldown(), BOOT_LOOP_SLEEP_S);
+        prop_assert!(!state.is_boot_looping(state.monotonic_secs));
+    }
+
+    #[test]
+    fn sleep_meta_round_trips_and_detects_every_bit_flip(meta in arb_sleep_meta()) {
+        let bytes = meta.encode();
+        prop_assert_eq!(SleepMeta::decode(&bytes), Ok(meta));
+        for bit in 0..SleepMeta::ENCODED_LEN * 8 {
+            let mut corrupted = bytes;
+            corrupted[bit / 8] ^= 1 << (bit % 8);
+            prop_assert!(SleepMeta::decode(&corrupted).is_err(), "bit {bit} slipped through");
+        }
+    }
+
+    #[test]
+    fn garbage_sleep_meta_never_panics(bytes: [u8; SleepMeta::ENCODED_LEN]) {
+        if let Ok(meta) = SleepMeta::decode(&bytes) {
+            prop_assert_eq!(meta.encode(), bytes);
+        }
+    }
+
+    #[test]
+    fn deep_sleep_wakes_land_on_real_time(
+        state in arb_rtc_state(),
+        pre_sleep_rtc_s in 0..=u32::MAX / 2,
+        planned in 1..=7_200_u32,
+        actual in 0..=10_000_u32,
+    ) {
+        let mut asleep = state;
+        asleep.monotonic_secs = state.monotonic_secs.min(u32::MAX / 2) + planned;
+        let pre = asleep.monotonic_secs - planned;
+        let meta = SleepMeta::before_sleep(planned, pre_sleep_rtc_s);
+        let mut woken = asleep;
+        let effects =
+            woken.apply_boot(true, Some(meta), ResetCause::DeepSleepWake, pre_sleep_rtc_s + actual);
+        prop_assert_eq!(effects.reconciled_sleep, Some((planned, actual)));
+        prop_assert_eq!(effects.hw_fault_recorded, None);
+        prop_assert_eq!(woken.monotonic_secs, pre + actual);
+        // Only the clock moves.
+        woken.monotonic_secs = asleep.monotonic_secs;
+        prop_assert_eq!(woken, asleep);
+    }
+
+    #[test]
+    fn faults_are_counted_once(
+        state in arb_rtc_state(),
+        meta in proptest::option::of(arb_sleep_meta()),
+        cause in prop_oneof![
+            Just(ResetCause::PowerOn),
+            Just(ResetCause::DeepSleepWake),
+            Just(ResetCause::Software),
+            Just(ResetCause::Watchdog),
+            Just(ResetCause::Brownout),
+            Just(ResetCause::Other),
+        ],
+        restored: bool,
+        rtc_now_s: u32,
+    ) {
+        let mut after = state;
+        let effects = after.apply_boot(restored, meta, cause, rtc_now_s);
+        let announced = meta.is_some_and(|meta| meta.panic_recorded);
+        match (cause.fault_code(), announced) {
+            (Some(code), false) => {
+                prop_assert_eq!(effects.hw_fault_recorded, Some(code));
+                prop_assert_eq!(after.last_panic_code, code);
+                prop_assert!(after.panic_count_window >= 1);
+            }
+            _ => {
+                prop_assert_eq!(effects.hw_fault_recorded, None);
+                prop_assert_eq!(after.panic_count_window, state.panic_count_window);
+                prop_assert_eq!(after.last_panic_code, state.last_panic_code);
+            }
+        }
+        // The state always survives an encode/decode round trip.
+        prop_assert_eq!(RtcState::decode(&after.encode()), Ok(after));
     }
 }

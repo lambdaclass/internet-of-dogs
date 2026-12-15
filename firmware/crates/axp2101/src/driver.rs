@@ -1,7 +1,8 @@
 //! Async driver over any `embedded-hal-async` I2C bus.
 //!
-//! Reads are unrestricted. Every write goes through one guarded
-//! read-modify-write path ([`Axp2101::modify`]) that:
+//! Reads are unrestricted. Every write except the interrupt-status clear
+//! goes through one guarded read-modify-write path ([`Axp2101::modify`])
+//! that:
 //!
 //! * can only address a [`Register`] variant, so DC1's voltage register
 //!   (`0x82`) is unreachable;
@@ -11,12 +12,19 @@
 //!
 //! Policy checks that do not depend on register contents (BLDO1 may not be
 //! disabled, DC3 is not an LDO) run before any bus traffic.
+//!
+//! The interrupt status registers are write-1-to-clear, so a
+//! read-modify-write would be wrong for them. [`Axp2101::clear_irq_status`]
+//! uses a second, private write path ([`Axp2101::write_one_to_clear`])
+//! whose register argument is an [`IrqStatusRegister`]: it cannot name any
+//! register but `0x48..=0x4A`.
 
 use core::fmt;
 
 use embedded_hal_async::i2c::I2c;
 
 use crate::battery::{BatteryStatus, decode_battery_voltage_mv};
+use crate::irq::IrqMask;
 use crate::rail::{
     ControllableRail, DC1_ENABLE_MASK, Dc3VoltageMv, LdoVoltageMv, RailError, TsPinRegisters,
     rail_enable_value,
@@ -30,6 +38,27 @@ const ADC_VBAT_ENABLE: u8 = 1 << 0;
 
 /// `STATUS1` bit 3: battery connected.
 const STATUS1_BATTERY_PRESENT: u8 = 1 << 3;
+
+/// The three write-1-to-clear interrupt status registers: the only
+/// registers [`Axp2101::write_one_to_clear`] can address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IrqStatusRegister {
+    Status1,
+    Status2,
+    Status3,
+}
+
+impl IrqStatusRegister {
+    const ALL: [Self; 3] = [Self::Status1, Self::Status2, Self::Status3];
+
+    const fn register(self) -> Register {
+        match self {
+            Self::Status1 => Register::IrqStatus1,
+            Self::Status2 => Register::IrqStatus2,
+            Self::Status3 => Register::IrqStatus3,
+        }
+    }
+}
 
 /// Driver failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,8 +335,87 @@ impl<I: I2c> Axp2101<I> {
     }
 
     // ------------------------------------------------------------------
+    // Interrupts
+    // ------------------------------------------------------------------
+
+    /// Enables exactly the interrupt sources in `mask` (every other source
+    /// is disabled), through the guarded read-modify-write path: an enable
+    /// register that already holds its value is not rewritten.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if any transfer fails.
+    pub async fn set_irq_enable(&mut self, mask: IrqMask) -> Result<(), Error<I::Error>> {
+        let [first, second, third] = mask.to_registers();
+        self.modify(Register::IrqEnable1, |_| Ok(first)).await?;
+        self.modify(Register::IrqEnable2, |_| Ok(second)).await?;
+        self.modify(Register::IrqEnable3, |_| Ok(third)).await
+    }
+
+    /// The enabled interrupt sources.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if the transfer fails.
+    pub async fn irq_enabled(&mut self) -> Result<IrqMask, Error<I::Error>> {
+        let mut raw = [0_u8; 3];
+        self.read(Register::IrqEnable1, &mut raw).await?;
+        Ok(IrqMask::from_registers(raw))
+    }
+
+    /// The pending interrupt sources (enabled or not). Reading does not
+    /// clear them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if the transfer fails.
+    pub async fn irq_status(&mut self) -> Result<IrqMask, Error<I::Error>> {
+        // The three status registers are adjacent: one transfer.
+        let mut raw = [0_u8; 3];
+        self.read(Register::IrqStatus1, &mut raw).await?;
+        Ok(IrqMask::from_registers(raw))
+    }
+
+    /// Clears the pending interrupt sources and returns them.
+    ///
+    /// Reads the three status registers, then writes back exactly the bits
+    /// that were pending (write-1-to-clear), skipping registers with nothing
+    /// pending. A source that fires between the read and the write stays
+    /// pending, so no event is lost; it keeps the `IRQ` pin asserted.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if any transfer fails.
+    pub async fn clear_irq_status(&mut self) -> Result<IrqMask, Error<I::Error>> {
+        let pending = self.irq_status().await?;
+        for (register, bits) in IrqStatusRegister::ALL
+            .into_iter()
+            .zip(pending.to_registers())
+        {
+            if bits != 0 {
+                self.write_one_to_clear(register, bits).await?;
+            }
+        }
+        Ok(pending)
+    }
+
+    // ------------------------------------------------------------------
     // Bus plumbing
     // ------------------------------------------------------------------
+
+    /// The write-1-to-clear path: writes `bits` to one interrupt status
+    /// register. The type of `register` keeps every other register, DC1's
+    /// included, out of reach.
+    async fn write_one_to_clear(
+        &mut self,
+        register: IrqStatusRegister,
+        bits: u8,
+    ) -> Result<(), Error<I::Error>> {
+        self.i2c
+            .write(I2C_ADDR, &[register.register().addr(), bits])
+            .await
+            .map_err(Error::Bus)
+    }
 
     /// The only write path. Reads `register`, computes the new value with
     /// `update`, and writes it back unless it is unchanged.

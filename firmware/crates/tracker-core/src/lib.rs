@@ -11,8 +11,10 @@
 //! - [`config`]: the validated, backend-tunable [`DeviceConfig`].
 //! - [`backoff`]: upload outcomes and the jittered exponential backoff.
 //! - [`policy`]: movement detection and the adaptive duty cycle.
-//! - [`rtc_state`]: CRC32-protected state retained across deep sleep, and
-//!   the boot-loop breaker.
+//! - [`rtc_state`]: CRC32-protected state retained across deep sleep, the
+//!   boot-loop breaker, sleep reconciliation and the panic-code conventions.
+//! - [`boot`]: the boot path around deep sleep: the [`SleepMeta`] record,
+//!   [`ResetCause`], and [`RtcState::apply_boot`].
 //! - [`cycle`]: tracking modes and the wake-cycle controller
 //!   ([`run_wake_cycle`]).
 //! - [`ports`]: traits through which the core reaches hardware.
@@ -23,6 +25,7 @@
 
 pub mod backoff;
 pub mod battery;
+pub mod boot;
 pub mod config;
 pub mod cycle;
 pub mod error;
@@ -37,10 +40,11 @@ pub use battery::{
     BatteryPercent, BatterySnapshot, BatteryTier, classify_battery_tier,
     classify_battery_tier_with_hysteresis,
 };
+pub use boot::{BootEffects, ResetCause, SleepMeta};
 pub use config::{ConfigError, DeviceConfig, format_uuid, parse_uuid};
 pub use cycle::{
     CycleAction, TrackingMode, WakePorts, WakeSummary, effective_mode, run_wake_cycle,
 };
 pub use error::FirmwareError;
-pub use rtc_state::{RtcState, RtcStateError};
+pub use rtc_state::{RtcState, RtcStateError, panic_code, panic_location_code};
 pub use telemetry::{Coordinates, FixError, MicroDegrees, TelemetryFix, UnixTime};

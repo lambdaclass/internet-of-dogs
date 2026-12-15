@@ -1,8 +1,10 @@
 //! `host-sim`: prints the summary of the portable firmware crates (including
 //! the milestone 2 driver runs), runs the milestone 1 multi-wake fault
-//! scenario and validates the board partition table. Exits non-zero if a
-//! simulated driver run fails or breaks a power-safety invariant, the
-//! scenario loses a durably queued fix, or the partition table is invalid.
+//! scenario and the milestone 4 deep-sleep timeline, and validates the board
+//! partition table. Exits non-zero if a simulated driver run fails or breaks
+//! a power-safety invariant, the scenario loses a durably queued fix, the
+//! deep-sleep timeline breaks an invariant (clock vs RTC timer,
+//! reconciliation, breaker), or the partition table is invalid.
 //!
 //! `host-sim e2e --backend-url http://localhost:8080` runs the milestone 3
 //! end-to-end flow against a real backend; `host-sim e2e --mock` runs it
@@ -11,6 +13,7 @@
 
 use std::process::ExitCode;
 
+use host_sim::deep_sleep;
 use host_sim::drivers;
 use host_sim::e2e;
 use host_sim::mock_backend::MockBackend;
@@ -80,6 +83,24 @@ fn summary() -> ExitCode {
         }
         Err(error) => {
             eprintln!("[scenario] storage error: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    println!();
+    match deep_sleep::run() {
+        Ok(timeline) => {
+            print!("{timeline}");
+            let violations = timeline.violations();
+            if !violations.is_empty() {
+                for violation in violations {
+                    eprintln!("[deep-sleep] {violation}");
+                }
+                return ExitCode::FAILURE;
+            }
+        }
+        Err(error) => {
+            eprintln!("[deep-sleep] storage error: {error}");
             return ExitCode::FAILURE;
         }
     }

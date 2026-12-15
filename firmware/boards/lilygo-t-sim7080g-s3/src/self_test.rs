@@ -37,6 +37,20 @@
 //!   `POST /api/v1/telemetry/batch`, the >1 KiB answer read back with
 //!   chunked `AT+SHREAD=<offset>,<len>`, the piggybacked config adopted, and
 //!   a graceful power-off with both rails off.
+//!
+//! Milestone 4 (deep-sleep bookkeeping, pure logic and the simulated PMU;
+//! the real RTC memory is not touched):
+//!
+//! - [`reconcile`]: [`RtcState::reconcile_sleep`] on time, early (clamped to
+//!   the pre-sleep clock), late and saturating, and the [`SleepMeta`] codec.
+//! - [`panic_codes`]: [`panic_location_code`] stays above the reserved codes
+//!   and separates lines.
+//! - [`boot_loop_breaker`]: three crashes recorded the way the panic handler
+//!   does trip the breaker; the 900 s cooldown sleep, reconciled on the
+//!   deep-sleep wake, clears it.
+//! - [`pmu_irq`]: the AXP2101 interrupt enable and the write-1-to-clear
+//!   status registers on `SimPmu`: only pending bits are written back, the
+//!   `IRQ` line is released, DC1 is never touched.
 
 use core::cell::RefCell;
 use core::convert::Infallible;
@@ -44,7 +58,7 @@ use core::ops::Range;
 
 use axp2101::register::DC1_VOLTAGE_ADDR;
 use axp2101::sim::SimPmu;
-use axp2101::{Axp2101, ControllableRail, RailError};
+use axp2101::{Axp2101, ControllableRail, IrqMask, RailError};
 use embassy_time::Instant;
 use sim7080g::sim::{SimConfig, SimModem};
 use sim7080g::{
@@ -58,10 +72,11 @@ use storage::{ConfigStore, StorageError, TelemetryQueue};
 use tracker_core::ports::{
     BatteryReader, PositionSource, TelemetryUplink, UplinkResponse, WakeClock,
 };
+use tracker_core::rtc_state::{BOOT_LOOP_SLEEP_S, BOOT_LOOP_WINDOW_S};
 use tracker_core::{
     BackoffState, BatteryPercent, BatteryTier, Coordinates, DeviceConfig, FixError, MicroDegrees,
-    RtcState, TelemetryFix, TrackingMode, UnixTime, UploadOutcome, WakePorts, WakeSummary,
-    run_wake_cycle,
+    ResetCause, RtcState, SleepMeta, TelemetryFix, TrackingMode, UnixTime, UploadOutcome,
+    WakePorts, WakeSummary, panic_code, panic_location_code, run_wake_cycle,
 };
 
 /// RAM stand-in for the flash partitions: two 4 KiB sectors for the queue,
@@ -534,4 +549,211 @@ pub async fn session_round_trip() -> Result<SessionRun, &'static str> {
         config_version: config.config_version,
         virtual_ms: snapshot.now_ms,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 4
+// ---------------------------------------------------------------------------
+
+/// [`RtcState::reconcile_sleep`] in every direction, and a [`SleepMeta`]
+/// round trip with single-bit-flip rejection.
+///
+/// # Errors
+///
+/// The first mismatch.
+pub fn reconcile() -> Result<(), &'static str> {
+    // The controller projected the clock to 1_000 + 300 before sleeping.
+    let projected = RtcState {
+        monotonic_secs: 1_300,
+        ..RtcState::DEFAULT
+    };
+    let reconciled = |planned: u32, actual: u32, start: RtcState| {
+        let mut state = start;
+        state.reconcile_sleep(planned, actual);
+        state.monotonic_secs
+    };
+    if reconciled(300, 300, projected) != 1_300 {
+        return Err("on-time wake changed the clock");
+    }
+    if reconciled(300, 40, projected) != 1_040 {
+        return Err("early wake not subtracted");
+    }
+    if reconciled(300, 0, projected) != 1_000 {
+        return Err("early wake went below the pre-sleep clock");
+    }
+    if reconciled(300, 360, projected) != 1_360 {
+        return Err("late wake not added");
+    }
+    let near_max = RtcState {
+        monotonic_secs: u32::MAX - 10,
+        ..RtcState::DEFAULT
+    };
+    if reconciled(0, 100, near_max) != u32::MAX {
+        return Err("late wake did not saturate");
+    }
+    let short = RtcState {
+        monotonic_secs: 5,
+        ..RtcState::DEFAULT
+    };
+    if reconciled(300, 0, short) != 0 {
+        return Err("early wake did not saturate at zero");
+    }
+
+    let meta = SleepMeta::before_sleep(300, 86_400);
+    let bytes = meta.encode();
+    if SleepMeta::decode(&bytes) != Ok(meta) {
+        return Err("sleep meta round trip mismatch");
+    }
+    for bit in 0..SleepMeta::ENCODED_LEN * 8 {
+        let mut corrupted = bytes;
+        if let Some(byte) = corrupted.get_mut(bit / 8) {
+            *byte ^= 1 << (bit % 8);
+        }
+        if SleepMeta::decode(&corrupted).is_ok() {
+            return Err("sleep meta single-bit flip not detected");
+        }
+    }
+    Ok(())
+}
+
+/// [`panic_location_code`] stays out of the reserved range and tells
+/// neighbouring lines of one file apart.
+///
+/// # Errors
+///
+/// The first violation.
+pub fn panic_codes() -> Result<(), &'static str> {
+    let reserved = [
+        panic_code::NONE,
+        panic_code::PANIC_GENERIC,
+        panic_code::WDT_RESET,
+        panic_code::BROWNOUT_RESET,
+    ];
+    if reserved.iter().any(|&code| code > panic_code::RESERVED_MAX) {
+        return Err("reserved code outside the reserved range");
+    }
+    let files = ["src/main.rs", "src/sleep.rs", "", file!()];
+    for file in files {
+        let mut previous = None;
+        for line in [0, 1, 2, 42, line!(), u32::MAX] {
+            let code = panic_location_code(file, line);
+            if code < panic_code::FIRST_LOCATION_CODE {
+                return Err("location code in the reserved range");
+            }
+            if previous == Some(code) {
+                return Err("neighbouring lines share a code");
+            }
+            previous = Some(code);
+        }
+    }
+    Ok(())
+}
+
+/// Three crashes recorded the way the panic handler records them (5 s into
+/// three consecutive boots) trip the breaker; the cooldown sleep and its
+/// reconciled deep-sleep wake clear it.
+///
+/// # Errors
+///
+/// The step that misbehaved.
+pub fn boot_loop_breaker() -> Result<(), &'static str> {
+    let mut state = RtcState {
+        monotonic_secs: 10_000,
+        ..RtcState::DEFAULT
+    };
+    let code = panic_location_code(file!(), line!());
+    for crash in 1..=3_u8 {
+        if state.is_boot_looping(state.monotonic_secs) {
+            return Err("breaker open before the third crash");
+        }
+        if state.record_panic_at_uptime(5, code) != crash {
+            return Err("panic count mismatch");
+        }
+        // The software reset that follows: nothing to reconcile, no fault.
+        let effects = state.apply_boot(true, Some(SleepMeta::EMPTY), ResetCause::Software, 0);
+        if effects.reconciled_sleep.is_some() || effects.hw_fault_recorded.is_some() {
+            return Err("software reset treated as a sleep or a fault");
+        }
+    }
+    if !state.is_boot_looping(state.monotonic_secs) || state.last_panic_code != code {
+        return Err("three quick crashes did not trip the breaker");
+    }
+
+    let boots = state.boot_count;
+    let sleep_s = state.begin_boot_loop_cooldown();
+    if sleep_s != BOOT_LOOP_SLEEP_S || state.boot_count != boots.wrapping_add(1) {
+        return Err("cooldown mismatch");
+    }
+    // The cooldown sleep, entered at RTC 50 s, wakes on time.
+    let meta = SleepMeta::before_sleep(sleep_s, 50);
+    let effects = state.apply_boot(
+        true,
+        Some(meta),
+        ResetCause::DeepSleepWake,
+        50 + BOOT_LOOP_SLEEP_S,
+    );
+    if effects.reconciled_sleep != Some((BOOT_LOOP_SLEEP_S, BOOT_LOOP_SLEEP_S)) {
+        return Err("cooldown sleep not reconciled");
+    }
+    if state.is_boot_looping(state.monotonic_secs)
+        || state.monotonic_secs
+            < state
+                .panic_window_start_s
+                .saturating_add(BOOT_LOOP_WINDOW_S)
+    {
+        return Err("breaker still open after the cooldown");
+    }
+    Ok(())
+}
+
+/// The sleep-time PMU interrupt setup on the simulated AXP2101. Returns the
+/// register writes it made.
+///
+/// # Errors
+///
+/// The violated expectation.
+pub async fn pmu_irq() -> Result<usize, &'static str> {
+    let mut pmu = Axp2101::new(SimPmu::new());
+    pmu.set_irq_enable(IrqMask::SLEEP_WAKE_DEFAULTS)
+        .await
+        .map_err(|_| "IRQ enable failed")?;
+    if pmu.irq_enabled().await != Ok(IrqMask::SLEEP_WAKE_DEFAULTS) {
+        return Err("IRQ enable read-back mismatch");
+    }
+    let mut bus = pmu.release();
+    // A charger plug-in (enabled) and a fuel-gauge warning (not enabled).
+    let pending = IrqMask::VBUS_INSERT.union(IrqMask::WARNING_LEVEL1);
+    bus.raise_irq(pending);
+    if !bus.irq_line_asserted() {
+        return Err("enabled event does not assert the IRQ line");
+    }
+    bus.clear_log();
+
+    let mut pmu = Axp2101::new(bus);
+    if pmu.clear_irq_status().await != Ok(pending) {
+        return Err("clear did not return the pending events");
+    }
+    let bus = pmu.release();
+    if bus.irq_status() != IrqMask::NONE || bus.irq_line_asserted() {
+        return Err("events still pending after the clear");
+    }
+    // Two status registers had bits pending; each got exactly those bits.
+    let [first, second, _] = pending.to_registers();
+    let expected = [
+        (axp2101::Register::IrqStatus1.addr(), first),
+        (axp2101::Register::IrqStatus2.addr(), second),
+    ];
+    let writes = bus.writes();
+    if writes.len() != expected.len()
+        || writes
+            .iter()
+            .zip(expected)
+            .any(|(write, (addr, bits))| write.addr != addr || write.after != bits)
+    {
+        return Err("write-1-to-clear wrote other bits or registers");
+    }
+    if bus.dc1_violated() {
+        return Err("DC1 touched");
+    }
+    Ok(bus.write_count())
 }

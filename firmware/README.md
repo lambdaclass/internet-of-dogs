@@ -3,25 +3,33 @@
 Rust firmware for the pet-tracker collar, targeting the **LILYGO T-SIM7080G-S3**
 (ESP32-S3 + SIMCom SIM7080G LTE-M/NB-IoT/GNSS modem + X-Powers AXP2101 PMU).
 
-> **Status: Milestone 3 (M3): code complete, not yet run on hardware.**
-> The firmware speaks the backend's collar protocol: batched uploads to
-> `POST /api/v1/telemetry/batch` with a bearer token, and the `"config"`
-> the backend piggybacks on every `201`/`409` answer, streamed out of
-> `AT+SHREAD` chunks and adopted. The board crate drives the real hardware.
-> A **provisioned** image (built with `PET_TRACKER_*` variables, see
-> [Provisioning](#provisioning-build-time)) runs `run_wake_cycle` in a loop
-> with:
+> **Status: Milestone 4 (M4): code complete, verified on host + Docker
+> Xtensa; hardware bring-up, 1,000-wake bench soak, wake-source demos, and
+> power profiling pending hardware in hand.**
+> Every boot is one wake: the board runs `run_wake_cycle` once and deep
+> sleeps for `WakeSummary::next_sleep_s`. The controller's `RtcState`
+> survives in RTC slow memory, next to a small `SleepMeta` record that lets
+> the next boot measure the sleep on the RTC timer and reconcile the clock
+> (an early button or PMU wake cannot shorten an upload backoff). The
+> firmware's own panic handler records a location code in RTC memory before
+> it resets, and three panics within 120 s park the collar in a 900 s
+> timer-only sleep before any peripheral is touched. The wake sources are the
+> timer, the user button (GPIO0), the AXP2101 interrupt (GPIO6) and the modem
+> ring indicator (GPIO3), with a guard against wake storms. See
+> [Deep sleep, panics and wake sources](#deep-sleep-panics-and-wake-sources-m4).
 >
-> - the real AXP2101 (bring-up and battery);
-> - the real SIM7080G on `UART1`, PWRKEY, DTR and the PMU rails, through
->   `sim7080g::ModemSession`;
-> - the telemetry queue and config store on the real SPI flash partitions.
->
-> The default **unprovisioned** image initialises the PMU, mounts the flash,
-> runs the self-tests and a heartbeat with the radio off. The whole stack is
-> verified end to end on the host against the real backend (`host-sim e2e`,
-> with a simulated modem). It builds warning-free for Xtensa (453 KiB, 15 %
-> of `app0`). Deep sleep and RTC memory come in M4. See [Roadmap](#roadmap).
+> Since M3 the firmware speaks the backend's collar protocol (batched uploads
+> to `POST /api/v1/telemetry/batch` with a bearer token, and the piggybacked
+> `"config"` adopted). A **provisioned** image (built with `PET_TRACKER_*`
+> variables, see [Provisioning](#provisioning-build-time)) drives the real
+> AXP2101, the real SIM7080G through `sim7080g::ModemSession`, and the queue
+> and config store on the real SPI flash. The default **unprovisioned** image
+> runs the self-tests and a heartbeat with the radio off; the bench features
+> `bench-deep-sleep` and `bench-panic-test` exercise deep sleep and the panic
+> path without a modem. The whole stack is verified on the host (`host-sim`,
+> including the M4 boot path over simulated RTC memory, and `host-sim e2e`
+> against the real backend). It builds warning-free for Xtensa (487 KiB, 16 %
+> of `app0`). See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -38,14 +46,14 @@ board crate touches ESP32-S3 peripherals.
 ```mermaid
 flowchart TB
     subgraph host["Host workspace (cargo test --workspace)"]
-        core["tracker-core<br/>wake-cycle controller, policies,<br/>RTC state, ports"]
+        core["tracker-core<br/>wake-cycle controller, policies,<br/>RTC state, boot bookkeeping, ports"]
         sim["sim7080g<br/>async AT/URC driver, RF typestate,<br/>GNSS, LTE-M, HTTPS, JSON, SimModem"]
         axp["axp2101<br/>guarded async driver,<br/>board bring-up, SimPmu"]
         st["storage<br/>flash queue + config store,<br/>record codecs, SimNorFlash"]
         hs["tools/host-sim<br/>fault scenario, driver runs, partition checks,<br/>e2e flow (live backend or in-process mock)"]
     end
     seq["sequential-storage 8<br/>(embedded-storage-async NorFlash)"]
-    board["boards/lilygo-t-sim7080g-s3<br/>esp-hal + esp-rtos + Embassy + esp-storage<br/>real PMU, SPI flash and SIM7080G; wake loop<br/>(xtensa-esp32s3-none-elf, Docker)"]
+    board["boards/lilygo-t-sim7080g-s3<br/>esp-hal + esp-rtos + Embassy + esp-storage<br/>real PMU, SPI flash and SIM7080G;<br/>one wake per boot, deep sleep, RTC memory<br/>(xtensa-esp32s3-none-elf, Docker)"]
     be["backend/ (Gleam + TimescaleDB)<br/>POST /api/v1/telemetry/batch"]
     seq --> st
     core --> st
@@ -63,12 +71,12 @@ flowchart TB
 
 | Crate | Kind | Responsibility |
 | --- | --- | --- |
-| `crates/tracker-core` | `no_std` lib | Domain model (validated `TelemetryFix` mirroring the backend `POST /api/v1/telemetry` fields, `TrackingMode`, `BatteryTier`) and the collar's decision logic: `DeviceConfig`, battery hysteresis, deterministic upload backoff (`backoff`), stationary detection and adaptive sleep (`policy`), CRC32-protected `RtcState` with the boot-loop breaker, and the async wake-cycle controller `run_wake_cycle` over five ports (`PositionSource`, `TelemetryUplink`, `TelemetryQueuePort`, `BatteryReader`, `WakeClock`). `UplinkResponse` reports how many fixes a request carried (`fixes_sent`) and any piggybacked `DeviceConfig`; `parse_uuid` / `format_uuid` convert device IDs without allocating. See [Collar logic](#collar-logic). |
+| `crates/tracker-core` | `no_std` lib | Domain model (validated `TelemetryFix` mirroring the backend `POST /api/v1/telemetry` fields, `TrackingMode`, `BatteryTier`) and the collar's decision logic: `DeviceConfig`, battery hysteresis, deterministic upload backoff (`backoff`), stationary detection and adaptive sleep (`policy`), CRC32-protected `RtcState` with the boot-loop breaker, the M4 boot bookkeeping (`boot`: the `SleepMeta` record, `ResetCause`, `RtcState::apply_boot`, `reconcile_sleep`; `panic_code` and `panic_location_code`), and the async wake-cycle controller `run_wake_cycle` over five ports (`PositionSource`, `TelemetryUplink`, `TelemetryQueuePort`, `BatteryReader`, `WakeClock`). `UplinkResponse` reports how many fixes a request carried (`fixes_sent`) and any piggybacked `DeviceConfig`; `parse_uuid` / `format_uuid` convert device IDs without allocating. See [Collar logic](#collar-logic). |
 | `crates/sim7080g` | `no_std` lib | Async SIM7080G driver over any `embedded-io-async` 0.7 UART: AT/URC engine, `Modem<T, C, S>` typestate (`PoweredOff`, `Idle`, `GnssActive`, `CellularActive`) with fallible transitions that hand the modem back on failure, power sequencing and escalating recovery through the `ModemControl` trait (PWRKEY, DC3, BLDO2, delays, timeouts), `+CGNSINF` parser and `acquire_fix`, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 client (`AT+SH*`) with the response streamed in `AT+SHREAD=<offset>,<len>` chunks, the backend JSON encoders (one fix, and the `/api/v1/telemetry/batch` envelope), the streaming `"config"` downlink extractor and strict parser (`config_json`), and `ModemSession`, the `PositionSource` / `TelemetryUplink` adapters through which `run_wake_cycle` drives the modem. GNSS and LTE share one RF front end, so a GNSS-to-cellular handover without passing through `Idle` does not compile (`compile_fail` doctests). Feature `sim`: `SimModem`, a deterministic simulated modem with fault injection. See [SIM7080G driver](#sim7080g-driver). |
-| `crates/axp2101` | `no_std` lib | AXP2101 register map, `ControllableRail` (DC3, BLDO1, BLDO2, ALDO3, with **no DC1 variant**), validated `Dc3VoltageMv` / `LdoVoltageMv`, `BatteryStatus` and battery-voltage decoding, and an async driver over `embedded-hal-async` I2C whose writes all go through one guarded read-modify-write path: TS-pin disable, rail enable/disable, DC3 and LDO voltages, and the `init_t_sim7080g_s3` bring-up. Feature `sim`: `SimPmu`, a register file that logs writes and flags any DC1 change. See [AXP2101 driver](#axp2101-driver). |
+| `crates/axp2101` | `no_std` lib | AXP2101 register map, `ControllableRail` (DC3, BLDO1, BLDO2, ALDO3, with **no DC1 variant**), validated `Dc3VoltageMv` / `LdoVoltageMv`, `BatteryStatus` and battery-voltage decoding, and an async driver over `embedded-hal-async` I2C whose writes all go through one guarded read-modify-write path: TS-pin disable, rail enable/disable, DC3 and LDO voltages, and the `init_t_sim7080g_s3` bring-up. Interrupts: `IrqMask` (24 sources) with `set_irq_enable`, `irq_status` and `clear_irq_status`, whose write-1-to-clear path can address only the three status registers. Feature `sim`: `SimPmu`, a register file that logs writes, flags any DC1 change and models the write-1-to-clear status registers. See [AXP2101 driver](#axp2101-driver). |
 | `crates/storage` | `no_std` lib | `TelemetryQueue` (FIFO, drop-oldest when full) and `ConfigStore` on `sequential-storage` over any `embedded-storage-async` `NorFlash`; compact versioned record codecs for fixes and configuration (`StoredRecordHeader`, `codec`); `SimNorFlash`, a fault-injecting NOR flash model. Partition labels are shared with `partitions.csv`. See [Persistence](#persistence). |
-| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`). See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e). |
-| `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. It contains:<br/>• the verified pin and power map (`src/board.rs`), with compile-time checks;<br/>• the SPI flash partitions under the stores (`src/flash.rs`, `esp-storage`);<br/>• the SIM7080G UART, PWRKEY, DTR and PMU rails (`src/modem_hw.rs`);<br/>• build-time provisioning (`src/provisioning.rs`);<br/>• on-target self-tests (`src/self_test.rs`).<br/>The Embassy `main` (`src/main.rs`) runs the PMU bring-up, the flash mount and the self-tests. Then it runs either the collar wake loop (provisioned) or a heartbeat with the radio off (unprovisioned). A compile-time check proves that esp-hal's async UART is a `sim7080g::Transport`. |
+| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`); the M4 boot path over simulated RTC memory (`deep_sleep`). See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e). |
+| `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. It contains:<br/>• the verified pin and power map (`src/board.rs`), with compile-time checks;<br/>• the SPI flash partitions under the stores (`src/flash.rs`, `esp-storage`);<br/>• the SIM7080G UART, PWRKEY, DTR and PMU rails, lent to the drivers for one wake and isolated for sleep (`src/modem_hw.rs`);<br/>• the `RtcState` and `SleepMeta` images in RTC slow memory (`src/rtc_mem.rs`);<br/>• the panic handler (`src/panic.rs`);<br/>• boot inspection, wake sources and deep-sleep entry (`src/sleep.rs`);<br/>• build-time provisioning (`src/provisioning.rs`);<br/>• on-target self-tests (`src/self_test.rs`).<br/>The Embassy `main` (`src/main.rs`) inspects the boot, applies the boot-loop breaker, then runs the PMU bring-up, the flash mount and (except on a provisioned collar's deep-sleep wakes) the self-tests. Then it runs either one collar wake and deep sleep (provisioned) or a heartbeat with the radio off (unprovisioned). A compile-time check proves that esp-hal's async UART is a `sim7080g::Transport`. |
 
 ### Robustness policy
 
@@ -90,20 +98,27 @@ functions and `#[cfg(test)]` modules, so each integration-test crate
 states its reason. The policy was checked by injecting
 `unwrap()`, slice indexing, and `unsafe` into scratch copies of the code: each
 injection fails the build. The `unsafe` inside the `#[esp_rtos::main]` macro
-expansion is accepted only because rustc does not report `unsafe_code` for
-code generated by external macros. The board's own code cannot use `unsafe`.
+expansion, and the `#[unsafe(link_section = ".rtc_slow.persistent")]` that
+`#[esp_hal::ram(unstable(rtc_slow, persistent))]` emits for the RTC-memory
+images, are accepted only because rustc does not report `unsafe_code` for
+code generated by external macros. The board's own code cannot use `unsafe`:
+the RTC images are arrays of `portable_atomic::AtomicU8` rather than a
+`static mut`, and the panic handler is plain safe Rust.
 
 ## Collar logic
 
 ### Wake cycle
 
-Every wake (every boot out of deep sleep, from M4 on) runs
-`tracker_core::run_wake_cycle` exactly once. The cycle never fails: each
+Every wake (since M4, every boot of a provisioned collar) runs
+`tracker_core::run_wake_cycle` exactly once, then the board deep sleeps. The cycle never fails: each
 port error is recorded in the returned `WakeSummary` and handled in place.
 
 1. `boot_count += 1`.
 2. **Boot-loop breaker:** if 3 or more panics fell within 120 s, sleep
-   900 s without touching any peripheral, not even the PMU.
+   900 s without touching any peripheral, not even the PMU. On the board
+   the same test runs earlier, right after the RTC state is read and before
+   the PMU or the flash are touched (`sleep::enter_boot_loop_sleep`), so
+   this branch of the controller is a second line of defence.
 3. **Battery tier** with hysteresis (below). A failed read keeps the
    previous tier.
 4. **Critical battery:** skip GNSS, send at most one upload request, then
@@ -164,7 +179,8 @@ update through `ConfigStore` before it sleeps.
 
 | Store | Medium | Survives | Integrity |
 | --- | --- | --- | --- |
-| `RtcState`, 59 B | RTC memory (board wiring in M4) | Deep sleep, panics, watchdog and brown-out resets; not a power cycle | Magic `PTRT`, version, IEEE CRC32. Any mismatch falls back to the defaults. Every single-bit flip is detected (tested exhaustively). |
+| `RtcState`, 59 B | RTC slow memory, `.rtc_slow.persistent` (M4, `src/rtc_mem.rs`) | Deep sleep, panics, watchdog and brown-out resets; not a power cycle | Magic `PTRT`, version, IEEE CRC32. Any mismatch falls back to the defaults. Every single-bit flip is detected (tested exhaustively). |
+| `SleepMeta`, 18 B | RTC slow memory, next to `RtcState` (M4) | Same as `RtcState` | Magic `PTSM`, version, reserved flag bits zero, IEEE CRC32; every single-bit flip detected. Read and flag-cleared on every boot. |
 | Telemetry queue | `telemetry` partition, 1 MiB (`esp-storage`, M3) | Everything | `sequential-storage` page state machine and per-item CRC. |
 | Configuration | `config` partition, 64 KiB (`esp-storage`, M3) | Everything | `sequential-storage` map, record header, `validate()` on load. |
 
@@ -219,6 +235,159 @@ replays for each of 1-byte and 4-byte read granularity. After every reboot the
 queue and the configuration equal either the state before the interrupted
 operation or the state after it (for an evicting push, the pre-state minus
 evicted fixes), and the device stays usable.
+
+## Deep sleep, panics and wake sources (M4)
+
+The collar spends almost all of its life in ESP32-S3 deep sleep. A wake from
+deep sleep is a reset: RAM is lost and `main` starts over. Only RTC slow
+memory, the RTC timer and the AXP2101's registers carry anything across.
+
+### One boot, one wake
+
+`src/main.rs` runs, in order:
+
+1. esp-hal init, the esp-rtos scheduler and the Embassy executor.
+2. `Rtc`, `LowPower` and `WakePins` (GPIO0, GPIO6, GPIO3 as inputs with
+   pull-ups).
+3. **`sleep::inspect_boot`**: the reset reason (`reset_reason`), the wake
+   cause and the pin that caused it, the RTC timer, then the two RTC images.
+   It calls `RtcState::apply_boot` and writes the state back at once, so a
+   panic later in the boot builds on it. `BootReport::log` prints all of it.
+4. **Boot-loop breaker** (`sleep::enter_boot_loop_sleep`): with three panics
+   within 120 s, count the wake, project the clock 900 s ahead and sleep 900 s
+   on the timer alone. No GPIO wake source is armed, and the PMU, the flash
+   and the modem are not touched.
+5. Banner and provisioning. On a provisioned collar's deep-sleep wake the
+   banner is one line and the self-tests and the dry run are skipped, so
+   the wake is short.
+6. PMU bring-up (idempotent), then the pending AXP2101 interrupts are
+   logged and cleared. They say why GPIO6 woke the collar: `VBUS_INSERT`,
+   `VBUS_REMOVE` or `PKEY_SHORT`.
+7. Flash mount.
+8. **Provisioned:** one `run_wake_cycle`; the modem powered off, with the
+   rails cut directly if it does not confirm; a configuration update saved;
+   the modem drivers dropped; then `sleep::enter_deep_sleep(next_sleep_s)`.
+   **Unprovisioned:** the bench heartbeat, or the bench features below.
+
+### RTC memory layout
+
+Two `#[esp_hal::ram(unstable(rtc_slow, persistent))]` statics in
+`src/rtc_mem.rs`, 80 B of `.rtc_slow.persistent` in total (`NOLOAD`: never
+zeroed or initialised by the startup code):
+
+| Static | Bytes | Content |
+| --- | --- | --- |
+| `RTC_STATE_BYTES` | 59 | `RtcState::encode()`: boot count, monotonic clock, panic window (count, start, last code), battery tier, last fix, stationary streak, backoff, last UTC, drop and modem-reset counters; magic `PTRT`, CRC32 |
+| `SLEEP_META_BYTES` | 18 | `SleepMeta::encode()`: `planned_sleep_s`, `pre_sleep_rtc_s` (RTC timer at sleep entry), flags `panic_recorded` and `deep_sleep_entered`; magic `PTSM`, CRC32 |
+
+Both are `[portable_atomic::AtomicU8; N]` (esp-hal's `Persistable`, valid
+for any bit pattern), so no `unsafe` is needed to read or write them. A copy
+is not atomic: a reset in the middle of a store leaves a torn image, which
+the CRC rejects, and the boot falls back to the defaults as after a
+power-on. `RtcSleepConfig::deep()` sets `rtc_slowmem_pd_en`, which
+esp-hal 1.2.3's ESP32-S3 sleep code never applies. The board still clears
+it explicitly. Hardware has to confirm that the images survive (the
+1,000-wake soak).
+
+**Clock reconciliation.** `run_wake_cycle` ends by projecting the monotonic
+clock to the start of the next wake (`end + next_sleep_s`). Before
+`sleep_deep`, the board saves `SleepMeta::before_sleep(next_sleep_s,
+rtc_timer_now)`. The next boot is a deep-sleep wake with a decoded state and
+`deep_sleep_entered` set, so `apply_boot` measures the real sleep
+(`rtc_timer_now - pre_sleep_rtc_s`) and calls `reconcile_sleep`:
+
+- an early wake subtracts the difference, never going below the pre-sleep
+  clock;
+- a late wake adds it (both saturating).
+
+The clock therefore shows real time after a button, charger or PMU wake,
+and an upload backoff or a boot-loop window cannot expire ahead of time.
+
+### Panic handler and breaker
+
+`src/panic.rs` replaces `esp-backtrace`'s handler (feature `panic-handler`
+off):
+
+1. An `AtomicBool` lets it run once. A nested panic resets at once.
+2. It computes a location code: `panic_location_code(file, line)`, an FNV-1a
+   hash of the file plus the line, always `>= 0x0100`. The codes below that
+   are reserved: `NONE = 0`, `PANIC_GENERIC = 1` (no location),
+   `WDT_RESET = 2`, `BROWNOUT_RESET = 3`.
+3. `rtc_mem::record_panic_in_rtc(uptime_s, code)` runs
+   `RtcState::record_panic_at_uptime`. That updates the panic window and the
+   last code, and advances the monotonic clock to the crash, so the next
+   boot's breaker check sees the window on the same time line. It also sets
+   `SleepMeta::panic_recorded`. This happens **before** any output, so a hang
+   on the console cannot lose the record.
+4. It prints the message, the code, the window count and the backtrace
+   (program counters for `addr2line`).
+5. `software_reset()`.
+
+A watchdog or brown-out reset that no panic announced is counted by
+`apply_boot` as `WDT_RESET` or `BROWNOUT_RESET`. One that follows an
+announced panic is not counted twice. esp-hal disables the watchdogs at init
+and M4 does not re-enable them (M6), so for now a hang does not reset.
+
+### Wake sources and the anti-wake-storm guard
+
+| Source | Pin | Armed as |
+| --- | --- | --- |
+| RTC timer | — | `LowPower::set_wakeup_deadline(now + max(sleep_s, 1) s)` |
+| User button | GPIO0 (external pull-up) | `LowLevel`, RTC (ext1) path |
+| AXP2101 `IRQ` | GPIO6 (open drain) | `LowLevel`, RTC path |
+| SIM7080G `RI` | GPIO3 | `LowLevel`, RTC path |
+
+On the ESP32-S3 the three pins share ext1 ("any low"). A level wake on a
+line that is already low would end every sleep at once and drain the
+battery in a reboot loop. `enter_deep_sleep` therefore arms a pin only if it
+reads **high** and logs every armed and every skipped pin. The timer always
+wakes the collar, and the next sleep checks again. The PMU interrupts are
+cleared just before the check, so GPIO6 is released unless a new event
+arrives.
+
+### AXP2101 interrupts
+
+Before every sleep, each step bounded by `PMU_TIMEOUT`:
+
+1. `set_irq_enable(IrqMask::SLEEP_WAKE_DEFAULTS)` enables exactly
+   `VBUS_INSERT`, `VBUS_REMOVE` and `PKEY_SHORT` (INTEN2 = `0xC8`, INTEN1
+   and INTEN3 = 0). It goes through the guarded read-modify-write path, so
+   unchanged registers are not rewritten.
+2. `clear_irq_status()` reads INTSTS1..3 and writes back exactly the pending
+   bits, skipping registers with nothing pending. An event that arrives
+   between the read and the write stays pending.
+
+At boot the pending set is logged and cleared again.
+
+### Pins in deep sleep
+
+- **Modem pins.** After the wake, `ModemPins::isolate` turns GPIO4/5 (UART),
+  GPIO41 (PWRKEY) and GPIO42 (DTR) into high-impedance pads: output driver
+  off, input buffer off, no pull. esp-hal isolates GPIO41/42 at sleep entry
+  anyway, but leaves the RTC-capable GPIO4/5 alone. This is stricter than a
+  floating input, because the input buffer is off too.
+- **Modem rails.** `DC3` (modem) and `BLDO2` (GNSS antenna) are off.
+- **BLDO1 stays on** (the level shifter between the ESP32-S3 and the modem).
+  The driver refuses to disable it, and it keeps `RI` and the UART lines at
+  defined levels. Its quiescent current is part of the sleep budget to
+  measure.
+
+### Bench features (unprovisioned builds)
+
+| Feature | Behaviour |
+| --- | --- |
+| *(none)* | Heartbeat every 10 s, radio off. |
+| `bench-deep-sleep` | Each boot: one battery read, `boot_count += 1`, clock `+= 5 s`, then `enter_deep_sleep(5)` with every wake source. Soaks RTC-memory persistence, the reconciliation and the wake pins. |
+| `bench-panic-test` | A press-and-release of the user button panics, so the handler, the RTC record and the breaker can be watched. With `bench-deep-sleep`, a button wake panics once the button is released (GPIO0 is a strapping pin, so the chip never resets while it is held). Three presses within two minutes trip the breaker. Only this feature allows `clippy::panic`, on that one function. |
+
+```sh
+# inside the toolchain container (see below), from the board directory
+cargo build --release --locked --features bench-deep-sleep
+cargo build --release --locked --features bench-deep-sleep,bench-panic-test
+```
+
+The USB-Serial-JTAG console disconnects during deep sleep. A monitor that
+reconnects shows each wake's log.
 
 ## SIM7080G driver
 
@@ -378,9 +547,9 @@ and the `+CGNSINF` report can be changed at run time (`set_http_response`,
 
 ## AXP2101 driver
 
-Every write in `axp2101::Axp2101` goes through one private read-modify-write
-function. It can only address a `Register` variant, so DC1's voltage register
-`0x82` is unreachable. It refuses a `0x80` value whose DC1 bit differs from
+Every write in `axp2101::Axp2101` except the interrupt-status clear goes
+through one private read-modify-write function. It can only address a
+`Register` variant, so DC1's voltage register `0x82` is unreachable. It refuses a `0x80` value whose DC1 bit differs from
 the value just read, and it skips writes that would not change anything.
 Policy checks run before any I2C traffic: BLDO1 cannot be disabled, DC3
 takes no LDO voltage, and BLDO1 stays at 3.3 V.
@@ -394,6 +563,9 @@ takes no LDO voltage, and BLDO1 stays at 3.3 V.
 | `set_dc3_voltage` | `0x84` code `88 + (mV − 1600) / 100`, preserving reserved bit 7 |
 | `set_ldo_voltage` | ALDO3/BLDO1/BLDO2 code `(mV − 500) / 100`, preserving bits 7:5 |
 | `init_t_sim7080g_s3` (alias `init_board_defaults`) | See the steps below |
+| `set_irq_enable(IrqMask)` | Writes INTEN1..3 (`0x40`–`0x42`) to exactly the mask, through the guarded path (unchanged registers are not rewritten) |
+| `irq_enabled` / `irq_status` | One 3-byte read of INTEN1..3 / INTSTS1..3 (`0x48`–`0x4A`); reading does not clear |
+| `clear_irq_status` | Reads INTSTS1..3, writes back only the non-zero bytes (write-1-to-clear) and returns the cleared `IrqMask` |
 
 `init_t_sim7080g_s3` runs these steps in order:
 
@@ -404,14 +576,28 @@ takes no LDO voltage, and BLDO1 stays at 3.3 V.
 5. Turn BLDO2 off, then set it to 3300 mV.
 6. Turn ALDO3 off.
 
+The status registers are write-1-to-clear, so a read-modify-write would be
+wrong for them. `clear_irq_status` uses a second private write path whose
+register argument is a private `IrqStatusRegister` enum: it cannot name
+anything outside `0x48..=0x4A`. `IrqMask` is the 24-bit view (bit `8·n + b`
+is bit `b` of register `n`), with the named sources `WARNING_LEVEL1/2`,
+`PKEY_LONG`, `PKEY_SHORT`, `VBUS_REMOVE`, `VBUS_INSERT`, the board's
+`SLEEP_WAKE_DEFAULTS` and `ALL`. Its `Display` names them (`VBUS_INSERT |
+PKEY_SHORT`, `bit 3` for an unnamed one).
+
 Afterwards the modem and antenna rails are off but preset, matching
 `Modem<PoweredOff>`. Rails are switched off before their voltage changes, so
 a supply is never retuned while live. The sequence is idempotent.
 
-The tests run against `SimPmu`. They check every guard and reserved-bit
-mask, the exact write sequence of the bring-up, and a property test of random
-operation sequences on random register files: DC1 never changes, `0x82` is
-never written, BLDO1 is never disabled, and reserved bits survive.
+The tests run against `SimPmu`, which models the write-1-to-clear status
+registers and the `IRQ` line (asserted while an enabled event is pending).
+They check every guard and reserved-bit mask, the exact write sequence of
+the bring-up, the interrupt enable bytes, that a clear writes back only
+pending bits and leaves a later event pending, and a property test of random
+operation sequences on random register files. The sequences include
+interrupt enables, clears and incoming events. In every sequence DC1 never
+changes, `0x82` is never written, BLDO1 is never disabled, reserved bits
+survive, and every status write clears only bits that were pending.
 
 ## Hardware: LILYGO T-SIM7080G-S3
 
@@ -511,27 +697,29 @@ The script runs, in order:
 1. `cargo fmt --check` on the host workspace and the board sources.
 2. `cargo clippy --workspace --all-targets -- -D warnings`.
 3. `cargo test --workspace`.
-4. `host-sim`, which prints the summary and the multi-wake fault scenario.
-   The summary includes the simulated `+CGNSINF` → JSON pipeline, one full
-   simulated wake with HTTPS upload, and the PMU bring-up write log.
+4. `host-sim`, which prints the summary, the multi-wake fault scenario and
+   the M4 deep-sleep timeline. The summary includes the simulated
+   `+CGNSINF` → JSON pipeline, one full simulated wake with HTTPS upload,
+   and the PMU bring-up write log.
 5. `host-sim e2e --mock`, the [end-to-end flow](#end-to-end-against-the-backend-host-sim-e2e)
    against the in-process backend model. No Docker is needed.
 
 `host-sim` exits non-zero if a driver run fails, a power-safety invariant
-breaks, or an end-to-end check fails. The test suites (353 tests and 8
+breaks, the deep-sleep timeline breaks an invariant, or an end-to-end check
+fails. The test suites (411 tests, 55 of them `proptest` properties, and 8
 doctests in total):
 
 | Suite | Covers | Tests |
 | --- | --- | --- |
-| `tracker-core` unit tests | Config bounds, UUID text round trip, hysteresis, backoff, policy, RTC state codec and CRC (incl. a clock before the boot-loop window start), wire helpers | 58 |
-| `tracker-core/tests/wake_cycle.rs` | Controller over scripted ports: step order, every upload outcome, malformed-fix isolation, backoff, critical battery and its last-gasp fix, boot loop, hysteresis and stationary stretch across wakes, port failures, partial batches (`fixes_sent`), config fallback, updates and echoes | 26 |
-| `tracker-core/tests/properties.rs` | `proptest`: hysteresis bands and stability, backoff and jitter bounds, RTC state round trip and all 472 single-bit flips, re-signed garbage, boot-loop window, distance vs. haversine, sleep bounds and monotonicity, `validate()` vs. an independent spec, UUID text | 19 |
+| `tracker-core` unit tests | Config bounds, UUID text round trip, hysteresis, backoff, policy, RTC state codec and CRC (incl. a clock before the boot-loop window start), wire helpers; M4: panic location codes, `reconcile_sleep` (on time, early, late, saturating), crashes recorded at uptime, the `SleepMeta` codec, `ResetCause` faults and `apply_boot` | 82 |
+| `tracker-core/tests/wake_cycle.rs` | Controller over scripted ports: step order, every upload outcome, malformed-fix isolation, backoff, critical battery and its last-gasp fix, boot loop, hysteresis and stationary stretch across wakes, port failures, partial batches (`fixes_sent`), config fallback, updates and echoes; M4: a reconciled early wake keeps the backoff, a crash loop recorded by the panic handler parks the next wake | 28 |
+| `tracker-core/tests/properties.rs` | `proptest`: hysteresis bands and stability, backoff and jitter bounds, RTC state round trip and all 472 single-bit flips, re-signed garbage, boot-loop window, distance vs. haversine, sleep bounds and monotonicity, `validate()` vs. an independent spec, UUID text; M4: reconciled clock = pre-sleep + actual sleep, early wakes never expire a backoff or a window early, location codes outside the reserved range and distinct per line, three quick crashes trip and the cooldown clears, `SleepMeta` bit flips and garbage, deep-sleep wakes land on real time, faults counted once | 29 |
 | `storage` unit tests | Header, codecs (stable wire bytes), `SimNorFlash`, queue (FIFO, reopen, eviction, corruption recovery), config store | 32 |
 | `storage/tests/properties.rs` | `proptest`: codec round trips; corrupted and arbitrary bytes never panic and decode only to canonical values; queue against a FIFO model with reopens and eviction | 7 |
 | `storage/tests/power_loss.rs` | Power cut at every flash write and erase (above) | 2 × 6702 replays |
 | `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing and fix gates; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction); 18 of them `proptest` | 148 + 7 doctests (4 `compile_fail`) |
-| `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, bring-up sequence and idempotence, `proptest` over random operation sequences (DC1 never touched) | 30 + 1 doctest |
-| `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, and the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`) | 16 + 8 + 5 + 2 |
+| `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 42 + 1 doctest |
+| `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), and the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`) | 16 + 8 + 5 + 2 + 10 |
 
 The `host-sim` scenario drives the real controller, queue and config store
 over `SimNorFlash` through ten wakes:
@@ -550,6 +738,27 @@ over `SimNorFlash` through ten wakes:
 9. A charger connection.
 
 It ends by checking that every durably queued fix reached the backend.
+
+The M4 deep-sleep timeline (`host_sim::deep_sleep`) runs the board's boot
+path on byte images: `SimChip` holds the two RTC images, the RTC timer and
+the next reset cause. Its `boot`, `panic`, `deep_sleep` and
+`boot_loop_sleep` repeat `sleep::inspect_boot`, the panic handler,
+`sleep_now` and `sleep::enter_boot_loop_sleep` call for call. Around the real
+`run_wake_cycle` it plays fourteen boots:
+
+1. An upload fails (`503`).
+2. A button wake 40 s into the 300 s sleep is reconciled. The backoff still
+   holds: no request, 79 s left.
+3. The next timer wake uploads again.
+4. Three crashes 5 s into consecutive boots: the breaker opens and the 900 s
+   timer-only sleep follows. The cooldown wake is reconciled and runs
+   normally.
+5. A hang that ends in an unannounced watchdog reset is counted as
+   `WDT_RESET`.
+6. A power loss restarts from defaults.
+
+At every boot the controller's clock equals the RTC timer, minus the 30 s
+hang that nothing could record.
 
 ### End-to-end against the backend (`host-sim e2e`)
 
@@ -682,6 +891,13 @@ The build runs inside `firmware/Dockerfile`:
    - `lilygo-t-sim7080g-s3.app.bin`: app image for `app0`
    - `build-report.txt`
 
+The bench feature images (see
+[Bench features](#bench-features-unprovisioned-builds)) are built inside
+the same toolchain, with
+`cargo clippy --release --locked --features bench-deep-sleep -- -D warnings`
+and `cargo build --release --locked --features bench-deep-sleep` (likewise
+`bench-deep-sleep,bench-panic-test`).
+
 To re-resolve the board's `Cargo.lock` inside the pinned toolchain:
 
 ```sh
@@ -717,24 +933,37 @@ add `--erase-parts otadata` so that the bootloader returns to `app0`. The
 queue and the configuration survive reflashing. Logs come out of the USB-C
 port (USB-Serial-JTAG). The boot log shows, in order:
 
-1. The pin map, the power domains and the provisioning (token redacted).
-2. The self-tests:
+1. The boot report: reset reason and wake cause, the pin that woke the
+   collar, the RTC state (restored or defaults, boot count, clock, panic
+   window, last panic code), the sleep record, the reconciled sleep, any
+   counted watchdog or brown-out reset, and the breaker state. With the
+   breaker open, the log ends with the 900 s cooldown sleep.
+2. The pin map, the power domains, the RTC-memory layout and the
+   provisioning (token redacted). A provisioned collar's deep-sleep wakes
+   print a one-line banner instead and skip the self-tests and the dry run.
+3. The self-tests:
    - M1: record header, RTC state CRC and bit flips, fix and config codecs.
    - M2: `+CGNSINF` → JSON, the simulated modem duty cycle, the simulated
      PMU bring-up.
    - M3: `"config"` extraction from a decoy-laden batch answer, and a
      `ModemSession` batch upload with chunked `AT+SHREAD` over the
      simulated modem.
-3. The real AXP2101 bring-up and the battery voltage.
-4. The flash mount: partition offsets, the stored config and the number of
+   - M4: clock reconciliation and the `SleepMeta` codec, panic location
+     codes, the breaker trip and cooldown recovery, and the AXP2101
+     interrupt enable and write-1-to-clear on the simulated PMU.
+4. The real AXP2101 bring-up, the battery voltage, and the PMU interrupts
+   pending at boot (cleared).
+5. The flash mount: partition offsets, the stored config and the number of
    queued fixes.
-5. The wake-cycle dry run.
-6. Then one of:
+6. The wake-cycle dry run.
+7. Then one of:
    - **unprovisioned:** a heartbeat every 10 s with the
-     hysteresis-filtered battery tier;
-   - **provisioned:** one summary per wake (tier, mode, GNSS, queue, flush,
-     HTTP status, `AT+SHREAD` count, next sleep) and every adopted config
-     version.
+     hysteresis-filtered battery tier (or, with `bench-deep-sleep`, one
+     line per 5 s wake);
+   - **provisioned:** the wake summary (tier, mode, GNSS, queue, flush, HTTP
+     status, `AT+SHREAD` count, next sleep) and any adopted config version.
+8. Before each deep sleep: the PMU wake sources and cleared interrupts, each
+   wake pin armed or skipped, and the sleep duration.
 
 **None of this has been run on hardware yet.**
 
@@ -748,7 +977,8 @@ port (USB-Serial-JTAG). The boot log shows, in order:
 | `esp-bootloader-esp-idf` | 0.6.0 | `esp_app_desc!()`; MD5-checked partition table reader (`src/flash.rs`) |
 | `esp-storage` | 0.10.0 | Raw SPI NOR access through the ROM routines; the version `esp-bootloader-esp-idf` 0.6 already uses. Its optional `embedded-storage` feature is not needed: `src/flash.rs` implements the async traits itself |
 | `embassy-sync` | 0.8.0 | Async mutex sharing the PMU between the battery reader and the modem rails (the version esp-rtos 0.4 already uses) |
-| `esp-println` / `esp-backtrace` | 0.18.0 / 0.20.0 | |
+| `esp-println` / `esp-backtrace` | 0.18.0 / 0.20.0 | `esp-backtrace` without `panic-handler`: only `Backtrace::capture`, for the board's own handler |
+| `portable-atomic` | 1.15.0 | `default-features = false`; the `AtomicU8` that esp-hal implements `Persistable` for (RTC-memory images); the version esp-hal 1.2.3 already uses |
 | `embassy-executor` / `embassy-time` | 0.10.0 / 0.5.2 | |
 | `embedded-hal-async` | 1.0.0 | `axp2101` driver bus trait |
 | `embedded-io-async` / `embedded-io` | 0.7.0 / 0.7.1 | `sim7080g` UART traits; the version esp-hal 1.2.3 implements for `Uart<'_, Async>` (it also implements 0.6) |
@@ -772,7 +1002,7 @@ at 1.93), so the firmware stays on the 1.2 release train used by the matching
 | M0 (done) | Workspace, portable `no_std` crates, strict lints, verified board map, partition table, Dockerized Xtensa build, Embassy heartbeat. |
 | M1 (done) | Collar logic and persistence, hardware-agnostic: `DeviceConfig`, battery hysteresis, upload backoff, stationary duty cycle, CRC32 `RtcState` and boot-loop breaker, the async wake-cycle controller; `sequential-storage` telemetry queue and config store with compact record codecs; property tests and power-loss fault injection; `host-sim` multi-wake fault scenario; on-target self-tests and wake-cycle dry run. |
 | M2 (done) | Drivers, verified against simulators: async SIM7080G AT/URC engine, PWRKEY/DC3 power sequencing and escalating recovery, ownership-preserving fallible typestate transitions, `+CGNSINF` parsing and fix acquisition, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 via `AT+SH*`, backend JSON encoder within 960 B; guarded AXP2101 writes and `init_t_sim7080g_s3`; `SimModem` / `SimPmu`; `host-sim` driver runs; on-target driver self-tests. |
-| **M3** (this; code complete) | Backend protocol and hardware wiring:<br/>• Batch uploads to `POST /api/v1/telemetry/batch` with a bearer token; the `"config"` downlink streamed from chunked `AT+SHREAD`, adopted and persisted; partial-batch accounting and the last-gasp critical fix in the controller.<br/>• `ModemSession` port adapters.<br/>• The board `ModemControl` (PWRKEY GPIO41, DTR GPIO42, DC3 and BLDO2 through the shared PMU) and the async `UART1` on GPIO4/5.<br/>• `init_t_sim7080g_s3` on the real PMU; `esp-storage` under `TelemetryQueue` / `ConfigStore` through the partition table.<br/>• Build-time provisioning; the provisioned wake loop and the unprovisioned bench mode.<br/>• `host-sim e2e`, verified against `backend/docker-compose.yml` and an in-process mock.<br/>**Still open, needs a board:** the first real fix and upload, and confirming the AT sequences, timings and PMU bring-up on hardware. |
-| M4 | Duty cycle and sleep: `run_wake_cycle` once per boot, deep sleep for `WakeSummary::next_sleep_s`, `RtcState` in RTC memory, panic-reason capture for the boot-loop breaker, wake on timer/button/PMU IRQ/modem RI, power measurements against the budget in the root README. |
+| M3 (code complete) | Backend protocol and hardware wiring:<br/>• Batch uploads to `POST /api/v1/telemetry/batch` with a bearer token; the `"config"` downlink streamed from chunked `AT+SHREAD`, adopted and persisted; partial-batch accounting and the last-gasp critical fix in the controller.<br/>• `ModemSession` port adapters.<br/>• The board `ModemControl` (PWRKEY GPIO41, DTR GPIO42, DC3 and BLDO2 through the shared PMU) and the async `UART1` on GPIO4/5.<br/>• `init_t_sim7080g_s3` on the real PMU; `esp-storage` under `TelemetryQueue` / `ConfigStore` through the partition table.<br/>• Build-time provisioning; the provisioned wake loop and the unprovisioned bench mode.<br/>• `host-sim e2e`, verified against `backend/docker-compose.yml` and an in-process mock.<br/>**Still open, needs a board:** the first real fix and upload, and confirming the AT sequences, timings and PMU bring-up on hardware. |
+| **M4** (this) | **M4 code complete, verified on host + Docker Xtensa; hardware bring-up, 1,000-wake bench soak, wake-source demos, and power profiling pending hardware in hand.**<br/>• Duty cycle: `run_wake_cycle` once per boot, deep sleep for `WakeSummary::next_sleep_s`.<br/>• `RtcState` and `SleepMeta` in RTC slow memory; the clock reconciled with the RTC timer on every deep-sleep wake.<br/>• The board's panic handler records a location code before resetting; unannounced watchdog and brown-out resets are counted; the breaker runs before any peripheral.<br/>• Wake on timer, button (GPIO0), PMU IRQ (GPIO6) and modem RI (GPIO3), with the anti-wake-storm guard; AXP2101 interrupt enable and write-1-to-clear.<br/>• Modem pins isolated for sleep.<br/>• `bench-deep-sleep` / `bench-panic-test`; the `host-sim` deep-sleep timeline.<br/>**Still open, needs a board:** confirming that RTC memory survives deep sleep (1,000-wake soak), the wake-source demos, and the sleep current against the budget in the root README (BLDO1 left on, the isolated pads). |
 | M5 | Modes and provisioning: Normal/Live/Eco validated on hardware, runtime provisioning (credentials and the CA certificate through `provision_ca_cert`, instead of build-time variables). |
 | M6 | Field hardening and OTA: watchdog, brownout handling, flash encryption, OTA into `app0`/`app1` with rollback, long-run soak tests. |

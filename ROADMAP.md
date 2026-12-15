@@ -9,7 +9,10 @@ web/companion app, and the verification infrastructure that ties them together.
   [backend/README.md](backend/README.md), [firmware/README.md](firmware/README.md).
 - **Why the design looks the way it does:**
   [research/hardware-research.md](research/hardware-research.md) (collar
-  hardware, radios, power budget),
+  hardware, radios, GNSS comparison),
+  [research/power-budget.md](research/power-budget.md) (wake-cycle energy
+  model, battery sizing, peak-current/brownout budget, and monthly cellular
+  data estimate),
   [research/firmware-architecture.md](research/firmware-architecture.md)
   (firmware stack, transport, storage, and failure-mode design),
   [research/COMPARISONS.md](research/COMPARISONS.md) (commercial trackers and
@@ -138,7 +141,9 @@ executable check exercises it; the column says whether that check runs in CI.
    authentication.
    [backend/README.md](backend/README.md) states this. Fixed by B2.
 9. **No field data.** Battery life, PSM current, TTFF, and coverage are
-   estimates. The chosen board's SIM7080G supports LTE-M/NB-IoT only, which
+   estimates (first-order model:
+   [research/power-budget.md](research/power-budget.md)). The chosen board's
+   SIM7080G supports LTE-M/NB-IoT only, which
    [research/hardware-research.md](research/hardware-research.md) (section 2, regional
    coverage caveat) flags as uneven in Latin America.
    [research/COMPARISONS.md](research/COMPARISONS.md) compares vendor claims
@@ -408,7 +413,9 @@ Acceptance criteria:
 - Battery life for 300, 500, and 1000 mAh cells is computed from the measured
   figures and compared with the estimates in
   [research/hardware-research.md](research/hardware-research.md) (section 4: about
-  2-8 mW average and about 1-3 weeks on 500 mAh in Normal mode). The
+  2-8 mW average and about 1-3 weeks on 500 mAh in Normal mode) and with the
+  per-phase model in [research/power-budget.md](research/power-budget.md),
+  whose section 7 maps each measurement to the estimate it replaces. The
   difference is reported, not tuned away.
 
 #### M5: Normal, Live, and Eco modes, remote config, and provisioning over cellular. `Planned`
@@ -572,7 +579,9 @@ Acceptance criteria:
   A-GNSS-assisted starts, under open sky, in an urban canyon, and indoors near
   a window.
 - Every measurement row records firmware commit, instrument, sample rate,
-  SIM/operator, location class, and date.
+  SIM/operator, location class, and date. Attach time, TTFF, PSM current, and
+  bytes per upload replace the matching estimates through the bridge table in
+  [research/power-budget.md](research/power-budget.md) (section 7).
 
 #### H2: Custom PCB rev 1, antenna tuning, IP67 enclosure. `Planned` (after H1's radio decision)
 

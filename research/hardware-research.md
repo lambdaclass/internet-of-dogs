@@ -4,7 +4,7 @@ Phase 1 hardware research, component trade-offs, power budgets, and prototyping 
 
 > **Status:** working research document. No final hardware selection has been locked in yet; figures below are datasheet typicals and first-order estimates to guide Phase 1 decisions and Phase 2 dev-kit benchmarks.
 
-For how these targets compare with commercial trackers (Tractive, Fi, PitPat, Garmin, AirTag) on weight, battery, cost, and lock-in, see [COMPARISONS.md](COMPARISONS.md).
+For how these targets compare with commercial trackers (Tractive, Fi, PitPat, Garmin, AirTag) on weight, battery, cost, and lock-in, see [COMPARISONS.md](COMPARISONS.md). For the full phase-by-phase wake-cycle energy model, battery-sizing matrix, peak-current/brownout analysis, and monthly cellular data estimate across the dev kit and rev 1 candidates, see [power-budget.md](power-budget.md).
 
 ## 1. Physical and mechanical constraints
 
@@ -98,6 +98,8 @@ To balance battery life with rescue responsiveness, the firmware should implemen
 
 1. **Normal / power-save mode (default):** sleeps at <0.5 mW when stationary (accelerometer) or at home (known Wi-Fi BSSID / BLE beacon), waking for periodic A-GNSS hot fixes every 1–5 min while moving. At an average system draw of ~2–8 mW, a **500 mAh** LiPo yields **~1–3 weeks** (longer with larger batteries or lower reporting cadence).
 2. **Live / lost-pet mode (on-demand or geofence breach):** increases reporting cadence to every 5–30 s (up to continuous 1 Hz GNSS) to prioritize fast recovery over battery life, yielding hours to ~1–2 days of tracking.
+
+[power-budget.md](power-budget.md) models both modes per platform (dev kit, nRF9151, Cat-1 bis, LoRaWAN) from the firmware's actual wake cycle.
 
 ## 5. Antennas, charging, and enclosure notes
 

@@ -2,7 +2,7 @@
 
 Open-source hardware and app for real-time GPS pet tracking.
 
-> **Status: early development (work in progress).** This repository does not contain hardware designs, firmware, or app code yet. We are defining the architecture and evaluating components. Expect everything here, including this README, to change.
+> **Status: early development, not yet tested on physical hardware.** `main` has Rust `#![no_std]` collar firmware for the LILYGO T-SIM7080G-S3 dev kit (milestones M0-M2: wake-cycle logic, power-loss-safe storage, SIM7080G and AXP2101 drivers), verified only by host tests and a Docker Xtensa build; a Gleam + TimescaleDB + PostGIS backend with versioned migrations and the collar protocol (B0-B1); an interactive OpenStreetMap PWA served by the backend (F0-F1); GitHub Actions CI; and hardware, backend, and commercial-comparison research under [`research/`](research/). Still pending: physical board bring-up, a custom PCB and enclosure, owner authentication, and field validation. [ROADMAP.md](ROADMAP.md) has what comes next, the trust model, and the known verification gaps; [CHANGELOG.md](CHANGELOG.md) has what has landed.
 
 ## Why
 
@@ -17,7 +17,7 @@ pet-tracker aims to be an open alternative:
 
 ## Architecture
 
-The planned system has four parts: the collar hardware, its firmware, a backend telemetry service, and a companion app. Concrete technology choices (microcontroller, GNSS module, radio, backend stack, app framework) are still being evaluated, so the diagram below describes responsibilities rather than specific implementations.
+The system has four parts: the collar hardware, its firmware, a backend telemetry service, and a companion app. The diagram below describes responsibilities; the table links each part to its current implementation. The prototype's choices (dev kit, firmware stack, backend stack, web client) are made, while the production radio, custom PCB, and app platform are still open (see [Open design questions](#open-design-questions)).
 
 ```mermaid
 flowchart LR
@@ -40,21 +40,21 @@ flowchart LR
     app -- "safe zones, device settings" --> backend
 ```
 
-| Component | Responsibility |
-| --- | --- |
-| **Collar hardware** | Small, lightweight, weather-resistant device worn on the collar. Combines a GNSS receiver, microcontroller, wireless radio, battery, and charging circuitry. |
-| **Firmware** | Acquires position fixes, manages power states, buffers data while offline, and reports location and device telemetry (battery level, signal quality) to the backend. |
-| **Backend / telemetry service** | Ingests and stores location data, evaluates geofences, triggers alerts, and exposes an API for clients. Hosted by the project, with an open-source codebase. |
-| **Companion app** | Shows live location and history on a map, manages safe zones, delivers notifications, and configures the device. |
+| Component | Responsibility | Current implementation |
+| --- | --- | --- |
+| **Collar hardware** | Small, lightweight, weather-resistant device worn on the collar. Combines a GNSS receiver, microcontroller, wireless radio, battery, and charging circuitry. | LILYGO T-SIM7080G-S3 dev kit (ESP32-S3, SIM7080G LTE-M/NB-IoT + GNSS, AXP2101 PMU), described in [firmware/README.md](firmware/README.md#hardware-lilygo-t-sim7080g-s3). No custom PCB or enclosure yet; trade-offs in [research/hardware-research.md](research/hardware-research.md). |
+| **Firmware** | Acquires position fixes, manages power states, buffers data while offline, and reports location and device telemetry (battery level, signal quality) to the backend. | Rust `#![no_std]` with Embassy; logic and drivers verified on the host and against simulators, not yet on a board. See [firmware/README.md](firmware/README.md). |
+| **Backend / telemetry service** | Ingests and stores location data, evaluates geofences, triggers alerts, and exposes an API for clients. Hosted by the project, with an open-source codebase. | Gleam on the BEAM with TimescaleDB + PostGIS; dashboard endpoints are not authenticated yet. See [backend/README.md](backend/README.md). |
+| **Companion app** | Shows live location and history on a map, manages safe zones, delivers notifications, and configures the device. | A web PWA served by the backend; no native app. See [backend/README.md](backend/README.md#live-map). |
 
 ### Open design questions
 
-These are the main decisions to settle in Phase 1. Input is welcome (see [Contributing](#contributing)).
+The dev-kit prototype settles these provisionally; they remain open for the production design. Input is welcome (see [Contributing](#contributing)).
 
 - **Connectivity:** cellular (e.g. LTE-M or NB-IoT), LoRaWAN, BLE, or a combination. The trade-offs are range, coverage, power consumption, and recurring cost: cellular requires a SIM and data plan, while LoRaWAN depends on gateway coverage.
 - **Microcontroller and GNSS module:** power profile, time to first fix, availability, and openness of the toolchain.
 - **Power budget:** battery chemistry and capacity versus size and weight, and target battery life at a given reporting interval.
-- **Device protocol and backend stack:** transport and message format between device and server, and storage for time-series location data.
+- **Device protocol:** the prototype sends JSON over HTTPS, but firmware and backend define the format separately and already disagree on batch uploads; a single shared specification is still missing. (The backend stack is chosen; see [Backend and database](#backend-and-database).)
 - **App platform:** native versus cross-platform, and whether a web client should come first.
 - **Enclosure:** size, weight, ingress protection, collar attachment, and ease of manufacturing.
 
@@ -108,45 +108,20 @@ The Phase 1 / MVP backend stack is **Gleam on the BEAM** with **PostgreSQL / Tim
 
 ## Roadmap
 
-### Phase 1: Architecture and hardware selection
-
-- [ ] Define requirements: battery life, size and weight, range, and location accuracy
-- [ ] Evaluate connectivity options and choose an approach
-- [ ] Select the microcontroller, GNSS module, and power components
-- [ ] Define the device-to-backend protocol and data model
-- [ ] Document architecture decisions and their trade-offs
-
-### Phase 2: Hardware prototype and firmware MVP
-
-- [ ] Build a prototype from development kits
-- [ ] Design and assemble the first custom PCB revision
-- [ ] Implement firmware for position acquisition, power management, and data reporting
-- [ ] Measure power consumption and validate battery life estimates
-
-### Phase 3: Backend and companion app MVP
-
-- [ ] Implement telemetry ingestion and storage
-- [ ] Implement geofencing and alerting
-- [ ] Build the companion app: live map, location history, safe zone management, and notifications
-- [ ] Deploy and operate the hosted backend service
-
-### Phase 4: Field testing, enclosure, and initial release
-
-- [ ] Design the enclosure, including weatherproofing and collar attachment
-- [ ] Field-test with real pets across different environments
-- [ ] Publish hardware design files, bill of materials, and a build guide
-- [ ] Tag the first release
+[ROADMAP.md](ROADMAP.md) is the single source for what comes next: milestones and acceptance criteria for each track (verification, firmware, backend, web app, hardware), the trust model, and the current verification gaps.
+[CHANGELOG.md](CHANGELOG.md) records what has landed on `main`, with test counts, image sizes, and whether each number was measured or quoted.
+This README does not duplicate their contents.
 
 ## Contributing
 
-The project is in its early design phase, which makes this the best time to shape its direction. We are especially interested in:
+The project is at an early stage, which makes this the best time to shape its direction. We are especially interested in:
 
 - Feedback on the architecture and the open design questions above
 - Experience with low-power GNSS, cellular or LoRa radios, and battery-powered wearables
 - Use cases and feature requests from pet owners
 - Prior art and related open-source projects worth learning from
 
-To share ideas, ask questions, or start an architecture discussion, open an issue at [github.com/lambdaclass/pet-tracker/issues](https://github.com/lambdaclass/pet-tracker/issues). Contribution guidelines will be added once there is code to contribute to.
+To share ideas, ask questions, or start an architecture discussion, open an issue at [github.com/lambdaclass/pet-tracker/issues](https://github.com/lambdaclass/pet-tracker/issues). To work on the code, start with [backend/README.md](backend/README.md) and [firmware/README.md](firmware/README.md), which explain how to build, test, and run each component, and pick up a `Next` item from [ROADMAP.md](ROADMAP.md). There is no formal contribution guide yet.
 
 ## License
 

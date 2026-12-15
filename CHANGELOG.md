@@ -16,7 +16,7 @@ which.
 
 ## [Unreleased]
 
-Everything on `main` from `08fe8f9` to `ce4866b` (2026-12-11 to 2026-12-14).
+Everything on `main` from `08fe8f9` to `dc4e893` (2026-12-11 to 2026-12-14).
 
 ### Added
 
@@ -35,6 +35,21 @@ Everything on `main` from `08fe8f9` to `ce4866b` (2026-12-11 to 2026-12-14).
   Latin America roaming caveat, LoRa/LoRaWAN, BLE/Wi-Fi as a companion radio);
   GNSS architectures; the two-mode duty-cycled power strategy; antenna,
   charging, and enclosure notes; Phase 2 dev-kit paths ([#3]).
+- [ROADMAP.md](ROADMAP.md) and this changelog: a per-layer trust model and
+  verification matrix, numbered verification gaps, five tracks of milestones
+  (V, M, B, F, H) with acceptance criteria, cross-track dependencies, and
+  measured-versus-quoted provenance for every number ([#9]).
+- [research/COMPARISONS.md](research/COMPARISONS.md): pet-tracker against
+  Tractive, Fi, PitPat, Whistle (service ended 2025-08-31), Garmin, and
+  AirTag, with every row labelled by its basis (vendor claim, historical,
+  datasheet, or target only); a three-year total cost of ownership; where
+  commercial trackers win today; and the same-collar head-to-head field-trial
+  protocol for H1 and H3. Linked from `hardware-research.md` ([#10]).
+- [research/backend-and-database.md](research/backend-and-database.md): the
+  workload profile; TimescaleDB + PostGIS compared with ClickHouse, QuestDB,
+  InfluxDB v3, and VictoriaMetrics; the Gleam/BEAM runtime evaluation; how the
+  `backend/` prototype validates the choice; open scaling and protocol
+  questions ([#11]).
 
 **Firmware, Milestone M0** ([#4]; details in [firmware/README.md](firmware/README.md))
 
@@ -132,6 +147,110 @@ Everything on `main` from `08fe8f9` to `ce4866b` (2026-12-11 to 2026-12-14).
   ESP32-S3 hardware. The firmware does not yet power the modem, acquire fixes,
   upload telemetry, write the SPI flash, or deep-sleep.
 
+**Backend, Milestone B1** ([#7]; details in [backend/README.md](backend/README.md))
+
+- Migration `003_device_config_auth_and_battery_alerts.sql`: a per-device
+  `token_hash`; remote `DeviceConfig` columns (`tracking_mode`, the four
+  intervals, `stationary_radius_m`, GNSS timeouts, `max_batches_per_wake`,
+  `config_version`) with the `tracker-core` bounds and cross-field rules as
+  `CHECK` constraints; `battery_tier` and `battery_tier_updated_at`;
+  `low_battery` and `critical_battery` alert types; `alerts.acknowledged_at`.
+- `POST /api/v1/telemetry/batch`: 1-100 points in one device-locked
+  transaction, evaluated in chronological order. Partial duplicates return
+  `201` with `accepted` and `duplicates` counts, all duplicates return `409`,
+  and one malformed point rejects the whole batch with `400` naming
+  `points[i]`. The body is `{"device_id": ..., "points": [...]}`, which the
+  M2 firmware batch encoder does not produce (ROADMAP gap 2).
+- Remote configuration: `GET` and `PATCH /api/v1/devices/:id/config` for the
+  Eco, Normal, and Live modes and interval and timeout tuning. Each change
+  bumps `config_version` and is broadcast as `config_updated` over
+  WebSockets; every telemetry upload response carries the current config.
+- Collar authentication: `POST /api/v1/devices` returns a 256-bit `ptk_`
+  token once (`Cache-Control: no-store`); only its SHA-256 hash is stored, and
+  it is compared in constant time. Collars send it as `Authorization: Bearer`
+  or `X-Device-Token` (`401` when missing, `403` when wrong), and
+  `POST /api/v1/devices/:id/rotate-token` replaces it. Devices without a
+  stored token are accepted without one until rotated. Only the two telemetry
+  endpoints check tokens; dashboard REST and WebSocket endpoints have no
+  authentication (ROADMAP gap 8, milestone B2).
+- Battery alerts with the `tracker-core` hysteresis: `low_battery` (entered
+  at <= 20 %, left at >= 25 %) and `critical_battery` (entered at <= 10 %,
+  left at >= 15 %).
+- `PATCH /api/v1/devices/:id/safe-zones/:zone_id` and
+  `POST /api/v1/devices/:id/alerts/:alert_id/ack`, broadcast as
+  `safe_zone_updated` and `alert_acknowledged`.
+- A 45,360-config test grid checks the backend `DeviceConfig` validator
+  against a hand-written Gleam port of `tracker-core`'s
+  `DeviceConfig::validate`, so it cannot detect a change on the Rust side
+  (ROADMAP gap 2).
+
+**Web app, Milestone F1** ([#7]; details in [backend/README.md](backend/README.md#live-map))
+
+- The live map at `/` became an interactive PWA, split into modules
+  (`app.js`, `api.js`, `dom.js`, `format.js`, `zone-editor.js`, `history.js`,
+  `notify.js`) with a `manifest.webmanifest`.
+- Device management: an Add Device dialog that shows the collar token once,
+  with a ready-to-run simulator command; token rotation; deletion.
+- An Eco, Normal, and Live mode switcher with advanced interval controls,
+  synced over WebSockets.
+- A safe-zone editor on the map: place by click or at the map center, drag
+  the center, resize with a live radius slider; edit, pause, resume, and
+  delete zones.
+- History explorer: 1 h, 6 h, 24 h, 7 d, or a custom range; distance,
+  duration, and speed; playback at 1x, 4x, or 10x on a timeline scrubber.
+- Alerts with geofence and battery badges, `Ack` and `Ack all`; desktop
+  notifications and an optional Web Audio chime; a mobile bottom-sheet
+  layout.
+- The strict CSP and DOM-only rendering are kept: [#7] reports no
+  `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, or inline handlers
+  in `priv/static/`, checked by a grep, not by CI.
+- Verified by 82 headless Chromium checks at 1440, 1280, and 390 px, run
+  locally and reported in [#7]. They are not in CI (ROADMAP F2). There is no
+  service worker, so no offline mode and no Web Push.
+
+**Firmware, Milestone M2** ([#8]; details in [firmware/README.md](firmware/README.md))
+
+- `sim7080g`:
+  - An async AT/URC engine over `embedded-io-async` 0.7 and a `ModemControl`
+    trait: fixed buffers, interleaved URC capture, `>` and `DOWNLOAD` data
+    prompts, timeout draining, and line-overflow protection.
+  - `recover_to_idle`, which escalates from a soft AT reset to a PWRKEY
+    toggle to a hard power cycle.
+  - A fixed-point `+CGNSINF` parser (microdegrees; UTC conversion that
+    rejects dates before 2026; km/h to m/s; accuracy from HPA or HDOP x 5)
+    and `acquire_fix`, which requires two consecutive qualifying fixes.
+  - LTE-M/NB-IoT attach: `AT+CPIN?`, `AT+CNMP=38`, `AT+CMNB`, `AT+CEREG?`,
+    `AT+CSQ`, `AT+CNCFG`, `AT+CNACT`.
+  - HTTPS over TLS 1.2 with SNI through `AT+SH*`: CA certificate upload
+    (`AT+CFS*`, `AT+CSSLCFG`), an unconditional `AT+SHDISC`, injection checks
+    on URL, path, token, and filename, a redacted `Debug`, and the bearer
+    token wiped from the command buffer on drop.
+  - An allocation-free JSON encoder for `POST /api/v1/telemetry` within a
+    960 B body budget, checked against `serde_json` and by property tests,
+    plus `encode_telemetry_batch_json`, which packs up to four full fixes
+    into a bare JSON array (not the envelope the B1 batch endpoint expects;
+    ROADMAP gap 2).
+  - `SimModem` (feature `sim`): a fault-injecting modem simulator on a
+    virtual clock.
+- `axp2101`:
+  - A single guarded read-modify-write path: it can only address `Register`
+    variants (there is none for DC1's voltage register, `0x82`), refuses to
+    change the DC1 enable bit, rejects disabling BLDO1 before any I2C
+    traffic, and skips no-op writes.
+  - `battery_voltage_mv`, `disable_ts_pin_measure`,
+    `enable_battery_voltage_measure`, `set_rail_enabled`, `set_dc3_voltage`,
+    `set_ldo_voltage` (BLDO1 locked at 3300 mV), the `init_t_sim7080g_s3`
+    bring-up sequence, and `SimPmu`.
+- Board crate: a compile-time proof that esp-hal's async UART implements
+  `sim7080g::Transport`; on-target self-tests for `+CGNSINF` to JSON, a full
+  `Modem` duty cycle over `SimModem`, and AXP2101 bring-up over `SimPmu`. The
+  physical PMU is still only read (now including the battery voltage).
+- `host-sim`: driver demonstrations (`tools/host-sim/src/drivers.rs`).
+- Verified on the host (also inside the pinned Rust 1.95 image, per [#8])
+  and by cross-compiling only. Not tested on physical hardware or a cellular
+  network. The firmware does not yet power the modem, write PMU registers or
+  the SPI flash, upload telemetry, or deep-sleep.
+
 ### Changed
 
 - Backend schema management: the first-boot init script was replaced by
@@ -142,6 +261,23 @@ Everything on `main` from `08fe8f9` to `ce4866b` (2026-12-11 to 2026-12-14).
   which duplicated the `(device_id, recorded_at)` primary key index ([#5]).
 - README: the inline research section became a short "Hardware research"
   summary that links to `docs/hardware-research.md` ([#3]).
+- `POST /api/v1/telemetry` requires the collar token for devices that have
+  one, and its response carries the device's current config ([#7]).
+- [scripts/simulate_collar.py](backend/scripts/simulate_collar.py) was
+  rewritten around the B1 protocol (`--device-id`, `--device-token`; token
+  checks, batch upload, a Live mode switch, battery drain, safe-zone editing,
+  alert acknowledgement, token rotation). CI `backend-e2e` still runs it as
+  `--interval 0 --verify-ws`, so that job now covers B1 end to end ([#7]).
+- Research documents moved from `docs/` to `research/`
+  (`hardware-research.md`, `COMPARISONS.md`), leaving no `docs/` directory.
+  The README's "Hardware research" section became "Research", with Hardware
+  and Backend and database subsections ([#11]).
+- `sim7080g`: RF typestate transitions became async and fallible; a failed
+  transition returns the transport inside `TransitionError` instead of
+  losing it. RF exclusivity is still enforced at compile time ([#8]).
+- Firmware roadmap in [firmware/README.md](firmware/README.md#roadmap):
+  cellular attach and HTTPS moved from M3 into M2, and `esp-storage` and all
+  hardware wiring moved into M3 ([#8]).
 
 ### Removed
 
@@ -152,10 +288,17 @@ Everything on `main` from `08fe8f9` to `ce4866b` (2026-12-11 to 2026-12-14).
 
 - `axp2101`: corrected the TS-pin register doc comment in
   `crates/axp2101/src/rail.rs` ([#6]).
+- `tracker-core`: `RtcState::is_boot_looping` now uses the same window test
+  as `record_panic`. Before, a clock that restarted below the window start
+  (for example after a power loss) counted as inside the window, so a stale
+  panic count could keep the boot-loop breaker tripped ([#8]).
 
 ### Verification and size history
 
-Rows follow merge order on `main`: [#4] merged before [#2].
+Rows follow merge order on `main`: [#4] merged before [#2]. [#9] and [#10]
+merged between `ce4866b` and `1ea5c7f`, and [#11] between `1ea5c7f` and
+`dc4e893`. They change documentation only (no tests, image size, or CI
+jobs), so they have no rows.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -163,13 +306,24 @@ Rows follow merge order on `main`: [#4] merged before [#2].
 | `fbffa4d` | [#2] backend prototype | unchanged | unchanged | unchanged | unchanged | 87 | none |
 | `b7b8069` | [#5] CI and migrations | unchanged | unchanged | unchanged | unchanged | 130 | 3, green |
 | `ce4866b` | [#6] M1 | 171 + 2 doctests | 26 (19 `tracker-core`, 7 `storage`) | 2 x 6,702 | 160,784 B (5.11 %) | 130 | 3, green |
+| `1ea5c7f` | [#7] B1 + F1 | unchanged | unchanged | unchanged | unchanged | 208 | 3, green |
+| `dc4e893` | [#8] M2 | 290 + 4 doctests | 40 (19 `tracker-core`, 7 `storage`, 13 `sim7080g`, 1 `axp2101`) | 2 x 6,702 | 225,376 B (7.16 %) | 208 | 3, green |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
-41,248 B (+1.31 percentage points of `app0`). From the backend prototype to
-migrations, the backend gained 43 tests.
+41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
+119 tests, 2 doctests, and 14 property tests, and the image grew by
+64,592 B (+2.05 percentage points of `app0`). From the backend prototype to
+migrations, the backend gained 43 tests; B1 added 78 more.
 
 Where each number comes from:
 
+- **Firmware tests at `dc4e893`:** measured for this changelog by running
+  `cargo test --workspace --locked` on the host: 294 passed (290 tests plus 4
+  doctests), 0 failed, 0 ignored. By crate: `tracker-core` 96, `sim7080g`
+  105, `storage` 41, `axp2101` 30, `host-sim` 18. The doctests are 3 in
+  `sim7080g` (2 of them `compile_fail`) and 1 in `axp2101`. This matches the
+  "290 unit/integration tests + 4 doctests" reported in [#8]. The host
+  toolchain was rustc 1.99.1.
 - **Firmware tests at `ce4866b`:** measured for this changelog by running
   `cargo test --workspace --locked` on the host: 173 passed (171 tests plus 2
   doctests), 0 failed. This matches the "173 tests" reported in [#6]. The
@@ -178,21 +332,36 @@ Where each number comes from:
 - **Firmware tests at `d71894c`:** the tree has 50 `#[test]` functions,
   matching the "50 unit/integration tests + 2 doctests" reported in [#4]. Not
   re-run.
+- **Property tests:** the number of test functions inside `proptest!` blocks
+  in the tree at each commit: 26 at `ce4866b` and 40 at `dc4e893`, matching
+  the "40 `proptest` suites" reported in [#8]. They run as part of the
+  measured totals above.
 - **Power-loss replays:** `storage/tests/power_loss.rs` runs a 690-operation
   workload and cuts power at each of its 2,234 flash writes and erases, in
   three tear modes (6,702 replays). It does this once with 1-byte and once with
-  4-byte read granularity.
+  4-byte read granularity. [#8] does not touch `storage`, so the figure is
+  unchanged at `dc4e893`.
 - **Backend tests:** the number of `gleeunit` test functions in the tree at
-  each commit, matching the passing counts reported in [#2] (87) and [#5]
-  (130). Not re-run for this changelog. CI `backend-unit` is green on
-  `b7b8069` and `ce4866b`.
-- **Xtensa image sizes:** quoted from [#4] and [#6], which ran
+  each commit, matching the passing counts reported in [#2] (87), [#5]
+  (130), and [#7] (208). Not re-run for this changelog. [#8] does not touch
+  `backend/`, so `dc4e893` has the same 208.
+- **CI jobs:** all three jobs (`backend-unit`, `backend-e2e`,
+  `firmware-host`) are green on `b7b8069`, `ce4866b`, `1ea5c7f`, and
+  `dc4e893`. Of the docs-only merges, `2a0f9ec` ([#9]) and `4756254` ([#11])
+  are green. The run for `2f072d2` ([#10]) was cancelled while still pending,
+  superseded under the workflow's `concurrency` group by the run for
+  `1ea5c7f`, which is green and contains the same files.
+- **Xtensa image sizes:** quoted from [#4], [#6], and [#8], which ran
   `espflash save-image` in local Docker builds with the pinned toolchain. Not
   reproduced for this changelog. CI does not build the Xtensa image yet
   (ROADMAP gap 3, milestone V1).
+- **Browser checks:** the 82 headless Chromium checks for F1 are quoted from
+  [#7], which ran them locally. Not reproduced for this changelog, and not in
+  CI (ROADMAP milestone F2).
 - **Not verified at any commit:** physical ESP32-S3 hardware, a live cellular
-  network, field power or TTFF measurements, and authentication (there is
-  none).
+  network, field power or TTFF measurements, firmware-encoded requests
+  against the real backend, and owner authentication (there is none; collar
+  tokens since [#7] cover the two telemetry endpoints only).
 
 [Unreleased]: https://github.com/lambdaclass/pet-tracker/commits/main
 [#1]: https://github.com/lambdaclass/pet-tracker/pull/1
@@ -201,3 +370,8 @@ Where each number comes from:
 [#4]: https://github.com/lambdaclass/pet-tracker/pull/4
 [#5]: https://github.com/lambdaclass/pet-tracker/pull/5
 [#6]: https://github.com/lambdaclass/pet-tracker/pull/6
+[#7]: https://github.com/lambdaclass/pet-tracker/pull/7
+[#8]: https://github.com/lambdaclass/pet-tracker/pull/8
+[#9]: https://github.com/lambdaclass/pet-tracker/pull/9
+[#10]: https://github.com/lambdaclass/pet-tracker/pull/10
+[#11]: https://github.com/lambdaclass/pet-tracker/pull/11

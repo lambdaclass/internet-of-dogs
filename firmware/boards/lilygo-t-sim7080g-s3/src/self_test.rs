@@ -51,9 +51,24 @@
 //! - [`pmu_irq`]: the AXP2101 interrupt enable and the write-1-to-clear
 //!   status registers on `SimPmu`: only pending bits are written back, the
 //!   `IRQ` line is released, DC1 is never touched.
+//!
+//! Milestone 5 (runtime provisioning, RAM flash and the simulated modem;
+//! the real `config` partition is not touched):
+//!
+//! - [`provisioning_store`]: `ProvisioningData`, a chunked CA certificate,
+//!   its sync record and a `DeviceConfig` side by side in one
+//!   [`ConfigStore`], read back (the certificate through its SHA-256
+//!   check); the token redacted by every `Display`/`Debug` on the way.
+//! - [`console_flow`]: a whole provisioning session typed into the
+//!   [`ProvisioningConsole`] (identity, token, backend, APN, a pasted PEM,
+//!   `save`, `reboot`), plus tokens pasted into the wrong fields; the
+//!   record must be stored and no reply may contain the token.
+//! - [`ca_sync`]: [`sync_ca_cert_to_modem`] over the simulated SIM7080G
+//!   uploads the stored certificate once, then skips it with no AT traffic.
 
 use core::cell::RefCell;
 use core::convert::Infallible;
+use core::fmt::{self, Write as _};
 use core::ops::Range;
 
 use axp2101::register::DC1_VOLTAGE_ADDR;
@@ -67,8 +82,12 @@ use sim7080g::{
     encode_telemetry_json, parse_cgnsinf,
 };
 use storage::codec::{CONFIG_RECORD_LEN, FIX_RECORD_MAX_LEN};
+use storage::console::{ConsoleAction, ProvisioningConsole};
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash};
-use storage::{ConfigStore, StorageError, TelemetryQueue};
+use storage::{
+    CaSyncState, CaSyncStatus, ConfigStore, MAX_STORED_CA_PEM_BYTES, ProvisioningData,
+    StorageError, TelemetryQueue,
+};
 use tracker_core::ports::{
     BatteryReader, PositionSource, TelemetryUplink, UplinkResponse, WakeClock,
 };
@@ -78,6 +97,9 @@ use tracker_core::{
     ResetCause, RtcState, SleepMeta, TelemetryFix, TrackingMode, UnixTime, UploadOutcome,
     WakePorts, WakeSummary, panic_code, panic_location_code, run_wake_cycle,
 };
+
+use crate::ca_sync::{CaSync, sync_ca_cert_to_modem};
+use crate::provisioning::{ProvisioningSource, RuntimeCredentials};
 
 /// RAM stand-in for the flash partitions: two 4 KiB sectors for the queue,
 /// two for the configuration.
@@ -756,4 +778,311 @@ pub async fn pmu_irq() -> Result<usize, &'static str> {
         return Err("DC1 touched");
     }
     Ok(bus.write_count())
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 5
+// ---------------------------------------------------------------------------
+
+/// The whole [`RamFlash`] as one `config` partition (room for a chunked
+/// certificate next to the small records).
+const WHOLE_RAM_FLASH: Range<u32> = 0..(4 * SECTOR_SIZE) as u32;
+
+/// A well-formed but meaningless bearer token (not a credential).
+const SELF_TEST_TOKEN: &str =
+    "ptk_5e1f7e575e1f7e575e1f7e575e1f7e575e1f7e575e1f7e575e1f7e575e1f7e57";
+
+/// A PEM-shaped test certificate (markers and base64-looking lines; not a
+/// real certificate, the simulated modem does not parse it).
+const SELF_TEST_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----
+MIIBszCCAVmgAwIBAgIUSELFTESTSELFTESTSELFTESTSELFTESTwCgYIKoZIzj0E
+AwIwHzEdMBsGA1UEAwwUcGV0LXRyYWNrZXIgc2VsZi10ZXN0MB4XDTI2MDEwMTAw
+MDAwMFoXDTM2MDEwMTAwMDAwMFowHzEdMBsGA1UEAwwUcGV0LXRyYWNrZXIgc2Vs
+Zi10ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEc2VsZi10ZXN0c2VsZi10
+ZXN0c2VsZi10ZXN0c2VsZi10ZXN0c2VsZi10ZXN0c2VsZi10ZXN0c2VsZi10ZXN0
+c2VsZi10ZXN0c2VsZi10ZXN0o1MwUTAdBgNVHQ4EFgQUc2VsZi10ZXN0c2VsZi10
+ZXN0MB8GA1UdIwQYMBaAFHNlbGYtdGVzdHNlbGYtdGVzdDAPBgNVHRMBAf8EBTAD
+AQH/MAoGCCqGSM49BAMCA0gAMEUCIHNlbGYtdGVzdHNlbGYtdGVzdHNlbGYtdGVz
+dAIhAHNlbGYtdGVzdHNlbGYtdGVzdHNlbGYtdGVzdHNlbGYt
+-----END CERTIFICATE-----
+";
+
+/// A fixed-capacity text sink: what the console or a `Display` produced.
+struct TextBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+    overflowed: bool,
+}
+
+impl<const N: usize> TextBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+            overflowed: false,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        self.buf
+            .get(..self.len)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// `true` if the text holds the token, or any 16-character piece of it
+    /// (so a truncated or partly redacted token counts too).
+    fn leaks_token(&self) -> bool {
+        let text = self.as_str();
+        let token = SELF_TEST_TOKEN.as_bytes();
+        text.contains(SELF_TEST_TOKEN)
+            || token
+                .windows(16)
+                .filter_map(|piece| core::str::from_utf8(piece).ok())
+                .any(|piece| text.contains(piece))
+    }
+}
+
+impl<const N: usize> fmt::Write for TextBuf<N> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.len.saturating_add(text.len());
+        match self.buf.get_mut(self.len..end) {
+            Some(dst) => {
+                dst.copy_from_slice(text.as_bytes());
+                self.len = end;
+                Ok(())
+            }
+            None => {
+                self.overflowed = true;
+                Err(fmt::Error)
+            }
+        }
+    }
+}
+
+/// Outcome of [`provisioning_store`].
+pub struct ProvisioningRun {
+    /// Length of the stored test certificate.
+    pub ca_bytes: usize,
+    /// Chunk records it took.
+    pub ca_chunks: u8,
+}
+
+/// Stores provisioning, a CA certificate, its sync record and a
+/// configuration in one [`ConfigStore`] on RAM flash, reads everything back
+/// and checks that no rendering of the credentials shows the token.
+///
+/// # Errors
+///
+/// The violated expectation.
+pub async fn provisioning_store() -> Result<ProvisioningRun, &'static str> {
+    let data = ProvisioningData::new(
+        SELF_TEST_DEVICE_ID,
+        SELF_TEST_TOKEN,
+        "https://api.pet-tracker.test",
+        "iot.example",
+        "ca.pem",
+    )
+    .map_err(|_| "valid provisioning refused")?;
+    let config = DeviceConfig {
+        device_id: SELF_TEST_DEVICE_ID,
+        tracking_mode: TrackingMode::Eco,
+        ..DeviceConfig::DEFAULT
+    };
+    let mut store = ConfigStore::new(RamFlash::new(), WHOLE_RAM_FLASH)
+        .map_err(|_| "store construction failed")?;
+    store
+        .save_provisioning(&data)
+        .await
+        .map_err(|_| "provisioning save failed")?;
+    let meta = store
+        .save_ca_cert("ca.pem", SELF_TEST_PEM)
+        .await
+        .map_err(|_| "CA certificate save failed")?;
+    store
+        .save(&config)
+        .await
+        .map_err(|_| "config save failed")?;
+
+    if store.load_provisioning().await != Ok(Some(data)) {
+        return Err("provisioning read-back mismatch");
+    }
+    if store.load().await != Ok(Some(config)) {
+        return Err("config read-back mismatch");
+    }
+    let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
+    match store.load_ca_cert(&mut pem).await {
+        Ok(Some((loaded, len))) if loaded == meta && pem.get(..len) == Some(SELF_TEST_PEM) => {}
+        _ => return Err("CA certificate read-back mismatch"),
+    }
+    if store.ca_sync_status("ca.pem").await != Ok(CaSyncStatus::NeedsSync(meta)) {
+        return Err("a fresh certificate is not pending a modem sync");
+    }
+    store
+        .save_ca_sync(&CaSyncState::from_meta(&meta))
+        .await
+        .map_err(|_| "sync record save failed")?;
+    if store.ca_sync_status("ca.pem").await != Ok(CaSyncStatus::Synced(meta)) {
+        return Err("sync record not honoured");
+    }
+
+    let credentials = RuntimeCredentials::new(data, ProvisioningSource::Flash)
+        .map_err(|_| "the modem driver refuses the provisioning")?;
+    let mut text = TextBuf::<1024>::new();
+    write!(
+        text,
+        "{data}|{data:?}|{credentials}|{:?}|{:?}",
+        credentials.endpoint(),
+        data.redacted_token()
+    )
+    .map_err(|_| "rendering overflowed")?;
+    if text.leaks_token() || !text.as_str().contains("<redacted, 68 chars>") {
+        return Err("token not redacted");
+    }
+    Ok(ProvisioningRun {
+        ca_bytes: meta.total_len(),
+        ca_chunks: meta.chunk_count(),
+    })
+}
+
+/// Types a complete provisioning session into the [`ProvisioningConsole`]
+/// over RAM flash. Returns the length of the console's replies.
+///
+/// # Errors
+///
+/// The violated expectation.
+pub async fn console_flow() -> Result<usize, &'static str> {
+    let mut store = ConfigStore::new(RamFlash::new(), WHOLE_RAM_FLASH)
+        .map_err(|_| "store construction failed")?;
+    let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
+    let mut console = ProvisioningConsole::new(&mut pem);
+    let mut out = TextBuf::<4096>::new();
+    let token = SELF_TEST_TOKEN.as_bytes();
+    let session: [&[u8]; 22] = [
+        b"help\r\n",
+        b"set-device 3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b\r\n",
+        b"set-token ",
+        token,
+        b"\r\n",
+        b"set-url https://api.pet-tracker.test\r\n",
+        b"set-apn iot.example\r\n",
+        b"set-ca-name ca.pem\r\n",
+        b"begin-ca\r\n",
+        SELF_TEST_PEM,
+        b"save\r\n",
+        b"status\r\n",
+        // A token pasted where it does not belong is refused, never echoed.
+        b"set-apn ",
+        token,
+        b"\r\n",
+        b"set-url https://",
+        token,
+        b"\r\n",
+        token,
+        b"\r\n",
+        b"set-token ptk_not-a-token\r\n",
+        b"wipe\r\n",
+    ];
+    for input in session {
+        if console.feed(input, &mut store, &mut out).await != ConsoleAction::Continue {
+            return Err("unexpected reboot request");
+        }
+    }
+    if console.feed(b"reboot\n", &mut store, &mut out).await != ConsoleAction::Reboot {
+        return Err("`reboot` not reported");
+    }
+    if !console.changed() {
+        return Err("a successful save not reported as a change");
+    }
+
+    let stored = store
+        .load_provisioning()
+        .await
+        .ok()
+        .flatten()
+        .ok_or("provisioning not stored")?;
+    if stored.device_id() != SELF_TEST_DEVICE_ID
+        || stored.device_token() != SELF_TEST_TOKEN
+        || stored.apn() != "iot.example"
+        || stored.ca_cert_name() != "ca.pem"
+    {
+        return Err("stored provisioning differs from what was typed");
+    }
+    let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
+    match store.load_ca_cert(&mut pem).await {
+        Ok(Some((meta, len)))
+            if meta.name() == "ca.pem" && pem.get(..len) == Some(SELF_TEST_PEM) => {}
+        _ => return Err("pasted certificate not stored intact"),
+    }
+
+    let text = out.as_str();
+    if out.overflowed {
+        return Err("reply buffer overflowed");
+    }
+    if out.leaks_token() {
+        return Err("a reply contains the token");
+    }
+    if !text.contains("OK: provisioning saved") || !text.contains("OK: rebooting") {
+        return Err("missing confirmation replies");
+    }
+    Ok(text.len())
+}
+
+/// [`sync_ca_cert_to_modem`] over the simulated SIM7080G: the stored
+/// certificate is uploaded once and recorded, then skipped. Returns the
+/// bytes the modem received.
+///
+/// # Errors
+///
+/// The violated expectation.
+pub async fn ca_sync() -> Result<usize, &'static str> {
+    let mut store = ConfigStore::new(RamFlash::new(), WHOLE_RAM_FLASH)
+        .map_err(|_| "store construction failed")?;
+    store
+        .save_ca_cert("ca.pem", SELF_TEST_PEM)
+        .await
+        .map_err(|_| "CA certificate save failed")?;
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = RefCell::new(ModemSlot::Off(Modem::new(sim.uart(), sim.control())));
+    let session = ModemSession::new(
+        &slot,
+        SessionSettings::new(
+            SELF_TEST_DEVICE_ID,
+            SELF_TEST_ENDPOINT,
+            CellularConfig::new("iot.example"),
+        ),
+    );
+
+    match sync_ca_cert_to_modem(&session, &mut store, "ca.pem").await {
+        CaSync::Synced(meta) if meta.total_len() == SELF_TEST_PEM.len() => {}
+        _ => return Err("first sync did not upload and record the certificate"),
+    }
+    if sim.stats().cert_bytes != SELF_TEST_PEM.len() {
+        return Err("the modem did not receive the whole certificate");
+    }
+    let commands = sim.stats().commands;
+    if !matches!(
+        sync_ca_cert_to_modem(&session, &mut store, "ca.pem").await,
+        CaSync::AlreadySynced(_)
+    ) {
+        return Err("an unchanged certificate was not recognised as synced");
+    }
+    if sim.stats().commands != commands {
+        return Err("AT traffic for an already-synced certificate");
+    }
+    let stored = store
+        .load_ca_cert_meta()
+        .await
+        .ok()
+        .flatten()
+        .ok_or("certificate vanished")?;
+    if sync_ca_cert_to_modem(&session, &mut store, "other.pem").await != CaSync::OtherName(stored) {
+        return Err("a name mismatch was not reported");
+    }
+
+    let shutdown = session.power_off().await.map_err(|_| "power_off failed")?;
+    if !shutdown.rails_off || sim.snapshot().dc3 {
+        return Err("modem not powered down");
+    }
+    Ok(sim.stats().cert_bytes)
 }

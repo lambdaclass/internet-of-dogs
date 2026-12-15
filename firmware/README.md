@@ -3,33 +3,38 @@
 Rust firmware for the pet-tracker collar, targeting the **LILYGO T-SIM7080G-S3**
 (ESP32-S3 + SIMCom SIM7080G LTE-M/NB-IoT/GNSS modem + X-Powers AXP2101 PMU).
 
-> **Status: Milestone 4 (M4): code complete, verified on host + Docker
-> Xtensa; hardware bring-up, 1,000-wake bench soak, wake-source demos, and
-> power profiling pending hardware in hand.**
-> Every boot is one wake: the board runs `run_wake_cycle` once and deep
-> sleeps for `WakeSummary::next_sleep_s`. The controller's `RtcState`
-> survives in RTC slow memory, next to a small `SleepMeta` record that lets
-> the next boot measure the sleep on the RTC timer and reconcile the clock
-> (an early button or PMU wake cannot shorten an upload backoff). The
-> firmware's own panic handler records a location code in RTC memory before
-> it resets, and three panics within 120 s park the collar in a 900 s
-> timer-only sleep before any peripheral is touched. The wake sources are the
-> timer, the user button (GPIO0), the AXP2101 interrupt (GPIO6) and the modem
-> ring indicator (GPIO3), with a guard against wake storms. See
-> [Deep sleep, panics and wake sources](#deep-sleep-panics-and-wake-sources-m4).
+> **Status: Milestone 5 (M5): code complete, verified on host + Docker
+> Xtensa; hardware validation (console provisioning over USB, the CA upload
+> into a real SIM7080G, and Normal/Live/Eco switching on a live backend)
+> pending hardware in hand.**
+> A collar is now provisioned **at runtime**: its identity, bearer token,
+> backend URL, APN and the backend's CA certificate live in the `config`
+> partition, written either from a USB-Serial console on the collar or by
+> flashing an image built with `host-sim provision`. The build-time
+> `PET_TRACKER_*` variables remain as a fallback. On every provisioned wake
+> the stored CA certificate is synced to the modem if (and only if) it
+> changed, and a mode change downlinked by the backend sizes the very next
+> sleep (Live takes effect within one interval). The token never leaves the
+> collar or the tools in clear text: every log, console reply, report and
+> error prints it as `<redacted, 68 chars>`. See
+> [Provisioning](#provisioning).
 >
-> Since M3 the firmware speaks the backend's collar protocol (batched uploads
-> to `POST /api/v1/telemetry/batch` with a bearer token, and the piggybacked
-> `"config"` adopted). A **provisioned** image (built with `PET_TRACKER_*`
-> variables, see [Provisioning](#provisioning-build-time)) drives the real
-> AXP2101, the real SIM7080G through `sim7080g::ModemSession`, and the queue
-> and config store on the real SPI flash. The default **unprovisioned** image
-> runs the self-tests and a heartbeat with the radio off; the bench features
-> `bench-deep-sleep` and `bench-panic-test` exercise deep sleep and the panic
-> path without a modem. The whole stack is verified on the host (`host-sim`,
-> including the M4 boot path over simulated RTC memory, and `host-sim e2e`
-> against the real backend). It builds warning-free for Xtensa (487 KiB, 16 %
-> of `app0`). See [Roadmap](#roadmap).
+> Since M4 every boot is one wake: the board runs `run_wake_cycle` once and
+> deep sleeps for `WakeSummary::next_sleep_s`, with the controller's
+> `RtcState` in RTC slow memory, a panic handler that records a location
+> code, and a boot-loop breaker (see
+> [Deep sleep, panics and wake sources](#deep-sleep-panics-and-wake-sources-m4)).
+> Since M3 the firmware speaks the backend's collar protocol (batched
+> uploads to `POST /api/v1/telemetry/batch` with a bearer token, and the
+> piggybacked `"config"` adopted). An **unprovisioned** collar runs the
+> self-tests and a heartbeat with the radio off and serves the provisioning
+> console; the bench features `bench-deep-sleep` and `bench-panic-test`
+> exercise deep sleep and the panic path without a modem. The whole stack
+> is verified on the host (`host-sim`, including the M4 boot path over
+> simulated RTC memory, the M5 provisioning flows, and `host-sim e2e`
+> against the real backend). It builds warning-free for Xtensa (666 KiB,
+> 21.7 % of `app0`).
+> See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -74,9 +79,9 @@ flowchart TB
 | `crates/tracker-core` | `no_std` lib | Domain model (validated `TelemetryFix` mirroring the backend `POST /api/v1/telemetry` fields, `TrackingMode`, `BatteryTier`) and the collar's decision logic: `DeviceConfig`, battery hysteresis, deterministic upload backoff (`backoff`), stationary detection and adaptive sleep (`policy`), CRC32-protected `RtcState` with the boot-loop breaker, the M4 boot bookkeeping (`boot`: the `SleepMeta` record, `ResetCause`, `RtcState::apply_boot`, `reconcile_sleep`; `panic_code` and `panic_location_code`), and the async wake-cycle controller `run_wake_cycle` over five ports (`PositionSource`, `TelemetryUplink`, `TelemetryQueuePort`, `BatteryReader`, `WakeClock`). `UplinkResponse` reports how many fixes a request carried (`fixes_sent`) and any piggybacked `DeviceConfig`; `parse_uuid` / `format_uuid` convert device IDs without allocating. See [Collar logic](#collar-logic). |
 | `crates/sim7080g` | `no_std` lib | Async SIM7080G driver over any `embedded-io-async` 0.7 UART: AT/URC engine, `Modem<T, C, S>` typestate (`PoweredOff`, `Idle`, `GnssActive`, `CellularActive`) with fallible transitions that hand the modem back on failure, power sequencing and escalating recovery through the `ModemControl` trait (PWRKEY, DC3, BLDO2, delays, timeouts), `+CGNSINF` parser and `acquire_fix`, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 client (`AT+SH*`) with the response streamed in `AT+SHREAD=<offset>,<len>` chunks, the backend JSON encoders (one fix, and the `/api/v1/telemetry/batch` envelope), the streaming `"config"` downlink extractor and strict parser (`config_json`), and `ModemSession`, the `PositionSource` / `TelemetryUplink` adapters through which `run_wake_cycle` drives the modem. GNSS and LTE share one RF front end, so a GNSS-to-cellular handover without passing through `Idle` does not compile (`compile_fail` doctests). Feature `sim`: `SimModem`, a deterministic simulated modem with fault injection. See [SIM7080G driver](#sim7080g-driver). |
 | `crates/axp2101` | `no_std` lib | AXP2101 register map, `ControllableRail` (DC3, BLDO1, BLDO2, ALDO3, with **no DC1 variant**), validated `Dc3VoltageMv` / `LdoVoltageMv`, `BatteryStatus` and battery-voltage decoding, and an async driver over `embedded-hal-async` I2C whose writes all go through one guarded read-modify-write path: TS-pin disable, rail enable/disable, DC3 and LDO voltages, and the `init_t_sim7080g_s3` bring-up. Interrupts: `IrqMask` (24 sources) with `set_irq_enable`, `irq_status` and `clear_irq_status`, whose write-1-to-clear path can address only the three status registers. Feature `sim`: `SimPmu`, a register file that logs writes, flags any DC1 change and models the write-1-to-clear status registers. See [AXP2101 driver](#axp2101-driver). |
-| `crates/storage` | `no_std` lib | `TelemetryQueue` (FIFO, drop-oldest when full) and `ConfigStore` on `sequential-storage` over any `embedded-storage-async` `NorFlash`; compact versioned record codecs for fixes and configuration (`StoredRecordHeader`, `codec`); `SimNorFlash`, a fault-injecting NOR flash model. Partition labels are shared with `partitions.csv`. See [Persistence](#persistence). |
-| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`); the M4 boot path over simulated RTC memory (`deep_sleep`). See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e). |
-| `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. It contains:<br/>• the verified pin and power map (`src/board.rs`), with compile-time checks;<br/>• the SPI flash partitions under the stores (`src/flash.rs`, `esp-storage`);<br/>• the SIM7080G UART, PWRKEY, DTR and PMU rails, lent to the drivers for one wake and isolated for sleep (`src/modem_hw.rs`);<br/>• the `RtcState` and `SleepMeta` images in RTC slow memory (`src/rtc_mem.rs`);<br/>• the panic handler (`src/panic.rs`);<br/>• boot inspection, wake sources and deep-sleep entry (`src/sleep.rs`);<br/>• build-time provisioning (`src/provisioning.rs`);<br/>• on-target self-tests (`src/self_test.rs`).<br/>The Embassy `main` (`src/main.rs`) inspects the boot, applies the boot-loop breaker, then runs the PMU bring-up, the flash mount and (except on a provisioned collar's deep-sleep wakes) the self-tests. Then it runs either one collar wake and deep sleep (provisioned) or a heartbeat with the radio off (unprovisioned). A compile-time check proves that esp-hal's async UART is a `sim7080g::Transport`. |
+| `crates/storage` | `no_std` lib | `TelemetryQueue` (FIFO, drop-oldest when full) and `ConfigStore` on `sequential-storage` over any `embedded-storage-async` `NorFlash`; compact versioned record codecs for fixes and configuration (`StoredRecordHeader`, `codec`); `SimNorFlash`, a fault-injecting NOR flash model. M5: `ProvisioningData` (validated identity, token, backend, APN, CA name; the token redacted by every `Debug`/`Display`), the chunked CA certificate with its SHA-256 (`ca_cert`, `sha256`) and modem sync record, all in the same `ConfigStore`; and `ProvisioningConsole` (`console`), the line-oriented provisioning console the board serves on USB. Partition labels are shared with `partitions.csv`. See [Persistence](#persistence) and [Provisioning](#provisioning). |
+| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`); the M4 boot path over simulated RTC memory (`deep_sleep`); M5 `provision` / `inspect-config` (`provision`): verified `config` partition images and the CA sync flow. See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e) and [Provisioning](#provisioning). |
+| `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. It contains:<br/>• the verified pin and power map (`src/board.rs`), with compile-time checks;<br/>• the SPI flash partitions under the stores (`src/flash.rs`, `esp-storage`);<br/>• the SIM7080G UART, PWRKEY, DTR and PMU rails, lent to the drivers for one wake and isolated for sleep (`src/modem_hw.rs`);<br/>• the `RtcState` and `SleepMeta` images in RTC slow memory (`src/rtc_mem.rs`);<br/>• the panic handler (`src/panic.rs`);<br/>• boot inspection, wake sources and deep-sleep entry (`src/sleep.rs`);<br/>• provisioning resolution, flash first and build time as the fallback (`src/provisioning.rs`);<br/>• the provisioning console on USB-Serial-JTAG (`src/console_io.rs`) and the CA certificate sync to the modem (`src/ca_sync.rs`);<br/>• on-target self-tests (`src/self_test.rs`).<br/>The Embassy `main` (`src/main.rs`) inspects the boot, applies the boot-loop breaker, mounts the flash and resolves the provisioning, then runs (except on a provisioned collar's deep-sleep wakes) the self-tests and the PMU bring-up. Then it runs either one collar wake and deep sleep (provisioned; after a button wake on USB power, a console maintenance window first) or a heartbeat with the radio off and the console on (unprovisioned). A compile-time check proves that esp-hal's async UART is a `sim7080g::Transport`. |
 
 ### Robustness policy
 
@@ -146,7 +151,13 @@ port error is recorded in the returned `WakeSummary` and handled in place.
    | anything else, or no status | `TransientFailure` | Keep the data; exponential backoff. |
 
 6. **Sleep:** compute the next sleep and advance the monotonic clock to the
-   start of the next wake.
+   start of the next wake. If this wake adopted a configuration update, the
+   sleep is computed from the **updated** configuration and its effective
+   mode (battery demotions still apply), so a remote mode change takes
+   effect within one interval: a Normal collar switched to Live sleeps 30 s
+   at once (300 s on a Low battery, where Live is demoted to Normal), and
+   one switched to Eco sleeps 900 s. `WakeSummary::mode` still reports the
+   mode the wake ran under.
 
 | Policy | Rule |
 | --- | --- |
@@ -178,7 +189,8 @@ backend upload response can carry a configuration update
 addressed to this device, and newer. An echo of the running version is
 ignored; any other rejection is counted in
 `WakeSummary::config_updates_rejected`. The board persists an accepted
-update through `ConfigStore` before it sleeps.
+update through `ConfigStore` before it sleeps, and that sleep already uses
+it (step 6).
 
 ## Persistence
 
@@ -187,7 +199,10 @@ update through `ConfigStore` before it sleeps.
 | `RtcState`, 59 B | RTC slow memory, `.rtc_slow.persistent` (M4, `src/rtc_mem.rs`) | Deep sleep, panics, watchdog and brown-out resets; not a power cycle | Magic `PTRT`, version, IEEE CRC32. Any mismatch falls back to the defaults. Every single-bit flip is detected (tested exhaustively). |
 | `SleepMeta`, 18 B | RTC slow memory, next to `RtcState` (M4) | Same as `RtcState` | Magic `PTSM`, version, reserved flag bits zero, IEEE CRC32; every single-bit flip detected. Read and flag-cleared on every boot. |
 | Telemetry queue | `telemetry` partition, 1 MiB (`esp-storage`, M3) | Everything | `sequential-storage` page state machine and per-item CRC. |
-| Configuration | `config` partition, 64 KiB (`esp-storage`, M3) | Everything | `sequential-storage` map, record header, `validate()` on load. |
+| Configuration (map key 1) | `config` partition, 64 KiB (`esp-storage`, M3) | Everything | `sequential-storage` map, record header, `validate()` on load. |
+| `ProvisioningData` (key 2, ≤ 317 B) | `config` partition (M5) | Everything but `wipe confirm` | Record header and version; every field re-validated on load. Carried across a format of the partition. |
+| CA certificate: metadata (key 3) + up to 8 chunks of 384 B (keys 16..23), ≤ 3072 B PEM | `config` partition (M5) | Everything but `wipe confirm` | Chunks written first, metadata (name, length, chunk count, SHA-256) last, so a cut save leaves the old certificate or none, never a mixed one; every load re-hashes the chunks (`Corrupted` on any mismatch). |
+| CA sync record (key 4) | `config` partition (M5) | Everything but `wipe confirm` | Name and SHA-256 of the certificate last written into the modem; removed when a different certificate is saved. Carried across a format. |
 
 **On the board** (`src/flash.rs`):
 
@@ -723,22 +738,23 @@ The script runs, in order:
 
 `host-sim` exits non-zero if a driver run fails, a power-safety invariant
 breaks, the deep-sleep timeline breaks an invariant, or an end-to-end check
-fails. The test suites (433 tests, 55 of them `proptest` properties, and 8
+fails. The test suites (477 tests, 55 of them `proptest` properties, and 9
 doctests in total):
 
 | Suite | Covers | Tests |
 | --- | --- | --- |
 | `tracker-core` unit tests | Config bounds, UUID text round trip, hysteresis, backoff, policy, RTC state codec and CRC (incl. a clock before the boot-loop window start), wire helpers; M4: panic location codes, `reconcile_sleep` (on time, early, late, saturating), crashes recorded at uptime, the `SleepMeta` codec, `ResetCause` faults and `apply_boot` | 82 |
-| `tracker-core/tests/wake_cycle.rs` | Controller over scripted ports: step order, every upload outcome, malformed-fix isolation, backoff, critical battery and its last-gasp fix, boot loop, hysteresis and stationary stretch across wakes, port failures, partial batches (`fixes_sent`), config fallback, updates and echoes; M4: a reconciled early wake keeps the backoff, a crash loop recorded by the panic handler parks the next wake | 28 |
+| `tracker-core/tests/wake_cycle.rs` | Controller over scripted ports: step order, every upload outcome, malformed-fix isolation, backoff, critical battery and its last-gasp fix, boot loop, hysteresis and stationary stretch across wakes, port failures, partial batches (`fixes_sent`), config fallback, updates and echoes; M4: a reconciled early wake keeps the backoff, a crash loop recorded by the panic handler parks the next wake; M5: a downlinked Live/Eco mode or interval sizes the very same sleep (Live demoted on a Low battery, Critical still an hour, rejected updates ignored) | 33 |
 | `tracker-core/tests/protocol_vectors.rs` | The shared protocol vectors ([../protocol/README.md](../protocol/README.md)): `DeviceConfig` bounds, defaults, every validation and update case; battery thresholds, every transition, charging and chatter sequence; every status row and every backend status through `UploadOutcome::from_http_status` | 11 |
 | `tracker-core/tests/properties.rs` | `proptest`: hysteresis bands and stability, backoff and jitter bounds, RTC state round trip and all 472 single-bit flips, re-signed garbage, boot-loop window, distance vs. haversine, sleep bounds and monotonicity, `validate()` vs. an independent spec, UUID text; M4: reconciled clock = pre-sleep + actual sleep, early wakes never expire a backoff or a window early, location codes outside the reserved range and distinct per line, three quick crashes trip and the cooldown clears, `SleepMeta` bit flips and garbage, deep-sleep wakes land on real time, faults counted once | 29 |
-| `storage` unit tests | Header, codecs (stable wire bytes), `SimNorFlash`, queue (FIFO, reopen, eviction, corruption recovery), config store | 32 |
+| `storage` unit tests | Header, codecs (stable wire bytes), `SimNorFlash`, queue (FIFO, reopen, eviction, corruption recovery), config store; M5: SHA-256 (NIST vectors, one million `a`, streaming splits), `ProvisioningData` rules, codec and redaction, CA certificate metadata, chunk and sync codecs, PEM validation, every record kind coexisting in one store, a format that carries provisioning and the sync record over, damaged chunks detected, clearing and wiping, and the console (a full session, token rotation, refusals that write nothing, line editing and overflow, oversized and malformed certificates, `wipe confirm`, the token never echoed) | 58 + 1 doctest |
 | `storage/tests/properties.rs` | `proptest`: codec round trips; corrupted and arbitrary bytes never panic and decode only to canonical values; queue against a FIFO model with reopens and eviction | 7 |
 | `storage/tests/power_loss.rs` | Power cut at every flash write and erase (above) | 2 × 6702 replays |
-| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing and fix gates; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction); 18 of them `proptest` | 148 + 7 doctests (4 `compile_fail`) |
+| `storage/tests/config_power_loss.rs` | M5: `DeviceConfig`, `ProvisioningData`, a chunked CA certificate (1 to 8 chunks, rotations, identical re-saves) and its sync record side by side on four 4 KiB pages; a power cut at every write and erase of every save and removal, in all three tear modes, with 1- and 4-byte reads. Each record ends up old or new, a certificate never fails its SHA-256 check, nothing needs a format, and the store keeps working | 2 × 906 replays |
+| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing and fix gates; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction; M5: `ModemSession::provision_ca_cert` from off, cellular and GNSS, bad input refused with no AT traffic, soft recovery after an AT failure, a hung modem power-cycled, a dead one parked off); 18 of them `proptest` | 153 + 7 doctests (4 `compile_fail`) |
 | `sim7080g/tests/protocol_vectors.rs` | The shared protocol vectors: exact bytes of every single and batch request vector (and the packed count), batch constants, the empty batch; `ConfigExtractor` on every upload response (whole, 7- and 1-byte chunks) and the exact `ConfigParseError` of every refused one; `parse_device_config_json` on every config and tracking mode; out-of-range fixes the firmware cannot even construct | 11 |
 | `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 42 + 1 doctest |
-| `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), and the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`) | 16 + 8 + 5 + 2 + 10 |
+| `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`), and M5 provisioning (`tests/provisioning.rs`: the `provision` and `inspect-config` binary, every argument error, a flash-provisioned collar syncing its CA once and uploading with the flash token, a full console session, and every rendering, each asserting that neither the token nor any piece of it is printed) | 16 + 8 + 5 + 2 + 10 + 6 |
 
 The `host-sim` scenario drives the real controller, queue and config store
 over `SimNorFlash` through ten wakes:
@@ -840,33 +856,178 @@ the run its own containers, image and database volume, so `down -v` cannot
 wipe a development database of the default project. The run exits non-zero
 on the first failed check.
 
-### Provisioning (build time)
+### Provisioning
 
-The collar's identity is baked in from the **build environment**
-(`option_env!` in `src/provisioning.rs`), never from source. A build
-without these variables is a safe, unprovisioned bench image.
+A collar needs its device UUID and one-time bearer token (both returned by
+`POST /api/v1/devices`), the backend URL, optionally an APN, and, for an
+`https://` backend, the backend's CA certificate inside the modem. Since M5
+all of it lives in the `config` partition (**runtime provisioning**), so a
+single generic image serves every collar. Two workflows write it: the USB
+console on the collar, and a `config` image built on the host.
+
+#### Precedence
+
+At every boot, right after mounting the flash and before deciding how lean
+the wake is (`src/provisioning.rs`):
+
+1. **Flash**: the `ProvisioningData` record, re-checked against the modem
+   driver's own rules (`HttpEndpoint::validate`, the APN quoting). The
+   banner shows `provisioning: device ..., token <redacted, 68 chars> [from
+   flash]`.
+2. **Build time**, only when flash holds no record, the record cannot be
+   read, or it is unusable (each case is logged; nothing panics): the
+   `PET_TRACKER_*` variables of [the build-time fallback](#build-time-fallback),
+   validated by the same `ProvisioningData` rules. Shown as `[from
+   build-time fallback]`.
+3. Neither: bench mode. The radio stays off and the console answers.
+
+A flash-provisioned collar is treated exactly like a build-time one,
+including the lean deep-sleep wakes that skip the self-tests.
+
+#### Workflow 1: the USB console
+
+Plug in USB-C and open the serial port (`espflash monitor`, or any
+terminal on the ESP32-S3's USB-Serial-JTAG port; the log shares it). The
+console (`storage::console::ProvisioningConsole`, served by
+`src/console_io.rs`) answers:
+
+- in **bench mode** (no usable provisioning), between heartbeats; input
+  is polled every 20 ms;
+- on a **provisioned** collar, in a **maintenance window**: wake it with
+  the user button while USB power is present (`vbus_good`). The window
+  stays open until 60 s pass without input, then the wake continues. A
+  button wake on battery does not open it.
+
+| Command | Effect |
+| --- | --- |
+| `help` | Command summary. |
+| `status` | Stored provisioning, CA certificate (and whether the modem holds it), configuration, and the staged values. The token is always `<redacted, 68 chars>`. |
+| `set-device <uuid>` | Stage the device UUID. |
+| `set-token <ptk_...>` | Stage the bearer token (`ptk_` + 64 lowercase hex). The reply is `OK: token staged (<redacted, 68 chars>)`. |
+| `set-url <url>` | Stage `https://host[:port]` (or `http://...` for development). |
+| `set-apn <apn>` | Stage the APN; `set-apn -` for network-assigned. |
+| `set-ca-name <name>` | Stage the CA file name in the modem; `set-ca-name -` clears it (plain HTTP only). |
+| `begin-ca` | Paste a PEM certificate (at most 3072 B); capture ends at `-----END CERTIFICATE-----`, `cancel` aborts. |
+| `discard` | Drop every staged value. |
+| `save` | Merge the staged values over the stored record, validate, and persist (the CA certificate first). Nothing is written if a value is missing or invalid. |
+| `wipe confirm` | Erase the whole `config` partition: provisioning, CA certificate, sync record and configuration. |
+| `reboot` | Reset, so the new provisioning is resolved from scratch. |
+
+```text
+set-device 5e7a3c10-9b2d-4f61-8a07-c43e52d1960f
+set-token ptk_<64 hex digits>
+set-url https://api.pet-tracker.example
+set-apn iot.1nce.net
+set-ca-name ca.pem
+begin-ca
+<paste the backend's CA certificate>
+save
+reboot
+```
+
+- **No secret ever comes back out.** Input is not echoed; replies never
+  repeat a rejected value; the token is only ever shown as `<redacted, 68
+  chars>`. Every field other than `set-token` refuses anything that looks
+  like a token (`ptk_`, or 64 hex digits in a row), so a token pasted into
+  the wrong command is never echoed or logged.
+- Lines are capped at 256 bytes; longer ones are discarded whole. The
+  3 KiB certificate buffer belongs to the caller (bench mode or the
+  maintenance window), not to the console.
+- `reboot`, or a maintenance window that closes after a successful `save`
+  or `wipe`, resets the chip. A software reset is not counted as a crash
+  by the boot-loop breaker.
+- The console never blocks the collar: if no host reads the port, replies
+  are dropped after 100 ms instead of stalling the wake.
+
+#### Workflow 2: a `config` image from the host
+
+For factory or bench provisioning without typing, `host-sim provision`
+builds the `config` partition image:
+
+```sh
+cd firmware
+export PET_TRACKER_DEVICE_TOKEN=ptk_...   # or --token, which lands in the shell history
+cargo run -p host-sim -- provision \
+    --device-id 5e7a3c10-9b2d-4f61-8a07-c43e52d1960f \
+    --backend-url https://api.pet-tracker.example \
+    --apn iot.1nce.net --ca-cert-name ca.pem --ca-pem backend-ca.pem \
+    --mode normal --out config.bin
+cargo run -p host-sim -- inspect-config config.bin
+cd boards/lilygo-t-sim7080g-s3 && espflash write-bin 0x610000 ../../config.bin
+```
+
+- `provision` validates with the firmware's own rules (`ProvisioningData`,
+  plus `HttpEndpoint::validate` and the modem's APN quoting), writes the
+  records through the real `ConfigStore` onto a model of the board's
+  flash (4-byte words, 4 KiB sectors) in a 64 KiB image whose size and
+  offset are checked against `partitions.csv`, reads everything back
+  through a fresh store, and prints the `espflash write-bin` command.
+- `--mode` also stores an initial `DeviceConfig` (version 0, so the
+  backend's first config wins); without it the collar starts on the
+  defaults.
+- Errors name the option or field, never its value; a stray argument is
+  reported by position only. The report prints the token redacted.
+- `inspect-config` shows what an image holds (also one read back with
+  `espflash read-flash 0x610000 0x10000 config.bin`), including whether the
+  CA certificate passes its SHA-256 check and whether the modem holds it.
+- `config.bin` holds the token in clear (flash encryption is M6): delete
+  it after flashing. Writing it does not touch the app or the telemetry
+  queue, and a normal app flash does not erase `config`.
+
+#### CA certificate sync
+
+On every provisioned `https://` wake, before `run_wake_cycle`
+(`src/ca_sync.rs`, logged as `CA certificate sync: ...`):
+
+- **already synced**: the stored certificate's name and SHA-256 match the
+  record of the last successful upload. Nothing is sent: one small flash
+  read, no AT traffic, the modem stays off.
+- **synced**: the certificate changed or was never uploaded. It is
+  reassembled from its chunks (SHA-256 verified) into a 3 KiB buffer local
+  to the never-inlined sync future, uploaded with
+  `ModemSession::provision_ca_cert` (`AT+CFSINIT`, `AT+CFSWFILE`,
+  `AT+CFSTERM`, `AT+CSSLCFG="convert"`; the modem is brought to `Idle`
+  through the typestate, recovered on failure, and a power cycle is counted
+  in `modem_hard_resets`), then recorded. The wake continues on the same
+  powered modem.
+- **missing in flash**: the modem's own copy is used (installed out of
+  band, or by a previous image).
+- A different name than the endpoint's, an unreadable certificate or a
+  failed upload is logged as a warning and the wake carries on; the next
+  wake retries. The sync is skipped on a critical battery.
+
+The sync record describes what was last written into the modem. If the
+modem's file system is ever wiped or the module swapped, `wipe confirm` and
+re-provisioning force a new upload.
+
+#### Build-time fallback
+
+The `PET_TRACKER_*` variables of the **build environment** (`option_env!`
+in `src/provisioning.rs`, never from source) are used only when flash
+holds no usable provisioning record. A build without them is a generic
+image: unprovisioned until the console or a `config` image provisions it.
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
 | `PET_TRACKER_DEVICE_ID` | yes | Device UUID (`id`) returned by `POST /api/v1/devices` |
 | `PET_TRACKER_DEVICE_TOKEN` | yes | Its one-time `device_token` (`ptk_` + 64 lowercase hex digits) |
 | `PET_TRACKER_BACKEND_URL` | yes | `https://host[:port]`, or `http://…` for development only |
-| `PET_TRACKER_CA_CERT_NAME` | with `https` | CA certificate file already stored in the modem file system |
+| `PET_TRACKER_CA_CERT_NAME` | with `https` | CA certificate file name in the modem file system |
 | `PET_TRACKER_APN` | no | Access point name; unset or empty means network-assigned |
 
 Empty values count as unset. A partial or malformed set (a non-canonical
 UUID, a bad token format, an invalid URL or APN) is reported at boot,
-naming the variable but never its value, and the image stays in bench
-mode. Cargo tracks these variables, so changing one rebuilds the crate. The
-token is never logged: the boot banner prints it as `<redacted, N chars>`.
-It is, however, inside the flashed image, so a provisioned image is a
-secret. The production fleet needs flash encryption (M6).
+naming the variable but never its value, and, with nothing usable in
+flash, the collar stays in bench mode. Cargo tracks these variables, so
+changing one rebuilds the crate. A build-time token is inside the flashed
+image, so a provisioned image is a secret. The production fleet needs flash
+encryption either way (M6).
 
-A provisioned image enters the collar loop only if the PMU bring-up
+A provisioned collar enters the collar loop only if the PMU bring-up
 succeeded and both flash partitions mounted. Otherwise it stays in bench
-mode with the radio off. To build one, pass the variables to the pinned
-toolchain image. `-e NAME` without a value forwards the host's value, so
-the token stays off the command line:
+mode with the radio off. To build a provisioned image, pass the variables
+to the pinned toolchain image. `-e NAME` without a value forwards the
+host's value, so the token stays off the command line:
 
 ```sh
 cd firmware
@@ -882,11 +1043,6 @@ Delete `target/esp32s3-provisioned/` after flashing. The board's `target/`
 directory also keeps a copy until the next unprovisioned build.
 `build-esp32s3.sh` deliberately forwards no variables: `docker build`
 arguments would be recorded in the image history.
-
-The board does not yet upload the CA certificate. The driver has
-`provision_ca_cert`, and wiring it is part of M5. Until then, store the
-certificate in the modem once by other means, or use a plain `http://`
-backend for development.
 
 ### ESP32-S3 release build (Docker)
 
@@ -957,10 +1113,13 @@ port (USB-Serial-JTAG). The boot log shows, in order:
    window, last panic code), the sleep record, the reconciled sleep, any
    counted watchdog or brown-out reset, and the breaker state. With the
    breaker open, the log ends with the 900 s cooldown sleep.
-2. The pin map, the power domains, the RTC-memory layout and the
-   provisioning (token redacted). A provisioned collar's deep-sleep wakes
-   print a one-line banner instead and skip the self-tests and the dry run.
-3. The self-tests:
+2. The flash mount (partition offsets) and the provisioning resolution:
+   the record in flash, or why the build-time fallback is used.
+3. The pin map, the power domains, the RTC-memory layout and the
+   provisioning with its source (token redacted). A provisioned collar's
+   deep-sleep wakes print a one-line banner instead and skip the self-tests
+   and the dry run.
+4. The self-tests:
    - M1: record header, RTC state CRC and bit flips, fix and config codecs.
    - M2: `+CGNSINF` → JSON, the simulated modem duty cycle, the simulated
      PMU bring-up.
@@ -970,18 +1129,25 @@ port (USB-Serial-JTAG). The boot log shows, in order:
    - M4: clock reconciliation and the `SleepMeta` codec, panic location
      codes, the breaker trip and cooldown recovery, and the AXP2101
      interrupt enable and write-1-to-clear on the simulated PMU.
-4. The real AXP2101 bring-up, the battery voltage, and the PMU interrupts
+   - M5: provisioning, a chunked CA certificate, its sync record and a
+     config side by side on RAM flash (token redacted everywhere); a whole
+     console session with tokens pasted into the wrong fields; the CA sync
+     over the simulated modem (uploaded once, then skipped).
+5. The real AXP2101 bring-up, the battery voltage, and the PMU interrupts
    pending at boot (cleared).
-5. The flash mount: partition offsets, the stored config and the number of
-   queued fixes.
-6. The wake-cycle dry run.
-7. Then one of:
-   - **unprovisioned:** a heartbeat every 10 s with the
-     hysteresis-filtered battery tier (or, with `bench-deep-sleep`, one
-     line per 5 s wake);
-   - **provisioned:** the wake summary (tier, mode, GNSS, queue, flush, HTTP
-     status, `AT+SHREAD` count, next sleep) and any adopted config version.
-8. Before each deep sleep: the PMU wake sources and cleared interrupts, each
+6. The stores read back: the stored config, the CA certificate (and
+   whether the modem holds it) and the number of queued fixes.
+7. The wake-cycle dry run.
+8. Then one of:
+   - **unprovisioned:** the console greeting, then a heartbeat every 10 s
+     with the hysteresis-filtered battery tier, the console answering in
+     between (or, with `bench-deep-sleep`, one line per 5 s wake and no
+     console);
+   - **provisioned:** after a button wake on USB power, the maintenance
+     window; then the CA certificate sync result, the wake summary (tier,
+     mode, GNSS, queue, flush, HTTP status, `AT+SHREAD` count, next sleep)
+     and any adopted config version.
+9. Before each deep sleep: the PMU wake sources and cleared interrupts, each
    wake pin armed or skipped, and the sleep duration.
 
 **None of this has been run on hardware yet.**
@@ -1022,6 +1188,6 @@ at 1.93), so the firmware stays on the 1.2 release train used by the matching
 | M1 (done) | Collar logic and persistence, hardware-agnostic: `DeviceConfig`, battery hysteresis, upload backoff, stationary duty cycle, CRC32 `RtcState` and boot-loop breaker, the async wake-cycle controller; `sequential-storage` telemetry queue and config store with compact record codecs; property tests and power-loss fault injection; `host-sim` multi-wake fault scenario; on-target self-tests and wake-cycle dry run. |
 | M2 (done) | Drivers, verified against simulators: async SIM7080G AT/URC engine, PWRKEY/DC3 power sequencing and escalating recovery, ownership-preserving fallible typestate transitions, `+CGNSINF` parsing and fix acquisition, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 via `AT+SH*`, backend JSON encoder within 960 B; guarded AXP2101 writes and `init_t_sim7080g_s3`; `SimModem` / `SimPmu`; `host-sim` driver runs; on-target driver self-tests. |
 | M3 (code complete) | Backend protocol and hardware wiring:<br/>• Batch uploads to `POST /api/v1/telemetry/batch` with a bearer token; the `"config"` downlink streamed from chunked `AT+SHREAD`, adopted and persisted; partial-batch accounting and the last-gasp critical fix in the controller.<br/>• `ModemSession` port adapters.<br/>• The board `ModemControl` (PWRKEY GPIO41, DTR GPIO42, DC3 and BLDO2 through the shared PMU) and the async `UART1` on GPIO4/5.<br/>• `init_t_sim7080g_s3` on the real PMU; `esp-storage` under `TelemetryQueue` / `ConfigStore` through the partition table.<br/>• Build-time provisioning; the provisioned wake loop and the unprovisioned bench mode.<br/>• `host-sim e2e`, verified against `backend/docker-compose.yml` and an in-process mock.<br/>**Still open, needs a board:** the first real fix and upload, and confirming the AT sequences, timings and PMU bring-up on hardware. |
-| **M4** (this) | **M4 code complete, verified on host + Docker Xtensa; hardware bring-up, 1,000-wake bench soak, wake-source demos, and power profiling pending hardware in hand.**<br/>• Duty cycle: `run_wake_cycle` once per boot, deep sleep for `WakeSummary::next_sleep_s`.<br/>• `RtcState` and `SleepMeta` in RTC slow memory; the clock reconciled with the RTC timer on every deep-sleep wake.<br/>• The board's panic handler records a location code before resetting; unannounced watchdog and brown-out resets are counted; the breaker runs before any peripheral.<br/>• Wake on timer, button (GPIO0), PMU IRQ (GPIO6) and modem RI (GPIO3), with the anti-wake-storm guard; AXP2101 interrupt enable and write-1-to-clear.<br/>• Modem pins isolated for sleep.<br/>• `bench-deep-sleep` / `bench-panic-test`; the `host-sim` deep-sleep timeline.<br/>**Still open, needs a board:** confirming that RTC memory survives deep sleep (1,000-wake soak), the wake-source demos, and the sleep current against the budget in the root README (BLDO1 left on, the isolated pads). |
-| M5 | Modes and provisioning: Normal/Live/Eco validated on hardware, runtime provisioning (credentials and the CA certificate through `provision_ca_cert`, instead of build-time variables). |
+| M4 (code complete) | **M4 code complete, verified on host + Docker Xtensa; hardware bring-up, 1,000-wake bench soak, wake-source demos, and power profiling pending hardware in hand.**<br/>• Duty cycle: `run_wake_cycle` once per boot, deep sleep for `WakeSummary::next_sleep_s`.<br/>• `RtcState` and `SleepMeta` in RTC slow memory; the clock reconciled with the RTC timer on every deep-sleep wake.<br/>• The board's panic handler records a location code before resetting; unannounced watchdog and brown-out resets are counted; the breaker runs before any peripheral.<br/>• Wake on timer, button (GPIO0), PMU IRQ (GPIO6) and modem RI (GPIO3), with the anti-wake-storm guard; AXP2101 interrupt enable and write-1-to-clear.<br/>• Modem pins isolated for sleep.<br/>• `bench-deep-sleep` / `bench-panic-test`; the `host-sim` deep-sleep timeline.<br/>**Still open, needs a board:** confirming that RTC memory survives deep sleep (1,000-wake soak), the wake-source demos, and the sleep current against the budget in the root README (BLDO1 left on, the isolated pads). |
+| **M5** (this) | **M5 code complete, verified on host + Docker Xtensa; hardware validation (console provisioning over USB-Serial-JTAG, the CA upload into a real SIM7080G, and Normal/Live/Eco switching against a live backend) pending hardware in hand.**<br/>• Runtime provisioning: `ProvisioningData` in the `config` partition, resolved flash first with the build-time variables as a fallback; a flash-provisioned collar gets the same lean deep-sleep wakes.<br/>• The USB-Serial-JTAG provisioning console: in bench mode, and in a 60 s maintenance window after a button wake on USB power.<br/>• `host-sim provision` / `inspect-config`: verified 64 KiB `config` images for `espflash write-bin 0x610000`.<br/>• The CA certificate stored in 384 B chunks with its SHA-256, synced to the modem through `ModemSession::provision_ca_cert` only when it changed.<br/>• Zero token leakage: every log, console reply, report, error and `Debug` prints `<redacted, 68 chars>`; token-like values are refused in every other field.<br/>• Remote mode changes take effect within one interval: the adopted config sizes the same wake's sleep.<br/>• Multi-record power-loss injection over the `config` partition.<br/>**Still open, needs a board:** the console over a real USB host, the `AT+CFSWFILE` upload and TLS against the real backend, and mode switching observed on hardware. |
 | M6 | Field hardening and OTA: watchdog, brownout handling, flash encryption, OTA into `app0`/`app1` with rollback, long-run soak tests. |

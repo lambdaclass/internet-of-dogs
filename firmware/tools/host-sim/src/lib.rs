@@ -25,6 +25,11 @@
 //!   early wake inside an upload backoff, a crash loop that trips the
 //!   breaker and recovers after the cooldown, an unannounced watchdog reset
 //!   and a power loss.
+//! - [`provision`]: milestone 5 runtime provisioning. `host-sim provision`
+//!   builds a verified image of the board's `config` partition (identity,
+//!   backend, APN, CA certificate, initial mode) through the real
+//!   `ConfigStore`; `host-sim inspect-config` reads one back (token always
+//!   redacted).
 
 pub mod backend_api;
 pub mod deep_sleep;
@@ -33,5 +38,6 @@ pub mod e2e;
 pub mod http_client;
 pub mod mock_backend;
 pub mod partitions;
+pub mod provision;
 pub mod report;
 pub mod scenario;

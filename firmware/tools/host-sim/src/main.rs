@@ -10,6 +10,12 @@
 //! end-to-end flow against a real backend; `host-sim e2e --mock` runs it
 //! against the in-process mock backend. Exits non-zero on any failed
 //! expectation.
+//!
+//! `host-sim provision ... --out config.bin` builds a verified image of the
+//! board's `config` partition holding the collar's runtime provisioning
+//! (milestone 5) and prints the `espflash write-bin` command that installs
+//! it; `host-sim inspect-config config.bin` shows what an image holds. The
+//! token is never printed.
 
 use std::process::ExitCode;
 
@@ -18,10 +24,13 @@ use host_sim::drivers;
 use host_sim::e2e;
 use host_sim::mock_backend::MockBackend;
 use host_sim::partitions::{self, BOARD_PARTITIONS_CSV, FLASH_SIZE};
+use host_sim::provision::{self, INSPECT_USAGE, PROVISION_USAGE, TOKEN_ENV};
 use host_sim::report::Summary;
 use host_sim::scenario;
 
-const USAGE: &str = "usage: host-sim [e2e (--backend-url http://host:port | --mock)]";
+const USAGE: &str = "usage: host-sim [e2e (--backend-url http://host:port | --mock)]
+       host-sim provision --help
+       host-sim inspect-config <path>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,6 +46,32 @@ fn main() -> ExitCode {
             Ok(mock) => run_e2e(&mock.base_url()),
             Err(error) => {
                 eprintln!("[e2e] cannot start the mock backend: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        ["provision", "--help" | "-h"] => {
+            println!("usage: {PROVISION_USAGE}");
+            ExitCode::SUCCESS
+        }
+        ["provision", rest @ ..] => {
+            match provision::provision(rest, std::env::var(TOKEN_ENV).ok()) {
+                Ok(report) => {
+                    print!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("[provision] {error}\nusage: {PROVISION_USAGE}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ["inspect-config", path] => match provision::inspect(std::path::Path::new(path)) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("[inspect-config] {error}\nusage: {INSPECT_USAGE}");
                 ExitCode::FAILURE
             }
         },

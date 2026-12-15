@@ -197,7 +197,9 @@ pub struct WakeSummary {
     pub battery_read_failed: bool,
     /// Battery tier after hysteresis.
     pub tier: BatteryTier,
-    /// Tracking mode after battery protection.
+    /// Tracking mode this wake ran under, after battery protection (the
+    /// mode of the configuration the wake started with, even if a
+    /// [`Self::config_update`] arrived).
     pub mode: TrackingMode,
     /// GNSS activity.
     pub gnss: GnssOutcome,
@@ -210,13 +212,17 @@ pub struct WakeSummary {
     /// Upload activity.
     pub flush: FlushReport,
     /// A newer, valid configuration received from the backend. The board
-    /// persists it (`storage::ConfigStore::save`) and applies it next wake.
+    /// persists it (`storage::ConfigStore::save`) and boots with it from the
+    /// next wake on; [`Self::next_sleep_s`] already follows it.
     pub config_update: Option<DeviceConfig>,
     /// Configuration updates that were received but rejected (invalid, for
     /// another device, or older than the running version). Echoes of the
     /// running version are not counted.
     pub config_updates_rejected: u8,
-    /// Seconds to deep-sleep before the next wake.
+    /// Seconds to deep-sleep before the next wake. Computed from
+    /// [`Self::config_update`] when one was accepted (battery protection
+    /// still applies), so a remote mode change takes effect with this sleep
+    /// rather than one interval later.
     pub next_sleep_s: u32,
 }
 
@@ -295,12 +301,26 @@ impl WakeSummary {
 ///        exponential backoff, stop.
 /// 6. Computes the next sleep ([`compute_sleep_seconds`]) and advances
 ///    [`RtcState::monotonic_secs`] to the projected start of the next wake
-///    (`now + sleep`).
+///    (`now + sleep`). If a configuration update was accepted this wake, the
+///    sleep is computed from it (its intervals, and its tracking mode after
+///    the same battery protection, [`effective_mode`]) rather than from the
+///    configuration the wake started with.
 ///
 /// A configuration piggybacked on a response becomes
 /// [`WakeSummary::config_update`] if [`DeviceConfig::check_update`] accepts
 /// it; an echo of the running version is ignored, anything else is counted
 /// in [`WakeSummary::config_updates_rejected`].
+///
+/// # Remote mode changes take effect within one interval
+///
+/// The update arrives at the end of a wake, after GNSS and the upload, so
+/// this wake still ran under the old configuration ([`WakeSummary::mode`]).
+/// Its sleep, however, already follows the new one: a backend
+/// `PATCH /config` from Normal to Live is adopted at the next upload and the
+/// collar wakes `live_interval_s` later, instead of sleeping one more Normal
+/// interval first. A critical battery still sleeps
+/// [`crate::policy::CRITICAL_SLEEP_S`] and a low battery still demotes Live
+/// to Normal.
 ///
 /// An invalid `config` is replaced by [`DeviceConfig::DEFAULT`] (flagged in
 /// [`WakeSummary::config_fallback`]); the cycle itself never fails.
@@ -397,11 +417,18 @@ where
     )
     .await;
 
-    // 6. Next sleep; project the monotonic clock to the next wake.
+    // 6. Next sleep, under the configuration adopted this wake if any (the
+    //    update is already validated by `check_update`); project the
+    //    monotonic clock to the next wake.
+    let adopted = summary.config_update;
+    let (sleep_config, sleep_mode) = match adopted.as_ref() {
+        Some(updated) => (updated, effective_mode(updated.tracking_mode, tier)),
+        None => (config, mode),
+    };
     let end = now.get();
     summary.next_sleep_s = compute_sleep_seconds(
-        mode,
-        config,
+        sleep_mode,
+        sleep_config,
         rtc.stationary_streak,
         tier,
         rtc.backoff.remaining_s(end),

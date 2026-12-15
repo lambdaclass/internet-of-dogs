@@ -318,6 +318,7 @@ version = "0.1.0"
 dependencies = [
  "embassy-futures",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]

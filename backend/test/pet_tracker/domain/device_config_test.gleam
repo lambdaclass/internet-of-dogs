@@ -212,9 +212,15 @@ pub fn equal_values_are_allowed_everywhere_test() {
   assert device_config.validate(config) == Ok(config)
 }
 
-/// A direct port of `DeviceConfig::validate` from
+/// A hand-written port of `DeviceConfig::validate` from
 /// `firmware/crates/tracker-core/src/config.rs`, which folds the cross-field
 /// rules into each field's lower bound.
+///
+/// This port and the grid below are an auxiliary check only: they cannot see
+/// a change on the Rust side. The authoritative cross-language parity check
+/// is `protocol/vectors/device_config.json`, which both
+/// `test/pet_tracker/protocol_vectors_test.gleam` and the firmware's
+/// `cargo test` read.
 fn firmware_accepts(config: DeviceConfig) -> Bool {
   let check = fn(value, min, max) { value >= min && value <= max }
   check(config.live_interval_s, 15, 300)
@@ -236,7 +242,9 @@ fn firmware_accepts(config: DeviceConfig) -> Bool {
 }
 
 pub fn accepts_exactly_what_the_firmware_accepts_test() {
-  // Every static bound +/- 1, plus values on both sides of each other.
+  // 45,360 configurations: every static bound +/- 1, plus values on both
+  // sides of each other. Auxiliary to the shared protocol vectors (see
+  // `firmware_accepts`).
   let lives = [14, 15, 90, 120, 300, 301]
   let normals = [59, 60, 90, 120, 300, 3600, 3601]
   let ecos = [299, 300, 1200, 7200, 7201]

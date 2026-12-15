@@ -16,7 +16,9 @@ which.
 
 ## [Unreleased]
 
-Everything on `main` from `08fe8f9` to `9379c1d` (2026-12-11 to 2026-12-15).
+Everything on `main` from `08fe8f9` to `c08073b` (2026-12-11 to 2026-12-15),
+plus the V2 protocol entries from [#16], which land on `main` when that pull
+request merges.
 
 ### Added
 
@@ -50,6 +52,17 @@ Everything on `main` from `08fe8f9` to `9379c1d` (2026-12-11 to 2026-12-15).
   InfluxDB v3, and VictoriaMetrics; the Gleam/BEAM runtime evaluation; how the
   `backend/` prototype validates the choice; open scaling and protocol
   questions ([#11]).
+- [research/firmware-architecture.md](research/firmware-architecture.md):
+  collar firmware constraints; decision records for the `esp-hal` +
+  `esp-rtos` / Embassy `#![no_std]` stack, HTTPS (TLS 1.2) + JSON over the
+  SIM7080G instead of MQTT, internal SPI NOR flash with `sequential-storage`
+  instead of microSD, and the host-first workspace; the verified
+  T-SIM7080G-S3 pins, rails, and safety invariants; the wake cycle and
+  operating profiles; a field failure-modes matrix; and the verification
+  strategy and remaining hardware gates. Summarized in a new "Firmware"
+  subsection of the README's "Research" section and linked from
+  [ROADMAP.md](ROADMAP.md) and [firmware/README.md](firmware/README.md)
+  ([#15]).
 
 **Firmware, Milestone M0** ([#4]; details in [firmware/README.md](firmware/README.md))
 
@@ -293,6 +306,36 @@ Everything on `main` from `08fe8f9` to `9379c1d` (2026-12-11 to 2026-12-15).
   Not yet run on physical ESP32-S3 hardware or a cellular network. There is
   no deep sleep and no RTC memory persistence yet (M4).
 
+**Protocol, Milestone V2** ([#16]; details in [protocol/README.md](protocol/README.md))
+
+- [protocol/README.md](protocol/README.md): the single collar-backend wire
+  contract: authority and enforcement, endpoints and collar authentication,
+  single and batch request formats (number formatting, optional fields,
+  clock skew, batch size limits on both sides, all-or-nothing validation,
+  ordering, duplicates), upload responses with the piggybacked `"config"`,
+  the status to `UploadOutcome` table, `DeviceConfig` bounds and rules,
+  battery tiers and alerts, and an index of the vectors.
+- Six golden vector files in `protocol/vectors/` (pretty-printed, pure
+  ASCII): `telemetry_single.json` (10 firmware-encoded requests, 3
+  `null`-equivalent requests, 20 invalid requests), `telemetry_batch.json`
+  (7 firmware-encoded batches, 2 `null` batches, 6 invalid batches including
+  the pre-M3 bare array), `upload_responses.json` (6 responses, 11 refused
+  configs), `device_config.json` (32 static-bound cases, 11 cross-field
+  cases, 4 combined valid configs, 6 update cases), `battery_tiers.json` (36
+  transitions, 18 charging cases, 3 chatter sequences, 5 backend
+  stale-reading decisions), and `status_outcomes.json` (23 status rows, 9
+  backend statuses).
+- Firmware: `tracker-core/tests/protocol_vectors.rs` (11 tests) and
+  `sim7080g/tests/protocol_vectors.rs` (11 tests). The firmware encodes every
+  firmware-encoded request vector to the exact expected bytes, reads every
+  response and config vector, and checks its bounds, defaults, battery tiers,
+  and status table; `serde_json` became a `tracker-core` dev-dependency.
+- Backend: `test/pet_tracker/protocol_vectors_test.gleam` (21 tests). The
+  backend decodes and validates the firmware's bytes to the same values,
+  agrees on every response's `config`, and checks its bounds, defaults,
+  battery thresholds and alerts, and the status codes it emits against the
+  same files.
+
 ### Changed
 
 - Backend schema management: the first-boot init script was replaced by
@@ -326,11 +369,31 @@ Everything on `main` from `08fe8f9` to `9379c1d` (2026-12-11 to 2026-12-15).
   `{"device_id", "points"}` batch envelope instead of a bare JSON array.
   [check-host.sh](firmware/scripts/check-host.sh), which CI `firmware-host`
   runs, now also executes `host-sim e2e --mock` ([#13]).
+- README architecture diagram: the MCU-radio arrow is now bidirectional
+  (`mcu <--> radio`): the backend also sends configuration updates back
+  through the radio to the MCU ([#14]).
+- [ROADMAP.md](ROADMAP.md), this changelog, [README.md](README.md), and
+  [firmware/README.md](firmware/README.md) were synced after [#13] (M3
+  status, trust matrix, gaps, and verification history) ([#15]).
+- Backend Docker build: the build context is now the repository root so
+  the `test` stage can read `protocol/vectors/`. Run
+  `docker build -f backend/Dockerfile --target test .` from the root;
+  `backend/docker-compose.yml` uses `context: ..` and CI `backend-unit` uses
+  `context: .` with `file: backend/Dockerfile`. A `.dockerignore` allowlist
+  keeps the context to the backend sources and the vectors (655.73 kB
+  transferred in the V2 verification build) ([#16]).
+- `handlers/telemetry.gleam`: the mapping from ingestion errors to
+  `401`/`403`/`404`/`500` moved into the public `ingest_error_response`, so
+  the protocol tests check the real responses. No behavior change ([#16]).
+- [#7]'s 45,360-config grid stays as an auxiliary check; the shared vectors
+  are the authoritative parity check ([#16]).
 
 ### Removed
 
 - `backend/db/init/001_schema.sql` and its `docker-compose.yml` mount,
   superseded by `backend/priv/migrations/001_initial_schema.sql` ([#5]).
+- `backend/.dockerignore`, replaced by the allowlist
+  `backend/Dockerfile.dockerignore` for the repository-root context ([#16]).
 
 ### Fixed
 
@@ -345,8 +408,10 @@ Everything on `main` from `08fe8f9` to `9379c1d` (2026-12-11 to 2026-12-15).
 
 Rows follow merge order on `main`: [#4] merged before [#2]. [#9] and [#10]
 merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
-`dc4e893`, and [#12] (`476661b`) between `dc4e893` and `9379c1d`. They change
-documentation only (no tests, image size, or CI jobs), so they have no rows.
+`dc4e893`, [#12] (`476661b`) between `dc4e893` and `9379c1d`, and [#14]
+(`33c9fb2`) and [#15] (`c08073b`) after `9379c1d`. They change documentation
+only (no tests, image size, or CI jobs), so they have no rows. The last row
+is [#16] (V2), not yet merged.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -357,6 +422,7 @@ documentation only (no tests, image size, or CI jobs), so they have no rows.
 | `1ea5c7f` | [#7] B1 + F1 | unchanged | unchanged | unchanged | unchanged | 208 | 3, green |
 | `dc4e893` | [#8] M2 | 290 + 4 doctests | 40 (19 `tracker-core`, 7 `storage`, 13 `sim7080g`, 1 `axp2101`) | 2 x 6,702 | 225,376 B (7.16 %) | 208 | 3, green |
 | `9379c1d` | [#13] M3 (code + host E2E) | 353 + 8 doctests | 45 (19 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`) | 2 x 6,702 | 463,856 B (14.75 %) | 208 | 3, green |
+| `feat/protocol-v2` (not merged) | [#16] V2 protocol | 375 + 8 doctests | 45 (unchanged) | 2 x 6,702 | unchanged | 229 | 3, green on `ba1ec46` (before the `c08073b` merge) |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
@@ -364,10 +430,18 @@ Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 64,592 B (+2.05 percentage points of `app0`). From M2 to M3, firmware gained
 63 tests, 4 doctests, and 5 property tests, and the image grew by
 238,480 B (+7.59 percentage points of `app0`). From the backend prototype to
-migrations, the backend gained 43 tests; B1 added 78 more.
+migrations, the backend gained 43 tests; B1 added 78 more. V2 ([#16]) adds 22
+firmware tests (the two `protocol_vectors.rs` suites) and 21 backend tests.
 
 Where each number comes from:
 
+- **Firmware tests on the V2 branch ([#16]):** measured by running
+  `./firmware/scripts/check-host.sh` (which runs
+  `cargo test --workspace --locked`): 383 passed (375 tests plus 8 doctests),
+  0 failed, 0 ignored. By crate: `tracker-core` 114, `sim7080g` 159,
+  `storage` 41, `axp2101` 30, `host-sim` 31; the doctests are 7 in
+  `sim7080g` (4 of them `compile_fail`) and 1 in `axp2101`. The host
+  toolchain was rustc 1.99.1.
 - **Firmware tests at `9379c1d`:** measured for this changelog by running
   `cargo test --workspace --locked` on the host (rustc 1.99.1): 361 passed
   (353 tests plus 8 doctests), 0 failed, 0 ignored. By crate: `tracker-core`
@@ -393,17 +467,29 @@ Where each number comes from:
 - **Property tests:** the number of test functions inside `proptest!` blocks
   in the tree at each commit: 26 at `ce4866b`, 40 at `dc4e893` (matching the
   "40 `proptest` suites" reported in [#8]), and 45 at `9379c1d` (19
-  `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`). They run as part
-  of the measured totals above.
+  `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`). V2 ([#16]) adds
+  none. They run as part of the measured totals above.
 - **Power-loss replays:** `storage/tests/power_loss.rs` runs a 690-operation
   workload and cuts power at each of its 2,234 flash writes and erases, in
   three tear modes (6,702 replays). It does this once with 1-byte and once with
-  4-byte read granularity. Neither [#8] nor [#13] touches `storage`, so the
-  figure is unchanged at `dc4e893` and `9379c1d`.
+  4-byte read granularity. None of [#8], [#13], and [#16] touches `storage`,
+  so the figure is unchanged at `dc4e893`, `9379c1d`, and on the V2 branch.
 - **Backend tests:** the number of `gleeunit` test functions in the tree at
   each commit, matching the passing counts reported in [#2] (87), [#5]
   (130), and [#7] (208). Not re-run for this changelog. Neither [#8] nor
   [#13] touches `backend/`, so `dc4e893` and `9379c1d` have the same 208.
+- **Backend tests at `9379c1d` and on the V2 branch ([#16]):** measured. At
+  `9379c1d`, `gleam test` in the pinned Gleam image (source bind-mounted)
+  reported 208 passed, no failures. On the V2 branch,
+  `docker build -f backend/Dockerfile --target test .` reported 229 passed,
+  no failures.
+- **V2 single-side drift check ([#16]):** done by hand, then reverted.
+  Changing the maximum `stationary_radius_m` from 500 to 400 only in
+  `tracker-core` failed 3 tests, all in the new `protocol_vectors.rs` suites
+  (no older firmware test noticed). The same change only in
+  `device_config.gleam` failed 3 backend tests: 2 in
+  `protocol_vectors_test.gleam` and the older hand-written
+  `bounds_match_firmware_test`. Not in CI until V3.
 - **Live host-to-backend E2E:** quoted from [#13], not reproduced for this
   changelog. [#13] ran `host-sim e2e --backend-url http://localhost:8080`
   locally against Docker Compose:
@@ -421,11 +507,16 @@ Where each number comes from:
   and `476661b` ([#12]) are green. The run for `2f072d2` ([#10]) was
   cancelled while still pending, superseded under the workflow's
   `concurrency` group by the run for `1ea5c7f`, which is green and contains
-  the same files.
+  the same files. On [#16], all three jobs passed on `ba1ec46`, the V2 commit
+  before `main` (`c08073b`, with the docs-only [#14] and [#15]) was merged
+  into the branch; the merge commit has not run in CI at the time of writing.
 - **Xtensa image sizes:** quoted from [#4], [#6], [#8], and [#13] (463,856 B,
   14.75 % of `app0`), which ran `espflash save-image` in local Docker builds
-  with the pinned toolchain. Not reproduced for this changelog. CI does not
-  build the Xtensa image yet (ROADMAP gap 3, milestone V1).
+  with the pinned toolchain. Not reproduced for this changelog. V2 ([#16])
+  adds only host tests and a `tracker-core` dev-dependency, none of which is
+  linked into the image, so its row says "unchanged" without a new
+  measurement. CI does not build the Xtensa image yet (ROADMAP gap 3,
+  milestone V1).
 - **Browser checks:** the 82 headless Chromium checks for F1 are quoted from
   [#7], which ran them locally. Not reproduced for this changelog, and not in
   CI (ROADMAP milestone F2).
@@ -433,8 +524,10 @@ Where each number comes from:
   - physical ESP32-S3 hardware;
   - a live cellular network;
   - field power or TTFF measurements;
-  - firmware-encoded requests against the real backend in CI (they ran only
-    locally, in [#13], through `host-sim e2e --backend-url`);
+  - firmware-encoded requests against the real backend and database in CI
+    (they ran only locally, in [#13], through `host-sim e2e --backend-url`;
+    V2's shared vectors check decoding and validation, not a running
+    backend);
   - owner authentication: there is none, and since [#7] collar tokens cover
     only the two telemetry endpoints.
 
@@ -452,3 +545,6 @@ Where each number comes from:
 [#11]: https://github.com/lambdaclass/pet-tracker/pull/11
 [#12]: https://github.com/lambdaclass/pet-tracker/pull/12
 [#13]: https://github.com/lambdaclass/pet-tracker/pull/13
+[#14]: https://github.com/lambdaclass/pet-tracker/pull/14
+[#15]: https://github.com/lambdaclass/pet-tracker/pull/15
+[#16]: https://github.com/lambdaclass/pet-tracker/pull/16

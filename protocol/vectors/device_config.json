@@ -1,0 +1,1204 @@
+{
+  "description": "DeviceConfig: bounds, defaults, tracking modes, validation and the collar's update rule. See protocol/README.md, 'DeviceConfig'. Every 'config' carries all 11 wire fields in the backend's emission order.",
+  "fields": [
+    "device_id",
+    "config_version",
+    "tracking_mode",
+    "normal_interval_s",
+    "live_interval_s",
+    "eco_interval_s",
+    "stationary_max_interval_s",
+    "stationary_radius_m",
+    "gnss_timeout_warm_s",
+    "gnss_timeout_cold_s",
+    "max_batches_per_wake"
+  ],
+  "bounds": {
+    "normal_interval_s": [
+      60,
+      3600
+    ],
+    "live_interval_s": [
+      15,
+      300
+    ],
+    "eco_interval_s": [
+      300,
+      7200
+    ],
+    "stationary_max_interval_s": [
+      60,
+      7200
+    ],
+    "stationary_radius_m": [
+      5,
+      500
+    ],
+    "gnss_timeout_warm_s": [
+      10,
+      300
+    ],
+    "gnss_timeout_cold_s": [
+      10,
+      300
+    ],
+    "max_batches_per_wake": [
+      1,
+      32
+    ]
+  },
+  "defaults": {
+    "tracking_mode": "normal",
+    "normal_interval_s": 300,
+    "live_interval_s": 30,
+    "eco_interval_s": 900,
+    "stationary_max_interval_s": 1800,
+    "stationary_radius_m": 25,
+    "gnss_timeout_warm_s": 45,
+    "gnss_timeout_cold_s": 90,
+    "max_batches_per_wake": 8,
+    "firmware_default_config_version": 0,
+    "backend_default_config_version": 1,
+    "firmware_default_device_id": "00000000-0000-0000-0000-000000000000"
+  },
+  "tracking_modes": {
+    "valid": [
+      "normal",
+      "live",
+      "eco"
+    ],
+    "invalid": [
+      "",
+      "NORMAL",
+      "LIVE",
+      "lost"
+    ]
+  },
+  "validation_cases": [
+    {
+      "name": "normal_interval_s_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "normal_interval_s",
+        "point": "min"
+      }
+    },
+    {
+      "name": "normal_interval_s_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 3600,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "normal_interval_s",
+        "point": "max"
+      }
+    },
+    {
+      "name": "normal_interval_s_below_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 59,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "normal_interval_s",
+        "point": "below_min"
+      }
+    },
+    {
+      "name": "normal_interval_s_above_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 3601,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "normal_interval_s",
+        "point": "above_max"
+      }
+    },
+    {
+      "name": "live_interval_s_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 3600,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "live_interval_s",
+        "point": "min"
+      }
+    },
+    {
+      "name": "live_interval_s_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 3600,
+        "live_interval_s": 300,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "live_interval_s",
+        "point": "max"
+      }
+    },
+    {
+      "name": "live_interval_s_below_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 3600,
+        "live_interval_s": 14,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "live_interval_s",
+        "point": "below_min"
+      }
+    },
+    {
+      "name": "live_interval_s_above_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 3600,
+        "live_interval_s": 301,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "live_interval_s",
+        "point": "above_max"
+      }
+    },
+    {
+      "name": "eco_interval_s_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 300,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "eco_interval_s",
+        "point": "min"
+      }
+    },
+    {
+      "name": "eco_interval_s_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "eco_interval_s",
+        "point": "max"
+      }
+    },
+    {
+      "name": "eco_interval_s_below_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 299,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "eco_interval_s",
+        "point": "below_min"
+      }
+    },
+    {
+      "name": "eco_interval_s_above_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 7201,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "eco_interval_s",
+        "point": "above_max"
+      }
+    },
+    {
+      "name": "stationary_max_interval_s_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 60,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "stationary_max_interval_s",
+        "point": "min"
+      }
+    },
+    {
+      "name": "stationary_max_interval_s_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "stationary_max_interval_s",
+        "point": "max"
+      }
+    },
+    {
+      "name": "stationary_max_interval_s_below_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 59,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "stationary_max_interval_s",
+        "point": "below_min"
+      },
+      "note": "59 also breaks normal_interval_s <= stationary_max_interval_s, since normal_interval_s >= 60."
+    },
+    {
+      "name": "stationary_max_interval_s_above_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7201,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "stationary_max_interval_s",
+        "point": "above_max"
+      }
+    },
+    {
+      "name": "stationary_radius_m_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 5,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "stationary_radius_m",
+        "point": "min"
+      }
+    },
+    {
+      "name": "stationary_radius_m_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 500,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "stationary_radius_m",
+        "point": "max"
+      }
+    },
+    {
+      "name": "stationary_radius_m_below_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 4,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "stationary_radius_m",
+        "point": "below_min"
+      }
+    },
+    {
+      "name": "stationary_radius_m_above_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 501,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "stationary_radius_m",
+        "point": "above_max"
+      }
+    },
+    {
+      "name": "gnss_timeout_warm_s_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "gnss_timeout_warm_s",
+        "point": "min"
+      }
+    },
+    {
+      "name": "gnss_timeout_warm_s_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 300,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "gnss_timeout_warm_s",
+        "point": "max"
+      }
+    },
+    {
+      "name": "gnss_timeout_warm_s_below_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 9,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "gnss_timeout_warm_s",
+        "point": "below_min"
+      }
+    },
+    {
+      "name": "gnss_timeout_warm_s_above_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 301,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "gnss_timeout_warm_s",
+        "point": "above_max"
+      },
+      "note": "301 also breaks gnss_timeout_warm_s <= gnss_timeout_cold_s, since gnss_timeout_cold_s <= 300."
+    },
+    {
+      "name": "gnss_timeout_cold_s_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 10,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "gnss_timeout_cold_s",
+        "point": "min"
+      }
+    },
+    {
+      "name": "gnss_timeout_cold_s_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "boundary": {
+        "field": "gnss_timeout_cold_s",
+        "point": "max"
+      }
+    },
+    {
+      "name": "gnss_timeout_cold_s_below_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 9,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "gnss_timeout_cold_s",
+        "point": "below_min"
+      },
+      "note": "9 also breaks gnss_timeout_warm_s <= gnss_timeout_cold_s, since gnss_timeout_warm_s >= 10."
+    },
+    {
+      "name": "gnss_timeout_cold_s_above_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 301,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "boundary": {
+        "field": "gnss_timeout_cold_s",
+        "point": "above_max"
+      }
+    },
+    {
+      "name": "max_batches_per_wake_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 1
+      },
+      "valid": true,
+      "boundary": {
+        "field": "max_batches_per_wake",
+        "point": "min"
+      }
+    },
+    {
+      "name": "max_batches_per_wake_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 32
+      },
+      "valid": true,
+      "boundary": {
+        "field": "max_batches_per_wake",
+        "point": "max"
+      }
+    },
+    {
+      "name": "max_batches_per_wake_below_min",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 0
+      },
+      "valid": false,
+      "boundary": {
+        "field": "max_batches_per_wake",
+        "point": "below_min"
+      }
+    },
+    {
+      "name": "max_batches_per_wake_above_max",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 33
+      },
+      "valid": false,
+      "boundary": {
+        "field": "max_batches_per_wake",
+        "point": "above_max"
+      }
+    },
+    {
+      "name": "live_equals_normal_valid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 300,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "rule": "live_interval_s <= normal_interval_s"
+    },
+    {
+      "name": "live_exceeds_normal_by_one_invalid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "live",
+        "normal_interval_s": 60,
+        "live_interval_s": 61,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "rule": "live_interval_s <= normal_interval_s"
+    },
+    {
+      "name": "live_exceeds_normal_invalid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "eco",
+        "normal_interval_s": 90,
+        "live_interval_s": 120,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "rule": "live_interval_s <= normal_interval_s"
+    },
+    {
+      "name": "normal_equals_eco_valid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 300,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "rule": "normal_interval_s <= eco_interval_s"
+    },
+    {
+      "name": "normal_exceeds_eco_by_one_invalid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "live",
+        "normal_interval_s": 301,
+        "live_interval_s": 15,
+        "eco_interval_s": 300,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "rule": "normal_interval_s <= eco_interval_s"
+    },
+    {
+      "name": "normal_exceeds_eco_invalid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "eco",
+        "normal_interval_s": 1200,
+        "live_interval_s": 15,
+        "eco_interval_s": 600,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "rule": "normal_interval_s <= eco_interval_s"
+    },
+    {
+      "name": "normal_equals_stationary_max_valid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 300,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "rule": "normal_interval_s <= stationary_max_interval_s"
+    },
+    {
+      "name": "normal_exceeds_stationary_max_by_one_invalid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "live",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 299,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "rule": "normal_interval_s <= stationary_max_interval_s"
+    },
+    {
+      "name": "warm_equals_cold_valid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "eco",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 90,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "valid": true,
+      "rule": "gnss_timeout_warm_s <= gnss_timeout_cold_s"
+    },
+    {
+      "name": "warm_exceeds_cold_by_one_invalid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 11,
+        "gnss_timeout_cold_s": 10,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "rule": "gnss_timeout_warm_s <= gnss_timeout_cold_s"
+    },
+    {
+      "name": "warm_exceeds_cold_invalid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "live",
+        "normal_interval_s": 300,
+        "live_interval_s": 15,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 120,
+        "gnss_timeout_cold_s": 60,
+        "max_batches_per_wake": 8
+      },
+      "valid": false,
+      "rule": "gnss_timeout_warm_s <= gnss_timeout_cold_s"
+    },
+    {
+      "name": "all_equal_boundaries_valid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 300,
+        "eco_interval_s": 300,
+        "stationary_max_interval_s": 300,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 90,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "valid": true
+    },
+    {
+      "name": "all_min_compatible_valid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 60,
+        "live_interval_s": 15,
+        "eco_interval_s": 300,
+        "stationary_max_interval_s": 60,
+        "stationary_radius_m": 5,
+        "gnss_timeout_warm_s": 10,
+        "gnss_timeout_cold_s": 10,
+        "max_batches_per_wake": 1
+      },
+      "valid": true
+    },
+    {
+      "name": "all_max_compatible_valid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 3600,
+        "live_interval_s": 300,
+        "eco_interval_s": 7200,
+        "stationary_max_interval_s": 7200,
+        "stationary_radius_m": 500,
+        "gnss_timeout_warm_s": 300,
+        "gnss_timeout_cold_s": 300,
+        "max_batches_per_wake": 32
+      },
+      "valid": true
+    },
+    {
+      "name": "factory_defaults_valid",
+      "config": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "valid": true
+    }
+  ],
+  "update_cases": [
+    {
+      "name": "first_backend_config_accepted_by_fresh_collar",
+      "description": "A provisioned collar still on the firmware defaults (version 0) accepts the backend's initial configuration (version 1).",
+      "current": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 0,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "candidate": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "expected": "accepted"
+    },
+    {
+      "name": "newer_version_accepted",
+      "current": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 3,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "candidate": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 4,
+        "tracking_mode": "live",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "expected": "accepted"
+    },
+    {
+      "name": "same_version_stale",
+      "description": "An echo of the running version is not an update.",
+      "current": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 3,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "candidate": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 3,
+        "tracking_mode": "eco",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "expected": "stale_version"
+    },
+    {
+      "name": "older_version_stale",
+      "current": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 3,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "candidate": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 2,
+        "tracking_mode": "eco",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "expected": "stale_version"
+    },
+    {
+      "name": "device_id_mismatch",
+      "current": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 3,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "candidate": {
+        "device_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+        "config_version": 4,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "expected": "device_id_mismatch"
+    },
+    {
+      "name": "newer_but_invalid",
+      "current": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 3,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "candidate": {
+        "device_id": "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f",
+        "config_version": 4,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 501,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      },
+      "expected": "invalid"
+    }
+  ]
+}

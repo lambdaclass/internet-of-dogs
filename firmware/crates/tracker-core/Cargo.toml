@@ -13,6 +13,7 @@ publish.workspace = true
 [dev-dependencies]
 embassy-futures.workspace = true
 proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

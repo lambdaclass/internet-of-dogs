@@ -117,7 +117,10 @@ port error is recorded in the returned `WakeSummary` and handled in place.
    share the SIM7080G RF front end, flush the queue oldest first in batches
    (at most `max_batches_per_wake` requests). Only the fixes a request
    actually carried (`UplinkResponse::fixes_sent`, limited by the 960 B
-   body) are popped; the rest go in the next request:
+   body) are popped; the rest go in the next request. The status
+   classification below is part of the collar-backend contract
+   ([../protocol/README.md](../protocol/README.md), section 5) and every row
+   is checked against `protocol/vectors/status_outcomes.json`:
 
    | Backend answer | `UploadOutcome` | Firmware action |
    | --- | --- | --- |
@@ -137,7 +140,9 @@ port error is recorded in the returned `WakeSummary` and handled in place.
 | Sleep | Live 30 s, Normal 300 s, Eco 900 s (configurable). In Normal mode, every fix within `stationary_radius_m` (25 m) of the anchor fix extends a stationary streak; from the second one on, the interval doubles (`normal × 2^(streak−1)`) up to `stationary_max_interval_s` (1800 s). Movement resets it. Clamped to 15–7200 s. |
 | Distance | Equirectangular approximation with a polynomial `cos` and integer square root (no `libm`, no NaN). Within 1 m + 0.1 % of haversine for \|latitude\| < 60° and up to 2 km (property-tested). |
 
-`DeviceConfig` (defaults are valid by construction; tested):
+`DeviceConfig` (defaults are valid by construction; tested; the wire
+format, bounds, and rules are specified in
+[../protocol/README.md](../protocol/README.md), section 6):
 
 | Field | Default | Valid range |
 | --- | --- | --- |
@@ -309,8 +314,10 @@ The APN is validated before any I/O.
   for length, quotes and control characters, and the scheme must match the
   TLS setting.
 
-**Telemetry JSON.** `encode_telemetry_json` writes one `TelemetryRequest`,
-matching `backend/src/pet_tracker/domain/telemetry.gleam`:
+**Telemetry JSON.** The wire format is specified in
+[../protocol/README.md](../protocol/README.md) (section 3), the single source
+of truth shared with the backend. `encode_telemetry_json` writes one
+`TelemetryRequest`, matching `backend/src/pet_tracker/domain/telemetry.gleam`:
 
 - **Fields:** `device_id` (UUID text), `recorded_at`, `latitude`,
   `longitude`, and optionally `altitude_m`, `accuracy_m`, `speed_mps`,
@@ -331,9 +338,15 @@ many fixes as fit in 960 B and reports the count:
 - at most 11 minimal ones.
 
 The tests check both encoders against `serde_json`, plus property tests.
+`tests/protocol_vectors.rs` also encodes every fix in
+`protocol/vectors/telemetry_single.json` and `telemetry_batch.json` and
+requires the exact expected bytes, which the backend's `gleam test` decodes
+from the same files.
 
-**Config downlink.** The backend answers both `201` and `409` with a
-top-level `"config"` member, the device's current configuration. A `201`
+**Config downlink.** Specified in
+[../protocol/README.md](../protocol/README.md) (sections 4 and 6). The backend
+answers both `201` and `409` with a top-level `"config"` member, the device's
+current configuration. A `201`
 batch answer echoes every stored row, the geofence status and the alerts
 *before* that member, so the answer is routinely several KiB. Two parts read
 it without allocating:
@@ -345,6 +358,10 @@ it without allocating:
 - `parse_device_config_json`, a strict parser. Every field is required,
   types and ranges are checked, unknown keys are skipped (forward
   compatibility), and the result must pass `DeviceConfig::validate`.
+
+Both are checked against every response in
+`protocol/vectors/upload_responses.json` (fed whole and in 7-, 5- and 1-byte
+chunks) and every configuration in `protocol/vectors/device_config.json`.
 
 **`ModemSession`.** `run_wake_cycle` borrows its GNSS port and its uplink
 port at the same time, but both are the same modem. The modem therefore
@@ -518,18 +535,20 @@ The script runs, in order:
    against the in-process backend model. No Docker is needed.
 
 `host-sim` exits non-zero if a driver run fails, a power-safety invariant
-breaks, or an end-to-end check fails. The test suites (353 tests and 8
+breaks, or an end-to-end check fails. The test suites (375 tests and 8
 doctests in total):
 
 | Suite | Covers | Tests |
 | --- | --- | --- |
 | `tracker-core` unit tests | Config bounds, UUID text round trip, hysteresis, backoff, policy, RTC state codec and CRC (incl. a clock before the boot-loop window start), wire helpers | 58 |
 | `tracker-core/tests/wake_cycle.rs` | Controller over scripted ports: step order, every upload outcome, malformed-fix isolation, backoff, critical battery and its last-gasp fix, boot loop, hysteresis and stationary stretch across wakes, port failures, partial batches (`fixes_sent`), config fallback, updates and echoes | 26 |
+| `tracker-core/tests/protocol_vectors.rs` | The shared protocol vectors ([../protocol/README.md](../protocol/README.md)): `DeviceConfig` bounds, defaults, every validation and update case; battery thresholds, every transition, charging and chatter sequence; every status row and every backend status through `UploadOutcome::from_http_status` | 11 |
 | `tracker-core/tests/properties.rs` | `proptest`: hysteresis bands and stability, backoff and jitter bounds, RTC state round trip and all 472 single-bit flips, re-signed garbage, boot-loop window, distance vs. haversine, sleep bounds and monotonicity, `validate()` vs. an independent spec, UUID text | 19 |
 | `storage` unit tests | Header, codecs (stable wire bytes), `SimNorFlash`, queue (FIFO, reopen, eviction, corruption recovery), config store | 32 |
 | `storage/tests/properties.rs` | `proptest`: codec round trips; corrupted and arbitrary bytes never panic and decode only to canonical values; queue against a FIFO model with reopens and eviction | 7 |
 | `storage/tests/power_loss.rs` | Power cut at every flash write and erase (above) | 2 × 6702 replays |
 | `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing and fix gates; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction); 18 of them `proptest` | 148 + 7 doctests (4 `compile_fail`) |
+| `sim7080g/tests/protocol_vectors.rs` | The shared protocol vectors: exact bytes of every single and batch request vector (and the packed count), batch constants, the empty batch; `ConfigExtractor` on every upload response (whole, 7- and 1-byte chunks) and the exact `ConfigParseError` of every refused one; `parse_device_config_json` on every config and tracking mode; out-of-range fixes the firmware cannot even construct | 11 |
 | `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, bring-up sequence and idempotence, `proptest` over random operation sequences (DC1 never touched) | 30 + 1 doctest |
 | `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, and the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`) | 16 + 8 + 5 + 2 |
 

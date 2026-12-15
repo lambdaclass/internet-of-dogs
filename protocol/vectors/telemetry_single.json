@@ -1,0 +1,494 @@
+{
+  "description": "Single-fix telemetry (POST /api/v1/telemetry). See protocol/README.md, 'Single telemetry request'. firmware_encoded: the firmware encodes 'fix' to exactly 'expected_json'; the backend decodes and validates 'expected_json' (with 'reference_now_unix' as its clock) to 'expected_decoded'. optional_null_equivalents and invalid_requests are backend-side only (the firmware never emits null).",
+  "constants": {
+    "max_clock_skew_minutes": 5,
+    "battery_pct_min": 0,
+    "battery_pct_max": 100,
+    "signal_rssi_min": -32768,
+    "signal_rssi_max": 32767,
+    "latitude_min": -90.0,
+    "latitude_max": 90.0,
+    "longitude_min": -180.0,
+    "longitude_max": 180.0,
+    "coordinate_decimals": 6,
+    "measurement_max_decimals": 2,
+    "safe_batch_body_bytes": 960
+  },
+  "firmware_encoded": [
+    {
+      "name": "fully_populated_negative_coordinates",
+      "description": "Every optional field present; negative latitude and longitude (Buenos Aires).",
+      "reference_now_unix": 1797258600,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797258600,
+        "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+        "latitude_microdeg": -34603700,
+        "longitude_microdeg": -58381600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": 25.5,
+        "accuracy_m": 4.0,
+        "speed_mps": 1.25,
+        "battery_pct": 87,
+        "signal_rssi": -85
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"altitude_m\":25.5,\"accuracy_m\":4.0,\"speed_mps\":1.25,\"battery_pct\":87,\"signal_rssi\":-85}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": 25.5,
+        "accuracy_m": 4.0,
+        "speed_mps": 1.25,
+        "battery_pct": 87,
+        "signal_rssi": -85
+      }
+    },
+    {
+      "name": "minimal_all_optionals_absent",
+      "description": "Only the required fields; the firmware omits every absent optional field.",
+      "reference_now_unix": 1797258660,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797258660,
+        "recorded_at_rfc3339": "2026-12-14T14:31:00Z",
+        "latitude_microdeg": 51477900,
+        "longitude_microdeg": -1500,
+        "latitude": 51.4779,
+        "longitude": -0.0015
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:31:00Z\",\"latitude\":51.477900,\"longitude\":-0.001500}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258660,
+        "latitude": 51.4779,
+        "longitude": -0.0015,
+        "altitude_m": null,
+        "accuracy_m": null,
+        "speed_mps": null,
+        "battery_pct": null,
+        "signal_rssi": null
+      }
+    },
+    {
+      "name": "extreme_coordinates_south_west",
+      "description": "Latitude -90 and longitude -180, both inclusive limits.",
+      "reference_now_unix": 1797258720,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797258720,
+        "recorded_at_rfc3339": "2026-12-14T14:32:00Z",
+        "latitude_microdeg": -90000000,
+        "longitude_microdeg": -180000000,
+        "latitude": -90.0,
+        "longitude": -180.0
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:32:00Z\",\"latitude\":-90.000000,\"longitude\":-180.000000}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258720,
+        "latitude": -90.0,
+        "longitude": -180.0,
+        "altitude_m": null,
+        "accuracy_m": null,
+        "speed_mps": null,
+        "battery_pct": null,
+        "signal_rssi": null
+      }
+    },
+    {
+      "name": "extreme_coordinates_north_east",
+      "description": "Latitude 90 and longitude 180, both inclusive limits.",
+      "reference_now_unix": 1797258780,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797258780,
+        "recorded_at_rfc3339": "2026-12-14T14:33:00Z",
+        "latitude_microdeg": 90000000,
+        "longitude_microdeg": 180000000,
+        "latitude": 90.0,
+        "longitude": 180.0
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:33:00Z\",\"latitude\":90.000000,\"longitude\":180.000000}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258780,
+        "latitude": 90.0,
+        "longitude": 180.0,
+        "altitude_m": null,
+        "accuracy_m": null,
+        "speed_mps": null,
+        "battery_pct": null,
+        "signal_rssi": null
+      }
+    },
+    {
+      "name": "origin_coordinates",
+      "description": "0, 0 is written as 0.000000 without a sign.",
+      "reference_now_unix": 1797258840,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797258840,
+        "recorded_at_rfc3339": "2026-12-14T14:34:00Z",
+        "latitude_microdeg": 0,
+        "longitude_microdeg": 0,
+        "latitude": 0.0,
+        "longitude": 0.0
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:34:00Z\",\"latitude\":0.000000,\"longitude\":0.000000}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258840,
+        "latitude": 0.0,
+        "longitude": 0.0,
+        "altitude_m": null,
+        "accuracy_m": null,
+        "speed_mps": null,
+        "battery_pct": null,
+        "signal_rssi": null
+      }
+    },
+    {
+      "name": "boundary_optionals_low",
+      "description": "Negative altitude, zero accuracy and speed, battery 0, RSSI at the SMALLINT minimum.",
+      "reference_now_unix": 1797258900,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797258900,
+        "recorded_at_rfc3339": "2026-12-14T14:35:00Z",
+        "latitude_microdeg": -34603700,
+        "longitude_microdeg": -58381600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": -12.34,
+        "accuracy_m": 0.0,
+        "speed_mps": 0.0,
+        "battery_pct": 0,
+        "signal_rssi": -32768
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:35:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"altitude_m\":-12.34,\"accuracy_m\":0.0,\"speed_mps\":0.0,\"battery_pct\":0,\"signal_rssi\":-32768}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258900,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": -12.34,
+        "accuracy_m": 0.0,
+        "speed_mps": 0.0,
+        "battery_pct": 0,
+        "signal_rssi": -32768
+      }
+    },
+    {
+      "name": "boundary_optionals_high",
+      "description": "Battery 100 and RSSI at the SMALLINT maximum.",
+      "reference_now_unix": 1797258960,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797258960,
+        "recorded_at_rfc3339": "2026-12-14T14:36:00Z",
+        "latitude_microdeg": 34603700,
+        "longitude_microdeg": 58381600,
+        "latitude": 34.6037,
+        "longitude": 58.3816,
+        "altitude_m": 8848.86,
+        "battery_pct": 100,
+        "signal_rssi": 32767
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:36:00Z\",\"latitude\":34.603700,\"longitude\":58.381600,\"altitude_m\":8848.86,\"battery_pct\":100,\"signal_rssi\":32767}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258960,
+        "latitude": 34.6037,
+        "longitude": 58.3816,
+        "altitude_m": 8848.86,
+        "accuracy_m": null,
+        "speed_mps": null,
+        "battery_pct": 100,
+        "signal_rssi": 32767
+      }
+    },
+    {
+      "name": "measurement_decimal_trimming",
+      "description": "Measurements keep at most 2 decimals, trailing zeros trimmed, at least one decimal kept.",
+      "reference_now_unix": 1797259020,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797259020,
+        "recorded_at_rfc3339": "2026-12-14T14:37:00Z",
+        "latitude_microdeg": -34603700,
+        "longitude_microdeg": -58381600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": -0.07,
+        "accuracy_m": 25.5,
+        "speed_mps": 4.0
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:37:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"altitude_m\":-0.07,\"accuracy_m\":25.5,\"speed_mps\":4.0}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797259020,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": -0.07,
+        "accuracy_m": 25.5,
+        "speed_mps": 4.0,
+        "battery_pct": null,
+        "signal_rssi": null
+      }
+    },
+    {
+      "name": "measurement_rounding_and_no_negative_zero",
+      "description": "Inputs with more than 2 decimals are rounded half away from zero; a value that rounds to zero is written 0.0, never -0.0. expected_decoded holds the rounded values.",
+      "reference_now_unix": 1797259080,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797259080,
+        "recorded_at_rfc3339": "2026-12-14T14:38:00Z",
+        "latitude_microdeg": -34603700,
+        "longitude_microdeg": -58381600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": -0.004,
+        "accuracy_m": 2.345,
+        "speed_mps": 0.125
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:38:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"altitude_m\":0.0,\"accuracy_m\":2.35,\"speed_mps\":0.13}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797259080,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": 0.0,
+        "accuracy_m": 2.35,
+        "speed_mps": 0.13,
+        "battery_pct": null,
+        "signal_rssi": null
+      }
+    },
+    {
+      "name": "clock_skew_limit_accepted",
+      "description": "recorded_at exactly max_clock_skew_minutes ahead of the backend clock is still accepted.",
+      "reference_now_unix": 1797258840,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797259140,
+        "recorded_at_rfc3339": "2026-12-14T14:39:00Z",
+        "latitude_microdeg": -34603700,
+        "longitude_microdeg": -58381600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "battery_pct": 50
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:39:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"battery_pct\":50}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797259140,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": null,
+        "accuracy_m": null,
+        "speed_mps": null,
+        "battery_pct": 50,
+        "signal_rssi": null
+      }
+    }
+  ],
+  "optional_null_equivalents": [
+    {
+      "name": "all_optionals_null_including_recorded_at",
+      "description": "recorded_at null means the backend stamps the point with its own clock.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":null,\"latitude\":-34.6037,\"longitude\":-58.3816,\"altitude_m\":null,\"accuracy_m\":null,\"speed_mps\":null,\"battery_pct\":null,\"signal_rssi\":null}",
+      "equivalent_omitted_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "expected_decoded": {
+        "recorded_at_unix": null,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": null,
+        "accuracy_m": null,
+        "speed_mps": null,
+        "battery_pct": null,
+        "signal_rssi": null
+      }
+    },
+    {
+      "name": "all_optionals_null_recorded_at_set",
+      "description": "Explicit null for every optional measurement, recorded_at present.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"altitude_m\":null,\"accuracy_m\":null,\"speed_mps\":null,\"battery_pct\":null,\"signal_rssi\":null}",
+      "equivalent_omitted_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": null,
+        "accuracy_m": null,
+        "speed_mps": null,
+        "battery_pct": null,
+        "signal_rssi": null
+      }
+    },
+    {
+      "name": "mixed_present_null_absent",
+      "description": "altitude_m and battery_pct present, accuracy_m and signal_rssi null, speed_mps absent.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"altitude_m\":25.5,\"accuracy_m\":null,\"battery_pct\":42,\"signal_rssi\":null}",
+      "equivalent_omitted_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"altitude_m\":25.5,\"battery_pct\":42}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": 25.5,
+        "accuracy_m": null,
+        "speed_mps": null,
+        "battery_pct": 42,
+        "signal_rssi": null
+      }
+    }
+  ],
+  "invalid_requests": [
+    {
+      "name": "invalid_device_id",
+      "description": "device_id is not a UUID.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"collar-1\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "rejected_by": "validate"
+    },
+    {
+      "name": "latitude_above_90",
+      "description": "Latitude one microdegree above 90.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":90.000001,\"longitude\":-58.3816}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "latitude_out_of_range"
+    },
+    {
+      "name": "latitude_below_minus_90",
+      "description": "Latitude one microdegree below -90.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-90.000001,\"longitude\":-58.3816}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "latitude_out_of_range"
+    },
+    {
+      "name": "longitude_above_180",
+      "description": "Longitude one microdegree above 180.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":180.000001}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "longitude_out_of_range"
+    },
+    {
+      "name": "longitude_below_minus_180",
+      "description": "Longitude one microdegree below -180.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-180.000001}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "longitude_out_of_range"
+    },
+    {
+      "name": "negative_accuracy",
+      "description": "accuracy_m below 0.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"accuracy_m\":-0.01}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "invalid_accuracy"
+    },
+    {
+      "name": "negative_speed",
+      "description": "speed_mps below 0.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"speed_mps\":-0.01}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "invalid_speed"
+    },
+    {
+      "name": "battery_pct_minus_1",
+      "description": "battery_pct below 0.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"battery_pct\":-1}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "battery_out_of_range"
+    },
+    {
+      "name": "battery_pct_101",
+      "description": "battery_pct above 100.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"battery_pct\":101}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "battery_out_of_range"
+    },
+    {
+      "name": "signal_rssi_minus_32769",
+      "description": "signal_rssi below the SMALLINT minimum.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"signal_rssi\":-32769}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "rssi_out_of_range"
+    },
+    {
+      "name": "signal_rssi_32768",
+      "description": "signal_rssi above the SMALLINT maximum.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"signal_rssi\":32768}",
+      "rejected_by": "validate",
+      "firmware_constructor_error": "rssi_out_of_range"
+    },
+    {
+      "name": "battery_pct_fractional",
+      "description": "battery_pct must be a JSON integer.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"battery_pct\":50.5}",
+      "rejected_by": "decode"
+    },
+    {
+      "name": "recorded_at_not_a_timestamp",
+      "description": "recorded_at is not RFC 3339.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"not-a-timestamp\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "rejected_by": "validate"
+    },
+    {
+      "name": "recorded_at_date_only",
+      "description": "recorded_at without a time.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "rejected_by": "validate"
+    },
+    {
+      "name": "recorded_at_without_offset",
+      "description": "recorded_at without Z or a numeric offset.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "rejected_by": "validate"
+    },
+    {
+      "name": "recorded_at_number",
+      "description": "recorded_at must be a JSON string.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":1797258600,\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "rejected_by": "decode"
+    },
+    {
+      "name": "recorded_at_beyond_clock_skew",
+      "description": "recorded_at one second past now + max_clock_skew_minutes.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:35:01Z\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "rejected_by": "validate"
+    },
+    {
+      "name": "missing_latitude",
+      "description": "latitude is required.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"longitude\":-58.3816}",
+      "rejected_by": "decode"
+    },
+    {
+      "name": "latitude_as_string",
+      "description": "latitude must be a JSON number.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":\"-34.6037\",\"longitude\":-58.3816}",
+      "rejected_by": "decode"
+    },
+    {
+      "name": "missing_device_id",
+      "description": "device_id is required.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "rejected_by": "decode"
+    }
+  ]
+}

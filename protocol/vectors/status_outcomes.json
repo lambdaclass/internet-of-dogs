@@ -1,0 +1,176 @@
+{
+  "description": "HTTP status to tracker_core::UploadOutcome. See protocol/README.md, 'Status classification'. http_status 0 stands for 'no status' (transport failure before a response).",
+  "cases": [
+    {
+      "http_status": 200,
+      "expected_outcome": "accepted",
+      "is_ack": true
+    },
+    {
+      "http_status": 201,
+      "expected_outcome": "accepted",
+      "is_ack": true
+    },
+    {
+      "http_status": 204,
+      "expected_outcome": "accepted",
+      "is_ack": true
+    },
+    {
+      "http_status": 299,
+      "expected_outcome": "accepted",
+      "is_ack": true
+    },
+    {
+      "http_status": 409,
+      "expected_outcome": "duplicate_accepted",
+      "is_ack": true
+    },
+    {
+      "http_status": 400,
+      "expected_outcome": "malformed_rejected",
+      "is_ack": false
+    },
+    {
+      "http_status": 413,
+      "expected_outcome": "malformed_rejected",
+      "is_ack": false
+    },
+    {
+      "http_status": 415,
+      "expected_outcome": "malformed_rejected",
+      "is_ack": false
+    },
+    {
+      "http_status": 422,
+      "expected_outcome": "malformed_rejected",
+      "is_ack": false
+    },
+    {
+      "http_status": 401,
+      "expected_outcome": "auth_or_device_rejected",
+      "is_ack": false
+    },
+    {
+      "http_status": 403,
+      "expected_outcome": "auth_or_device_rejected",
+      "is_ack": false
+    },
+    {
+      "http_status": 404,
+      "expected_outcome": "auth_or_device_rejected",
+      "is_ack": false
+    },
+    {
+      "http_status": 410,
+      "expected_outcome": "auth_or_device_rejected",
+      "is_ack": false
+    },
+    {
+      "http_status": 0,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    },
+    {
+      "http_status": 100,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    },
+    {
+      "http_status": 302,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    },
+    {
+      "http_status": 408,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    },
+    {
+      "http_status": 429,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    },
+    {
+      "http_status": 500,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    },
+    {
+      "http_status": 502,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    },
+    {
+      "http_status": 503,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    },
+    {
+      "http_status": 504,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    },
+    {
+      "http_status": 599,
+      "expected_outcome": "transient_failure",
+      "is_ack": false
+    }
+  ],
+  "backend_ingestion_statuses": [
+    {
+      "backend_result": "stored",
+      "http_status": 201,
+      "expected_outcome": "accepted",
+      "description": "The points were stored (single or batch)."
+    },
+    {
+      "backend_result": "duplicate",
+      "http_status": 409,
+      "expected_outcome": "duplicate_accepted",
+      "description": "Every point was already stored."
+    },
+    {
+      "backend_result": "bad_request",
+      "http_status": 400,
+      "expected_outcome": "malformed_rejected",
+      "description": "Malformed JSON, a decode error, or a validation error."
+    },
+    {
+      "backend_result": "body_too_large",
+      "http_status": 413,
+      "expected_outcome": "malformed_rejected",
+      "description": "The body exceeds the server's limit."
+    },
+    {
+      "backend_result": "unsupported_media_type",
+      "http_status": 415,
+      "expected_outcome": "malformed_rejected",
+      "description": "Content-Type is not application/json."
+    },
+    {
+      "backend_result": "missing_token",
+      "http_status": 401,
+      "expected_outcome": "auth_or_device_rejected",
+      "description": "The device has a token and none was sent (WWW-Authenticate: Bearer)."
+    },
+    {
+      "backend_result": "invalid_token",
+      "http_status": 403,
+      "expected_outcome": "auth_or_device_rejected",
+      "description": "The token does not match."
+    },
+    {
+      "backend_result": "unknown_device",
+      "http_status": 404,
+      "expected_outcome": "auth_or_device_rejected",
+      "description": "No such device (checked before the token)."
+    },
+    {
+      "backend_result": "internal_error",
+      "http_status": 500,
+      "expected_outcome": "transient_failure",
+      "description": "Unexpected database failure."
+    }
+  ]
+}

@@ -1,0 +1,292 @@
+{
+  "description": "Upload responses with the piggybacked config. See protocol/README.md, 'Upload responses'. 'response_json' is a string so its exact bytes, key order and escapes are preserved. The firmware streams it through ConfigExtractor; the backend decodes its config member with device_config.decoder(). 'canonical_backend_config_json' is true when the config member is byte-identical to device_config.to_json and is the last member of the root object.",
+  "outcomes": [
+    "accepted",
+    "duplicate_accepted",
+    "malformed_rejected",
+    "auth_or_device_rejected",
+    "transient_failure"
+  ],
+  "firmware_errors": [
+    "not_found",
+    "truncated",
+    "too_large",
+    "malformed",
+    "duplicate_key",
+    "missing_field",
+    "wrong_type",
+    "overflow",
+    "invalid_uuid",
+    "invalid_tracking_mode",
+    "invalid"
+  ],
+  "valid_responses": [
+    {
+      "name": "single_201_created",
+      "description": "A stored single point: the echoed row, the zone status, the alerts it raised, and the config last.",
+      "http_status": 201,
+      "expected_outcome": "accepted",
+      "shape": "single_201",
+      "expected_top_level_keys": [
+        "telemetry",
+        "geofence_status",
+        "alerts_triggered",
+        "config"
+      ],
+      "canonical_backend_config_json": true,
+      "response_json": "{\"telemetry\":{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"received_at\":\"2026-12-14T14:30:02.481516Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"altitude_m\":25.5,\"accuracy_m\":4.0,\"speed_mps\":1.25,\"battery_pct\":87,\"signal_rssi\":-85},\"geofence_status\":[{\"safe_zone_id\":\"3b241101-e2bb-4255-8caf-4136c566a962\",\"name\":\"Home Yard\",\"inside\":true,\"distance_m\":12.34}],\"alerts_triggered\":[],\"config\":{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"config_version\":1,\"tracking_mode\":\"normal\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}}",
+      "expected_config": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "config_version": 1,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      }
+    },
+    {
+      "name": "single_409_duplicate",
+      "description": "The row already exists: an idempotent acknowledgement, still carrying the config.",
+      "http_status": 409,
+      "expected_outcome": "duplicate_accepted",
+      "shape": "single_409",
+      "expected_top_level_keys": [
+        "error",
+        "config"
+      ],
+      "canonical_backend_config_json": true,
+      "response_json": "{\"error\":\"Telemetry for this device and recorded_at has already been received\",\"config\":{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"config_version\":3,\"tracking_mode\":\"eco\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":1800,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}}",
+      "expected_config": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "config_version": 3,
+        "tracking_mode": "eco",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 1800,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      }
+    },
+    {
+      "name": "batch_201_single_point",
+      "description": "A one-point batch stored.",
+      "http_status": 201,
+      "expected_outcome": "accepted",
+      "shape": "batch_201",
+      "expected_top_level_keys": [
+        "accepted",
+        "duplicates",
+        "telemetry",
+        "geofence_status",
+        "alerts_triggered",
+        "config"
+      ],
+      "canonical_backend_config_json": true,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"telemetry\":[{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"received_at\":\"2026-12-14T14:30:02.481516Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"altitude_m\":25.5,\"accuracy_m\":4.0,\"speed_mps\":1.25,\"battery_pct\":87,\"signal_rssi\":-85}],\"geofence_status\":[{\"safe_zone_id\":\"3b241101-e2bb-4255-8caf-4136c566a962\",\"name\":\"Home Yard\",\"inside\":true,\"distance_m\":12.34}],\"alerts_triggered\":[],\"config\":{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}}",
+      "expected_config": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "config_version": 2,
+        "tracking_mode": "live",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 8
+      }
+    },
+    {
+      "name": "batch_201_partial_duplicates_with_decoy_config",
+      "description": "Two points stored and one skipped. The zone name, echoed in geofence_status and in an alert message, contains the text \"config\":{} (escaped inside JSON strings); the body exceeds 1 KiB and the real config comes last.",
+      "http_status": 201,
+      "expected_outcome": "accepted",
+      "shape": "batch_201",
+      "expected_top_level_keys": [
+        "accepted",
+        "duplicates",
+        "telemetry",
+        "geofence_status",
+        "alerts_triggered",
+        "config"
+      ],
+      "canonical_backend_config_json": true,
+      "response_json": "{\"accepted\":2,\"duplicates\":1,\"telemetry\":[{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"received_at\":\"2026-12-14T14:30:02.481516Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"altitude_m\":25.5,\"accuracy_m\":4.0,\"speed_mps\":1.25,\"battery_pct\":87,\"signal_rssi\":-85},{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:31:00Z\",\"received_at\":\"2026-12-14T14:31:02.517203Z\",\"latitude\":-34.6051,\"longitude\":-58.3834,\"altitude_m\":26.0,\"accuracy_m\":5.5,\"speed_mps\":1.8,\"battery_pct\":19,\"signal_rssi\":-91}],\"geofence_status\":[{\"safe_zone_id\":\"3b241101-e2bb-4255-8caf-4136c566a962\",\"name\":\"Dog park \\\"config\\\":{}\",\"inside\":false,\"distance_m\":212.34}],\"alerts_triggered\":[{\"id\":\"a1b2c3d4-0000-4000-8000-000000000001\",\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"safe_zone_id\":\"3b241101-e2bb-4255-8caf-4136c566a962\",\"alert_type\":\"exited_safe_zone\",\"message\":\"Luna left safe zone 'Dog park \\\"config\\\":{}' (212.3 m from center)\",\"latitude\":-34.6051,\"longitude\":-58.3834,\"recorded_at\":\"2026-12-14T14:31:00Z\",\"created_at\":\"2026-12-14T14:31:02.512345Z\",\"acknowledged_at\":null},{\"id\":\"a1b2c3d4-0000-4000-8000-000000000002\",\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"safe_zone_id\":null,\"alert_type\":\"low_battery\",\"message\":\"Luna battery is low (19%)\",\"latitude\":-34.6051,\"longitude\":-58.3834,\"recorded_at\":\"2026-12-14T14:31:00Z\",\"created_at\":\"2026-12-14T14:31:02.512345Z\",\"acknowledged_at\":null}],\"config\":{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"config_version\":5,\"tracking_mode\":\"live\",\"normal_interval_s\":600,\"live_interval_s\":20,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":40,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":4}}",
+      "expected_config": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "config_version": 5,
+        "tracking_mode": "live",
+        "normal_interval_s": 600,
+        "live_interval_s": 20,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 40,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 4
+      }
+    },
+    {
+      "name": "batch_409_all_duplicates",
+      "description": "Every point already stored: an idempotent acknowledgement with counts and the config.",
+      "http_status": 409,
+      "expected_outcome": "duplicate_accepted",
+      "shape": "batch_409",
+      "expected_top_level_keys": [
+        "error",
+        "accepted",
+        "duplicates",
+        "config"
+      ],
+      "canonical_backend_config_json": true,
+      "response_json": "{\"error\":\"All telemetry points in batch have already been received\",\"accepted\":0,\"duplicates\":2,\"config\":{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"config_version\":4,\"tracking_mode\":\"normal\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":60,\"gnss_timeout_cold_s\":120,\"max_batches_per_wake\":8}}",
+      "expected_config": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "config_version": 4,
+        "tracking_mode": "normal",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 900,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 60,
+        "gnss_timeout_cold_s": 120,
+        "max_batches_per_wake": 8
+      }
+    },
+    {
+      "name": "batch_201_config_with_unknown_key",
+      "description": "The config carries a key this protocol version does not define; both sides ignore it (forward compatibility).",
+      "http_status": 201,
+      "expected_outcome": "accepted",
+      "shape": "batch_201",
+      "expected_top_level_keys": [
+        "accepted",
+        "duplicates",
+        "telemetry",
+        "geofence_status",
+        "alerts_triggered",
+        "config"
+      ],
+      "canonical_backend_config_json": false,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"telemetry\":[{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"received_at\":\"2026-12-14T14:30:02.481516Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"altitude_m\":25.5,\"accuracy_m\":4.0,\"speed_mps\":1.25,\"battery_pct\":87,\"signal_rssi\":-85}],\"geofence_status\":[],\"alerts_triggered\":[],\"config\":{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"config_version\":7,\"tracking_mode\":\"eco\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":3600,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"future_field\":true,\"max_batches_per_wake\":2}}",
+      "expected_config": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "config_version": 7,
+        "tracking_mode": "eco",
+        "normal_interval_s": 300,
+        "live_interval_s": 30,
+        "eco_interval_s": 3600,
+        "stationary_max_interval_s": 1800,
+        "stationary_radius_m": 25,
+        "gnss_timeout_warm_s": 45,
+        "gnss_timeout_cold_s": 90,
+        "max_batches_per_wake": 2
+      }
+    }
+  ],
+  "invalid_config_responses": [
+    {
+      "name": "missing_config",
+      "description": "No top-level config member at all.",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"telemetry\":[],\"geofence_status\":[],\"alerts_triggered\":[]}",
+      "expected_firmware_error": "not_found",
+      "backend_rejects_config": false
+    },
+    {
+      "name": "null_config",
+      "description": "config is null.",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"config\":null}",
+      "expected_firmware_error": "wrong_type",
+      "expected_firmware_error_field": "config",
+      "backend_rejects_config": false
+    },
+    {
+      "name": "array_config",
+      "description": "config is an array.",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"config\":[{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}]}",
+      "expected_firmware_error": "wrong_type",
+      "expected_firmware_error_field": "config",
+      "backend_rejects_config": false
+    },
+    {
+      "name": "duplicate_config_key",
+      "description": "Two top-level config members.",
+      "http_status": 201,
+      "response_json": "{\"config\":{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8},\"accepted\":1,\"config\":{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}}",
+      "expected_firmware_error": "duplicate_key",
+      "backend_rejects_config": false
+    },
+    {
+      "name": "missing_required_field",
+      "description": "config lacks max_batches_per_wake.",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"config\":{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90}}",
+      "expected_firmware_error": "missing_field",
+      "expected_firmware_error_field": "max_batches_per_wake",
+      "backend_rejects_config": true
+    },
+    {
+      "name": "invalid_tracking_mode",
+      "description": "tracking_mode is not normal, live or eco.",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"config\":{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f\",\"config_version\":2,\"tracking_mode\":\"lost\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}}",
+      "expected_firmware_error": "invalid_tracking_mode",
+      "backend_rejects_config": true
+    },
+    {
+      "name": "invalid_uuid",
+      "description": "device_id is not a canonical UUID (35 characters).",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"config\":{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}}",
+      "expected_firmware_error": "invalid_uuid",
+      "backend_rejects_config": true
+    },
+    {
+      "name": "out_of_bounds_config",
+      "description": "stationary_radius_m is above its maximum (500).",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"config\":{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":501,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}}",
+      "expected_firmware_error": "invalid",
+      "expected_firmware_error_field": "stationary_radius_m",
+      "backend_rejects_config": true
+    },
+    {
+      "name": "cross_field_violation_config",
+      "description": "live_interval_s > normal_interval_s. The firmware folds the rule into the lower bound of normal_interval_s, so it names that field.",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"config\":{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":90,\"live_interval_s\":120,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}}",
+      "expected_firmware_error": "invalid",
+      "expected_firmware_error_field": "normal_interval_s",
+      "backend_rejects_config": true
+    },
+    {
+      "name": "truncated_config",
+      "description": "The body ends inside the config object.",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,\"duplicates\":0,\"config\":{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_wa",
+      "expected_firmware_error": "truncated",
+      "backend_rejects_config": false
+    },
+    {
+      "name": "malformed_json",
+      "description": "A doubled comma before config.",
+      "http_status": 201,
+      "response_json": "{\"accepted\":1,,\"config\":{\"device_id\":\"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f\",\"config_version\":2,\"tracking_mode\":\"live\",\"normal_interval_s\":300,\"live_interval_s\":30,\"eco_interval_s\":900,\"stationary_max_interval_s\":1800,\"stationary_radius_m\":25,\"gnss_timeout_warm_s\":45,\"gnss_timeout_cold_s\":90,\"max_batches_per_wake\":8}}",
+      "expected_firmware_error": "malformed",
+      "backend_rejects_config": false
+    }
+  ]
+}

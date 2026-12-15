@@ -116,21 +116,28 @@ pub fn create_batch(request: Request, context: Context) -> Response {
   }
 }
 
-/// Map ingestion failures to responses. The device is checked before the
-/// token, so an unknown device is `404` whether or not a token was sent.
 fn require_ingested(
   result: Result(Outcome, ingest.IngestError),
   next: fn(Outcome) -> Response,
 ) -> Response {
   case result {
     Ok(outcome) -> next(outcome)
-    Error(ingest.UnknownDevice) -> web.not_found("Device not found")
-    Error(ingest.MissingToken) ->
+    Error(error) -> ingest_error_response(error)
+  }
+}
+
+/// The response for an ingestion failure. The device is checked before the
+/// token, so an unknown device is `404` whether or not a token was sent. The
+/// status codes are part of the collar protocol
+/// (`protocol/vectors/status_outcomes.json`).
+pub fn ingest_error_response(error: ingest.IngestError) -> Response {
+  case error {
+    ingest.UnknownDevice -> web.not_found("Device not found")
+    ingest.MissingToken ->
       web.error_response(401, "Missing device token")
       |> wisp.set_header("www-authenticate", "Bearer")
-    Error(ingest.InvalidToken) ->
-      web.error_response(403, "Invalid device token")
-    Error(ingest.DatabaseFailure(error)) -> web.database_error(error)
+    ingest.InvalidToken -> web.error_response(403, "Invalid device token")
+    ingest.DatabaseFailure(error) -> web.database_error(error)
   }
 }
 

@@ -10,10 +10,15 @@ authenticates with its own device token and receives its remote configuration
 over WebSockets, and a built-in OpenStreetMap web map shows every collar in
 real time.
 
-The collar side of the protocol is `firmware/crates/tracker-core`; the
-configuration bounds, battery hysteresis, and upload status codes here match it
-1:1 (see [Telemetry ingestion](#telemetry-ingestion) and
-[Device configuration](#device-configuration)).
+The collar-backend wire contract (request and response formats, the
+piggybacked `config`, `DeviceConfig` bounds and rules, battery tiers, and the
+status codes) is specified once, in
+[../protocol/README.md](../protocol/README.md). Its golden vectors
+(`protocol/vectors/*.json`) are read by this backend's `gleam test`
+(`test/pet_tracker/protocol_vectors_test.gleam`) and by the firmware's
+`cargo test`, so neither side can change the contract alone. The sections
+below describe the backend's half (see [Telemetry ingestion](#telemetry-ingestion)
+and [Device configuration](#device-configuration)).
 
 - **Language/runtime:** [Gleam](https://gleam.run) on the BEAM (Erlang/OTP 28)
 - **HTTP:** `mist` + `wisp`; WebSockets via `mist`, fanned out by a supervised
@@ -72,16 +77,21 @@ The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
 
 The `test` stage of the Dockerfile checks formatting, compiles with
 `--warnings-as-errors`, and runs `gleam test`. The build fails if any step
-fails:
+fails. `gleam test` includes the shared protocol vectors in
+`../protocol/vectors/`, so the build context is the **repository root**
+(`backend/Dockerfile.dockerignore` trims it to the backend sources and the
+vectors). From the repository root:
 
 ```sh
-docker build --target test .
+docker build -f backend/Dockerfile --target test .
 ```
 
-To iterate faster, mount the source tree into the Gleam image:
+To iterate faster, mount the repository root into the Gleam image (so
+`../protocol/vectors` resolves) and work in `backend/`:
 
 ```sh
-docker run --rm -v "$PWD":/app -w /app ghcr.io/gleam-lang/gleam:v1.15.2-erlang-alpine gleam test
+# from the repository root
+docker run --rm -v "$PWD":/repo -w /repo/backend ghcr.io/gleam-lang/gleam:v1.15.2-erlang-alpine gleam test
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) runs this build on every pull
@@ -482,7 +492,11 @@ Ingestion runs in a single transaction:
 
 A collar that was offline flushes its queue with one request of 1 to 100
 points. Each point has the same fields as a single upload, without
-`device_id`:
+`device_id`. This is exactly the body the firmware's
+`sim7080g::encode_telemetry_batch_json` produces (at most 960 B, so at most 11
+points per firmware request); `protocol/vectors/telemetry_batch.json` holds
+firmware-encoded batches that this backend's tests decode byte for byte, and a
+bare JSON array is rejected:
 
 ```sh
 curl -X POST http://localhost:8080/api/v1/telemetry/batch \
@@ -537,7 +551,9 @@ is trimmed) or, if there is no bearer token, from `X-Device-Token: <token>`.
 Tokens are `ptk_` followed by 64 lowercase hex characters (32 random bytes from
 `crypto.strong_random_bytes`). Only their SHA-256 is stored
 (`devices.token_hash`), and comparison uses `crypto.secure_compare` on the
-digests. The status codes match tracker-core's `UploadOutcome`: `401`/`403`/
+digests. The status codes match tracker-core's `UploadOutcome` (table in
+[../protocol/README.md](../protocol/README.md), section 5, checked by
+`protocol/vectors/status_outcomes.json`): `401`/`403`/
 `404` mean "stop retrying, the collar needs re-provisioning", `409` means "the
 point is already stored, drop it from the queue", and `400` means "malformed,
 drop it".
@@ -545,7 +561,8 @@ drop it".
 #### Battery alerts
 
 `battery_pct` drives a per-device battery tier with the same thresholds and
-hysteresis as tracker-core's `battery.rs`:
+hysteresis as tracker-core's `battery.rs` (both checked against
+`protocol/vectors/battery_tiers.json`):
 
 | Tier | Entered at | Left at |
 | --- | --- | --- |
@@ -567,7 +584,9 @@ hysteresis as tracker-core's `battery.rs`:
 ### Device configuration
 
 Every collar has a remote configuration, the same `DeviceConfig` as
-tracker-core's `config.rs`:
+tracker-core's `config.rs` (bounds, defaults, and rules are specified in
+[../protocol/README.md](../protocol/README.md), section 6, and checked on both
+sides against `protocol/vectors/device_config.json`):
 
 ```sh
 curl http://localhost:8080/api/v1/devices/$DEVICE_ID/config
@@ -717,7 +736,9 @@ Safety properties:
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
-2. Run `docker build --target test .`. The unit tests load and parse every
+2. From the repository root, run
+   `docker build -f backend/Dockerfile --target test .`. The unit tests load
+   and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
    reports `Applied migration 004_add_device_notes`.
@@ -802,7 +823,9 @@ docker compose exec -T db psql -U pet_tracker -d pet_tracker \
 
 ```
 backend/
-├── Dockerfile                 # builder → test (opt-in) → runtime (erlang:28.4.1-alpine, non-root)
+├── Dockerfile                 # builder → test (opt-in) → runtime (erlang:28.4.1-alpine, non-root);
+│                              # build context: the repository root
+├── Dockerfile.dockerignore    # context allowlist: backend sources + ../protocol/vectors
 ├── docker-compose.yml         # db (TimescaleDB + PostGIS) and api services
 ├── scripts/simulate_collar.py # end-to-end simulator (+ --verify-ws WebSocket checks)
 ├── priv/
@@ -822,5 +845,6 @@ backend/
 │       ├── web.gleam          # context, middleware, JSON helpers
 │       ├── router.gleam       # path/method dispatch, live map and static files
 │       └── handlers/          # one module per resource; publish events after writes
-└── test/                      # gleeunit unit tests
+└── test/                      # gleeunit unit tests, including protocol_vectors_test.gleam
+                               # (the shared ../protocol/vectors/*.json)
 ```

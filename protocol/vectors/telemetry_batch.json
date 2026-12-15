@@ -1,0 +1,978 @@
+{
+  "description": "Batched telemetry (POST /api/v1/telemetry/batch). See protocol/README.md, 'Batch telemetry request'. firmware_encoded: the firmware packs the first 'expected_packed' of 'fixes' into exactly 'expected_json'; the backend decodes and validates 'expected_json' to 'expected_decoded_points' (the packed fixes, in order, with measurements as rounded on the wire), and sorts them as 'expected_chronological_order_index' (indices into the packed fixes).",
+  "constants": {
+    "backend_max_points": 100,
+    "firmware_safe_batch_body_bytes": 960,
+    "firmware_batch_envelope_len": 64,
+    "firmware_guaranteed_batch_fixes": 4,
+    "firmware_max_batch_fixes": 11,
+    "firmware_max_point_json_len": 195,
+    "firmware_min_point_json_len": 79
+  },
+  "firmware_encoded": [
+    {
+      "name": "single_point_batch",
+      "description": "A batch of one fully populated point.",
+      "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+      "reference_now_unix": 1797258600,
+      "fixes": [
+        {
+          "recorded_at_unix": 1797258600,
+          "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+          "latitude_microdeg": -34603700,
+          "longitude_microdeg": -58381600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "altitude_m": 25.5,
+          "accuracy_m": 4.0,
+          "speed_mps": 1.25,
+          "battery_pct": 87,
+          "signal_rssi": -85
+        }
+      ],
+      "expected_packed": 1,
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"altitude_m\":25.5,\"accuracy_m\":4.0,\"speed_mps\":1.25,\"battery_pct\":87,\"signal_rssi\":-85}]}",
+      "expected_decoded_points": [
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "altitude_m": 25.5,
+          "accuracy_m": 4.0,
+          "speed_mps": 1.25,
+          "battery_pct": 87,
+          "signal_rssi": -85
+        }
+      ],
+      "expected_chronological_order_unix": [
+        1797258600
+      ],
+      "expected_chronological_order_index": [
+        0
+      ]
+    },
+    {
+      "name": "guaranteed_four_wide_points",
+      "description": "GUARANTEED_BATCH_FIXES points, every field at its widest encoding, fit in 960 B.",
+      "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+      "reference_now_unix": 1797258780,
+      "fixes": [
+        {
+          "recorded_at_unix": 1797258600,
+          "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+          "latitude_microdeg": -90000000,
+          "longitude_microdeg": -180000000,
+          "latitude": -90.0,
+          "longitude": -180.0,
+          "altitude_m": -1048575.875,
+          "accuracy_m": 1048575.875,
+          "speed_mps": 1048575.875,
+          "battery_pct": 100,
+          "signal_rssi": -32768
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "recorded_at_rfc3339": "2026-12-14T14:31:00Z",
+          "latitude_microdeg": -90000000,
+          "longitude_microdeg": -180000000,
+          "latitude": -90.0,
+          "longitude": -180.0,
+          "altitude_m": -1048575.875,
+          "accuracy_m": 1048575.875,
+          "speed_mps": 1048575.875,
+          "battery_pct": 100,
+          "signal_rssi": -32768
+        },
+        {
+          "recorded_at_unix": 1797258720,
+          "recorded_at_rfc3339": "2026-12-14T14:32:00Z",
+          "latitude_microdeg": -90000000,
+          "longitude_microdeg": -180000000,
+          "latitude": -90.0,
+          "longitude": -180.0,
+          "altitude_m": -1048575.875,
+          "accuracy_m": 1048575.875,
+          "speed_mps": 1048575.875,
+          "battery_pct": 100,
+          "signal_rssi": -32768
+        },
+        {
+          "recorded_at_unix": 1797258780,
+          "recorded_at_rfc3339": "2026-12-14T14:33:00Z",
+          "latitude_microdeg": -90000000,
+          "longitude_microdeg": -180000000,
+          "latitude": -90.0,
+          "longitude": -180.0,
+          "altitude_m": -1048575.875,
+          "accuracy_m": 1048575.875,
+          "speed_mps": 1048575.875,
+          "battery_pct": 100,
+          "signal_rssi": -32768
+        }
+      ],
+      "expected_packed": 4,
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-90.000000,\"longitude\":-180.000000,\"altitude_m\":-1048575.88,\"accuracy_m\":1048575.88,\"speed_mps\":1048575.88,\"battery_pct\":100,\"signal_rssi\":-32768},{\"recorded_at\":\"2026-12-14T14:31:00Z\",\"latitude\":-90.000000,\"longitude\":-180.000000,\"altitude_m\":-1048575.88,\"accuracy_m\":1048575.88,\"speed_mps\":1048575.88,\"battery_pct\":100,\"signal_rssi\":-32768},{\"recorded_at\":\"2026-12-14T14:32:00Z\",\"latitude\":-90.000000,\"longitude\":-180.000000,\"altitude_m\":-1048575.88,\"accuracy_m\":1048575.88,\"speed_mps\":1048575.88,\"battery_pct\":100,\"signal_rssi\":-32768},{\"recorded_at\":\"2026-12-14T14:33:00Z\",\"latitude\":-90.000000,\"longitude\":-180.000000,\"altitude_m\":-1048575.88,\"accuracy_m\":1048575.88,\"speed_mps\":1048575.88,\"battery_pct\":100,\"signal_rssi\":-32768}]}",
+      "expected_decoded_points": [
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": -90.0,
+          "longitude": -180.0,
+          "altitude_m": -1048575.88,
+          "accuracy_m": 1048575.88,
+          "speed_mps": 1048575.88,
+          "battery_pct": 100,
+          "signal_rssi": -32768
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "latitude": -90.0,
+          "longitude": -180.0,
+          "altitude_m": -1048575.88,
+          "accuracy_m": 1048575.88,
+          "speed_mps": 1048575.88,
+          "battery_pct": 100,
+          "signal_rssi": -32768
+        },
+        {
+          "recorded_at_unix": 1797258720,
+          "latitude": -90.0,
+          "longitude": -180.0,
+          "altitude_m": -1048575.88,
+          "accuracy_m": 1048575.88,
+          "speed_mps": 1048575.88,
+          "battery_pct": 100,
+          "signal_rssi": -32768
+        },
+        {
+          "recorded_at_unix": 1797258780,
+          "latitude": -90.0,
+          "longitude": -180.0,
+          "altitude_m": -1048575.88,
+          "accuracy_m": 1048575.88,
+          "speed_mps": 1048575.88,
+          "battery_pct": 100,
+          "signal_rssi": -32768
+        }
+      ],
+      "expected_chronological_order_unix": [
+        1797258600,
+        1797258660,
+        1797258720,
+        1797258780
+      ],
+      "expected_chronological_order_index": [
+        0,
+        1,
+        2,
+        3
+      ]
+    },
+    {
+      "name": "max_eleven_minimal_points",
+      "description": "MAX_BATCH_FIXES minimal points (79 B each) fit in 960 B.",
+      "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+      "reference_now_unix": 1797259200,
+      "fixes": [
+        {
+          "recorded_at_unix": 1797258600,
+          "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+          "latitude_microdeg": 1000000,
+          "longitude_microdeg": 2000000,
+          "latitude": 1.0,
+          "longitude": 2.0
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "recorded_at_rfc3339": "2026-12-14T14:31:00Z",
+          "latitude_microdeg": 1000001,
+          "longitude_microdeg": 2000001,
+          "latitude": 1.000001,
+          "longitude": 2.000001
+        },
+        {
+          "recorded_at_unix": 1797258720,
+          "recorded_at_rfc3339": "2026-12-14T14:32:00Z",
+          "latitude_microdeg": 1000002,
+          "longitude_microdeg": 2000002,
+          "latitude": 1.000002,
+          "longitude": 2.000002
+        },
+        {
+          "recorded_at_unix": 1797258780,
+          "recorded_at_rfc3339": "2026-12-14T14:33:00Z",
+          "latitude_microdeg": 1000003,
+          "longitude_microdeg": 2000003,
+          "latitude": 1.000003,
+          "longitude": 2.000003
+        },
+        {
+          "recorded_at_unix": 1797258840,
+          "recorded_at_rfc3339": "2026-12-14T14:34:00Z",
+          "latitude_microdeg": 1000004,
+          "longitude_microdeg": 2000004,
+          "latitude": 1.000004,
+          "longitude": 2.000004
+        },
+        {
+          "recorded_at_unix": 1797258900,
+          "recorded_at_rfc3339": "2026-12-14T14:35:00Z",
+          "latitude_microdeg": 1000005,
+          "longitude_microdeg": 2000005,
+          "latitude": 1.000005,
+          "longitude": 2.000005
+        },
+        {
+          "recorded_at_unix": 1797258960,
+          "recorded_at_rfc3339": "2026-12-14T14:36:00Z",
+          "latitude_microdeg": 1000006,
+          "longitude_microdeg": 2000006,
+          "latitude": 1.000006,
+          "longitude": 2.000006
+        },
+        {
+          "recorded_at_unix": 1797259020,
+          "recorded_at_rfc3339": "2026-12-14T14:37:00Z",
+          "latitude_microdeg": 1000007,
+          "longitude_microdeg": 2000007,
+          "latitude": 1.000007,
+          "longitude": 2.000007
+        },
+        {
+          "recorded_at_unix": 1797259080,
+          "recorded_at_rfc3339": "2026-12-14T14:38:00Z",
+          "latitude_microdeg": 1000008,
+          "longitude_microdeg": 2000008,
+          "latitude": 1.000008,
+          "longitude": 2.000008
+        },
+        {
+          "recorded_at_unix": 1797259140,
+          "recorded_at_rfc3339": "2026-12-14T14:39:00Z",
+          "latitude_microdeg": 1000009,
+          "longitude_microdeg": 2000009,
+          "latitude": 1.000009,
+          "longitude": 2.000009
+        },
+        {
+          "recorded_at_unix": 1797259200,
+          "recorded_at_rfc3339": "2026-12-14T14:40:00Z",
+          "latitude_microdeg": 1000010,
+          "longitude_microdeg": 2000010,
+          "latitude": 1.00001,
+          "longitude": 2.00001
+        }
+      ],
+      "expected_packed": 11,
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":1.000000,\"longitude\":2.000000},{\"recorded_at\":\"2026-12-14T14:31:00Z\",\"latitude\":1.000001,\"longitude\":2.000001},{\"recorded_at\":\"2026-12-14T14:32:00Z\",\"latitude\":1.000002,\"longitude\":2.000002},{\"recorded_at\":\"2026-12-14T14:33:00Z\",\"latitude\":1.000003,\"longitude\":2.000003},{\"recorded_at\":\"2026-12-14T14:34:00Z\",\"latitude\":1.000004,\"longitude\":2.000004},{\"recorded_at\":\"2026-12-14T14:35:00Z\",\"latitude\":1.000005,\"longitude\":2.000005},{\"recorded_at\":\"2026-12-14T14:36:00Z\",\"latitude\":1.000006,\"longitude\":2.000006},{\"recorded_at\":\"2026-12-14T14:37:00Z\",\"latitude\":1.000007,\"longitude\":2.000007},{\"recorded_at\":\"2026-12-14T14:38:00Z\",\"latitude\":1.000008,\"longitude\":2.000008},{\"recorded_at\":\"2026-12-14T14:39:00Z\",\"latitude\":1.000009,\"longitude\":2.000009},{\"recorded_at\":\"2026-12-14T14:40:00Z\",\"latitude\":1.000010,\"longitude\":2.000010}]}",
+      "expected_decoded_points": [
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": 1.0,
+          "longitude": 2.0,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "latitude": 1.000001,
+          "longitude": 2.000001,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258720,
+          "latitude": 1.000002,
+          "longitude": 2.000002,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258780,
+          "latitude": 1.000003,
+          "longitude": 2.000003,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258840,
+          "latitude": 1.000004,
+          "longitude": 2.000004,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258900,
+          "latitude": 1.000005,
+          "longitude": 2.000005,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258960,
+          "latitude": 1.000006,
+          "longitude": 2.000006,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797259020,
+          "latitude": 1.000007,
+          "longitude": 2.000007,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797259080,
+          "latitude": 1.000008,
+          "longitude": 2.000008,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797259140,
+          "latitude": 1.000009,
+          "longitude": 2.000009,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797259200,
+          "latitude": 1.00001,
+          "longitude": 2.00001,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        }
+      ],
+      "expected_chronological_order_unix": [
+        1797258600,
+        1797258660,
+        1797258720,
+        1797258780,
+        1797258840,
+        1797258900,
+        1797258960,
+        1797259020,
+        1797259080,
+        1797259140,
+        1797259200
+      ],
+      "expected_chronological_order_index": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ]
+    },
+    {
+      "name": "byte_budget_overflow_prefix",
+      "description": "12 minimal points: the firmware packs the first 11 and reports expected_packed = 11; the 12th waits for the next request.",
+      "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+      "reference_now_unix": 1797259200,
+      "fixes": [
+        {
+          "recorded_at_unix": 1797258600,
+          "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+          "latitude_microdeg": 1000000,
+          "longitude_microdeg": 2000000,
+          "latitude": 1.0,
+          "longitude": 2.0
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "recorded_at_rfc3339": "2026-12-14T14:31:00Z",
+          "latitude_microdeg": 1000001,
+          "longitude_microdeg": 2000001,
+          "latitude": 1.000001,
+          "longitude": 2.000001
+        },
+        {
+          "recorded_at_unix": 1797258720,
+          "recorded_at_rfc3339": "2026-12-14T14:32:00Z",
+          "latitude_microdeg": 1000002,
+          "longitude_microdeg": 2000002,
+          "latitude": 1.000002,
+          "longitude": 2.000002
+        },
+        {
+          "recorded_at_unix": 1797258780,
+          "recorded_at_rfc3339": "2026-12-14T14:33:00Z",
+          "latitude_microdeg": 1000003,
+          "longitude_microdeg": 2000003,
+          "latitude": 1.000003,
+          "longitude": 2.000003
+        },
+        {
+          "recorded_at_unix": 1797258840,
+          "recorded_at_rfc3339": "2026-12-14T14:34:00Z",
+          "latitude_microdeg": 1000004,
+          "longitude_microdeg": 2000004,
+          "latitude": 1.000004,
+          "longitude": 2.000004
+        },
+        {
+          "recorded_at_unix": 1797258900,
+          "recorded_at_rfc3339": "2026-12-14T14:35:00Z",
+          "latitude_microdeg": 1000005,
+          "longitude_microdeg": 2000005,
+          "latitude": 1.000005,
+          "longitude": 2.000005
+        },
+        {
+          "recorded_at_unix": 1797258960,
+          "recorded_at_rfc3339": "2026-12-14T14:36:00Z",
+          "latitude_microdeg": 1000006,
+          "longitude_microdeg": 2000006,
+          "latitude": 1.000006,
+          "longitude": 2.000006
+        },
+        {
+          "recorded_at_unix": 1797259020,
+          "recorded_at_rfc3339": "2026-12-14T14:37:00Z",
+          "latitude_microdeg": 1000007,
+          "longitude_microdeg": 2000007,
+          "latitude": 1.000007,
+          "longitude": 2.000007
+        },
+        {
+          "recorded_at_unix": 1797259080,
+          "recorded_at_rfc3339": "2026-12-14T14:38:00Z",
+          "latitude_microdeg": 1000008,
+          "longitude_microdeg": 2000008,
+          "latitude": 1.000008,
+          "longitude": 2.000008
+        },
+        {
+          "recorded_at_unix": 1797259140,
+          "recorded_at_rfc3339": "2026-12-14T14:39:00Z",
+          "latitude_microdeg": 1000009,
+          "longitude_microdeg": 2000009,
+          "latitude": 1.000009,
+          "longitude": 2.000009
+        },
+        {
+          "recorded_at_unix": 1797259200,
+          "recorded_at_rfc3339": "2026-12-14T14:40:00Z",
+          "latitude_microdeg": 1000010,
+          "longitude_microdeg": 2000010,
+          "latitude": 1.00001,
+          "longitude": 2.00001
+        },
+        {
+          "recorded_at_unix": 1797259260,
+          "recorded_at_rfc3339": "2026-12-14T14:41:00Z",
+          "latitude_microdeg": 1000011,
+          "longitude_microdeg": 2000011,
+          "latitude": 1.000011,
+          "longitude": 2.000011
+        }
+      ],
+      "expected_packed": 11,
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":1.000000,\"longitude\":2.000000},{\"recorded_at\":\"2026-12-14T14:31:00Z\",\"latitude\":1.000001,\"longitude\":2.000001},{\"recorded_at\":\"2026-12-14T14:32:00Z\",\"latitude\":1.000002,\"longitude\":2.000002},{\"recorded_at\":\"2026-12-14T14:33:00Z\",\"latitude\":1.000003,\"longitude\":2.000003},{\"recorded_at\":\"2026-12-14T14:34:00Z\",\"latitude\":1.000004,\"longitude\":2.000004},{\"recorded_at\":\"2026-12-14T14:35:00Z\",\"latitude\":1.000005,\"longitude\":2.000005},{\"recorded_at\":\"2026-12-14T14:36:00Z\",\"latitude\":1.000006,\"longitude\":2.000006},{\"recorded_at\":\"2026-12-14T14:37:00Z\",\"latitude\":1.000007,\"longitude\":2.000007},{\"recorded_at\":\"2026-12-14T14:38:00Z\",\"latitude\":1.000008,\"longitude\":2.000008},{\"recorded_at\":\"2026-12-14T14:39:00Z\",\"latitude\":1.000009,\"longitude\":2.000009},{\"recorded_at\":\"2026-12-14T14:40:00Z\",\"latitude\":1.000010,\"longitude\":2.000010}]}",
+      "expected_decoded_points": [
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": 1.0,
+          "longitude": 2.0,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "latitude": 1.000001,
+          "longitude": 2.000001,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258720,
+          "latitude": 1.000002,
+          "longitude": 2.000002,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258780,
+          "latitude": 1.000003,
+          "longitude": 2.000003,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258840,
+          "latitude": 1.000004,
+          "longitude": 2.000004,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258900,
+          "latitude": 1.000005,
+          "longitude": 2.000005,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258960,
+          "latitude": 1.000006,
+          "longitude": 2.000006,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797259020,
+          "latitude": 1.000007,
+          "longitude": 2.000007,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797259080,
+          "latitude": 1.000008,
+          "longitude": 2.000008,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797259140,
+          "latitude": 1.000009,
+          "longitude": 2.000009,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797259200,
+          "latitude": 1.00001,
+          "longitude": 2.00001,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        }
+      ],
+      "expected_chronological_order_unix": [
+        1797258600,
+        1797258660,
+        1797258720,
+        1797258780,
+        1797258840,
+        1797258900,
+        1797258960,
+        1797259020,
+        1797259080,
+        1797259140,
+        1797259200
+      ],
+      "expected_chronological_order_index": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10
+      ]
+    },
+    {
+      "name": "out_of_order_timestamps",
+      "description": "Points sent out of chronological order; the backend evaluates them oldest first.",
+      "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+      "reference_now_unix": 1797258720,
+      "fixes": [
+        {
+          "recorded_at_unix": 1797258720,
+          "recorded_at_rfc3339": "2026-12-14T14:32:00Z",
+          "latitude_microdeg": -34603900,
+          "longitude_microdeg": -58381800,
+          "latitude": -34.6039,
+          "longitude": -58.3818,
+          "battery_pct": 80
+        },
+        {
+          "recorded_at_unix": 1797258600,
+          "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+          "latitude_microdeg": -34603700,
+          "longitude_microdeg": -58381600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "battery_pct": 82
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "recorded_at_rfc3339": "2026-12-14T14:31:00Z",
+          "latitude_microdeg": -34603800,
+          "longitude_microdeg": -58381700,
+          "latitude": -34.6038,
+          "longitude": -58.3817,
+          "battery_pct": 81
+        }
+      ],
+      "expected_packed": 3,
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:32:00Z\",\"latitude\":-34.603900,\"longitude\":-58.381800,\"battery_pct\":80},{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"battery_pct\":82},{\"recorded_at\":\"2026-12-14T14:31:00Z\",\"latitude\":-34.603800,\"longitude\":-58.381700,\"battery_pct\":81}]}",
+      "expected_decoded_points": [
+        {
+          "recorded_at_unix": 1797258720,
+          "latitude": -34.6039,
+          "longitude": -58.3818,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": 80,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": 82,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "latitude": -34.6038,
+          "longitude": -58.3817,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": 81,
+          "signal_rssi": null
+        }
+      ],
+      "expected_chronological_order_unix": [
+        1797258600,
+        1797258660,
+        1797258720
+      ],
+      "expected_chronological_order_index": [
+        1,
+        2,
+        0
+      ]
+    },
+    {
+      "name": "partial_duplicates",
+      "description": "Points 0 and 2 share recorded_at. The stable sort keeps their input order, so the backend stores point 0 (if new) and skips point 2 as a duplicate.",
+      "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+      "reference_now_unix": 1797258660,
+      "fixes": [
+        {
+          "recorded_at_unix": 1797258600,
+          "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+          "latitude_microdeg": -34603700,
+          "longitude_microdeg": -58381600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "battery_pct": 70
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "recorded_at_rfc3339": "2026-12-14T14:31:00Z",
+          "latitude_microdeg": -34603800,
+          "longitude_microdeg": -58381700,
+          "latitude": -34.6038,
+          "longitude": -58.3817,
+          "battery_pct": 69
+        },
+        {
+          "recorded_at_unix": 1797258600,
+          "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+          "latitude_microdeg": -34603750,
+          "longitude_microdeg": -58381650,
+          "latitude": -34.60375,
+          "longitude": -58.38165,
+          "battery_pct": 70
+        }
+      ],
+      "expected_packed": 3,
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"battery_pct\":70},{\"recorded_at\":\"2026-12-14T14:31:00Z\",\"latitude\":-34.603800,\"longitude\":-58.381700,\"battery_pct\":69},{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.603750,\"longitude\":-58.381650,\"battery_pct\":70}]}",
+      "expected_decoded_points": [
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": 70,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258660,
+          "latitude": -34.6038,
+          "longitude": -58.3817,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": 69,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": -34.60375,
+          "longitude": -58.38165,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": 70,
+          "signal_rssi": null
+        }
+      ],
+      "expected_chronological_order_unix": [
+        1797258600,
+        1797258600,
+        1797258660
+      ],
+      "expected_chronological_order_index": [
+        0,
+        2,
+        1
+      ]
+    },
+    {
+      "name": "only_duplicates",
+      "description": "Two points with the same recorded_at, e.g. re-sent after a lost acknowledgement; when the backend already holds that row it skips both and answers 409.",
+      "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+      "reference_now_unix": 1797258600,
+      "fixes": [
+        {
+          "recorded_at_unix": 1797258600,
+          "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+          "latitude_microdeg": -34603700,
+          "longitude_microdeg": -58381600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "battery_pct": 70
+        },
+        {
+          "recorded_at_unix": 1797258600,
+          "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+          "latitude_microdeg": -34603700,
+          "longitude_microdeg": -58381600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "battery_pct": 70
+        }
+      ],
+      "expected_packed": 2,
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"battery_pct\":70},{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"battery_pct\":70}]}",
+      "expected_decoded_points": [
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": 70,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": 70,
+          "signal_rssi": null
+        }
+      ],
+      "expected_chronological_order_unix": [
+        1797258600,
+        1797258600
+      ],
+      "expected_chronological_order_index": [
+        0,
+        1
+      ]
+    }
+  ],
+  "optional_null_batches": [
+    {
+      "name": "omitted_and_null_with_recorded_at_null",
+      "description": "Point 0 omits every optional measurement; point 1 sends explicit null for all of them, recorded_at included (stamped with the backend clock, so it sorts last).",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:29:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816},{\"latitude\":-34.6038,\"longitude\":-58.3817,\"recorded_at\":null,\"altitude_m\":null,\"accuracy_m\":null,\"speed_mps\":null,\"battery_pct\":null,\"signal_rssi\":null}]}",
+      "expected_points": [
+        {
+          "recorded_at_unix": 1797258540,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": null,
+          "latitude": -34.6038,
+          "longitude": -58.3817,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        }
+      ],
+      "expected_chronological_order_index": [
+        0,
+        1
+      ]
+    },
+    {
+      "name": "omitted_and_null_with_recorded_at_present",
+      "description": "Point 0 omits every optional measurement; point 1 has recorded_at set (older than point 0) and explicit null for the rest.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816},{\"recorded_at\":\"2026-12-14T14:29:00Z\",\"latitude\":-34.6038,\"longitude\":-58.3817,\"altitude_m\":null,\"accuracy_m\":null,\"speed_mps\":null,\"battery_pct\":null,\"signal_rssi\":null}]}",
+      "expected_points": [
+        {
+          "recorded_at_unix": 1797258600,
+          "latitude": -34.6037,
+          "longitude": -58.3816,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        },
+        {
+          "recorded_at_unix": 1797258540,
+          "latitude": -34.6038,
+          "longitude": -58.3817,
+          "altitude_m": null,
+          "accuracy_m": null,
+          "speed_mps": null,
+          "battery_pct": null,
+          "signal_rssi": null
+        }
+      ],
+      "expected_chronological_order_index": [
+        1,
+        0
+      ]
+    }
+  ],
+  "invalid_batches": [
+    {
+      "name": "empty_points",
+      "description": "A batch must carry 1..=100 points.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[]}",
+      "rejected_by": "validate",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "missing_device_id",
+      "description": "The envelope must name the device.",
+      "request_json": "{\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816}]}",
+      "rejected_by": "decode",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "missing_points",
+      "description": "The envelope must carry points.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\"}",
+      "rejected_by": "decode",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "invalid_device_id",
+      "description": "device_id is not a UUID.",
+      "request_json": "{\"device_id\":\"collar-1\",\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816}]}",
+      "rejected_by": "validate",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "bare_json_array",
+      "description": "The pre-M3 firmware batch shape: a bare array of single-upload objects with device_id in each. Not accepted: the batch body is an object.",
+      "request_json": "[{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816}]",
+      "rejected_by": "decode",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "invalid_point_at_index_1",
+      "description": "One invalid point rejects the whole batch; the error names its index.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816},{\"recorded_at\":\"2026-12-14T14:29:00Z\",\"latitude\":91.0,\"longitude\":-58.3816}]}",
+      "rejected_by": "validate",
+      "expected_error_prefix": "points[1]: ",
+      "reference_now_unix": 1797258600
+    }
+  ]
+}

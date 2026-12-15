@@ -24,12 +24,15 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       # The Dockerfile `test` stage runs `gleam format --check src test`,
-      # `gleam build --warnings-as-errors` and `gleam test`; any failure fails
-      # the build.
+      # `gleam build --warnings-as-errors` and `gleam test` (which reads the
+      # shared protocol vectors in protocol/vectors/); any failure fails the
+      # build. The context is the repository root, trimmed to the backend
+      # sources and the vectors by backend/Dockerfile.dockerignore.
       - name: Build the test stage
         uses: docker/build-push-action@v6
         with:
-          context: backend
+          context: .
+          file: backend/Dockerfile
           target: test
           push: false
           load: false

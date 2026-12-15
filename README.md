@@ -66,7 +66,7 @@ Phase 1 findings and trade-offs behind the hardware, firmware, and backend choic
 
 ### Hardware
 
-Early Phase 1 findings and component trade-offs used to inform hardware selection and power budgeting. For the full analysis—including datasheet power tables, battery-life math, regional cellular caveats, antenna/enclosure constraints, and prototyping dev kits—see [research/hardware-research.md](research/hardware-research.md). For how these targets compare with commercial trackers (Tractive, Fi, PitPat, Garmin, AirTag) on weight, battery, cost, and lock-in, see [research/COMPARISONS.md](research/COMPARISONS.md).
+Early Phase 1 findings and component trade-offs used to inform hardware selection and power budgeting. For the full analysis—including datasheet power tables, battery-life math, regional cellular caveats, antenna/enclosure constraints, and prototyping dev kits—see [research/hardware-research.md](research/hardware-research.md). For the phase-by-phase wake-cycle energy model, battery-sizing matrix, peak-current/brownout budget, and monthly cellular data estimate, see [research/power-budget.md](research/power-budget.md). For how these targets compare with commercial trackers (Tractive, Fi, PitPat, Garmin, AirTag) on weight, battery, cost, and lock-in, see [research/COMPARISONS.md](research/COMPARISONS.md).
 
 #### Target collar constraints
 

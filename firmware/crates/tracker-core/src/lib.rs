@@ -37,7 +37,7 @@ pub use battery::{
     BatteryPercent, BatterySnapshot, BatteryTier, classify_battery_tier,
     classify_battery_tier_with_hysteresis,
 };
-pub use config::{ConfigError, DeviceConfig};
+pub use config::{ConfigError, DeviceConfig, format_uuid, parse_uuid};
 pub use cycle::{
     CycleAction, TrackingMode, WakePorts, WakeSummary, effective_mode, run_wake_cycle,
 };

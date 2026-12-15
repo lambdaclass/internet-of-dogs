@@ -61,20 +61,46 @@ fn encode(fix: &TelemetryFix) -> String {
     String::from_utf8(out[..len].to_vec()).unwrap()
 }
 
-/// Validates one object against the backend schema and returns it.
+/// Validates one single-upload object (`TelemetryRequest`, with
+/// `device_id`) against the backend schema and returns it.
 fn check_schema(value: &Value) -> &Map<String, Value> {
+    let object = check_fields(value, &SCHEMA);
+    let device_id = object["device_id"].as_str().unwrap();
+    assert_eq!(device_id.len(), 36);
+    assert!(
+        device_id
+            .chars()
+            .all(|c| c == '-' || (c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
+    );
+    object
+}
+
+/// Validates one element of a batch `points` array: the `point_decoder`
+/// fields only (the device is named once, in the envelope).
+fn check_point_schema(value: &Value) -> &Map<String, Value> {
+    let object = check_fields(value, &SCHEMA[1..]);
+    assert!(
+        !object.contains_key("device_id"),
+        "points must not repeat device_id"
+    );
+    object
+}
+
+fn check_fields<'v>(value: &'v Value, schema: &[(&str, Kind)]) -> &'v Map<String, Value> {
     let object = value.as_object().expect("a JSON object");
     for key in object.keys() {
         assert!(
-            SCHEMA.iter().any(|(name, _)| name == key),
+            schema.iter().any(|(name, _)| name == key),
             "unknown field `{key}`"
         );
     }
     for required in REQUIRED {
-        assert!(object.contains_key(required), "missing `{required}`");
+        if schema.iter().any(|(name, _)| *name == required) {
+            assert!(object.contains_key(required), "missing `{required}`");
+        }
     }
-    for (name, kind) in SCHEMA {
-        let Some(field) = object.get(name) else {
+    for (name, kind) in schema {
+        let Some(field) = object.get(*name) else {
             continue;
         };
         match kind {
@@ -86,15 +112,22 @@ fn check_schema(value: &Value) -> &Map<String, Value> {
             ),
         }
     }
-    let device_id = object["device_id"].as_str().unwrap();
-    assert_eq!(device_id.len(), 36);
-    assert!(
-        device_id
-            .chars()
-            .all(|c| c == '-' || (c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
-    );
     check_rfc3339(object["recorded_at"].as_str().unwrap());
     object
+}
+
+/// Validates a batch envelope: exactly `device_id` and a non-empty
+/// `points` array. Returns the points.
+fn check_batch(value: &Value) -> &[Value] {
+    let object = value.as_object().expect("a JSON object");
+    assert_eq!(object.len(), 2, "only device_id and points: {object:?}");
+    assert_eq!(object["device_id"], DEVICE_TEXT);
+    let points = object["points"].as_array().expect("points is an array");
+    assert!(!points.is_empty(), "the backend rejects empty batches");
+    for point in points {
+        check_point_schema(point);
+    }
+    points
 }
 
 /// Strict `YYYY-MM-DDTHH:MM:SSZ` check, decoded independently.
@@ -206,28 +239,133 @@ fn small_buffers_are_rejected() {
         Err(ModemError::BufferTooSmall)
     );
     assert_eq!(
-        encode_telemetry_batch_json(&DEVICE, &[], &mut []),
+        encode_telemetry_batch_json(&DEVICE, &[full_fix()], &mut []),
+        Err(ModemError::BufferTooSmall)
+    );
+    // The envelope fits but the first point does not.
+    let mut envelope_only = [0_u8; BATCH_ENVELOPE_LEN + 10];
+    assert_eq!(
+        encode_telemetry_batch_json(&DEVICE, &[full_fix()], &mut envelope_only),
         Err(ModemError::BufferTooSmall)
     );
 }
 
 #[test]
+fn empty_batches_are_rejected_before_encoding() {
+    let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
+    assert_eq!(
+        encode_telemetry_batch_json(&DEVICE, &[], &mut out),
+        Err(ModemError::InvalidArgument("fixes"))
+    );
+}
+
+fn encode_point(fix: &TelemetryFix) -> String {
+    let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let (len, packed) = encode_telemetry_batch_json(&DEVICE, &[*fix], &mut out).unwrap();
+    assert_eq!(packed, 1);
+    let text = std::str::from_utf8(&out[..len]).unwrap();
+    let prefix = std::format!("{{\"device_id\":\"{DEVICE_TEXT}\",\"points\":[");
+    text.strip_prefix(&prefix)
+        .and_then(|rest| rest.strip_suffix("]}"))
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn batch_matches_the_backend_batch_example_byte_for_byte() {
+    let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let minimal = TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(1_767_225_600));
+    let (len, packed) =
+        encode_telemetry_batch_json(&DEVICE, &[full_fix(), minimal], &mut out).unwrap();
+    assert_eq!(packed, 2);
+    assert_eq!(
+        std::str::from_utf8(&out[..len]).unwrap(),
+        "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"points\":[\
+         {\"recorded_at\":\"2026-12-14T14:30:00Z\",\
+         \"latitude\":-34.603700,\"longitude\":-58.381600,\
+         \"altitude_m\":25.5,\"accuracy_m\":4.0,\"speed_mps\":1.25,\
+         \"battery_pct\":87,\"signal_rssi\":-85},\
+         {\"recorded_at\":\"2026-01-01T00:00:00Z\",\"latitude\":0.000000,\"longitude\":0.000000}]}"
+    );
+}
+
+#[test]
+fn envelope_length_matches_its_constant() {
+    let point = encode_point(&full_fix());
+    let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let (len, _) = encode_telemetry_batch_json(&DEVICE, &[full_fix()], &mut out).unwrap();
+    assert_eq!(len, BATCH_ENVELOPE_LEN + point.len());
+}
+
+/// Every optional field at its widest textual form.
+#[allow(
+    clippy::excessive_precision,
+    reason = "spells out the exact f32 value whose two-decimal rendering is widest"
+)]
+fn widest_fix() -> TelemetryFix {
+    TelemetryFix::new(
+        Coordinates::new(
+            MicroDegrees::new(-90_000_000),
+            MicroDegrees::new(-180_000_000),
+        )
+        .unwrap(),
+        UnixTime::from_secs(u32::MAX),
+    )
+    // 1048575.875 is exact in f32 and rounds to 1048575.88.
+    .with_altitude_m(-1_048_575.875)
+    .unwrap()
+    .with_accuracy_m(1_048_575.875)
+    .unwrap()
+    .with_speed_mps(1_048_575.875)
+    .unwrap()
+    .with_battery(BatteryPercent::FULL)
+    .with_signal_rssi_dbm(i16::MIN)
+}
+
+#[test]
+fn point_length_bounds_are_exact() {
+    let widest = encode_point(&widest_fix());
+    assert_eq!(widest.len(), MAX_POINT_JSON_LEN, "{widest}");
+    let narrowest = encode_point(&TelemetryFix::new(
+        Coordinates::ORIGIN,
+        UnixTime::from_secs(0),
+    ));
+    assert_eq!(narrowest.len(), MIN_POINT_JSON_LEN, "{narrowest}");
+    assert_eq!(
+        encode_point(&full_fix()).len(),
+        170,
+        "typical full GNSS fix"
+    );
+}
+
+#[test]
+fn guaranteed_capacity_always_packs_completely() {
+    let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let worst = [widest_fix(); GUARANTEED_BATCH_FIXES + 1];
+    let (len, packed) = encode_telemetry_batch_json(&DEVICE, &worst, &mut out).unwrap();
+    assert_eq!(packed, GUARANTEED_BATCH_FIXES);
+    assert!(len <= SAFE_BATCH_BODY_BYTES);
+
+    let narrowest = [TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(0)); 16];
+    let (len, packed) = encode_telemetry_batch_json(&DEVICE, &narrowest, &mut out).unwrap();
+    assert_eq!(packed, MAX_BATCH_FIXES);
+    assert!(len <= SAFE_BATCH_BODY_BYTES);
+}
+
+#[test]
 fn batch_packs_as_many_fixes_as_fit_in_960_bytes() {
     let fixes = [full_fix(); 8];
-    let single = encode(&full_fix()).len();
+    let single = encode_point(&full_fix()).len();
     let mut out = [0_u8; 2048];
     let (len, packed) = encode_telemetry_batch_json(&DEVICE, &fixes, &mut out).unwrap();
     assert!(len <= SAFE_BATCH_BODY_BYTES);
-    assert_eq!(packed, (SAFE_BATCH_BODY_BYTES - 2 + 1) / (single + 1));
+    assert_eq!(
+        packed,
+        (SAFE_BATCH_BODY_BYTES - BATCH_ENVELOPE_LEN + 1) / (single + 1)
+    );
+    assert_eq!(packed, 5, "five typical GNSS fixes per request");
     let value: Value = serde_json::from_slice(&out[..len]).unwrap();
-    let array = value.as_array().unwrap();
-    assert_eq!(array.len(), packed);
-    for element in array {
-        check_schema(element);
-    }
-
-    let (len, packed) = encode_telemetry_batch_json(&DEVICE, &[], &mut out).unwrap();
-    assert_eq!((&out[..len], packed), (&b"[]"[..], 0));
+    assert_eq!(check_batch(&value).len(), packed);
 }
 
 fn fix_strategy() -> impl Strategy<Value = TelemetryFix> {
@@ -326,33 +464,37 @@ proptest! {
 
     #[test]
     fn batches_are_valid_maximal_and_within_budget(
-        fixes in proptest::collection::vec(fix_strategy(), 0..12),
+        fixes in proptest::collection::vec(fix_strategy(), 0..14),
         capacity in 0_usize..1200,
     ) {
         let mut out = std::vec![0_u8; capacity];
+        let budget = SAFE_BATCH_BODY_BYTES.min(capacity);
         match encode_telemetry_batch_json(&DEVICE, &fixes, &mut out) {
             Ok((len, packed)) => {
-                prop_assert!(len <= SAFE_BATCH_BODY_BYTES.min(capacity));
+                prop_assert!(len <= budget);
+                prop_assert!(packed >= 1);
                 let value: Value = serde_json::from_slice(&out[..len]).unwrap();
-                let array = value.as_array().unwrap();
-                prop_assert_eq!(array.len(), packed);
-                for (element, fix) in array.iter().zip(&fixes) {
-                    let object = check_schema(element);
+                let points = check_batch(&value);
+                prop_assert_eq!(points.len(), packed);
+                for (point, fix) in points.iter().zip(&fixes) {
                     prop_assert_eq!(
-                        check_rfc3339(object["recorded_at"].as_str().unwrap()),
+                        check_rfc3339(point["recorded_at"].as_str().unwrap()),
                         fix.recorded_at()
                     );
                 }
                 if let Some(next) = fixes.get(packed) {
                     // Maximal: the next fix would not have fit.
-                    let next_len = encode(next).len();
-                    prop_assert!(len + 1 + next_len > SAFE_BATCH_BODY_BYTES.min(capacity));
+                    prop_assert!(len + 1 + encode_point(next).len() > budget);
+                }
+                if budget == SAFE_BATCH_BODY_BYTES {
+                    prop_assert!(packed >= fixes.len().min(GUARANTEED_BATCH_FIXES));
                 }
             }
+            Err(ModemError::InvalidArgument("fixes")) => prop_assert!(fixes.is_empty()),
             Err(error) => {
                 prop_assert_eq!(error, ModemError::BufferTooSmall);
-                let first = fixes.first().map_or(0, |fix| encode(fix).len());
-                prop_assert!(2 + first > SAFE_BATCH_BODY_BYTES.min(capacity));
+                let first = encode_point(&fixes[0]).len();
+                prop_assert!(BATCH_ENVELOPE_LEN + first > budget);
             }
         }
     }

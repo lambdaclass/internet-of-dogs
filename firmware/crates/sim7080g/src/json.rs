@@ -1,12 +1,12 @@
-//! Backend JSON codec for `POST /api/v1/telemetry`, without allocation,
-//! `serde` or floating-point formatting from `core::fmt`.
+//! Backend JSON codec for `POST /api/v1/telemetry` and
+//! `POST /api/v1/telemetry/batch`, without allocation, `serde` or
+//! floating-point formatting from `core::fmt`.
 //!
-//! The document matches `TelemetryRequest` in
-//! `backend/src/pet_tracker/domain/telemetry.gleam`:
+//! A point matches the per-point fields of `TelemetryRequest` in
+//! `backend/src/pet_tracker/domain/telemetry.gleam` (`point_decoder`):
 //!
 //! | Field         | JSON type | Source                                    |
 //! | ------------- | --------- | ----------------------------------------- |
-//! | `device_id`   | string    | canonical lowercase UUID                  |
 //! | `recorded_at` | string    | RFC 3339 UTC, `YYYY-MM-DDTHH:MM:SSZ`      |
 //! | `latitude`    | number    | microdegrees, exactly 6 decimals          |
 //! | `longitude`   | number    | microdegrees, exactly 6 decimals          |
@@ -22,8 +22,26 @@
 //! rather than failing the fix, so one corrupt value can never wedge the
 //! upload queue.
 //!
-//! A batch is a JSON array of such objects, each one a complete
-//! `TelemetryRequest`.
+//! - [`encode_telemetry_json`]: one point plus `"device_id"` in the same
+//!   object, the single-upload body.
+//! - [`encode_telemetry_batch_json`]: the batch body of
+//!   `backend/src/pet_tracker/domain/telemetry_batch.gleam`, with the device
+//!   named **once** in the envelope (`request_decoder` hands it to every
+//!   `point_decoder`):
+//!
+//!   ```text
+//!   {"device_id":"<uuid>","points":[{"recorded_at":...},{...}]}
+//!   ```
+//!
+//! # Batch capacity
+//!
+//! Within [`SAFE_BATCH_BODY_BYTES`] (960 B) the 64-byte envelope
+//! ([`BATCH_ENVELOPE_LEN`]) leaves room for
+//! [`GUARANTEED_BATCH_FIXES`] (4) points of the worst-case size
+//! ([`MAX_POINT_JSON_LEN`], every field at its widest), 5 typical fully
+//! populated GNSS fixes (~170 B each), and at most [`MAX_BATCH_FIXES`] (11)
+//! minimal ones ([`MIN_POINT_JSON_LEN`]). The encoder packs as many fixes as
+//! fit and reports how many it took, so callers upload exactly those.
 
 use core::fmt::{self, Write as _};
 
@@ -175,11 +193,11 @@ fn write_optional_measurement(out: &mut JsonWriter<'_>, key: &str, value: Option
     }
 }
 
-fn write_fix(out: &mut JsonWriter<'_>, device_id: &[u8; 16], fix: &TelemetryFix) {
+/// Writes the per-point fields of `fix` (no braces, no `device_id`),
+/// starting with `"recorded_at"`.
+fn write_point_fields(out: &mut JsonWriter<'_>, fix: &TelemetryFix) {
     let coordinates = fix.coordinates();
-    out.put(b"{\"device_id\":\"");
-    out.put(format_uuid(device_id).as_bytes());
-    out.put(b"\",\"recorded_at\":\"");
+    out.put(b"\"recorded_at\":\"");
     out.put(&format_rfc3339_utc(fix.recorded_at()));
     // `MicroDegrees` displays as decimal degrees with exactly 6 decimals.
     let _ = write!(
@@ -197,10 +215,26 @@ fn write_fix(out: &mut JsonWriter<'_>, device_id: &[u8; 16], fix: &TelemetryFix)
     if let Some(rssi) = fix.signal_rssi_dbm() {
         let _ = write!(out, ",\"signal_rssi\":{rssi}");
     }
+}
+
+/// One element of the batch `points` array.
+fn write_point(out: &mut JsonWriter<'_>, fix: &TelemetryFix) {
+    out.put(b"{");
+    write_point_fields(out, fix);
     out.put(b"}");
 }
 
-/// Encodes one fix as a `TelemetryRequest` JSON object into `out`.
+/// A complete single-upload `TelemetryRequest` (point plus `device_id`).
+fn write_fix(out: &mut JsonWriter<'_>, device_id: &[u8; 16], fix: &TelemetryFix) {
+    out.put(b"{\"device_id\":\"");
+    out.put(format_uuid(device_id).as_bytes());
+    out.put(b"\",");
+    write_point_fields(out, fix);
+    out.put(b"}");
+}
+
+/// Encodes one fix as a `TelemetryRequest` JSON object (with `device_id`)
+/// into `out`, the body of `POST /api/v1/telemetry`.
 ///
 /// # Errors
 ///
@@ -228,40 +262,75 @@ pub fn encode_telemetry_json(
     Ok(writer.len)
 }
 
+/// Bytes of the batch envelope around the points:
+/// `{"device_id":"<36-char uuid>","points":[` plus the closing `]}`.
+pub const BATCH_ENVELOPE_LEN: usize = 64;
+
+/// Longest encoded point: every optional field present at its widest
+/// (`latitude` -90.000000, `longitude` -180.000000, an 11-character
+/// altitude such as `-1048575.88`, 10-character accuracy and speed,
+/// `battery_pct` 100, `signal_rssi` -32768). Checked by a unit test.
+pub const MAX_POINT_JSON_LEN: usize = 195;
+
+/// Shortest encoded point: no optional field, both coordinates
+/// `0.000000`. Checked by a unit test.
+pub const MIN_POINT_JSON_LEN: usize = 79;
+
+/// Points of [`MAX_POINT_JSON_LEN`] that always fit one batch body: any
+/// valid fixes up to this count are packed completely.
+pub const GUARANTEED_BATCH_FIXES: usize =
+    (SAFE_BATCH_BODY_BYTES - BATCH_ENVELOPE_LEN + 1) / (MAX_POINT_JSON_LEN + 1);
+
+/// Upper bound of the points one batch body can carry (all of them
+/// [`MIN_POINT_JSON_LEN`]).
+pub const MAX_BATCH_FIXES: usize =
+    (SAFE_BATCH_BODY_BYTES - BATCH_ENVELOPE_LEN + 1) / (MIN_POINT_JSON_LEN + 1);
+
+const _: () = assert!(GUARANTEED_BATCH_FIXES == 4);
+const _: () = assert!(MAX_BATCH_FIXES == 11);
+
 /// Encodes as many of `fixes` (in order) as fit within
-/// `min(out.len(), SAFE_BATCH_BODY_BYTES)` as a JSON array of
-/// `TelemetryRequest` objects. Returns `(bytes_written, fixes_packed)`.
-///
-/// An empty `fixes` encodes as `[]`.
+/// `min(out.len(), SAFE_BATCH_BODY_BYTES)` as the
+/// `POST /api/v1/telemetry/batch` body
+/// `{"device_id":"<uuid>","points":[...]}`. Returns
+/// `(bytes_written, fixes_packed)`; upload exactly the first
+/// `fixes_packed` fixes.
 ///
 /// # Errors
 ///
-/// [`ModemError::BufferTooSmall`] if not even the first fix (or `[]`) fits.
+/// [`ModemError::InvalidArgument`]`("fixes")` for an empty slice (the
+/// backend rejects batches without points with `400`), or
+/// [`ModemError::BufferTooSmall`] if not even the first fix fits.
 pub fn encode_telemetry_batch_json(
     device_id: &[u8; 16],
     fixes: &[TelemetryFix],
     out: &mut [u8],
 ) -> Result<(usize, usize), ModemError> {
+    if fixes.is_empty() {
+        return Err(ModemError::InvalidArgument("fixes"));
+    }
     let mut writer = JsonWriter::new(out, SAFE_BATCH_BODY_BYTES);
-    // Reserve the closing bracket while packing.
-    writer.limit = writer.limit.saturating_sub(1);
-    writer.put(b"[");
+    // Reserve the closing `]}` while packing.
+    writer.limit = writer.limit.saturating_sub(2);
+    writer.put(b"{\"device_id\":\"");
+    writer.put(format_uuid(device_id).as_bytes());
+    writer.put(b"\",\"points\":[");
     let mut packed = 0;
     for fix in fixes {
         let mark = writer.mark();
         if packed > 0 {
             writer.put(b",");
         }
-        write_fix(&mut writer, device_id, fix);
+        write_point(&mut writer, fix);
         if writer.overflow {
             writer.rollback(mark);
             break;
         }
         packed += 1;
     }
-    writer.limit = writer.limit.saturating_add(1);
-    writer.put(b"]");
-    if writer.overflow || (packed == 0 && !fixes.is_empty()) {
+    writer.limit = writer.limit.saturating_add(2);
+    writer.put(b"]}");
+    if writer.overflow || packed == 0 {
         return Err(ModemError::BufferTooSmall);
     }
     Ok((writer.len, packed))

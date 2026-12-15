@@ -6,8 +6,17 @@
 //!   transitions, power sequencing and escalating recovery.
 //! - [`gnss`]: the `+CGNSINF` parser, fix quality gates and acquisition.
 //! - [`cellular`]: LTE-M / NB-IoT attach, signal quality, PDP context.
-//! - [`http`]: HTTPS (TLS 1.2) POST through the modem's `AT+SH*` client.
-//! - [`json`]: the backend `TelemetryRequest` JSON codec.
+//! - [`http`]: HTTPS (TLS 1.2) POST through the modem's `AT+SH*` client,
+//!   with the response streamed in `AT+SHREAD=<offset>,<len>` chunks into a
+//!   [`http::BodySink`].
+//! - [`json`]: the backend telemetry JSON encoders (single fix and the
+//!   `POST /api/v1/telemetry/batch` envelope).
+//! - [`config_json`]: the streaming extractor and strict parser of the
+//!   `"config"` object the backend piggybacks on upload responses.
+//! - [`session`]: [`ModemSession`], the `tracker_core::ports` adapters
+//!   ([`tracker_core::ports::PositionSource`] and
+//!   [`tracker_core::ports::TelemetryUplink`]) that let
+//!   `tracker_core::run_wake_cycle` drive the modem directly.
 //! - [`platform`]: the traits the board implements (UART, PWRKEY, rails,
 //!   delays, deadlines); [`sim`] (feature `sim`) implements them with a
 //!   deterministic simulated modem.
@@ -91,6 +100,7 @@ extern crate std;
 pub mod at;
 pub mod cellular;
 pub mod civil;
+pub mod config_json;
 pub mod error;
 pub mod gnss;
 pub mod http;
@@ -98,6 +108,7 @@ pub mod json;
 mod modem;
 mod parse;
 pub mod platform;
+pub mod session;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod state;
@@ -105,15 +116,18 @@ pub mod urc;
 
 pub use cellular::{AttachInfo, CellularConfig, NetworkMode};
 pub use civil::MIN_VALID_UNIX_TIME;
+pub use config_json::{ConfigExtractor, ConfigParseError, parse_device_config_json};
 pub use error::ModemError;
 pub use gnss::{FixRejection, GnssCriteria, GnssParseError, GnssSample, parse_cgnsinf};
 pub use http::{
-    HttpEndpoint, HttpMethod, HttpResponse, MAX_HTTP_BODY_BYTES, SAFE_BATCH_BODY_BYTES,
-    TELEMETRY_PATH, TlsConfig,
+    BodySink, HttpEndpoint, HttpMethod, HttpResponse, MAX_HTTP_BODY_BYTES, MAX_RESPONSE_SCAN_BYTES,
+    SAFE_BATCH_BODY_BYTES, SHREAD_CHUNK_BYTES, SliceSink, TELEMETRY_BATCH_PATH, TELEMETRY_PATH,
+    TlsConfig,
 };
 pub use json::{encode_telemetry_batch_json, encode_telemetry_json, format_rfc3339_utc};
 pub use modem::{
     Modem, ModemConfig, RecoveryLevel, RecoveryReport, ShutdownReport, TransitionError,
 };
 pub use platform::{AsyncTimeout, ModemControl, TimedOut, Transport};
+pub use session::{ModemSession, ModemSlot, SessionError, SessionSettings};
 pub use urc::{RegistrationStatus, Urc, UrcState};

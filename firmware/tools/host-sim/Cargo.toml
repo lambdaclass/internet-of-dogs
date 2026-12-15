@@ -14,6 +14,8 @@ sim7080g = { workspace = true, features = ["sim"] }
 axp2101 = { workspace = true, features = ["sim"] }
 storage.workspace = true
 embassy-futures.workspace = true
+# Host-only: JSON for the backend REST API (end-to-end mode and its mock).
+serde_json.workspace = true
 
 [lints]
 workspace = true

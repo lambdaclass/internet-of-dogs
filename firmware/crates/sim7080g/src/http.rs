@@ -16,9 +16,24 @@
 //! AT+SHAHEAD="Authorization","Bearer <token>"   (optional; wiped from RAM after use)
 //! AT+SHBOD=<len>,10000   > <body>   OK
 //! AT+SHREQ="<path>",3    OK   +SHREQ: "POST",<status>,<len>
-//! AT+SHREAD=0,<n>        OK   +SHREAD: <n> <bytes>     (when a buffer is given)
+//! AT+SHREAD=0,512        OK   +SHREAD: 512 <bytes>     (as many chunks as
+//! AT+SHREAD=512,512      OK   +SHREAD: 512 <bytes>      the BodySink wants)
+//! ...
 //! AT+SHDISC                                  (always attempted)
 //! ```
+//!
+//! # Reading the response
+//!
+//! The modem keeps the whole response body and hands it out with
+//! `AT+SHREAD=<offset>,<len>`. A `201` batch answer echoes every stored
+//! telemetry row, the geofence status and any alerts **before** the
+//! piggybacked `"config"`, so it is routinely several KiB. Instead of one
+//! buffer, the body is streamed in [`SHREAD_CHUNK_BYTES`] chunks into a
+//! [`BodySink`] (e.g. [`crate::config_json::ConfigExtractor`], which keeps
+//! only the `"config"` object), straight out of the 128-byte UART receive
+//! buffer. The sink decides how much it wants from the status and length,
+//! and can stop early; at most [`MAX_RESPONSE_SCAN_BYTES`] are read. A
+//! plain `&mut [u8]` buffer works through [`SliceSink`].
 //!
 //! Every caller-provided string (URL, path, token, certificate name) is
 //! validated before the first byte is sent, so no input can inject a quote,
@@ -95,6 +110,78 @@ impl HttpMethod {
 
 /// Backend telemetry ingestion path (`POST`, one `TelemetryRequest` object).
 pub const TELEMETRY_PATH: &str = "/api/v1/telemetry";
+
+/// Backend batch ingestion path (`POST`,
+/// `{"device_id":"<uuid>","points":[...]}`, see
+/// [`crate::json::encode_telemetry_batch_json`]).
+pub const TELEMETRY_BATCH_PATH: &str = "/api/v1/telemetry/batch";
+
+/// Bytes requested per `AT+SHREAD=<offset>,<len>`: about 45 ms of UART time
+/// at 115200 baud, well inside one command deadline.
+pub const SHREAD_CHUNK_BYTES: usize = 512;
+
+/// Most response bytes read for one request, whatever the sink wants
+/// (~1.5 s of UART time at 115200 baud). A `"config"` that starts beyond it
+/// is reported as truncated rather than read forever.
+pub const MAX_RESPONSE_SCAN_BYTES: usize = 16 * 1024;
+
+/// Where the response body goes, chunk by chunk (see the module docs).
+pub trait BodySink {
+    /// Called once the status is known: how many bytes of the
+    /// `content_length`-byte body to read from offset 0 (`0` skips the
+    /// body). Clamped to `content_length` and [`MAX_RESPONSE_SCAN_BYTES`].
+    fn wanted(&mut self, status: u16, content_length: usize) -> usize;
+
+    /// The next bytes of the body, in order. Return `false` to stop reading:
+    /// the current `AT+SHREAD` block is still drained, but no further chunk
+    /// is requested.
+    fn consume(&mut self, chunk: &[u8]) -> bool;
+}
+
+/// A [`BodySink`] that copies the start of the body into a buffer and
+/// stops once the buffer is full. An empty buffer skips the body.
+#[derive(Debug)]
+pub struct SliceSink<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> SliceSink<'a> {
+    /// A sink filling `buf` from its start.
+    #[must_use]
+    pub const fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    /// Bytes copied so far.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// `true` if nothing was copied.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl BodySink for SliceSink<'_> {
+    fn wanted(&mut self, _status: u16, content_length: usize) -> usize {
+        content_length.min(self.buf.len())
+    }
+
+    fn consume(&mut self, chunk: &[u8]) -> bool {
+        if let Some(free) = self.buf.get_mut(self.len..) {
+            let take = chunk.len().min(free.len());
+            if let (Some(dst), Some(src)) = (free.get_mut(..take), chunk.get(..take)) {
+                dst.copy_from_slice(src);
+                self.len += take;
+            }
+        }
+        self.len < self.buf.len()
+    }
+}
 
 /// Checks that a telemetry batch body fits [`SAFE_BATCH_BODY_BYTES`].
 ///
@@ -231,8 +318,10 @@ pub struct HttpResponse {
     pub status: u16,
     /// Response body length reported by the modem, bytes.
     pub content_length: u32,
-    /// Bytes of the body copied into the caller's buffer.
+    /// Bytes of the body handed to the caller's buffer or [`BodySink`].
     pub body_len: usize,
+    /// `AT+SHREAD` commands issued.
+    pub reads: u16,
     /// What the status means for the upload queue.
     pub outcome: UploadOutcome,
 }
@@ -299,16 +388,37 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     ///
     /// # Errors
     ///
-    /// Validation errors before any I/O ([`ModemError::BodyTooLarge`] above
-    /// [`MAX_HTTP_BODY_BYTES`], [`ModemError::InvalidArgument`]);
-    /// [`ModemError::PdpDeactivated`] when the network dropped the data
-    /// session before or during the request; otherwise the failing step.
+    /// As [`Self::http_post_json_with`].
     pub async fn http_post_json(
         &mut self,
         endpoint: &HttpEndpoint<'_>,
         path: &str,
         body: &[u8],
         response: &mut [u8],
+    ) -> Result<HttpResponse, ModemError> {
+        self.http_post_json_with(endpoint, path, body, &mut SliceSink::new(response))
+            .await
+    }
+
+    /// POSTs `body` (`application/json`) to `endpoint` + `path` and streams
+    /// the response body into `sink` in [`SHREAD_CHUNK_BYTES`] chunks
+    /// (`AT+SHREAD=<offset>,<len>`), as much as [`BodySink::wanted`] asks
+    /// for, up to [`MAX_RESPONSE_SCAN_BYTES`].
+    ///
+    /// `AT+SHDISC` is always attempted before returning, success or not.
+    ///
+    /// # Errors
+    ///
+    /// Validation errors before any I/O ([`ModemError::BodyTooLarge`] above
+    /// [`MAX_HTTP_BODY_BYTES`], [`ModemError::InvalidArgument`]);
+    /// [`ModemError::PdpDeactivated`] when the network dropped the data
+    /// session before or during the request; otherwise the failing step.
+    pub async fn http_post_json_with<B: BodySink + ?Sized>(
+        &mut self,
+        endpoint: &HttpEndpoint<'_>,
+        path: &str,
+        body: &[u8],
+        sink: &mut B,
     ) -> Result<HttpResponse, ModemError> {
         if body.len() > MAX_HTTP_BODY_BYTES {
             return Err(ModemError::BodyTooLarge {
@@ -324,7 +434,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
 
         // A session left open by an earlier failure makes SHCONF fail.
         let _ = self.exec_ok(b"AT+SHDISC").await;
-        let result = self.post_steps(endpoint, path, body, response).await;
+        let result = self.post_steps(endpoint, path, body, sink).await;
         let _ = self.exec_ok(b"AT+SHDISC").await;
         match result {
             Err(_) if self.pdp_dropped() => Err(ModemError::PdpDeactivated),
@@ -332,12 +442,12 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         }
     }
 
-    async fn post_steps(
+    async fn post_steps<B: BodySink + ?Sized>(
         &mut self,
         endpoint: &HttpEndpoint<'_>,
         path: &str,
         body: &[u8],
-        response: &mut [u8],
+        sink: &mut B,
     ) -> Result<HttpResponse, ModemError> {
         let config = self.config;
         let timeout_ms = config.command_timeout_ms;
@@ -432,23 +542,52 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
             }
         };
 
-        let mut body_len = 0;
-        if result.data_len > 0 && !response.is_empty() {
-            let wanted = usize::try_from(result.data_len)
-                .unwrap_or(usize::MAX)
-                .min(response.len());
-            let command = CmdBuf::format(format_args!("AT+SHREAD=0,{wanted}"))?;
-            body_len = self.read_body(command.as_bytes(), response).await?;
+        let content_length = usize::try_from(result.data_len).unwrap_or(usize::MAX);
+        let wanted = sink
+            .wanted(result.status, content_length)
+            .min(content_length)
+            .min(MAX_RESPONSE_SCAN_BYTES);
+        let mut offset = 0;
+        let mut handed = 0_usize;
+        let mut reads: u16 = 0;
+        let mut more = true;
+        while more && offset < wanted {
+            let len = (wanted - offset).min(SHREAD_CHUNK_BYTES);
+            let command = CmdBuf::format(format_args!("AT+SHREAD={offset},{len}"))?;
+            let mut delivered = 0_usize;
+            let block = self
+                .read_body(command.as_bytes(), &mut |chunk: &[u8]| {
+                    // Never hand the sink more than was asked for, even if
+                    // the modem sends a longer block.
+                    let room = len.saturating_sub(delivered);
+                    let chunk = chunk.get(..chunk.len().min(room)).unwrap_or(&[]);
+                    delivered += chunk.len();
+                    if more && !chunk.is_empty() {
+                        handed += chunk.len();
+                        more = sink.consume(chunk);
+                    }
+                })
+                .await?;
+            reads = reads.saturating_add(1);
+            offset += delivered;
+            if block == 0 || delivered == 0 {
+                break;
+            }
         }
         Ok(HttpResponse {
             status: result.status,
             content_length: result.data_len,
-            body_len,
+            body_len: handed,
+            reads,
             outcome: UploadOutcome::from_http_status(result.status),
         })
     }
 
-    async fn read_body(&mut self, command: &[u8], out: &mut [u8]) -> Result<usize, ModemError> {
+    async fn read_body(
+        &mut self,
+        command: &[u8],
+        on_data: &mut dyn FnMut(&[u8]),
+    ) -> Result<usize, ModemError> {
         let Self {
             transport,
             control,
@@ -459,7 +598,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         control
             .with_timeout(
                 config.command_timeout_ms,
-                at.read_http_body(transport, command, out),
+                at.read_http_body_with(transport, command, on_data),
             )
             .await
             .unwrap_or(Err(ModemError::Timeout))

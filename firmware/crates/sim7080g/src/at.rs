@@ -259,7 +259,8 @@ impl AtEngine {
         self.line.get(..self.line_len).unwrap_or(&[])
     }
 
-    async fn next_byte<T: Read>(&mut self, transport: &mut T) -> Result<u8, ModemError> {
+    /// Refills the receive buffer if it is empty.
+    async fn fill<T: Read>(&mut self, transport: &mut T) -> Result<(), ModemError> {
         if self.rx_pos >= self.rx_len {
             let read = transport
                 .read(&mut self.rx)
@@ -271,6 +272,11 @@ impl AtEngine {
             self.rx_pos = 0;
             self.rx_len = read.min(RX_BUF_LEN);
         }
+        Ok(())
+    }
+
+    async fn next_byte<T: Read>(&mut self, transport: &mut T) -> Result<u8, ModemError> {
+        self.fill(transport).await?;
         let byte = self
             .rx
             .get(self.rx_pos)
@@ -462,30 +468,36 @@ impl AtEngine {
         Ok(())
     }
 
-    /// Reads exactly `len` raw bytes (no line processing), storing the first
-    /// `out.len()` and discarding the rest so the stream stays in sync.
-    /// Returns the number of bytes stored.
-    async fn read_raw<T: Read>(
+    /// Reads exactly `len` raw bytes (no line processing) and hands them to
+    /// `on_data` in order, in slices of the receive buffer: no copy, no
+    /// extra buffer. The stream stays in sync whatever `on_data` does.
+    async fn stream_raw<T: Read>(
         &mut self,
         transport: &mut T,
         len: usize,
-        out: &mut [u8],
-    ) -> Result<usize, ModemError> {
-        let mut stored = 0;
-        for index in 0..len {
-            let byte = self.next_byte(transport).await?;
-            if let Some(slot) = out.get_mut(index) {
-                *slot = byte;
-                stored += 1;
+        on_data: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), ModemError> {
+        let mut remaining = len;
+        while remaining > 0 {
+            self.fill(transport).await?;
+            let start = self.rx_pos;
+            let end = start.saturating_add(remaining).min(self.rx_len).max(start);
+            let chunk = self.rx.get(start..end).ok_or(ModemError::Transport)?;
+            if chunk.is_empty() {
+                return Err(ModemError::Transport);
             }
+            on_data(chunk);
+            remaining -= chunk.len();
+            self.rx_pos = end;
         }
-        Ok(stored)
+        Ok(())
     }
 
     /// Runs `AT+SHREAD=...` and copies the response body into `out`.
     ///
     /// Accepts both orders seen on SIM7080G firmware: `OK` then
-    /// `+SHREAD: <n>\r\n<n bytes>`, or the data block before `OK`.
+    /// `+SHREAD: <n>\r\n<n bytes>`, or the data block before `OK`. Bytes
+    /// beyond `out.len()` are read and discarded. Returns the bytes stored.
     ///
     /// # Errors
     ///
@@ -496,9 +508,38 @@ impl AtEngine {
         command: &[u8],
         out: &mut [u8],
     ) -> Result<usize, ModemError> {
+        let mut stored = 0;
+        self.read_http_body_with(transport, command, &mut |chunk| {
+            if let Some(dst) = out.get_mut(stored..) {
+                let take = chunk.len().min(dst.len());
+                if let (Some(dst), Some(src)) = (dst.get_mut(..take), chunk.get(..take)) {
+                    dst.copy_from_slice(src);
+                    stored += take;
+                }
+            }
+        })
+        .await?;
+        Ok(stored)
+    }
+
+    /// Runs `AT+SHREAD=<offset>,<len>` and streams the data block to
+    /// `on_data` (in order, possibly in several slices). Returns the block
+    /// length `<n>` the modem announced with `+SHREAD: <n>`; every one of
+    /// those bytes was read, so the stream stays in sync.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::command`]; [`ModemError::UnexpectedResponse`] for a
+    /// malformed `+SHREAD:` header.
+    pub async fn read_http_body_with<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        command: &[u8],
+        on_data: &mut dyn FnMut(&[u8]),
+    ) -> Result<usize, ModemError> {
         self.send_command(transport, command).await?;
         let mut ok = false;
-        let mut stored = None;
+        let mut block = None;
         loop {
             self.read_event(transport, None).await?;
             let mut data_len = None;
@@ -525,11 +566,12 @@ impl AtEngine {
             }
             if let Some(len) = data_len {
                 let len = usize::try_from(len).map_err(|_| ModemError::UnexpectedResponse)?;
-                stored = Some(self.read_raw(transport, len, out).await?);
+                self.stream_raw(transport, len, on_data).await?;
+                block = Some(len);
             }
-            if ok && let Some(stored) = stored {
+            if ok && let Some(block) = block {
                 self.stale = false;
-                return Ok(stored);
+                return Ok(block);
             }
         }
     }

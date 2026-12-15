@@ -12,7 +12,7 @@ use tracker_core::cycle::{FlushStatus, GnssOutcome, QueueWrite, SkipReason};
 use tracker_core::policy::CRITICAL_SLEEP_S;
 use tracker_core::ports::QueuePushOutcome;
 use tracker_core::rtc_state::BOOT_LOOP_SLEEP_S;
-use tracker_core::{BackoffState, BatteryTier, RtcStateError, TrackingMode};
+use tracker_core::{BackoffState, BatteryPercent, BatteryTier, RtcStateError, TrackingMode};
 
 fn run() -> Scenario {
     let outcome = scenario::run().unwrap();
@@ -136,18 +136,29 @@ fn rejected_fix_is_dropped_without_blocking_the_queue() {
 }
 
 #[test]
-fn critical_battery_skips_gnss() {
+fn entering_critical_battery_takes_one_last_gasp_fix() {
     let outcome = run();
     let eighth = wake(&outcome, 8);
     assert_eq!(eighth.summary.tier, BatteryTier::Critical);
     assert_eq!(eighth.summary.mode, TrackingMode::Eco);
+    assert!(matches!(eighth.summary.gnss, GnssOutcome::Fixed { .. }));
+    assert_eq!(eighth.gnss_calls, 1);
     assert_eq!(
+        eighth
+            .summary
+            .fix
+            .and_then(|fix| fix.battery())
+            .map(BatteryPercent::get),
+        Some(9),
+        "the backend learns the critical level"
+    );
+    assert_eq!(eighth.statuses, [201], "one request at most");
+    assert_eq!(eighth.summary.flush.status, FlushStatus::Drained);
+    assert_eq!(eighth.summary.next_sleep_s, CRITICAL_SLEEP_S);
+    assert_ne!(
         eighth.summary.gnss,
         GnssOutcome::Skipped(SkipReason::CriticalBattery)
     );
-    assert_eq!(eighth.gnss_calls, 0);
-    assert_eq!(eighth.summary.flush.status, FlushStatus::QueueEmpty);
-    assert_eq!(eighth.summary.next_sleep_s, CRITICAL_SLEEP_S);
 }
 
 #[test]
@@ -175,15 +186,15 @@ fn boot_loop_breaker_touches_no_peripheral() {
     assert_eq!(tenth.summary.tier, BatteryTier::Normal);
     assert_eq!(tenth.statuses, [201]);
     assert_eq!(tenth.summary.flush.status, FlushStatus::Drained);
-    assert_eq!(tenth.summary.stationary_streak, 3);
-    assert_eq!(tenth.summary.next_sleep_s, 1200);
+    assert_eq!(tenth.summary.stationary_streak, 4);
+    assert_eq!(tenth.summary.next_sleep_s, 1800, "300 s x 2^3, capped");
 }
 
 #[test]
 fn every_durably_queued_fix_reaches_the_backend_exactly() {
     let outcome = run();
     let deliverable = outcome.deliverable_fixes();
-    assert_eq!(deliverable.len(), 6, "wakes 1-4, 6 and 10");
+    assert_eq!(deliverable.len(), 7, "wakes 1-4, 6, 8 and 10");
     assert_eq!(outcome.backend_fixes, deliverable);
 
     // The fix being written at the power cut never reached flash or backend.

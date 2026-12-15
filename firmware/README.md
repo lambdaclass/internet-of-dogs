@@ -3,17 +3,25 @@
 Rust firmware for the pet-tracker collar, targeting the **LILYGO T-SIM7080G-S3**
 (ESP32-S3 + SIMCom SIM7080G LTE-M/NB-IoT/GNSS modem + X-Powers AXP2101 PMU).
 
-> **Status: Milestone 2 (M2).** On top of the M1 collar logic and
-> power-loss-safe storage, the hardware drivers are complete and verified
-> against simulators: an async, allocation-free SIM7080G driver (AT/URC
-> engine, power sequencing with escalating recovery, ownership-preserving
-> RF typestate, `+CGNSINF` fixes, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 upload,
-> backend JSON encoder) and guarded AXP2101 writes with the board bring-up
-> sequence. On the ESP32-S3 the firmware runs both drivers as on-target
-> self-tests against the in-memory `SimModem` and `SimPmu`, and still only
-> *reads* the real PMU. It does not yet power the modem, write PMU
-> registers or the SPI flash, or deep-sleep; M3 wires the drivers to the
-> hardware. See [Roadmap](#roadmap).
+> **Status: Milestone 3 (M3): code complete, not yet run on hardware.**
+> The firmware speaks the backend's collar protocol: batched uploads to
+> `POST /api/v1/telemetry/batch` with a bearer token, and the `"config"`
+> the backend piggybacks on every `201`/`409` answer, streamed out of
+> `AT+SHREAD` chunks and adopted. The board crate drives the real hardware.
+> A **provisioned** image (built with `PET_TRACKER_*` variables, see
+> [Provisioning](#provisioning-build-time)) runs `run_wake_cycle` in a loop
+> with:
+>
+> - the real AXP2101 (bring-up and battery);
+> - the real SIM7080G on `UART1`, PWRKEY, DTR and the PMU rails, through
+>   `sim7080g::ModemSession`;
+> - the telemetry queue and config store on the real SPI flash partitions.
+>
+> The default **unprovisioned** image initialises the PMU, mounts the flash,
+> runs the self-tests and a heartbeat with the radio off. The whole stack is
+> verified end to end on the host against the real backend (`host-sim e2e`,
+> with a simulated modem). It builds warning-free for Xtensa (453 KiB, 15 %
+> of `app0`). Deep sleep and RTC memory come in M4. See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -29,10 +37,11 @@ flowchart TB
         sim["sim7080g<br/>async AT/URC driver, RF typestate,<br/>GNSS, LTE-M, HTTPS, JSON, SimModem"]
         axp["axp2101<br/>guarded async driver,<br/>board bring-up, SimPmu"]
         st["storage<br/>flash queue + config store,<br/>record codecs, SimNorFlash"]
-        hs["tools/host-sim<br/>multi-wake fault scenario, driver runs,<br/>summary, partition checks"]
+        hs["tools/host-sim<br/>fault scenario, driver runs, partition checks,<br/>e2e flow (live backend or in-process mock)"]
     end
     seq["sequential-storage 8<br/>(embedded-storage-async NorFlash)"]
-    board["boards/lilygo-t-sim7080g-s3<br/>esp-hal + esp-rtos + Embassy<br/>M1/M2 self-tests + dry-run wake<br/>(xtensa-esp32s3-none-elf, Docker)"]
+    board["boards/lilygo-t-sim7080g-s3<br/>esp-hal + esp-rtos + Embassy + esp-storage<br/>real PMU, SPI flash and SIM7080G; wake loop<br/>(xtensa-esp32s3-none-elf, Docker)"]
+    be["backend/ (Gleam + TimescaleDB)<br/>POST /api/v1/telemetry/batch"]
     seq --> st
     core --> st
     core --> board
@@ -43,16 +52,18 @@ flowchart TB
     sim --> hs
     axp --> hs
     st --> hs
+    hs -.->|HTTP, e2e| be
+    board -.->|LTE-M HTTPS| be
 ```
 
 | Crate | Kind | Responsibility |
 | --- | --- | --- |
-| `crates/tracker-core` | `no_std` lib | Domain model (validated `TelemetryFix` mirroring the backend `POST /api/v1/telemetry` fields, `TrackingMode`, `BatteryTier`) and the collar's decision logic: `DeviceConfig`, battery hysteresis, deterministic upload backoff (`backoff`), stationary detection and adaptive sleep (`policy`), CRC32-protected `RtcState` with the boot-loop breaker, and the async wake-cycle controller `run_wake_cycle` over five ports (`PositionSource`, `TelemetryUplink`, `TelemetryQueuePort`, `BatteryReader`, `WakeClock`). See [Collar logic](#collar-logic). |
-| `crates/sim7080g` | `no_std` lib | Async SIM7080G driver over any `embedded-io-async` 0.7 UART: AT/URC engine, `Modem<T, C, S>` typestate (`PoweredOff`, `Idle`, `GnssActive`, `CellularActive`) with fallible transitions that hand the modem back on failure, power sequencing and escalating recovery through the `ModemControl` trait (PWRKEY, DC3, BLDO2, delays, timeouts), `+CGNSINF` parser and `acquire_fix`, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 client (`AT+SH*`), and the backend JSON encoder. GNSS and LTE share one RF front end, so a GNSS-to-cellular handover without passing through `Idle` does not compile (`compile_fail` doctests). Feature `sim`: `SimModem`, a deterministic simulated modem with fault injection. See [SIM7080G driver](#sim7080g-driver). |
+| `crates/tracker-core` | `no_std` lib | Domain model (validated `TelemetryFix` mirroring the backend `POST /api/v1/telemetry` fields, `TrackingMode`, `BatteryTier`) and the collar's decision logic: `DeviceConfig`, battery hysteresis, deterministic upload backoff (`backoff`), stationary detection and adaptive sleep (`policy`), CRC32-protected `RtcState` with the boot-loop breaker, and the async wake-cycle controller `run_wake_cycle` over five ports (`PositionSource`, `TelemetryUplink`, `TelemetryQueuePort`, `BatteryReader`, `WakeClock`). `UplinkResponse` reports how many fixes a request carried (`fixes_sent`) and any piggybacked `DeviceConfig`; `parse_uuid` / `format_uuid` convert device IDs without allocating. See [Collar logic](#collar-logic). |
+| `crates/sim7080g` | `no_std` lib | Async SIM7080G driver over any `embedded-io-async` 0.7 UART: AT/URC engine, `Modem<T, C, S>` typestate (`PoweredOff`, `Idle`, `GnssActive`, `CellularActive`) with fallible transitions that hand the modem back on failure, power sequencing and escalating recovery through the `ModemControl` trait (PWRKEY, DC3, BLDO2, delays, timeouts), `+CGNSINF` parser and `acquire_fix`, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 client (`AT+SH*`) with the response streamed in `AT+SHREAD=<offset>,<len>` chunks, the backend JSON encoders (one fix, and the `/api/v1/telemetry/batch` envelope), the streaming `"config"` downlink extractor and strict parser (`config_json`), and `ModemSession`, the `PositionSource` / `TelemetryUplink` adapters through which `run_wake_cycle` drives the modem. GNSS and LTE share one RF front end, so a GNSS-to-cellular handover without passing through `Idle` does not compile (`compile_fail` doctests). Feature `sim`: `SimModem`, a deterministic simulated modem with fault injection. See [SIM7080G driver](#sim7080g-driver). |
 | `crates/axp2101` | `no_std` lib | AXP2101 register map, `ControllableRail` (DC3, BLDO1, BLDO2, ALDO3, with **no DC1 variant**), validated `Dc3VoltageMv` / `LdoVoltageMv`, `BatteryStatus` and battery-voltage decoding, and an async driver over `embedded-hal-async` I2C whose writes all go through one guarded read-modify-write path: TS-pin disable, rail enable/disable, DC3 and LDO voltages, and the `init_t_sim7080g_s3` bring-up. Feature `sim`: `SimPmu`, a register file that logs writes and flags any DC1 change. See [AXP2101 driver](#axp2101-driver). |
 | `crates/storage` | `no_std` lib | `TelemetryQueue` (FIFO, drop-oldest when full) and `ConfigStore` on `sequential-storage` over any `embedded-storage-async` `NorFlash`; compact versioned record codecs for fixes and configuration (`StoredRecordHeader`, `codec`); `SimNorFlash`, a fault-injecting NOR flash model. Partition labels are shared with `partitions.csv`. See [Persistence](#persistence). |
-| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator. Its uplink is pointed at the real backend in M3. |
-| `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. Verified pin and power map (`src/board.rs`) with compile-time checks; Embassy `main` (`src/main.rs`) with a compile-time proof that esp-hal's async UART is a `sim7080g::Transport`; M1 and M2 on-target self-tests and wake-cycle dry run (`src/self_test.rs`). The real PMU is only read. |
+| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`). See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e). |
+| `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. It contains:<br/>• the verified pin and power map (`src/board.rs`), with compile-time checks;<br/>• the SPI flash partitions under the stores (`src/flash.rs`, `esp-storage`);<br/>• the SIM7080G UART, PWRKEY, DTR and PMU rails (`src/modem_hw.rs`);<br/>• build-time provisioning (`src/provisioning.rs`);<br/>• on-target self-tests (`src/self_test.rs`).<br/>The Embassy `main` (`src/main.rs`) runs the PMU bring-up, the flash mount and the self-tests. Then it runs either the collar wake loop (provisioned) or a heartbeat with the radio off (unprovisioned). A compile-time check proves that esp-hal's async UART is a `sim7080g::Transport`. |
 
 ### Robustness policy
 
@@ -91,11 +102,17 @@ port error is recorded in the returned `WakeSummary` and handled in place.
 3. **Battery tier** with hysteresis (below). A failed read keeps the
    previous tier.
 4. **Critical battery:** skip GNSS, send at most one upload request, then
-   sleep 3600 s (longer if the upload backoff needs more).
+   sleep 3600 s (longer if the upload backoff needs more). The wake that
+   *enters* the critical tier takes one **last-gasp fix**. That fix carries
+   the critical battery level and the last position to the backend, which
+   needs a point with `battery_pct <= 10` to raise its `critical_battery`
+   alert.
 5. **GNSS, then upload.** Acquire a fix (45 s warm timeout once a position
    is known, 90 s cold) and queue it. Then, strictly after GNSS because both
    share the SIM7080G RF front end, flush the queue oldest first in batches
-   (at most `max_batches_per_wake` requests):
+   (at most `max_batches_per_wake` requests). Only the fixes a request
+   actually carried (`UplinkResponse::fixes_sent`, limited by the 960 B
+   body) are popped; the rest go in the next request:
 
    | Backend answer | `UploadOutcome` | Firmware action |
    | --- | --- | --- |
@@ -132,16 +149,37 @@ port error is recorded in the returned `WakeSummary` and handled in place.
 
 An invalid stored configuration is replaced by the defaults for that wake. A
 backend upload response can carry a configuration update
-(`UplinkResponse::config_update`); it is accepted only if it is valid,
-addressed to this device, and newer.
+(`UplinkResponse::config_update`). It is accepted only if it is valid,
+addressed to this device, and newer. An echo of the running version is
+ignored; any other rejection is counted in
+`WakeSummary::config_updates_rejected`. The board persists an accepted
+update through `ConfigStore` before it sleeps.
 
 ## Persistence
 
 | Store | Medium | Survives | Integrity |
 | --- | --- | --- | --- |
 | `RtcState`, 59 B | RTC memory (board wiring in M4) | Deep sleep, panics, watchdog and brown-out resets; not a power cycle | Magic `PTRT`, version, IEEE CRC32. Any mismatch falls back to the defaults. Every single-bit flip is detected (tested exhaustively). |
-| Telemetry queue | `telemetry` partition, 1 MiB (board wiring in M3) | Everything | `sequential-storage` page state machine and per-item CRC. |
-| Configuration | `config` partition, 64 KiB (board wiring in M3) | Everything | `sequential-storage` map, record header, `validate()` on load. |
+| Telemetry queue | `telemetry` partition, 1 MiB (`esp-storage`, M3) | Everything | `sequential-storage` page state machine and per-item CRC. |
+| Configuration | `config` partition, 64 KiB (`esp-storage`, M3) | Everything | `sequential-storage` map, record header, `validate()` on load. |
+
+**On the board** (`src/flash.rs`):
+
+- **Lookup.** The board reads the ESP-IDF partition table
+  (`esp-bootloader-esp-idf`, MD5-checked) and finds `config` and
+  `telemetry` by label. Each must be a raw `data`/`undefined` partition,
+  neither encrypted nor read-only, and 4 KiB aligned.
+- **Windows.** Each store gets a bounds-checked `PartitionFlash` window
+  that implements the async `NorFlash` / `MultiwriteNorFlash` traits over
+  `esp_storage::FlashStorage`. Offsets are relative to the partition, so
+  nothing outside it can be touched.
+- **Sharing.** Both windows share one `FlashStorage` in a `RefCell`. It is
+  borrowed for one blocking ROM call at a time, never across an `.await`.
+  A reentrant access returns an error instead of panicking.
+- **Cost.** An erase blocks the executor for tens of milliseconds. The
+  collar runs a single task, so nothing else waits.
+
+Opening the stores and reading them back at boot writes nothing.
 
 **Records.** Each record is a 6-byte `StoredRecordHeader` (magic `PT`, format
 version 1, kind, little-endian length) followed by a little-endian payload.
@@ -255,7 +293,9 @@ The APN is validated before any I/O.
   6. `AT+SHAHEAD` for `Content-Type` and `Authorization: Bearer`.
   7. `AT+SHBOD=<len>`, then the body at the `>` prompt.
   8. `AT+SHREQ="<path>",3` (POST), waiting for `+SHREQ: "POST",<status>,<len>`.
-  9. `AT+SHREAD`.
+  9. `AT+SHREAD=<offset>,512`, repeated. The body is streamed straight out
+     of the 128 B receive buffer into a `BodySink`, which decides from the
+     status and length how much it wants. At most 16 KiB are scanned.
 - **Disconnect:** `AT+SHDISC` always runs, before and after the request.
 - **Status mapping:** the status becomes `tracker_core::UploadOutcome`. If
   the network dropped the PDP context during the request, the result is
@@ -274,18 +314,62 @@ matching `backend/src/pet_tracker/domain/telemetry.gleam`:
   decimals. Measurements have up to two decimals and never `-0`.
 - **Size:** the output is at most 960 B.
 
-`encode_telemetry_batch_json` packs as many fixes as fit into a JSON array
-within the same budget; four fully populated fixes take 889 B. The tests
-check both encoders against `serde_json`, plus property tests. Each
-`TelemetryRequest` is one `POST /api/v1/telemetry`; the backend has no batch
-endpoint yet.
+`encode_telemetry_batch_json` writes the body of
+`POST /api/v1/telemetry/batch`
+(`backend/src/pet_tracker/domain/telemetry_batch.gleam`). The device is
+named once in the envelope:
+`{"device_id":"<uuid>","points":[{"recorded_at":...},...]}`. It packs as
+many fixes as fit in 960 B and reports the count:
+
+- at least 4 worst-case points;
+- about 5 typical fully populated fixes;
+- at most 11 minimal ones.
+
+The tests check both encoders against `serde_json`, plus property tests.
+
+**Config downlink.** The backend answers both `201` and `409` with a
+top-level `"config"` member, the device's current configuration. A `201`
+batch answer echoes every stored row, the geofence status and the alerts
+*before* that member, so the answer is routinely several KiB. Two parts read
+it without allocating:
+
+- `ConfigExtractor`, a JSON lexical state machine fed chunk by chunk. It
+  tracks nesting, strings and escapes, and copies only the root object's
+  `"config"` member. A `"config"` nested in an echoed row, or inside an
+  alert message string, is never taken.
+- `parse_device_config_json`, a strict parser. Every field is required,
+  types and ranges are checked, unknown keys are skipped (forward
+  compatibility), and the result must pass `DeviceConfig::validate`.
+
+**`ModemSession`.** `run_wake_cycle` borrows its GNSS port and its uplink
+port at the same time, but both are the same modem. The modem therefore
+lives in a `RefCell<ModemSlot>`, one variant per typestate, and
+`ModemSession` hands out two adapters over it:
+
+- `PositionSource`: power on if needed, start GNSS, `acquire_fix`, stop
+  GNSS, park `Idle`.
+- `TelemetryUplink`: encode the batch, attach through `Idle`, POST to
+  `/api/v1/telemetry/batch`, and stream the answer through
+  `ConfigExtractor`. It reports the backend verdict, `fixes_sent` and the
+  config.
+
+The slot is only accessed with `try_borrow_mut`, never across an `.await`.
+A failed transition falls back to `recover_to_idle`, and if that also fails
+the modem is parked powered off. `power_off` brings the modem down from any
+state. `SessionStats` counts power-ons, attaches, requests, hard resets,
+`AT+SHREAD` reads and the last error. Two `compile_fail` doctests check
+that a slot variant cannot hold a modem in another state, and that a modem
+taken from the cellular variant cannot start GNSS.
 
 **Simulator.** `sim7080g::sim::SimModem` (feature `sim`) answers this command
 set on a virtual clock and injects faults: hung firmware (until PWRKEY, until
 a power cycle, or forever), per-command `ERROR`, `+CME ERROR`, silence or an
 overlong line, one-byte reads, boot garbage, interleaved URCs, slow
-registration, a missing SIM, and a PDP drop mid-request. It runs the driver
-tests, `host-sim`, and the on-target self-test.
+registration, a missing SIM, and a PDP drop mid-request. The HTTP response
+and the `+CGNSINF` report can be changed at run time (`set_http_response`,
+`set_gnss_report`), and `AT+SHREAD=<offset>,<len>` behaves like the modem
+(an offset past the end is an `ERROR`). It runs the driver tests,
+`host-sim`, and the on-target self-tests.
 
 ## AXP2101 driver
 
@@ -351,6 +435,18 @@ library. The authoritative copy is `boards/lilygo-t-sim7080g-s3/src/board.rs`.
 | **Reserved** | Flash/PSRAM bus | 26–34 | Not routed to module pads |
 | **Reserved** | USB D-/D+ | 19–20 | USB-Serial-JTAG: flashing and log console |
 
+`src/modem_hw.rs` drives the modem lines:
+
+- **PWRKEY** goes through an inverting transistor, so asserting it drives
+  GPIO41 high.
+- **DTR** is held low for the whole session, so the modem UART never
+  sleeps between commands.
+- **DC3 and BLDO2** are switched through the PMU, which the battery reader
+  shares behind an `embassy-sync` mutex. Every PMU transaction is bounded
+  to 50 ms.
+
+None of these pins is driven in bench mode.
+
 `board.rs` rejects at compile time any edit that assigns a non-existent GPIO,
 assigns one GPIO twice, or uses a reserved GPIO. At boot, `main.rs` also
 checks that the peripherals it claims match the map.
@@ -369,7 +465,9 @@ The board has no battery NTC. **TS-pin measurement must be disabled at PMU
 initialisation, otherwise the charger refuses to charge** (vendor README note
 3). `axp2101::rail::TsPinRegisters::with_ts_measurement_disabled` computes the
 register values, and `Axp2101::init_t_sim7080g_s3` applies them first. The
-firmware does not write the real PMU yet: M3 calls the bring-up on hardware.
+board runs this bring-up at every boot, before anything touches the modem.
+If it fails or times out (500 ms), the firmware stays in bench mode and
+never powers the radio.
 The SIM7080G cannot run GNSS and LTE at the same time (vendor README note 1), which
 is why the modem is modelled as a typestate.
 
@@ -403,25 +501,32 @@ Requires a stable Rust toolchain ≥ 1.95 with `rustfmt` and `clippy`.
 ./firmware/scripts/check-host.sh
 ```
 
-This runs `cargo fmt --check` (host workspace plus the board sources),
-`cargo clippy --workspace --all-targets -- -D warnings`,
-`cargo test --workspace`, and finally runs `host-sim`, which prints the
-summary (including the simulated `+CGNSINF` → JSON pipeline, one full
-simulated wake with HTTPS upload, and the PMU bring-up write log) and the
-multi-wake fault scenario. `host-sim` exits non-zero if a driver run fails
-or breaks a power-safety invariant. The test suites:
+The script runs, in order:
+
+1. `cargo fmt --check` on the host workspace and the board sources.
+2. `cargo clippy --workspace --all-targets -- -D warnings`.
+3. `cargo test --workspace`.
+4. `host-sim`, which prints the summary and the multi-wake fault scenario.
+   The summary includes the simulated `+CGNSINF` → JSON pipeline, one full
+   simulated wake with HTTPS upload, and the PMU bring-up write log.
+5. `host-sim e2e --mock`, the [end-to-end flow](#end-to-end-against-the-backend-host-sim-e2e)
+   against the in-process backend model. No Docker is needed.
+
+`host-sim` exits non-zero if a driver run fails, a power-safety invariant
+breaks, or an end-to-end check fails. The test suites (353 tests and 8
+doctests in total):
 
 | Suite | Covers | Tests |
 | --- | --- | --- |
-| `tracker-core` unit tests | Config bounds, hysteresis, backoff, policy, RTC state codec and CRC (incl. a clock before the boot-loop window start), wire helpers | 57 |
-| `tracker-core/tests/wake_cycle.rs` | Controller over scripted ports: step order, every upload outcome, malformed-fix isolation, backoff, critical battery, boot loop, hysteresis and stationary stretch across wakes, port failures, config fallback and updates | 20 |
+| `tracker-core` unit tests | Config bounds, UUID text round trip, hysteresis, backoff, policy, RTC state codec and CRC (incl. a clock before the boot-loop window start), wire helpers | 58 |
+| `tracker-core/tests/wake_cycle.rs` | Controller over scripted ports: step order, every upload outcome, malformed-fix isolation, backoff, critical battery and its last-gasp fix, boot loop, hysteresis and stationary stretch across wakes, port failures, partial batches (`fixes_sent`), config fallback, updates and echoes | 26 |
 | `tracker-core/tests/properties.rs` | `proptest`: hysteresis bands and stability, backoff and jitter bounds, RTC state round trip and all 472 single-bit flips, re-signed garbage, boot-loop window, distance vs. haversine, sleep bounds and monotonicity, `validate()` vs. an independent spec, UUID text | 19 |
 | `storage` unit tests | Header, codecs (stable wire bytes), `SimNorFlash`, queue (FIFO, reopen, eviction, corruption recovery), config store | 32 |
 | `storage/tests/properties.rs` | `proptest`: codec round trips; corrupted and arbitrary bytes never panic and decode only to canonical values; queue against a FIFO model with reopens and eviction | 7 |
 | `storage/tests/power_loss.rs` | Power cut at every flash write and erase (above) | 2 × 6702 replays |
-| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync); power sequencing, recovery escalation, faults, attach, HTTPS sequence, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing and fix gates; civil time; JSON vs `serde_json`; 13 of them `proptest` | 105 + 3 doctests (2 `compile_fail`) |
+| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing and fix gates; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction); 18 of them `proptest` | 148 + 7 doctests (4 `compile_fail`) |
 | `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, bring-up sequence and idempotence, `proptest` over random operation sequences (DC1 never touched) | 30 + 1 doctest |
-| `host-sim` tests | Multi-wake fault scenario (`tests/scenario.rs`), summary, simulated wake and upload body, `+CGNSINF` pipeline and PMU bring-up invariants, partition table | 8 + 5 + 5 |
+| `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, and the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`) | 16 + 8 + 5 + 2 |
 
 The `host-sim` scenario drives the real controller, queue and config store
 over `SimNorFlash` through ten wakes:
@@ -440,6 +545,115 @@ over `SimNorFlash` through ten wakes:
 9. A charger connection.
 
 It ends by checking that every durably queued fix reached the backend.
+
+### End-to-end against the backend (`host-sim e2e`)
+
+`host-sim e2e` runs the real firmware stack on the host against an HTTP
+backend. Every wake reopens the `TelemetryQueue` and `ConfigStore` from raw
+`SimNorFlash` bytes and decodes `RtcState` from its RTC-memory image. It
+then runs `run_wake_cycle` with `ModemSession` driving the `Modem`
+typestate over `SimModem`.
+
+The simulated modem has no network, so each upload is **bridged**:
+
+1. The batch body, the same bytes the modem sends, is POSTed to the backend
+   over TCP with the device's bearer token.
+2. The backend's real status and body are loaded into `SimModem`.
+3. The adapter runs the full `AT+SHBOD` / `AT+SHREQ` / chunked `AT+SHREAD`
+   sequence and extracts `"config"` with `ConfigExtractor`.
+
+The bridge checks that the modem sent exactly the bytes the backend
+received. What this does not exercise is the modem's real network, TLS and
+timing: that needs hardware.
+
+The flow takes the collar through these steps:
+
+1. Register a device (one-time `ptk_` token) and a 150 m "Home Yard" safe
+   zone.
+2. Two healthy uploads (`201`).
+3. Two wakes without coverage: the fixes are buffered in flash.
+4. A power cut in the middle of a flash write; the next boot reopens
+   everything from raw bytes.
+5. A batch the backend stores but whose `201` is lost (`504`, injected by
+   the bridge), so the backoff engages. The retry gets a real `409` and
+   counts as an acknowledgement.
+6. `PATCH /config` to `live`, adopted from the piggybacked `"config"` (v2)
+   and persisted.
+7. A geofence exit at 400 m, then low and critical battery (the last-gasp
+   fix).
+8. `PATCH` back to `normal` (v3) while charging.
+9. A token rotation: `403`, a 1 h auth backoff, re-provisioning with the
+   new token, then the buffered fixes drain.
+10. A reconciliation: `GET /history` must hold exactly the fixes the
+    collar durably queued (none missing, none duplicated). `GET /alerts`
+    must hold exactly one `exited_safe_zone`, one `low_battery` and one
+    `critical_battery`.
+
+```sh
+# No Docker: in-process model of the backend (also run by check-host.sh).
+cargo run -p host-sim -- e2e --mock
+
+# Live: the real Gleam + TimescaleDB backend.
+cd backend
+docker compose -p pet-tracker-e2e up -d --build --wait
+cd ../firmware
+cargo run -p host-sim -- e2e --backend-url http://localhost:8080
+cd ../backend
+docker compose -p pet-tracker-e2e down -v --rmi local
+```
+
+`backend/docker-compose.yml` pins `name: pet-tracker`. The `-p` flag gives
+the run its own containers, image and database volume, so `down -v` cannot
+wipe a development database of the default project. The run exits non-zero
+on the first failed check.
+
+### Provisioning (build time)
+
+The collar's identity is baked in from the **build environment**
+(`option_env!` in `src/provisioning.rs`), never from source. A build
+without these variables is a safe, unprovisioned bench image.
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `PET_TRACKER_DEVICE_ID` | yes | Device UUID (`id`) returned by `POST /api/v1/devices` |
+| `PET_TRACKER_DEVICE_TOKEN` | yes | Its one-time `device_token` (`ptk_` + 64 lowercase hex digits) |
+| `PET_TRACKER_BACKEND_URL` | yes | `https://host[:port]`, or `http://…` for development only |
+| `PET_TRACKER_CA_CERT_NAME` | with `https` | CA certificate file already stored in the modem file system |
+| `PET_TRACKER_APN` | no | Access point name; unset or empty means network-assigned |
+
+Empty values count as unset. A partial or malformed set (a non-canonical
+UUID, a bad token format, an invalid URL or APN) is reported at boot,
+naming the variable but never its value, and the image stays in bench
+mode. Cargo tracks these variables, so changing one rebuilds the crate. The
+token is never logged: the boot banner prints it as `<redacted, N chars>`.
+It is, however, inside the flashed image, so a provisioned image is a
+secret. The production fleet needs flash encryption (M6).
+
+A provisioned image enters the collar loop only if the PMU bring-up
+succeeded and both flash partitions mounted. Otherwise it stays in bench
+mode with the radio off. To build one, pass the variables to the pinned
+toolchain image. `-e NAME` without a value forwards the host's value, so
+the token stays off the command line:
+
+```sh
+cd firmware
+docker run --rm \
+    -e PET_TRACKER_DEVICE_ID -e PET_TRACKER_DEVICE_TOKEN -e PET_TRACKER_BACKEND_URL \
+    -e PET_TRACKER_CA_CERT_NAME -e PET_TRACKER_APN \
+    -v "$PWD:/work" -w /work/boards/lilygo-t-sim7080g-s3 \
+    docker.io/espressif/idf-rust:esp32s3_1.95.0.0@sha256:ee04f9c2bd68543b73ffcccb34c44c328fcadaa2ce3eaf99c17b06671372793a \
+    bash /work/scripts/container-build.sh lilygo-t-sim7080g-s3 /work/target/esp32s3-provisioned
+```
+
+Delete `target/esp32s3-provisioned/` after flashing. The board's `target/`
+directory also keeps a copy until the next unprovisioned build.
+`build-esp32s3.sh` deliberately forwards no variables: `docker build`
+arguments would be recorded in the image history.
+
+The board does not yet upload the CA certificate. The driver has
+`provision_ca_cert`, and wiring it is part of M5. Until then, store the
+certificate in the modem once by other means, or use a plain `http://`
+backend for development.
 
 ### ESP32-S3 release build (Docker)
 
@@ -493,14 +707,31 @@ espflash flash --monitor --chip esp32s3 ../../target/esp32s3/lilygo-t-sim7080g-s
 ```
 
 espflash writes the app to `app0`. If a later OTA update has selected `app1`,
-add `--erase-parts otadata` so that the bootloader returns to `app0`. Logs come
-out of the USB-C port (USB-Serial-JTAG). The boot log shows the pin map, power
-domains, the M1 self-tests (record header, RTC state CRC and bit flips, fix and
-config codecs), the M2 self-tests (`+CGNSINF` → JSON, the simulated modem duty
-cycle, the simulated PMU bring-up), the read-only AXP2101 probe with the
-battery voltage, the wake-cycle dry-run summary, and a heartbeat every 10 s
-with the hysteresis-filtered battery tier. **This flow has
-not been tested on hardware yet.**
+add `--erase-parts otadata` so that the bootloader returns to `app0`. The
+`config` and `telemetry` partitions are not erased by a normal flash, so the
+queue and the configuration survive reflashing. Logs come out of the USB-C
+port (USB-Serial-JTAG). The boot log shows, in order:
+
+1. The pin map, the power domains and the provisioning (token redacted).
+2. The self-tests:
+   - M1: record header, RTC state CRC and bit flips, fix and config codecs.
+   - M2: `+CGNSINF` → JSON, the simulated modem duty cycle, the simulated
+     PMU bring-up.
+   - M3: `"config"` extraction from a decoy-laden batch answer, and a
+     `ModemSession` batch upload with chunked `AT+SHREAD` over the
+     simulated modem.
+3. The real AXP2101 bring-up and the battery voltage.
+4. The flash mount: partition offsets, the stored config and the number of
+   queued fixes.
+5. The wake-cycle dry run.
+6. Then one of:
+   - **unprovisioned:** a heartbeat every 10 s with the
+     hysteresis-filtered battery tier;
+   - **provisioned:** one summary per wake (tier, mode, GNSS, queue, flush,
+     HTTP status, `AT+SHREAD` count, next sleep) and every adopted config
+     version.
+
+**None of this has been run on hardware yet.**
 
 ## Toolchain and dependency versions
 
@@ -509,7 +740,9 @@ not been tested on hardware yet.**
 | Xtensa toolchain | `esp` Rust 1.95.0.0, `xtensa-esp-elf-gcc` 15.2.0 | `espressif/idf-rust:esp32s3_1.95.0.0@sha256:ee04f9c2bd68…1372793a` |
 | `esp-hal` | 1.2.3 | Features `esp32s3`, `log-04`, `unstable` (async UART `embedded-io-async` 0.7 impls) |
 | `esp-rtos` | 0.4.0 | Features `embassy`, `esp32s3`, `log-04` |
-| `esp-bootloader-esp-idf` | 0.6.0 | `esp_app_desc!()` |
+| `esp-bootloader-esp-idf` | 0.6.0 | `esp_app_desc!()`; MD5-checked partition table reader (`src/flash.rs`) |
+| `esp-storage` | 0.10.0 | Raw SPI NOR access through the ROM routines; the version `esp-bootloader-esp-idf` 0.6 already uses. Its optional `embedded-storage` feature is not needed: `src/flash.rs` implements the async traits itself |
+| `embassy-sync` | 0.8.0 | Async mutex sharing the PMU between the battery reader and the modem rails (the version esp-rtos 0.4 already uses) |
 | `esp-println` / `esp-backtrace` | 0.18.0 / 0.20.0 | |
 | `embassy-executor` / `embassy-time` | 0.10.0 / 0.5.2 | |
 | `embedded-hal-async` | 1.0.0 | `axp2101` driver bus trait |
@@ -533,8 +766,8 @@ at 1.93), so the firmware stays on the 1.2 release train used by the matching
 | --- | --- |
 | M0 (done) | Workspace, portable `no_std` crates, strict lints, verified board map, partition table, Dockerized Xtensa build, Embassy heartbeat. |
 | M1 (done) | Collar logic and persistence, hardware-agnostic: `DeviceConfig`, battery hysteresis, upload backoff, stationary duty cycle, CRC32 `RtcState` and boot-loop breaker, the async wake-cycle controller; `sequential-storage` telemetry queue and config store with compact record codecs; property tests and power-loss fault injection; `host-sim` multi-wake fault scenario; on-target self-tests and wake-cycle dry run. |
-| **M2** (this) | Drivers, verified against simulators: async SIM7080G AT/URC engine, PWRKEY/DC3 power sequencing and escalating recovery, ownership-preserving fallible typestate transitions, `+CGNSINF` parsing and fix acquisition, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 via `AT+SH*`, backend JSON encoder within 960 B; guarded AXP2101 writes and `init_t_sim7080g_s3`; `SimModem` / `SimPmu`; `host-sim` driver runs; on-target driver self-tests. |
-| M3 | Hardware bring-up and uplink: board `ModemControl` (PWRKEY GPIO41, DC3/BLDO2 through `axp2101`) and the async UART on GPIO4/5; `init_t_sim7080g_s3` on the real PMU; `esp-storage` under `TelemetryQueue`/`ConfigStore`; `PositionSource` / `TelemetryUplink` / `BatteryReader` adapters over the drivers; first real fix and `POST /api/v1/telemetry`; confirm the AT sequences and timings on hardware; the `host-sim` scenario against the backend (`backend/docker-compose.yml`). |
+| M2 (done) | Drivers, verified against simulators: async SIM7080G AT/URC engine, PWRKEY/DC3 power sequencing and escalating recovery, ownership-preserving fallible typestate transitions, `+CGNSINF` parsing and fix acquisition, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 via `AT+SH*`, backend JSON encoder within 960 B; guarded AXP2101 writes and `init_t_sim7080g_s3`; `SimModem` / `SimPmu`; `host-sim` driver runs; on-target driver self-tests. |
+| **M3** (this; code complete) | Backend protocol and hardware wiring:<br/>• Batch uploads to `POST /api/v1/telemetry/batch` with a bearer token; the `"config"` downlink streamed from chunked `AT+SHREAD`, adopted and persisted; partial-batch accounting and the last-gasp critical fix in the controller.<br/>• `ModemSession` port adapters.<br/>• The board `ModemControl` (PWRKEY GPIO41, DTR GPIO42, DC3 and BLDO2 through the shared PMU) and the async `UART1` on GPIO4/5.<br/>• `init_t_sim7080g_s3` on the real PMU; `esp-storage` under `TelemetryQueue` / `ConfigStore` through the partition table.<br/>• Build-time provisioning; the provisioned wake loop and the unprovisioned bench mode.<br/>• `host-sim e2e`, verified against `backend/docker-compose.yml` and an in-process mock.<br/>**Still open, needs a board:** the first real fix and upload, and confirming the AT sequences, timings and PMU bring-up on hardware. |
 | M4 | Duty cycle and sleep: `run_wake_cycle` once per boot, deep sleep for `WakeSummary::next_sleep_s`, `RtcState` in RTC memory, panic-reason capture for the boot-loop breaker, wake on timer/button/PMU IRQ/modem RI, power measurements against the budget in the root README. |
-| M5 | Modes and remote config: Normal/Live/Eco end to end, backend-driven configuration persisted through `ConfigStore`, device provisioning (`device_id`, CA certificate). |
-| M6 | Field hardening and OTA: watchdog, brownout handling, OTA into `app0`/`app1` with rollback, long-run soak tests. |
+| M5 | Modes and provisioning: Normal/Live/Eco validated on hardware, runtime provisioning (credentials and the CA certificate through `provision_ca_cert`, instead of build-time variables). |
+| M6 | Field hardening and OTA: watchdog, brownout handling, flash encryption, OTA into `app0`/`app1` with rollback, long-run soak tests. |

@@ -337,6 +337,44 @@ pub fn format_uuid(id: &[u8; 16]) -> UuidText {
     UuidText(text)
 }
 
+/// Parses canonical hyphenated UUID text (8-4-4-4-12 hex digits, either
+/// case) into its 16 raw bytes; the inverse of [`format_uuid`]. Braces,
+/// `urn:uuid:` prefixes and unhyphenated forms are rejected.
+#[must_use]
+pub fn parse_uuid(text: &str) -> Option<[u8; 16]> {
+    const fn hex_value(digit: u8) -> Option<u8> {
+        match digit {
+            b'0'..=b'9' => Some(digit - b'0'),
+            b'a'..=b'f' => Some(digit - b'a' + 10),
+            b'A'..=b'F' => Some(digit - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return None;
+    }
+    let mut nibbles = [0_u8; 32];
+    let mut count = 0;
+    for (position, byte) in bytes.iter().enumerate() {
+        if matches!(position, 8 | 13 | 18 | 23) {
+            if *byte != b'-' {
+                return None;
+            }
+            continue;
+        }
+        *nibbles.get_mut(count)? = hex_value(*byte)?;
+        count += 1;
+    }
+    let mut id = [0_u8; 16];
+    let (pairs, _) = nibbles.as_chunks::<2>();
+    for (slot, [high, low]) in id.iter_mut().zip(pairs) {
+        *slot = (high << 4) | low;
+    }
+    Some(id)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -505,6 +543,38 @@ mod tests {
             DeviceConfig::DEFAULT.device_uuid().as_str(),
             "00000000-0000-0000-0000-000000000000"
         );
+    }
+
+    #[test]
+    fn uuid_text_round_trips() {
+        let id = [
+            0x5e, 0x7a, 0x3c, 0x10, 0x9b, 0x2d, 0x4f, 0x61, 0x8a, 0x07, 0xc4, 0x3e, 0x52, 0xd1,
+            0x96, 0x0f,
+        ];
+        let text = format_uuid(&id);
+        assert_eq!(parse_uuid(text.as_str()), Some(id));
+        assert_eq!(
+            parse_uuid("5E7A3C10-9B2D-4F61-8A07-C43E52D1960F"),
+            Some(id),
+            "upper case is accepted"
+        );
+        assert_eq!(
+            parse_uuid("00000000-0000-0000-0000-000000000000"),
+            Some([0; 16])
+        );
+        for bad in [
+            "",
+            "5e7a3c10-9b2d-4f61-8a07-c43e52d1960",
+            "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f0",
+            "5e7a3c109b2d4f618a07c43e52d1960f",
+            "{5e7a3c10-9b2d-4f61-8a07-c43e52d1960f}",
+            "5e7a3c10-9b2d-4f61-8a07_c43e52d1960f",
+            "5e7a3c10-9b2d-4f61-8a07-c43e52d1960g",
+            "5e7a3c1-09b2d-4f61-8a07-c43e52d1960f",
+            "5e7a3c10-9b2d-4f61-8a07-c43e52d1960\u{e9}",
+        ] {
+            assert_eq!(parse_uuid(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

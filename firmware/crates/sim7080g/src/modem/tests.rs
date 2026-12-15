@@ -526,6 +526,65 @@ fn plain_http_and_skipped_response_body() {
 }
 
 #[test]
+fn long_responses_are_read_in_offset_chunks() {
+    let sim = SimModem::new(SimConfig {
+        max_read_chunk: 5,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    let body: std::vec::Vec<u8> = (0..1500_u32).map(|i| b'a' + (i % 26) as u8).collect();
+    assert!(sim.set_http_response(201, &body));
+    sim.clear_transcript();
+    let mut response = [0_u8; 2048];
+    let reply =
+        block_on(modem.http_post_json(&TLS, "/api/v1/telemetry/batch", BODY, &mut response))
+            .unwrap();
+    assert_eq!(reply.content_length, 1500);
+    assert_eq!(reply.body_len, 1500);
+    assert_eq!(reply.reads, 3);
+    assert_eq!(&response[..1500], &body[..]);
+    let log = transcript(&sim);
+    let mut position = 0;
+    for command in ["AT+SHREAD=0,512", "AT+SHREAD=512,512", "AT+SHREAD=1024,476"] {
+        let found = log[position..]
+            .find(command)
+            .unwrap_or_else(|| panic!("{command} missing (or out of order) in\n{log}"));
+        position += found + command.len();
+    }
+    assert_eq!(sim.stats().http_reads, 3);
+}
+
+#[test]
+fn a_full_sink_stops_further_reads() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut modem = cellular(&sim);
+    assert!(sim.set_http_response(201, &[b'x'; 4000]));
+    let mut response = [0_u8; 600];
+    let reply = block_on(modem.http_post_json(&TLS, "/api", BODY, &mut response)).unwrap();
+    assert_eq!((reply.body_len, reply.reads), (600, 2));
+    assert_eq!(sim.stats().http_reads, 2);
+
+    // A sink that wants everything but gives up after the first chunk.
+    struct FirstChunkOnly(usize);
+    impl crate::http::BodySink for FirstChunkOnly {
+        fn wanted(&mut self, _status: u16, content_length: usize) -> usize {
+            content_length
+        }
+        fn consume(&mut self, chunk: &[u8]) -> bool {
+            self.0 += chunk.len();
+            false
+        }
+    }
+    let mut sink = FirstChunkOnly(0);
+    let reply = block_on(modem.http_post_json_with(&TLS, "/api", BODY, &mut sink)).unwrap();
+    assert_eq!(reply.reads, 1);
+    assert!(sink.0 > 0 && sink.0 <= crate::http::SHREAD_CHUNK_BYTES);
+    assert_eq!(reply.body_len, sink.0);
+    // The stream is still in sync: the next command works.
+    assert!(block_on(modem.signal_quality()).is_ok());
+}
+
+#[test]
 fn http_statuses_map_to_upload_outcomes() {
     for (status, outcome) in [
         (200, UploadOutcome::Accepted),

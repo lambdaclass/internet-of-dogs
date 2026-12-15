@@ -20,7 +20,7 @@ Everything on `main` from `08fe8f9` to `c08073b` (2026-12-11 to 2026-12-15),
 plus the V2 protocol entries from [#16] (merged since, as `b18b977`). [#17]
 (power budget), [#19] (prototype enclosure, listed below as not yet merged)
 and [#18] (M4 firmware) merged after that and are not fully synced here yet.
-The V4 verification entries from [#N] land on `main` when that pull request
+The V4 verification entries from [#23] land on `main` when that pull request
 merges.
 
 ### Added
@@ -353,7 +353,7 @@ merges.
   design. Linked from the new "Prototype enclosure" subsection of
   [README.md](README.md#prototype-enclosure).
 
-**Verification, Milestone V4** ([#N], not yet merged; details in [firmware/README.md](firmware/README.md#deterministic-fault-simulation-host-sim-vopr))
+**Verification, Milestone V4** ([#23], not yet merged; details in [firmware/README.md](firmware/README.md#deterministic-fault-simulation-host-sim-vopr))
 
 - `host-sim vopr` (`firmware/tools/host-sim/src/vopr/`): a seeded,
   deterministic end-to-end fault simulation in the style of TigerBeetle's
@@ -470,10 +470,10 @@ merges.
   are the authoritative parity check ([#16]).
 - [check-host.sh](firmware/scripts/check-host.sh), and so CI
   `firmware-host`, also runs `host-sim vopr --mock` with the five curated
-  seeds, the determinism re-run and the concurrency smoke test ([#N]).
+  seeds, the determinism re-run and the concurrency smoke test ([#23]).
 - `host-sim` `e2e`: `PlanBattery`, `SimClock`, `cgnsinf` and a few
   constants became `pub(crate)` so `vopr` reuses them. No behavior change
-  ([#N]).
+  ([#23]).
 
 ### Removed
 
@@ -499,7 +499,7 @@ merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
 (`33c9fb2`) and [#15] (`c08073b`) after `9379c1d`. They change documentation
 only (no tests, image size, or CI jobs), so they have no rows. [#16] (V2)
 has since merged as `b18b977`; rows for that merge and for [#17], [#18] and
-[#19] are not added yet. The last row is [#N] (V4), not yet merged.
+[#19] are not added yet. The last row is [#23] (V4), not yet merged.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -511,7 +511,7 @@ has since merged as `b18b977`; rows for that merge and for [#17], [#18] and
 | `dc4e893` | [#8] M2 | 290 + 4 doctests | 40 (19 `tracker-core`, 7 `storage`, 13 `sim7080g`, 1 `axp2101`) | 2 x 6,702 | 225,376 B (7.16 %) | 208 | 3, green |
 | `9379c1d` | [#13] M3 (code + host E2E) | 353 + 8 doctests | 45 (19 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`) | 2 x 6,702 | 463,856 B (14.75 %) | 208 | 3, green |
 | `feat/protocol-v2` (not merged) | [#16] V2 protocol | 375 + 8 doctests | 45 (unchanged) | 2 x 6,702 | unchanged | 229 | 3, green on `ba1ec46` (before the `c08073b` merge) |
-| `feat/vopr-v4` (not merged) | [#N] V4 VOPR | 457 + 8 doctests | 55 (none added) | 2 x 6,702 | unchanged | 229 | 4 plus the nightly workflow; not yet run on GitHub Actions |
+| `feat/vopr-v4` (not merged) | [#23] V4 VOPR | 457 + 8 doctests | 55 (none added) | 2 x 6,702 | unchanged | 229 | 4 plus the nightly workflow; not yet run on GitHub Actions |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
@@ -521,13 +521,13 @@ Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 238,480 B (+7.59 percentage points of `app0`). From the backend prototype to
 migrations, the backend gained 43 tests; B1 added 78 more. V2 ([#16]) adds 22
 firmware tests (the two `protocol_vectors.rs` suites) and 21 backend tests.
-V4 ([#N]) adds 24 firmware tests (18 `host-sim` library units in
+V4 ([#23]) adds 24 firmware tests (18 `host-sim` library units in
 `src/vopr/`, 6 in `tests/vopr_mock.rs`) to the 433 + 8 doctests at its base,
 `7e6d565`.
 
 Where each number comes from:
 
-- **Firmware tests on the V4 branch ([#N]):** measured by running
+- **Firmware tests on the V4 branch ([#23]):** measured by running
   `./firmware/scripts/check-host.sh`: 465 passed (457 tests plus 8
   doctests), 0 failed, 0 ignored. By crate: `tracker-core` 150, `sim7080g`
   159, `storage` 41, `axp2101` 42, `host-sim` 65 (34 library units, 18 of
@@ -537,7 +537,7 @@ Where each number comes from:
   separately; it matches [firmware/README.md](firmware/README.md) at that
   commit). The whole script took 21 s with a warm build cache, and
   `tests/vopr_mock.rs` 0.39 s. The host toolchain was rustc 1.99.1.
-- **VOPR against the live Compose backend ([#N]):** measured locally (macOS,
+- **VOPR against the live Compose backend ([#23]):** measured locally (macOS,
   Docker Compose v5.8.1, debug build) against an isolated Compose project
   (`-p pet-tracker-v4`, API on port 18084):
   - The CI command (5 curated seeds x 50 wakes, determinism re-run,
@@ -576,7 +576,7 @@ Where each number comes from:
     runs on one stack, the database held 2,991 rows: 2,969 from VOPR runs
     and 22 from the two concurrency smoke tests, over 44 devices, with no
     duplicates.
-- **VOPR mock sweeps ([#N]):** 400 random seeds x 60 wakes in a release
+- **VOPR mock sweeps ([#23]):** 400 random seeds x 60 wakes in a release
   build, all passed (5.7 s of simulation; 3.5 min of wall time on macOS,
   where every request's TCP connection left a socket in `TIME_WAIT`). After
   the last code change, 100 random seeds x 60 wakes passed in 1.4 s, using
@@ -649,7 +649,7 @@ Where each number comes from:
   instead.
 - **CI jobs:** all three jobs (`backend-unit`, `backend-e2e`,
   `firmware-host`) are green on `b7b8069`, `ce4866b`, `1ea5c7f`, `dc4e893`,
-  and `9379c1d`. The `vopr-e2e` job and `vopr-nightly.yml` from [#N] have not
+  and `9379c1d`. The `vopr-e2e` job and `vopr-nightly.yml` from [#23] have not
   run on GitHub Actions at the time of writing. Their `run` steps were taken
   from the YAML and executed locally against the isolated Compose project,
   with only the project name and port rewritten. The nightly's input
@@ -678,7 +678,7 @@ Where each number comes from:
   - firmware-encoded requests against the real backend and database in CI
     (they ran only locally, in [#13], through `host-sim e2e --backend-url`;
     V2's shared vectors check decoding and validation, not a running
-    backend; V4's `vopr-e2e` job from [#N] adds this check but has not run
+    backend; V4's `vopr-e2e` job from [#23] adds this check but has not run
     in CI yet);
   - owner authentication: there is none, and since [#7] collar tokens cover
     only the two telemetry endpoints.
@@ -703,4 +703,4 @@ Where each number comes from:
 [#17]: https://github.com/lambdaclass/pet-tracker/pull/17
 [#18]: https://github.com/lambdaclass/pet-tracker/pull/18
 [#19]: https://github.com/lambdaclass/pet-tracker/pull/19
-[#N]: https://github.com/lambdaclass/pet-tracker/pull/N
+[#23]: https://github.com/lambdaclass/pet-tracker/pull/23

@@ -4,8 +4,15 @@
 //// of the wisp handler: WebSocket routes are upgraded here with
 //// `mist.websocket`, and every other request is passed on unchanged.
 ////
-//// - `GET /api/v1/ws`: every event.
-//// - `GET /api/v1/devices/:id/ws`: only events about that device.
+//// - `GET /api/v1/ws`: every event about the owner's devices, plus
+////   community map events about other owners' pets.
+//// - `GET /api/v1/devices/:id/ws`: only events about that device of the
+////   owner.
+////
+//// Both require an owner session (the `pt_session` cookie, which browsers
+//// send with the handshake, or `Authorization: Bearer pts_...`) and are
+//// checked before upgrading: `401` without one, and `404` for a device the
+//// owner does not have.
 ////
 //// Each connection subscribes its own process to the PubSub actor. The
 //// subscription is removed in `on_close`, and the PubSub actor also monitors
@@ -18,12 +25,12 @@ import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json
-import gleam/option.{type Option, None, Some}
+import gleam/option.{type Option, Some}
 import gleam/string
-import gleam/uri
 import mist.{type Connection, type ResponseData}
 import pet_tracker/db
 import pet_tracker/db/devices
+import pet_tracker/domain/owner.{type Owner}
 import pet_tracker/domain/uuid.{type Uuid}
 import pet_tracker/pubsub
 import pet_tracker/web.{type Context}
@@ -53,16 +60,26 @@ pub fn handle_request(
       use <- log_request(request)
       use <- require_get(request)
       use <- require_same_origin(request)
+      use owner <- require_owner(request, context)
       use <- require_upgrade(request)
-      upgrade(request, context, pubsub.AllDevices)
+      upgrade(
+        request,
+        context,
+        pubsub.OwnerFeed(owner_id: owner.id, include_community: True),
+      )
     }
     ["api", "v1", "devices", raw_id, "ws"] -> {
       use <- log_request(request)
       use <- require_get(request)
       use <- require_same_origin(request)
-      use device_id <- require_device(context, raw_id)
+      use owner <- require_owner(request, context)
+      use device_id <- require_device(context, owner, raw_id)
       use <- require_upgrade(request)
-      upgrade(request, context, pubsub.DeviceOnly(device_id))
+      upgrade(
+        request,
+        context,
+        pubsub.OwnerDeviceOnly(owner_id: owner.id, device_id:),
+      )
     }
     _ -> next(request)
   }
@@ -119,46 +136,39 @@ fn require_same_origin(
 }
 
 /// Whether a WebSocket handshake may proceed, given its `Origin` and `Host`
-/// headers.
-///
-/// Browsers do not apply CORS to WebSockets, so without this check any web
-/// page could open a socket to a locally running backend and read live pet
-/// positions (cross-site WebSocket hijacking). Browsers always send `Origin`
-/// on a handshake; requests without it come from scripts and other
-/// non-browser clients and are allowed.
+/// headers (see `web.is_same_origin`). Without this check any web page could
+/// open a socket to a locally running backend with the owner's session
+/// cookie and read live pet positions (cross-site WebSocket hijacking).
 pub fn is_same_origin(
   origin origin: Result(String, Nil),
   host host: Result(String, Nil),
 ) -> Bool {
-  case origin, host {
-    Error(Nil), _ -> True
-    Ok(origin), Ok(host) ->
-      case uri.parse(origin) {
-        Ok(uri.Uri(host: Some(origin_host), port:, ..)) ->
-          string.lowercase(authority(origin_host, port))
-          == string.lowercase(host)
-        _ -> False
-      }
-    Ok(_), Error(Nil) -> False
+  web.is_same_origin(origin:, host:)
+}
+
+fn require_owner(
+  request: Request(Connection),
+  context: Context,
+  next: fn(Owner) -> Response(ResponseData),
+) -> Response(ResponseData) {
+  case web.authenticate(context, request.method, request.headers) {
+    Ok(session) -> next(session.owner)
+    Error(response) -> reject(response)
   }
 }
 
-fn authority(host: String, port: Option(Int)) -> String {
-  case port {
-    Some(port) -> host <> ":" <> int.to_string(port)
-    None -> host
-  }
-}
-
+/// Resolve a device of `owner`. Another owner's device is `404`, exactly
+/// like a device that does not exist.
 fn require_device(
   context: Context,
+  owner: Owner,
   raw_id: String,
   next: fn(Uuid) -> Response(ResponseData),
 ) -> Response(ResponseData) {
   case uuid.parse(raw_id) {
     Error(Nil) -> reject(web.bad_request("Device id must be a valid UUID"))
     Ok(id) ->
-      case devices.get(context.db, id) {
+      case devices.get_owned(context.db, id, owner.id) {
         Ok(_device) -> next(id)
         Error(db.NotFound) -> reject(web.not_found("Device not found"))
         Error(error) -> reject(web.database_error(error))

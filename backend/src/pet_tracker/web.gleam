@@ -5,12 +5,18 @@ import gleam/dynamic/decode.{type Decoder}
 import gleam/erlang/process.{type Subject}
 import gleam/http.{type Method}
 import gleam/http/response
+import gleam/int
 import gleam/json.{type Json}
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/string
+import gleam/uri
 import pet_tracker/db.{type DbError}
 import pet_tracker/db/devices
+import pet_tracker/db/owners
 import pet_tracker/domain/device.{type Device}
+import pet_tracker/domain/owner.{type Owner, type Session, Session}
+import pet_tracker/domain/session_token
 import pet_tracker/domain/uuid.{type Uuid}
 import pet_tracker/pubsub
 import pog
@@ -23,6 +29,13 @@ pub type Context {
     pubsub: Subject(pubsub.Message),
     /// Absolute path of `priv/static`, served under `/static`.
     static_dir: String,
+    /// Keys the community map's location fuzzing (and wisp's signing).
+    secret_key_base: String,
+    /// Reported by `GET /api/v1/auth/me` so the dashboard can offer demo
+    /// accounts.
+    demo_mode: Bool,
+    /// Whether the session cookie carries the `Secure` attribute.
+    cookie_secure: Bool,
   )
 }
 
@@ -84,7 +97,14 @@ pub fn conflict(message: String) -> Response {
   error_response(409, message)
 }
 
-/// Mark a response that carries a secret (a collar token) as not cacheable.
+/// The response for a request without a valid owner session.
+pub fn unauthorized() -> Response {
+  error_response(401, "Authentication required")
+  |> wisp.set_header("www-authenticate", "Bearer")
+}
+
+/// Mark a response that carries a secret (a collar or session token) as not
+/// cacheable.
 pub fn no_store(response: Response) -> Response {
   wisp.set_header(response, "cache-control", "no-store")
 }
@@ -121,16 +141,119 @@ pub fn require_uuid(
   }
 }
 
-/// Load a device, responding with 404 when it does not exist.
-pub fn require_device(
+/// Load a device of `owner`, responding with 404 when it does not exist or
+/// belongs to another owner, so device ids of other owners cannot be probed.
+pub fn require_owned_device(
   context: Context,
+  owner: Owner,
   id: Uuid,
   next: fn(Device) -> Response,
 ) -> Response {
-  case devices.get(context.db, id) {
+  case devices.get_owned(context.db, id, owner.id) {
     Ok(device) -> next(device)
     Error(db.NotFound) -> not_found("Device not found")
     Error(error) -> database_error(error)
+  }
+}
+
+// Owner authentication -----------------------------------------------------------
+
+/// Continue with the authenticated owner, or respond with 401.
+pub fn require_owner(
+  request: Request,
+  context: Context,
+  next: fn(Owner) -> Response,
+) -> Response {
+  use session <- require_session(request, context)
+  next(session.owner)
+}
+
+/// Continue with the authenticated session, or respond with the error from
+/// `authenticate`.
+pub fn require_session(
+  request: Request,
+  context: Context,
+  next: fn(Session) -> Response,
+) -> Response {
+  case authenticate(context, request.method, request.headers) {
+    Ok(session) -> next(session)
+    Error(response) -> response
+  }
+}
+
+/// Resolve the owner session presented in request headers.
+///
+/// The token comes from `Authorization: Bearer pts_...` or the `pt_session`
+/// cookie (see `session_token.from_headers`); only its SHA-256 digest is
+/// looked up, and only unexpired sessions count. Missing, malformed,
+/// unknown and expired tokens, and collar `ptk_` tokens, all get the same
+/// `401`.
+///
+/// Browsers attach the cookie to every same-site request, so a state
+/// changing request authenticated by the cookie must also come from this
+/// origin when it has an `Origin` header (`403` otherwise). Bearer tokens
+/// are never sent automatically, so they need no such check.
+pub fn authenticate(
+  context: Context,
+  method: Method,
+  headers: List(#(String, String)),
+) -> Result(Session, Response) {
+  case session_token.from_headers(headers) {
+    None -> Error(unauthorized())
+    Some(credential) -> {
+      let safe_method = method == http.Get || method == http.Head
+      case
+        credential.source == session_token.SessionCookie
+        && !safe_method
+        && !is_same_origin(
+          origin: list.key_find(headers, "origin"),
+          host: list.key_find(headers, "host"),
+        )
+      {
+        True -> Error(error_response(403, "Cross-origin request rejected"))
+        False -> {
+          let token_hash = session_token.hash(credential.token)
+          case owners.find_by_session(context.db, token_hash) {
+            Ok(found) -> Ok(Session(owner: found, token_hash:))
+            Error(db.NotFound) -> Error(unauthorized())
+            Error(error) -> Error(database_error(error))
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Whether a browser request may proceed, given its `Origin` and `Host`
+/// headers.
+///
+/// Browsers do not apply CORS to WebSockets or to cookies on simple
+/// requests, so without this check another web page could act with the
+/// owner's session cookie (cross-site WebSocket hijacking, CSRF). Browsers
+/// always send `Origin` on WebSocket handshakes and state changing requests;
+/// requests without it come from scripts and other non-browser clients and
+/// are allowed.
+pub fn is_same_origin(
+  origin origin: Result(String, Nil),
+  host host: Result(String, Nil),
+) -> Bool {
+  case origin, host {
+    Error(Nil), _ -> True
+    Ok(origin), Ok(host) ->
+      case uri.parse(origin) {
+        Ok(uri.Uri(host: Some(origin_host), port:, ..)) ->
+          string.lowercase(authority(origin_host, port))
+          == string.lowercase(host)
+        _ -> False
+      }
+    Ok(_), Error(Nil) -> False
+  }
+}
+
+fn authority(host: String, port: Option(Int)) -> String {
+  case port {
+    Some(port) -> host <> ":" <> int.to_string(port)
+    None -> host
   }
 }
 

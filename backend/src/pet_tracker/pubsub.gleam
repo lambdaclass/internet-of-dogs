@@ -5,6 +5,12 @@
 //// and every subscriber whose `Filter` matches receives it on its own
 //// `Subject(Event)`. WebSocket connections are the main subscribers.
 ////
+//// Events are tenant-scoped. Private events (everything about a device
+//// except community map updates) carry the device's owner and only reach
+//// that owner's subscriptions. Community events (`CommunityPetUpdated`,
+//// `CommunityPetRemoved`) carry the sanitized `CommunityPet` and only reach
+//// *other* owners' account-wide feeds.
+////
 //// Subscribers are keyed by process: each process holds at most one
 //// subscription, and the actor monitors it. When a subscriber exits for any
 //// reason, including a crash that skips its cleanup code, the `Down` message
@@ -16,6 +22,7 @@ import gleam/json.{type Json}
 import gleam/otp/actor
 import gleam/otp/supervision.{type ChildSpecification}
 import pet_tracker/domain/alert.{type Alert}
+import pet_tracker/domain/community.{type CommunityPet}
 import pet_tracker/domain/device.{type Device}
 import pet_tracker/domain/device_config.{type DeviceConfig}
 import pet_tracker/domain/safe_zone.{type SafeZone}
@@ -23,27 +30,45 @@ import pet_tracker/domain/uuid.{type Uuid}
 import pet_tracker/ingest.{type Ingested}
 import wisp
 
-/// Something that changed in the API's data.
+/// Something that changed in the API's data. `owner_id` is always the
+/// owner of the device the event is about.
 pub type Event {
-  DeviceCreated(Device)
-  DeviceDeleted(Uuid)
+  DeviceCreated(owner_id: Uuid, device: Device)
+  DeviceDeleted(owner_id: Uuid, device_id: Uuid)
+  /// A device's sharing settings changed (`PATCH .../sharing`).
+  DeviceUpdated(owner_id: Uuid, device: Device)
   /// A device's remote configuration changed (new `config_version`).
-  ConfigUpdated(DeviceConfig)
-  SafeZoneCreated(SafeZone)
-  SafeZoneUpdated(SafeZone)
-  SafeZoneDeleted(device_id: Uuid, safe_zone_id: Uuid)
+  ConfigUpdated(owner_id: Uuid, config: DeviceConfig)
+  SafeZoneCreated(owner_id: Uuid, safe_zone: SafeZone)
+  SafeZoneUpdated(owner_id: Uuid, safe_zone: SafeZone)
+  SafeZoneDeleted(owner_id: Uuid, device_id: Uuid, safe_zone_id: Uuid)
   /// One stored telemetry point. A batch upload publishes one event per
   /// accepted point, oldest first.
-  TelemetryIngested(Ingested)
-  AlertAcknowledged(Alert)
+  TelemetryIngested(owner_id: Uuid, ingested: Ingested)
+  AlertAcknowledged(owner_id: Uuid, alert: Alert)
+  /// A pet appeared on, or moved on, the community map. Only reaches other
+  /// owners.
+  CommunityPetUpdated(owner_id: Uuid, pet: CommunityPet)
+  /// A pet left the community map (hidden, no longer lost, or deleted).
+  /// Only reaches other owners.
+  CommunityPetRemoved(owner_id: Uuid, pet_id: Uuid)
 }
 
 /// Which events a subscriber receives.
 pub type Filter {
-  /// Every event.
-  AllDevices
-  /// Only events about the given device.
-  DeviceOnly(Uuid)
+  /// Every private event about the owner's devices and, when
+  /// `include_community` is set, community events about other owners' pets.
+  OwnerFeed(owner_id: Uuid, include_community: Bool)
+  /// Only private events about one device of the owner.
+  OwnerDeviceOnly(owner_id: Uuid, device_id: Uuid)
+}
+
+/// Who an event is for.
+pub type Audience {
+  /// The device's owner only.
+  Private(owner_id: Uuid, device_id: Uuid)
+  /// Every owner except `owner_id`, through their account-wide feed.
+  OtherOwners(owner_id: Uuid)
 }
 
 /// Messages handled by the PubSub actor. Use `subscribe`, `unsubscribe`,
@@ -123,9 +148,9 @@ fn handle_message(state: State, message: Message) -> actor.Next(State, Message) 
     SubscriberDown(process.PortDown(..)) -> actor.continue(state)
 
     Publish(event) -> {
-      let device_id = event_device_id(event)
+      let audience = audience(event)
       dict.each(state.subscribers, fn(_pid, subscriber) {
-        case matches(subscriber.filter, device_id) {
+        case matches(subscriber.filter, audience) {
           True -> process.send(subscriber.subject, event)
           False -> Nil
         }
@@ -151,23 +176,51 @@ fn remove(subscribers: Dict(Pid, Subscriber), pid: Pid) -> Dict(Pid, Subscriber)
   }
 }
 
-fn matches(filter: Filter, device_id: Uuid) -> Bool {
-  case filter {
-    AllDevices -> True
-    DeviceOnly(id) -> id == device_id
+/// Whether a subscription with `filter` receives an event for `audience`.
+pub fn matches(filter: Filter, audience: Audience) -> Bool {
+  case audience, filter {
+    Private(owner_id:, ..), OwnerFeed(owner_id: subscriber, ..) ->
+      subscriber == owner_id
+    Private(owner_id:, device_id:),
+      OwnerDeviceOnly(owner_id: subscriber, device_id: subscribed)
+    -> subscriber == owner_id && subscribed == device_id
+    OtherOwners(owner_id:), OwnerFeed(owner_id: subscriber, include_community:) ->
+      include_community && subscriber != owner_id
+    OtherOwners(..), OwnerDeviceOnly(..) -> False
   }
 }
 
-/// The device an event is about.
+/// Who receives an event.
+pub fn audience(event: Event) -> Audience {
+  case event {
+    CommunityPetUpdated(owner_id:, ..) | CommunityPetRemoved(owner_id:, ..) ->
+      OtherOwners(owner_id:)
+    _ ->
+      Private(
+        owner_id: event_owner_id(event),
+        device_id: event_device_id(event),
+      )
+  }
+}
+
+/// The owner of the device an event is about.
+pub fn event_owner_id(event: Event) -> Uuid {
+  event.owner_id
+}
+
+/// The device an event is about (for community events, the pet).
 pub fn event_device_id(event: Event) -> Uuid {
   case event {
-    DeviceCreated(created) -> created.id
-    DeviceDeleted(id) -> id
-    ConfigUpdated(config) -> config.device_id
-    SafeZoneCreated(zone) | SafeZoneUpdated(zone) -> zone.device_id
+    DeviceCreated(device:, ..) | DeviceUpdated(device:, ..) -> device.id
+    DeviceDeleted(device_id:, ..) -> device_id
+    ConfigUpdated(config:, ..) -> config.device_id
+    SafeZoneCreated(safe_zone:, ..) | SafeZoneUpdated(safe_zone:, ..) ->
+      safe_zone.device_id
     SafeZoneDeleted(device_id:, ..) -> device_id
-    TelemetryIngested(ingested) -> ingested.telemetry.device_id
-    AlertAcknowledged(acknowledged) -> acknowledged.device_id
+    TelemetryIngested(ingested:, ..) -> ingested.telemetry.device_id
+    AlertAcknowledged(alert:, ..) -> alert.device_id
+    CommunityPetUpdated(pet:, ..) -> pet.pet_id
+    CommunityPetRemoved(pet_id:, ..) -> pet_id
   }
 }
 
@@ -233,50 +286,67 @@ fn send_if_running(pubsub: Subject(Message), message: Message) -> Bool {
 // JSON -----------------------------------------------------------------------
 
 /// Encode an event as the JSON frame sent to WebSocket clients. The `type`
-/// field discriminates the event kind. No event ever carries a collar token.
+/// field discriminates the event kind. No event ever carries a collar token
+/// or the owner id, and community frames carry only the sanitized
+/// `CommunityPet`.
 pub fn event_to_json(event: Event) -> Json {
   case event {
-    DeviceCreated(created) ->
+    DeviceCreated(device: created, ..) ->
       json.object([
         #("type", json.string("device_created")),
         #("device", device.to_json(created)),
       ])
-    DeviceDeleted(id) ->
+    DeviceUpdated(device: updated, ..) ->
+      json.object([
+        #("type", json.string("device_updated")),
+        #("device", device.to_json(updated)),
+      ])
+    DeviceDeleted(device_id:, ..) ->
       json.object([
         #("type", json.string("device_deleted")),
-        #("device_id", uuid.to_json(id)),
+        #("device_id", uuid.to_json(device_id)),
       ])
-    ConfigUpdated(config) ->
+    ConfigUpdated(config:, ..) ->
       json.object([
         #("type", json.string("config_updated")),
         #("config", device_config.to_json(config)),
       ])
-    SafeZoneCreated(zone) ->
+    SafeZoneCreated(safe_zone: zone, ..) ->
       json.object([
         #("type", json.string("safe_zone_created")),
         #("safe_zone", safe_zone.to_json(zone)),
       ])
-    SafeZoneUpdated(zone) ->
+    SafeZoneUpdated(safe_zone: zone, ..) ->
       json.object([
         #("type", json.string("safe_zone_updated")),
         #("safe_zone", safe_zone.to_json(zone)),
       ])
-    SafeZoneDeleted(device_id:, safe_zone_id:) ->
+    SafeZoneDeleted(device_id:, safe_zone_id:, ..) ->
       json.object([
         #("type", json.string("safe_zone_deleted")),
         #("device_id", uuid.to_json(device_id)),
         #("safe_zone_id", uuid.to_json(safe_zone_id)),
       ])
-    TelemetryIngested(ingested) ->
+    TelemetryIngested(ingested:, ..) ->
       json.object([
         #("type", json.string("telemetry")),
         ..ingest.to_json_fields(ingested)
       ])
-    AlertAcknowledged(acknowledged) ->
+    AlertAcknowledged(alert: acknowledged, ..) ->
       json.object([
         #("type", json.string("alert_acknowledged")),
         #("device_id", uuid.to_json(acknowledged.device_id)),
         #("alert", alert.to_json(acknowledged)),
+      ])
+    CommunityPetUpdated(pet:, ..) ->
+      json.object([
+        #("type", json.string("community_pet_updated")),
+        #("pet", community.to_json(pet)),
+      ])
+    CommunityPetRemoved(pet_id:, ..) ->
+      json.object([
+        #("type", json.string("community_pet_removed")),
+        #("pet_id", uuid.to_json(pet_id)),
       ])
   }
 }

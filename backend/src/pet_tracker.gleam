@@ -8,6 +8,7 @@ import gleam/io
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/static_supervisor as supervisor
+import gleam/result
 import mist
 import pet_tracker/config
 import pet_tracker/db
@@ -23,7 +24,7 @@ import wisp/wisp_mist
 pub fn main() -> Nil {
   wisp.configure_logger()
 
-  let config = case config.load() {
+  let config = case config.load() |> result.try(check_production) {
     Ok(config) -> config
     Error(message) -> {
       io.println_error("Invalid configuration: " <> message)
@@ -34,7 +35,10 @@ pub fn main() -> Nil {
   let secret_key_base = case config.secret_key_base {
     Some(key) -> key
     None -> {
-      wisp.log_warning("SECRET_KEY_BASE is not set; using a random key")
+      wisp.log_warning(
+        "SECRET_KEY_BASE is not set; using a random key (community map "
+        <> "positions will change on every restart)",
+      )
       wisp.random_string(64)
     }
   }
@@ -49,6 +53,9 @@ pub fn main() -> Nil {
       db: pog.named_connection(pool_name),
       pubsub: process.named_subject(pubsub_name),
       static_dir: static_dir(),
+      secret_key_base:,
+      demo_mode: config.demo_mode,
+      cookie_secure: config.cookie_secure,
     )
 
   // WebSocket routes are upgraded by mist directly; everything else goes
@@ -160,6 +167,10 @@ fn static_dir() -> String {
       "priv/static"
     }
   }
+}
+
+fn check_production(config: config.Config) -> Result(config.Config, String) {
+  config.check_production(config) |> result.replace(config)
 }
 
 @external(erlang, "erlang", "halt")

@@ -47,6 +47,11 @@ jobs:
       run:
         shell: bash
         working-directory: backend
+    env:
+      # Throwaway credentials for the simulator's owner account (Owner A),
+      # reused after the restart to read the devices back.
+      SIM_OWNER_EMAIL: ci-owner@example.com
+      SIM_OWNER_PASSWORD: ci-only-password-not-a-secret
     steps:
       - uses: actions/checkout@v4
 
@@ -69,7 +74,8 @@ jobs:
             | awk '{ sub(/\.sql$/, "", $2); print $2 " " $1 }' | LC_ALL=C sort)"
           actual="$(q "SELECT version || ' ' || checksum FROM schema_migrations ORDER BY version COLLATE \"C\"")"
           expect "schema_migrations matches priv/migrations" "$actual" "$expected"
-          for version in 001_initial_schema 002_drop_redundant_telemetry_index; do
+          for version in 001_initial_schema 002_drop_redundant_telemetry_index \
+            003_device_config_auth_and_battery_alerts 004_owners_sessions_and_community_map; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -81,9 +87,27 @@ jobs:
             "postgis,timescaledb"
           expect "idx_telemetry_device_recorded_desc was dropped" \
             "$(q "SELECT count(*) FROM pg_indexes WHERE indexname = 'idx_telemetry_device_recorded_desc'")" 0
+          expect "owners and owner_sessions exist" \
+            "$(q "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('owners', 'owner_sessions')")" \
+            "owner_sessions,owners"
+          expect "devices has the owner and community map columns" \
+            "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'devices' AND column_name IN ('owner_id', 'map_visibility', 'approximate_location', 'last_lat', 'last_lng', 'last_location', 'last_recorded_at')")" 7
+
+      - name: Dashboard endpoints require an owner session
+        run: |
+          for path in /api/v1/devices /api/v1/community/pets /api/v1/auth/me; do
+            status="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8080$path")"
+            if [ "$status" != 401 ]; then
+              echo "::error::unauthenticated GET $path returned $status, expected 401"
+              exit 1
+            fi
+            echo "ok: unauthenticated GET $path -> 401"
+          done
 
       - name: Run the collar simulator
-        run: python3 scripts/simulate_collar.py --interval 0 --verify-ws
+        run: |
+          python3 scripts/simulate_collar.py --interval 0 --verify-ws \
+            --owner-email "$SIM_OWNER_EMAIL" --owner-password "$SIM_OWNER_PASSWORD"
 
       - name: Restart the API and verify migrations are idempotent
         run: |
@@ -93,6 +117,8 @@ jobs:
           count_before="$(q "SELECT count(*) FROM schema_migrations")"
           snapshot_before="$(snapshot)"
           devices_before="$(q "SELECT count(*) FROM devices")"
+          owners_before="$(q "SELECT count(*) FROM owners")"
+          owned_before="$(q "SELECT count(*) FROM devices d JOIN owners o ON o.id = d.owner_id WHERE o.email = '$SIM_OWNER_EMAIL'")"
 
           docker compose restart api
           for attempt in $(seq 1 60); do
@@ -122,13 +148,31 @@ jobs:
           fi
           echo "the restarted API applied no migrations"
 
-          devices_api="$(curl -fsS http://localhost:8080/api/v1/devices \
-            | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["devices"]))')"
-          if [ "$devices_api" != "$devices_before" ] || [ "$devices_api" -lt 1 ]; then
-            echo "::error::expected $devices_before device(s) from GET /api/v1/devices, got $devices_api"
+          status="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/v1/devices)"
+          if [ "$status" != 401 ]; then
+            echo "::error::unauthenticated GET /api/v1/devices returned $status after the restart, expected 401"
             exit 1
           fi
-          echo "data created before the restart is still served: $devices_api device(s)"
+          echo "unauthenticated GET /api/v1/devices -> 401 after the restart"
+
+          if [ "$(q "SELECT count(*) FROM devices")" != "$devices_before" ] \
+            || [ "$(q "SELECT count(*) FROM owners")" != "$owners_before" ]; then
+            echo "::error::the restart changed the devices or owners tables"
+            exit 1
+          fi
+
+          # Sessions live in the database, so logging in again after the
+          # restart reads back the devices the simulator registered.
+          token="$(python3 -c 'import json, os; print(json.dumps({"email": os.environ["SIM_OWNER_EMAIL"], "password": os.environ["SIM_OWNER_PASSWORD"]}))' \
+            | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://localhost:8080/api/v1/auth/login \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["session_token"])')"
+          devices_api="$(curl -fsS -H "Authorization: Bearer $token" http://localhost:8080/api/v1/devices \
+            | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["devices"]))')"
+          if [ "$devices_api" != "$owned_before" ] || [ "$devices_api" -lt 1 ]; then
+            echo "::error::expected $owned_before device(s) from GET /api/v1/devices, got $devices_api"
+            exit 1
+          fi
+          echo "data created before the restart is still served: $devices_api device(s), $owners_before owner(s)"
 
       - name: Dump Docker Compose logs
         if: failure()

@@ -8,7 +8,7 @@
 
 use crate::backoff::UploadOutcome;
 use crate::battery::{BatterySnapshot, BatteryTier, classify_battery_tier_with_hysteresis};
-use crate::config::DeviceConfig;
+use crate::config::{ConfigError, DeviceConfig};
 use crate::policy::{compute_sleep_seconds, next_stationary_state};
 use crate::ports::{
     BatteryReader, PositionSource, QueuePushOutcome, TelemetryQueuePort, TelemetryUplink, WakeClock,
@@ -92,7 +92,9 @@ pub struct WakePorts<'a, G, U, Q, B, C> {
 pub enum SkipReason {
     /// The boot-loop breaker is tripped: no peripheral is touched.
     BootLoop,
-    /// The battery is critical: GNSS is skipped to save energy.
+    /// The battery is (still) critical: GNSS is skipped to save energy. The
+    /// wake that enters the critical tier is the exception: it takes one
+    /// last-gasp fix (see [`run_wake_cycle`]).
     CriticalBattery,
 }
 
@@ -210,7 +212,9 @@ pub struct WakeSummary {
     /// A newer, valid configuration received from the backend. The board
     /// persists it (`storage::ConfigStore::save`) and applies it next wake.
     pub config_update: Option<DeviceConfig>,
-    /// Configuration updates that were received but rejected.
+    /// Configuration updates that were received but rejected (invalid, for
+    /// another device, or older than the running version). Echoes of the
+    /// running version are not counted.
     pub config_updates_rejected: u8,
     /// Seconds to deep-sleep before the next wake.
     pub next_sleep_s: u32,
@@ -260,9 +264,14 @@ impl WakeSummary {
 /// 3. Reads the battery and applies tier hysteresis
 ///    ([`classify_battery_tier_with_hysteresis`]) against
 ///    [`RtcState::last_battery_tier`]. A failed read keeps the previous tier.
-/// 4. [`BatteryTier::Critical`]: skips GNSS and allows a single upload
-///    request, then sleeps [`crate::policy::CRITICAL_SLEEP_S`] (or until the
-///    backoff expires, if later).
+/// 4. [`BatteryTier::Critical`]: allows a single upload request, then
+///    sleeps [`crate::policy::CRITICAL_SLEEP_S`] (or until the backoff
+///    expires, if later). GNSS is skipped, except on the wake that *enters*
+///    the critical tier: that one takes a single **last-gasp fix**, so the
+///    backend receives the critical battery level (and raises its
+///    `critical_battery` alert, which needs a point with `battery_pct <= 10`)
+///    together with the last known position. Without it the owner would
+///    never learn that the collar is about to die.
 /// 5. Otherwise:
 ///    - **GNSS** with the warm timeout if a previous fix is known, cold
 ///      otherwise. A fix gets the battery level attached, updates
@@ -273,6 +282,9 @@ impl WakeSummary {
 ///    - **Upload**, strictly after GNSS (the SIM7080G shares one RF front end
 ///      between GNSS and LTE), only if the backoff has expired and the queue
 ///      is not empty, for at most `max_batches_per_wake` requests:
+///      - Only the fixes the request carried count
+///        ([`crate::ports::UplinkResponse::fixes_sent`]); the rest stays
+///        queued for the next request.
 ///      - `Accepted` / `DuplicateAccepted`: pop the batch, reset the backoff.
 ///      - `MalformedRejected`: a multi-fix batch is retried one fix at a
 ///        time to isolate the offender; a rejected single fix is popped and
@@ -284,6 +296,11 @@ impl WakeSummary {
 /// 6. Computes the next sleep ([`compute_sleep_seconds`]) and advances
 ///    [`RtcState::monotonic_secs`] to the projected start of the next wake
 ///    (`now + sleep`).
+///
+/// A configuration piggybacked on a response becomes
+/// [`WakeSummary::config_update`] if [`DeviceConfig::check_update`] accepts
+/// it; an echo of the running version is ignored, anything else is counted
+/// in [`WakeSummary::config_updates_rejected`].
 ///
 /// An invalid `config` is replaced by [`DeviceConfig::DEFAULT`] (flagged in
 /// [`WakeSummary::config_fallback`]); the cycle itself never fails.
@@ -334,6 +351,7 @@ where
     };
 
     // 3. Battery tier with hysteresis.
+    let previous_tier = rtc.last_battery_tier;
     match battery.read_battery().await {
         Ok(Some(snapshot)) => {
             summary.battery = Some(snapshot);
@@ -352,8 +370,13 @@ where
     summary.mode = mode;
 
     let max_requests = if tier == BatteryTier::Critical {
-        // 4. Survival: no GNSS, a single upload request at most.
-        summary.gnss = GnssOutcome::Skipped(SkipReason::CriticalBattery);
+        // 4. Survival: a single upload request at most, and no GNSS except
+        //    one last-gasp fix on entering the tier.
+        if previous_tier == BatteryTier::Critical {
+            summary.gnss = GnssOutcome::Skipped(SkipReason::CriticalBattery);
+        } else {
+            acquire_and_queue(rtc, config, gnss, queue, summary.battery, &mut summary).await;
+        }
         1
     } else {
         // 5a. GNSS first: LTE and GNSS share the SIM7080G RF front end.
@@ -505,21 +528,33 @@ async fn flush_queue<U, Q, C>(
         report.requests = report.requests.saturating_add(1);
         let result = uplink.upload(batch).await;
         let at = now.get();
-        let response = match result {
-            Ok(response) => response,
-            Err(_) => {
-                rtc.backoff.record_transient_failure(at, rtc.boot_count);
-                report.status = FlushStatus::TransportError;
-                return;
-            }
+        // Fixes the request actually carried (the oldest `count` at most).
+        let sent = match result {
+            Ok(response) => match response.fixes_sent {
+                None => Some((response, count)),
+                Some(0) => None,
+                Some(sent) => Some((response, sent.min(count))),
+            },
+            Err(_) => None,
+        };
+        let Some((response, count)) = sent else {
+            // No status, or nothing was sent: keep the data, back off.
+            rtc.backoff.record_transient_failure(at, rtc.boot_count);
+            report.status = FlushStatus::TransportError;
+            return;
         };
 
         if let Some(candidate) = response.config_update {
             let newest = summary.config_update.as_ref().unwrap_or(config);
-            if newest.check_update(&candidate).is_ok() {
-                summary.config_update = Some(candidate);
-            } else {
-                summary.config_updates_rejected = summary.config_updates_rejected.saturating_add(1);
+            match newest.check_update(&candidate) {
+                Ok(()) => summary.config_update = Some(candidate),
+                // Every upload response echoes the current configuration;
+                // the version already running is not an update.
+                Err(ConfigError::StaleVersion { current, offered }) if current == offered => {}
+                Err(_) => {
+                    summary.config_updates_rejected =
+                        summary.config_updates_rejected.saturating_add(1);
+                }
             }
         }
 

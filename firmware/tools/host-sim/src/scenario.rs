@@ -192,7 +192,7 @@ pub const PLAN: [WakePlan; 10] = [
             bogus_date: true,
         }),
     ),
-    WakePlan::new("battery critical", 9, FixPlan::at(600)),
+    WakePlan::new("battery critical: one last-gasp fix", 9, FixPlan::at(600)),
     WakePlan {
         panics_before: BOOT_LOOP_PANIC_THRESHOLD,
         ..WakePlan::new(

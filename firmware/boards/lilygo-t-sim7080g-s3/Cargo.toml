@@ -27,11 +27,15 @@ bench = false
 
 [dependencies]
 tracker-core = { path = "../../crates/tracker-core" }
-# `sim`: the in-memory SIM7080G and AXP2101 used by the on-target M2
-# self-tests (no real modem pin or PMU register is touched).
+# `sim`: the in-memory SIM7080G and AXP2101 used by the on-target
+# self-tests. The real modem and PMU go through the same drivers
+# (`modem_hw`, `init_t_sim7080g_s3`).
 sim7080g = { path = "../../crates/sim7080g", features = ["sim"] }
 axp2101 = { path = "../../crates/axp2101", features = ["sim"] }
 storage = { path = "../../crates/storage" }
+# The async NOR flash traits `storage` is generic over; `flash` implements
+# them for the `config` and `telemetry` partitions.
+embedded-storage-async = "0.4.2"
 
 # `unstable`: esp-hal's `embedded-io-async` 0.7 impls for the async UART
 # (`sim7080g::Transport`). Already enabled transitively by esp-rtos; named
@@ -39,10 +43,15 @@ storage = { path = "../../crates/storage" }
 esp-hal = { version = "~1.2.3", features = ["esp32s3", "log-04", "unstable"] }
 esp-rtos = { version = "0.4.0", features = ["esp32s3", "embassy", "log-04"] }
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3", "log-04"] }
+# Raw SPI NOR access (the version esp-bootloader-esp-idf 0.6 already uses).
+esp-storage = { version = "0.10.0", features = ["esp32s3"] }
 esp-println = { version = "0.18.0", features = ["esp32s3", "log-04"] }
 esp-backtrace = { version = "0.20.0", features = ["esp32s3", "panic-handler", "println"] }
 embassy-executor = { version = "0.10.0", features = ["log"] }
 embassy-time = { version = "0.5.0", features = ["log"] }
+# Async mutex sharing the PMU between the battery reader and the modem rails
+# (the version esp-rtos 0.4 already uses).
+embassy-sync = "0.8.0"
 log = "0.4.27"
 
 [profile.dev]

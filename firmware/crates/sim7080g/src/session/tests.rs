@@ -1,0 +1,487 @@
+//! Port-adapter tests: the adapters over the simulated SIM7080G, alone and
+//! driven by the real `tracker_core::run_wake_cycle`.
+
+use std::collections::VecDeque;
+use std::string::String;
+use std::vec::Vec;
+
+use embassy_futures::block_on;
+use tracker_core::cycle::{FlushStatus, GnssOutcome};
+use tracker_core::ports::{BatteryReader, QueuePushOutcome, TelemetryQueuePort, WakeClock};
+use tracker_core::{
+    BatteryPercent, BatterySnapshot, Coordinates, DeviceConfig, MicroDegrees, RtcState,
+    TrackingMode, UnixTime, WakePorts, run_wake_cycle,
+};
+
+use super::*;
+use crate::http::{MAX_HTTP_BODY_BYTES, TlsConfig};
+use crate::sim::{
+    Hang, NO_FIX_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimConfig, SimControl, SimModem, SimUart,
+};
+
+type Slot<'a> = RefCell<ModemSlot<SimUart<'a>, SimControl<'a>>>;
+
+const DEVICE: [u8; 16] = [
+    0x5e, 0x7a, 0x3c, 0x10, 0x9b, 0x2d, 0x4f, 0x61, 0x8a, 0x07, 0xc4, 0x3e, 0x52, 0xd1, 0x96, 0x0f,
+];
+const DEVICE_TEXT: &str = "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f";
+
+const ENDPOINT: HttpEndpoint<'static> = HttpEndpoint {
+    base_url: "https://api.pet-tracker.test",
+    tls: TlsConfig::Tls12 {
+        ca_cert_name: "ca.pem",
+    },
+    bearer_token: Some("ptk_0123456789abcdef"),
+};
+
+fn settings() -> SessionSettings<'static> {
+    SessionSettings::new(DEVICE, ENDPOINT, CellularConfig::new("iot.test"))
+}
+
+fn slot(sim: &SimModem) -> Slot<'_> {
+    RefCell::new(ModemSlot::Off(Modem::new(sim.uart(), sim.control())))
+}
+
+fn state(slot: &Slot<'_>) -> Option<StateKind> {
+    slot.try_borrow().ok().and_then(|slot| slot.state())
+}
+
+fn transcript(sim: &SimModem) -> String {
+    let mut buf = [0_u8; SIM_TRANSCRIPT_CAPACITY];
+    let len = sim.transcript(&mut buf);
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
+fn config_json(version: u32, mode: &str) -> String {
+    std::format!(
+        r#"{{"device_id":"{DEVICE_TEXT}","config_version":{version},"tracking_mode":"{mode}","normal_interval_s":300,"live_interval_s":30,"eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,"gnss_timeout_warm_s":45,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}}"#
+    )
+}
+
+/// A `201` batch answer with `rows` echoed telemetry rows before the config.
+fn created(rows: usize, config: &str) -> String {
+    let row = std::format!(
+        r#"{{"device_id":"{DEVICE_TEXT}","recorded_at":"2026-12-14T14:30:00Z","received_at":"2026-12-14T14:30:01.204Z","latitude":-34.6037,"longitude":-58.3816,"altitude_m":25.5,"accuracy_m":4.5,"speed_mps":1.25,"battery_pct":87,"signal_rssi":null}}"#
+    );
+    let rows: Vec<String> = (0..rows).map(|_| row.clone()).collect();
+    std::format!(
+        r#"{{"accepted":{n},"duplicates":0,"telemetry":[{}],"geofence_status":[],"alerts_triggered":[],"config":{config}}}"#,
+        rows.join(","),
+        n = rows.len()
+    )
+}
+
+fn fix(secs: u32) -> TelemetryFix {
+    TelemetryFix::new(
+        Coordinates::new(
+            MicroDegrees::new(-34_603_700),
+            MicroDegrees::new(-58_381_600),
+        )
+        .unwrap(),
+        UnixTime::from_secs(secs),
+    )
+    .with_altitude_m(25.5)
+    .unwrap()
+    .with_accuracy_m(4.5)
+    .unwrap()
+    .with_speed_mps(1.25)
+    .unwrap()
+    .with_battery(BatteryPercent::new(87).unwrap())
+    .with_signal_rssi_dbm(-85)
+}
+
+#[test]
+fn fix_then_upload_then_graceful_power_off() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let (mut gnss, mut uplink) = (session.position_source(), session.uplink());
+    let config = config_json(2, "live");
+    assert!(sim.set_http_response(201, created(1, &config).as_bytes()));
+
+    let fix = block_on(gnss.acquire_fix(30)).unwrap();
+    assert_eq!(state(&slot), Some(StateKind::Idle), "GNSS stopped, RF free");
+    assert!(!sim.snapshot().antenna && !sim.snapshot().gnss_on);
+
+    let response = block_on(uplink.upload(&[fix])).unwrap();
+    assert_eq!(response.outcome, UploadOutcome::Accepted);
+    assert_eq!(response.fixes_sent, Some(1));
+    let update = response.config_update.unwrap();
+    assert_eq!(update.config_version, 2);
+    assert_eq!(update.tracking_mode, TrackingMode::Live);
+    assert_eq!(update.device_id, DEVICE);
+    assert_eq!(state(&slot), Some(StateKind::CellularActive));
+
+    // The body on the wire is exactly the batch encoding.
+    let mut expected = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let (len, packed) = encode_telemetry_batch_json(&DEVICE, &[fix], &mut expected).unwrap();
+    assert_eq!(packed, 1);
+    let mut sent = [0_u8; MAX_HTTP_BODY_BYTES];
+    let sent_len = sim.last_body(&mut sent);
+    assert_eq!(&sent[..sent_len], &expected[..len]);
+    let log = transcript(&sim);
+    assert!(
+        log.contains("AT+SHREQ=\"/api/v1/telemetry/batch\",3"),
+        "{log}"
+    );
+    let gnss_off = log.find("AT+CGNSPWR=0").unwrap();
+    let attach = log.find("AT+CNACT=0,1").unwrap();
+    assert!(gnss_off < attach, "GNSS released before LTE attaches");
+
+    let report = block_on(session.power_off()).unwrap();
+    assert!(report.graceful && report.rails_off);
+    assert_eq!(state(&slot), Some(StateKind::PoweredOff));
+    assert!(!sim.snapshot().dc3);
+    let stats = session.stats();
+    assert_eq!(
+        (
+            stats.power_ons,
+            stats.gnss_sessions,
+            stats.attaches,
+            stats.requests
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(stats.last_status, Some(201));
+    assert_eq!(stats.last_config_error, None);
+}
+
+#[test]
+fn multi_kilobyte_responses_are_read_in_chunks() {
+    let sim = SimModem::new(SimConfig {
+        max_read_chunk: 7,
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let body = created(16, &config_json(3, "eco"));
+    assert!(body.len() > 4 * SHREAD_CHUNK, "{}", body.len());
+    assert!(sim.set_http_response(201, body.as_bytes()));
+
+    let response = block_on(session.uplink().upload(&[fix(1_797_258_600)])).unwrap();
+    assert_eq!(response.config_update.map(|c| c.config_version), Some(3));
+    let stats = session.stats();
+    assert_eq!(
+        usize::from(stats.last_reads),
+        body.len().div_ceil(SHREAD_CHUNK)
+    );
+    let log = transcript(&sim);
+    assert!(log.contains("AT+SHREAD=0,512"), "{log}");
+    assert!(log.contains("AT+SHREAD=512,512"), "{log}");
+}
+
+const SHREAD_CHUNK: usize = crate::http::SHREAD_CHUNK_BYTES;
+
+#[test]
+fn reading_stops_once_the_root_object_closes() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    // The config comes first, then kilobytes the extractor does not need...
+    // except that the root only closes at the end, so instead pad *after*
+    // the root object: the modem reports the full length.
+    let mut body = std::format!(r#"{{"config":{}}}"#, config_json(4, "normal")).into_bytes();
+    body.extend(core::iter::repeat_n(b' ', 3 * SHREAD_CHUNK));
+    assert!(sim.set_http_response(201, &body));
+    let response = block_on(session.uplink().upload(&[fix(1_797_258_600)])).unwrap();
+    assert_eq!(response.config_update.map(|c| c.config_version), Some(4));
+    assert_eq!(
+        session.stats().last_reads,
+        1,
+        "no chunk after the root closed"
+    );
+}
+
+#[test]
+fn conflict_answers_are_duplicates_with_a_config() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let body = std::format!(
+        r#"{{"error":"All telemetry points in batch have already been received","accepted":0,"duplicates":2,"config":{}}}"#,
+        config_json(2, "live")
+    );
+    assert!(sim.set_http_response(409, body.as_bytes()));
+    let response = block_on(session.uplink().upload(&[fix(1), fix(2)])).unwrap();
+    assert_eq!(response.outcome, UploadOutcome::DuplicateAccepted);
+    assert_eq!(response.fixes_sent, Some(2));
+    assert_eq!(response.config_update.map(|c| c.config_version), Some(2));
+}
+
+#[test]
+fn rejections_skip_the_body() {
+    for (status, outcome) in [
+        (401, UploadOutcome::AuthOrDeviceRejected),
+        (403, UploadOutcome::AuthOrDeviceRejected),
+        (400, UploadOutcome::MalformedRejected),
+        (503, UploadOutcome::TransientFailure),
+    ] {
+        let sim = SimModem::new(SimConfig::DEFAULT);
+        let slot = slot(&sim);
+        let session = ModemSession::new(&slot, settings());
+        assert!(sim.set_http_response(status, br#"{"error":"Invalid device token"}"#));
+        let response = block_on(session.uplink().upload(&[fix(1)])).unwrap();
+        assert_eq!(response.outcome, outcome, "{status}");
+        assert_eq!(response.config_update, None);
+        assert!(!sim.transcript_contains("AT+SHREAD"), "{status}");
+        assert_eq!(session.stats().last_config_error, None);
+    }
+}
+
+#[test]
+fn an_unusable_config_is_recorded_but_not_fatal() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    assert!(sim.set_http_response(201, br#"{"accepted":1,"duplicates":0}"#));
+    let response = block_on(session.uplink().upload(&[fix(1)])).unwrap();
+    assert_eq!(response.outcome, UploadOutcome::Accepted);
+    assert_eq!(response.config_update, None);
+    assert_eq!(
+        session.stats().last_config_error,
+        Some(ConfigParseError::NotFound)
+    );
+}
+
+#[test]
+fn batches_are_packed_by_bytes() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let fixes: Vec<_> = (0..8).map(|i| fix(1_797_258_600 + i)).collect();
+    let response = block_on(session.uplink().upload(&fixes)).unwrap();
+    assert_eq!(
+        response.fixes_sent,
+        Some(5),
+        "five full GNSS fixes per 960 B"
+    );
+    let mut sent = [0_u8; MAX_HTTP_BODY_BYTES];
+    let len = sim.last_body(&mut sent);
+    assert!(len <= SAFE_BATCH_BODY_BYTES);
+    assert_eq!(
+        <ModemUplink<'_, '_, SimUart<'_>, SimControl<'_>> as TelemetryUplink>::MAX_BATCH_FIXES,
+        tracker_core::cycle::MAX_BATCH_FIXES
+    );
+}
+
+#[test]
+fn a_dropped_pdp_context_is_reestablished_on_the_next_upload() {
+    let sim = SimModem::new(SimConfig {
+        drop_pdp_on_request: true,
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let mut uplink = session.uplink();
+    assert_eq!(
+        block_on(uplink.upload(&[fix(1)])),
+        Err(SessionError::Modem(ModemError::PdpDeactivated))
+    );
+    assert_eq!(state(&slot), Some(StateKind::CellularActive));
+    sim.configure(|config| config.drop_pdp_on_request = false);
+    let response = block_on(uplink.upload(&[fix(1)])).unwrap();
+    assert!(response.outcome.is_ack());
+    assert_eq!(session.stats().attaches, 2);
+    assert_eq!(session.stats().last_error, Some(ModemError::PdpDeactivated));
+}
+
+#[test]
+fn no_fix_leaves_the_modem_idle_with_the_antenna_off() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    assert!(sim.set_gnss_report(NO_FIX_CGNSINF));
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let result = block_on(session.position_source().acquire_fix(10));
+    assert!(matches!(
+        result,
+        Err(SessionError::Modem(ModemError::NoFix { .. }))
+    ));
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert!(!sim.snapshot().antenna);
+}
+
+#[test]
+fn a_dead_modem_is_parked_powered_off() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    sim.set_hang(Hang::Forever);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    assert!(block_on(session.position_source().acquire_fix(10)).is_err());
+    assert_eq!(state(&slot), Some(StateKind::PoweredOff));
+    assert!(block_on(session.uplink().upload(&[fix(1)])).is_err());
+    assert_eq!(state(&slot), Some(StateKind::PoweredOff));
+    assert!(!sim.snapshot().dc3, "rails cut");
+    let report = block_on(session.power_off()).unwrap();
+    assert!(report.rails_off);
+}
+
+#[test]
+fn power_off_from_gnss_or_cellular() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let idle = block_on(Modem::new(sim.uart(), sim.control()).power_on()).unwrap();
+    let gnss = block_on(idle.start_gnss()).unwrap();
+    let gnss_slot = RefCell::new(ModemSlot::Gnss(gnss));
+    let session = ModemSession::new(&gnss_slot, settings());
+    let report = block_on(session.power_off()).unwrap();
+    assert!(report.graceful && report.rails_off);
+    assert!(!sim.snapshot().antenna);
+
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    block_on(session.uplink().upload(&[fix(1)])).unwrap();
+    let report = block_on(session.power_off()).unwrap();
+    assert!(report.graceful && report.rails_off);
+    assert!(!sim.snapshot().pdp_active);
+}
+
+#[test]
+fn an_unavailable_slot_is_an_error_not_a_panic() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let lost: Slot<'_> = RefCell::new(ModemSlot::InUse);
+    let session = ModemSession::new(&lost, settings());
+    assert_eq!(
+        block_on(session.position_source().acquire_fix(10)),
+        Err(SessionError::Unavailable)
+    );
+    assert_eq!(
+        block_on(session.uplink().upload(&[fix(1)])),
+        Err(SessionError::Unavailable)
+    );
+    assert_eq!(
+        block_on(session.power_off()),
+        Err(SessionError::Unavailable)
+    );
+
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let borrowed = slot.borrow();
+    assert_eq!(
+        block_on(session.uplink().upload(&[fix(1)])),
+        Err(SessionError::Unavailable)
+    );
+    drop(borrowed);
+    assert_eq!(state(&slot), Some(StateKind::PoweredOff), "untouched");
+    assert_eq!(sim.stats().boots, 0);
+}
+
+#[test]
+fn an_empty_batch_is_refused_before_any_io() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    assert_eq!(
+        block_on(session.uplink().upload(&[])),
+        Err(SessionError::Encode(ModemError::InvalidArgument("fixes")))
+    );
+    assert_eq!(sim.stats().commands, 0);
+}
+
+#[test]
+fn debug_output_redacts_the_token() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let rendered = std::format!("{session:?} {:?}", slot.borrow());
+    assert!(!rendered.contains("ptk_"), "{rendered}");
+    assert!(rendered.contains("<redacted>"));
+    assert!(rendered.contains("PoweredOff"));
+}
+
+// ---------------------------------------------------------------------------
+// The real wake cycle over the adapters.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RamQueue(VecDeque<TelemetryFix>);
+
+impl TelemetryQueuePort for RamQueue {
+    type Error = ();
+
+    async fn push(&mut self, fix: &TelemetryFix) -> Result<QueuePushOutcome, ()> {
+        self.0.push_back(*fix);
+        Ok(QueuePushOutcome::Stored)
+    }
+
+    async fn peek(&mut self) -> Result<Option<TelemetryFix>, ()> {
+        Ok(self.0.front().copied())
+    }
+
+    async fn pop(&mut self) -> Result<Option<TelemetryFix>, ()> {
+        Ok(self.0.pop_front())
+    }
+
+    async fn peek_batch(&mut self, out: &mut [TelemetryFix]) -> Result<usize, ()> {
+        let mut copied = 0;
+        for (slot, fix) in out.iter_mut().zip(&self.0) {
+            *slot = *fix;
+            copied += 1;
+        }
+        Ok(copied)
+    }
+}
+
+struct Battery(u8);
+
+impl BatteryReader for Battery {
+    type Error = ();
+
+    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, ()> {
+        Ok(Some(BatterySnapshot {
+            level: BatteryPercent::new(self.0).unwrap(),
+            charging: false,
+        }))
+    }
+}
+
+struct Clock;
+
+impl WakeClock for Clock {
+    fn elapsed_s(&mut self) -> u32 {
+        0
+    }
+}
+
+#[test]
+fn run_wake_cycle_drives_the_modem_end_to_end() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    assert!(sim.set_http_response(201, created(7, &config_json(2, "live")).as_bytes()));
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let mut queue = RamQueue::default();
+    // Six fixes buffered while offline, plus the one this wake acquires.
+    for i in 0..6 {
+        queue.0.push_back(fix(1_797_250_000 + i));
+    }
+    let config = DeviceConfig {
+        device_id: DEVICE,
+        config_version: 1,
+        ..DeviceConfig::DEFAULT
+    };
+    let mut rtc = RtcState::DEFAULT;
+    let summary = block_on(run_wake_cycle(
+        &mut rtc,
+        &config,
+        WakePorts {
+            gnss: &mut session.position_source(),
+            uplink: &mut session.uplink(),
+            queue: &mut queue,
+            battery: &mut Battery(64),
+            clock: &mut Clock,
+        },
+    ));
+    assert!(matches!(summary.gnss, GnssOutcome::Fixed { .. }));
+    assert_eq!(summary.flush.status, FlushStatus::Drained);
+    assert_eq!(summary.flush.accepted, 7);
+    assert_eq!(summary.flush.requests, 2, "5 fixes, then 2");
+    assert!(queue.0.is_empty());
+    let update = summary.config_update.unwrap();
+    assert_eq!(
+        (update.config_version, update.tracking_mode),
+        (2, TrackingMode::Live)
+    );
+    let fix = summary.fix.unwrap();
+    assert_eq!(fix.battery().map(BatteryPercent::get), Some(64));
+    assert!(block_on(session.power_off()).unwrap().rails_off);
+    assert_eq!(session.stats().attaches, 1, "one attach for both requests");
+}

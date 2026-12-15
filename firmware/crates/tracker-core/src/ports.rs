@@ -41,15 +41,25 @@ pub struct UplinkResponse {
     /// it only if [`DeviceConfig::check_update`] passes, and hands it to the
     /// board for persisting (see [`crate::cycle::WakeSummary::config_update`]).
     pub config_update: Option<DeviceConfig>,
+    /// How many of the offered fixes (the oldest ones) the request actually
+    /// carried. `None` means all of them.
+    ///
+    /// An uplink whose body budget is bytes rather than fixes (the SIM7080G
+    /// sends at most 960 B) packs as many fixes as fit and reports the count
+    /// here; the wake cycle then pops, counts or isolates exactly that many,
+    /// and the rest stays queued for the next request. `Some(0)` is treated
+    /// as a transport failure (nothing was sent, nothing is popped).
+    pub fixes_sent: Option<usize>,
 }
 
 impl UplinkResponse {
-    /// A response without a configuration update.
+    /// A response without a configuration update, covering the whole batch.
     #[must_use]
     pub const fn new(outcome: UploadOutcome) -> Self {
         Self {
             outcome,
             config_update: None,
+            fixes_sent: None,
         }
     }
 
@@ -57,6 +67,13 @@ impl UplinkResponse {
     #[must_use]
     pub const fn with_config_update(mut self, config: DeviceConfig) -> Self {
         self.config_update = Some(config);
+        self
+    }
+
+    /// Records that only the oldest `count` fixes of the batch were sent.
+    #[must_use]
+    pub const fn with_fixes_sent(mut self, count: usize) -> Self {
+        self.fixes_sent = Some(count);
         self
     }
 }
@@ -71,13 +88,16 @@ pub trait TelemetryUplink {
     /// context, TCP/TLS, timeout).
     type Error;
 
-    /// Most fixes one request may carry. The default, 4, keeps a JSON batch
-    /// within the SIM7080G's 960-byte body budget
-    /// (`sim7080g::SAFE_BATCH_BODY_BYTES`). The wake cycle also caps it at
-    /// [`crate::cycle::MAX_BATCH_FIXES`].
+    /// Most fixes one request may be offered. The default, 4, is the number
+    /// of worst-case fixes that always fit the SIM7080G's 960-byte batch body
+    /// (`sim7080g::json::GUARANTEED_BATCH_FIXES`), so an uplink that sends
+    /// whole batches never needs [`UplinkResponse::fixes_sent`]. Uplinks that
+    /// pack by bytes offer more and report how many they sent. The wake cycle
+    /// caps it at [`crate::cycle::MAX_BATCH_FIXES`].
     const MAX_BATCH_FIXES: usize = 4;
 
-    /// Uploads `batch` (oldest first, at most [`Self::MAX_BATCH_FIXES`]).
+    /// Uploads `batch` (oldest first, at most [`Self::MAX_BATCH_FIXES`]), or
+    /// its oldest [`UplinkResponse::fixes_sent`] fixes.
     ///
     /// `Ok` carries the backend's verdict, including rejections; the wake
     /// cycle decides whether to pop, drop, or back off.

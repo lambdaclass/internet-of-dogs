@@ -26,7 +26,19 @@
 //! - [`pmu_bring_up`]: `init_t_sim7080g_s3` on the simulated AXP2101
 //!   register file (`axp2101::sim::SimPmu`), checking that DC1 is never
 //!   touched and that a BLDO1 disable is refused before any I2C traffic.
+//!
+//! Milestone 3 (the backend protocol, still against simulators):
+//!
+//! - [`config_downlink`]: a real-shaped `201` batch answer, fed in odd-sized
+//!   chunks through the streaming [`ConfigExtractor`]; the root `"config"`
+//!   member (not the decoys inside the echoed rows) must decode to v2/Live.
+//! - [`session_round_trip`]: the `tracker-core` port adapters
+//!   (`sim7080g::ModemSession`) over the simulated SIM7080G: GNSS fix,
+//!   `POST /api/v1/telemetry/batch`, the >1 KiB answer read back with
+//!   chunked `AT+SHREAD=<offset>,<len>`, the piggybacked config adopted, and
+//!   a graceful power-off with both rails off.
 
+use core::cell::RefCell;
 use core::convert::Infallible;
 use core::ops::Range;
 
@@ -36,8 +48,9 @@ use axp2101::{Axp2101, ControllableRail, RailError};
 use embassy_time::Instant;
 use sim7080g::sim::{SimConfig, SimModem};
 use sim7080g::{
-    CellularConfig, GnssCriteria, HttpEndpoint, Modem, SAFE_BATCH_BODY_BYTES, TELEMETRY_PATH,
-    TlsConfig, encode_telemetry_json, parse_cgnsinf,
+    CellularConfig, ConfigExtractor, GnssCriteria, HttpEndpoint, Modem, ModemSession, ModemSlot,
+    SAFE_BATCH_BODY_BYTES, SHREAD_CHUNK_BYTES, SessionSettings, TELEMETRY_PATH, TlsConfig,
+    encode_telemetry_json, parse_cgnsinf,
 };
 use storage::codec::{CONFIG_RECORD_LEN, FIX_RECORD_MAX_LEN};
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash};
@@ -47,7 +60,8 @@ use tracker_core::ports::{
 };
 use tracker_core::{
     BackoffState, BatteryPercent, BatteryTier, Coordinates, DeviceConfig, FixError, MicroDegrees,
-    RtcState, TelemetryFix, UnixTime, UploadOutcome, WakePorts, WakeSummary, run_wake_cycle,
+    RtcState, TelemetryFix, TrackingMode, UnixTime, UploadOutcome, WakePorts, WakeSummary,
+    run_wake_cycle,
 };
 
 /// RAM stand-in for the flash partitions: two 4 KiB sectors for the queue,
@@ -375,4 +389,149 @@ pub async fn pmu_bring_up() -> Result<usize, &'static str> {
         return Err("unexpected rail state after bring-up");
     }
     Ok(writes)
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 3
+// ---------------------------------------------------------------------------
+
+/// One echoed telemetry row of a batch answer. Its nested `"config"` member
+/// is a decoy: only the root member counts.
+macro_rules! echoed_row {
+    () => {
+        concat!(
+            r#"{"device_id":"3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b","#,
+            r#""recorded_at":"2026-12-14T14:30:00Z","received_at":"2026-12-14T14:30:01.204Z","#,
+            r#""latitude":-34.6037,"longitude":-58.3816,"altitude_m":25.5,"accuracy_m":5.5,"#,
+            r#""speed_mps":1.25,"battery_pct":null,"signal_rssi":null,"#,
+            r#""config":{"config_version":99,"tracking_mode":"eco"}}"#
+        )
+    };
+}
+
+/// A `201` answer to `POST /api/v1/telemetry/batch` as the backend shapes
+/// it (key order included), long enough to need several `AT+SHREAD` chunks.
+const CREATED_RESPONSE: &str = concat!(
+    r#"{"accepted":1,"duplicates":0,"telemetry":["#,
+    echoed_row!(),
+    ",",
+    echoed_row!(),
+    ",",
+    echoed_row!(),
+    r#"],"geofence_status":[{"zone":"Home Yard","inside":true}],"alerts_triggered":[],"#,
+    r#""config":{"device_id":"3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b","config_version":2,"#,
+    r#""tracking_mode":"live","normal_interval_s":300,"live_interval_s":30,"#,
+    r#""eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,"#,
+    r#""gnss_timeout_warm_s":45,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}}"#
+);
+
+const _: () = assert!(
+    CREATED_RESPONSE.len() > 2 * SHREAD_CHUNK_BYTES,
+    "the self-test answer must span at least three AT+SHREAD chunks"
+);
+
+/// `true` for the configuration [`CREATED_RESPONSE`] carries.
+fn is_expected_config(config: &DeviceConfig) -> bool {
+    config.device_id == SELF_TEST_DEVICE_ID
+        && config.config_version == 2
+        && config.tracking_mode == TrackingMode::Live
+        && config.live_interval_s == 30
+        && config.validate().is_ok()
+}
+
+/// Streams [`CREATED_RESPONSE`] through [`ConfigExtractor`] in 97-byte
+/// chunks. Returns the bytes scanned before the root object closed.
+///
+/// # Errors
+///
+/// The first mismatch.
+pub fn config_downlink() -> Result<usize, &'static str> {
+    let mut extractor = ConfigExtractor::new();
+    for chunk in CREATED_RESPONSE.as_bytes().chunks(97) {
+        extractor.feed(chunk);
+    }
+    if !extractor.is_finished() {
+        return Err("root object not closed");
+    }
+    let config = extractor
+        .finish()
+        .map_err(|_| "root \"config\" not extracted")?;
+    if !is_expected_config(&config) {
+        return Err("wrong config (decoy taken?)");
+    }
+    Ok(extractor.scanned())
+}
+
+/// Outcome of [`session_round_trip`].
+pub struct SessionRun {
+    /// HTTP status of the batch upload.
+    pub http_status: u16,
+    /// `AT+SHREAD` commands that read the answer.
+    pub reads: u16,
+    /// Answer length.
+    pub response_len: usize,
+    /// `config_version` adopted from the answer.
+    pub config_version: u32,
+    /// Virtual time the session took, milliseconds.
+    pub virtual_ms: u64,
+}
+
+/// One fix and one batch upload through the `tracker-core` port adapters
+/// over the simulated SIM7080G, then a graceful power-off.
+///
+/// # Errors
+///
+/// The failing step.
+pub async fn session_round_trip() -> Result<SessionRun, &'static str> {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    if !sim.set_http_response(201, CREATED_RESPONSE.as_bytes()) {
+        return Err("answer exceeds the simulator buffer");
+    }
+    let slot = RefCell::new(ModemSlot::Off(Modem::new(sim.uart(), sim.control())));
+    let session = ModemSession::new(
+        &slot,
+        SessionSettings::new(
+            SELF_TEST_DEVICE_ID,
+            SELF_TEST_ENDPOINT,
+            CellularConfig::new("iot.example"),
+        ),
+    );
+
+    let fix = session
+        .position_source()
+        .acquire_fix(30)
+        .await
+        .map_err(|_| "GNSS fix failed")?;
+    let response = session
+        .uplink()
+        .upload(&[fix])
+        .await
+        .map_err(|_| "batch upload failed")?;
+    if response.outcome != UploadOutcome::Accepted || response.fixes_sent != Some(1) {
+        return Err("upload not acknowledged");
+    }
+    let config = response
+        .config_update
+        .ok_or("piggybacked config not parsed")?;
+    if !is_expected_config(&config) {
+        return Err("wrong piggybacked config");
+    }
+    let stats = session.stats();
+    let expected_reads = CREATED_RESPONSE.len().div_ceil(SHREAD_CHUNK_BYTES);
+    if usize::from(stats.last_reads) != expected_reads {
+        return Err("answer not read in AT+SHREAD chunks");
+    }
+
+    let shutdown = session.power_off().await.map_err(|_| "power_off failed")?;
+    let snapshot = sim.snapshot();
+    if !(shutdown.graceful && shutdown.rails_off) || snapshot.dc3 || snapshot.antenna {
+        return Err("modem not powered down cleanly");
+    }
+    Ok(SessionRun {
+        http_status: stats.last_status.unwrap_or(0),
+        reads: stats.last_reads,
+        response_len: CREATED_RESPONSE.len(),
+        config_version: config.config_version,
+        virtual_ms: snapshot.now_ms,
+    })
 }

@@ -3,15 +3,62 @@
 //! scenario and validates the board partition table. Exits non-zero if a
 //! simulated driver run fails or breaks a power-safety invariant, the
 //! scenario loses a durably queued fix, or the partition table is invalid.
+//!
+//! `host-sim e2e --backend-url http://localhost:8080` runs the milestone 3
+//! end-to-end flow against a real backend; `host-sim e2e --mock` runs it
+//! against the in-process mock backend. Exits non-zero on any failed
+//! expectation.
 
 use std::process::ExitCode;
 
 use host_sim::drivers;
+use host_sim::e2e;
+use host_sim::mock_backend::MockBackend;
 use host_sim::partitions::{self, BOARD_PARTITIONS_CSV, FLASH_SIZE};
 use host_sim::report::Summary;
 use host_sim::scenario;
 
+const USAGE: &str = "usage: host-sim [e2e (--backend-url http://host:port | --mock)]";
+
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        [] => summary(),
+        ["e2e", "--backend-url", url] => run_e2e(url),
+        ["e2e", "--mock"] => match MockBackend::start() {
+            Ok(mock) => run_e2e(&mock.base_url()),
+            Err(error) => {
+                eprintln!("[e2e] cannot start the mock backend: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_e2e(base_url: &str) -> ExitCode {
+    let mut stdout = std::io::stdout();
+    match e2e::run(base_url, &mut stdout) {
+        Ok(report) => {
+            print!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("[e2e] FAIL: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn summary() -> ExitCode {
     print!("{Summary}");
 
     if let Err(error) = check_drivers() {

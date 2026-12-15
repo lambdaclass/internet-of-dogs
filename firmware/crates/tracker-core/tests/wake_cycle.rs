@@ -515,8 +515,39 @@ fn transport_batch_size_is_respected() {
 }
 
 #[test]
+fn entering_critical_takes_one_last_gasp_fix() {
+    let mut rig = Rig::<4>::new();
+    rig.rtc.last_battery_tier = BatteryTier::Low;
+    rig.battery.reading = Ok(Some(snapshot(9, false)));
+    rig.next_fix(fix_at(0, 0, 50));
+    let summary = rig.wake();
+
+    assert_eq!(summary.tier, BatteryTier::Critical);
+    assert_eq!(summary.mode, TrackingMode::Eco);
+    assert!(matches!(summary.gnss, GnssOutcome::Fixed { .. }));
+    let fix = summary.fix.unwrap();
+    assert_eq!(
+        fix.battery().map(BatteryPercent::get),
+        Some(9),
+        "the backend sees the critical level"
+    );
+    assert_eq!(rig.uploads(), vec![vec![50]]);
+    assert_eq!(summary.next_sleep_s, CRITICAL_SLEEP_S);
+
+    // Still critical on the next wake: no GNSS.
+    rig.next_fix(fix_at(0, 0, 51)); // must not be consumed
+    let summary = rig.wake();
+    assert_eq!(
+        summary.gnss,
+        GnssOutcome::Skipped(SkipReason::CriticalBattery)
+    );
+    assert_eq!(rig.gnss.results.len(), 1);
+}
+
+#[test]
 fn critical_battery_skips_gnss_and_uploads_once() {
     let mut rig = Rig::<4>::new();
+    rig.rtc.last_battery_tier = BatteryTier::Critical;
     rig.battery.reading = Ok(Some(snapshot(8, false)));
     rig.backlog(1..=10);
     rig.next_fix(fix_at(0, 0, 99)); // must not be consumed
@@ -703,13 +734,14 @@ fn piggybacked_config_is_accepted_only_when_newer_and_ours() {
     rig.config.device_id = [9; 16];
     rig.config.config_version = 5;
 
+    let echo = rig.config;
     let newer = DeviceConfig {
         config_version: 6,
         tracking_mode: TrackingMode::Live,
         ..rig.config
     };
     let stale = DeviceConfig {
-        config_version: 5,
+        config_version: 4,
         ..newer
     };
     let foreign = DeviceConfig {
@@ -717,7 +749,7 @@ fn piggybacked_config_is_accepted_only_when_newer_and_ours() {
         config_version: 7,
         ..newer
     };
-    let mut offers = vec![stale, newer, foreign].into_iter();
+    let mut offers = vec![echo, stale, newer, foreign].into_iter();
     rig.respond(move |_| {
         let response = UplinkResponse::new(UploadOutcome::Accepted);
         Ok(match offers.next() {
@@ -725,11 +757,102 @@ fn piggybacked_config_is_accepted_only_when_newer_and_ours() {
             None => response,
         })
     });
+    rig.backlog([1, 2, 3]);
+    rig.next_fix(fix_at(0, 0, 4));
+    let summary = rig.wake();
+
+    assert_eq!(summary.flush.requests, 4);
+    assert_eq!(summary.config_update, Some(newer));
+    assert_eq!(
+        summary.config_updates_rejected, 2,
+        "the stale and the foreign offers; the echo of v5 is not an update"
+    );
+}
+
+#[test]
+fn echo_of_the_running_config_is_neither_update_nor_rejection() {
+    let mut rig = Rig::<4>::new();
+    rig.config.device_id = [3; 16];
+    rig.config.config_version = 2;
+    let echo = rig.config;
+    rig.respond(move |_| Ok(UplinkResponse::new(UploadOutcome::Accepted).with_config_update(echo)));
+    rig.next_fix(fix_at(0, 0, 10));
+    let summary = rig.wake();
+    assert_eq!(summary.config_update, None);
+    assert_eq!(summary.config_updates_rejected, 0);
+}
+
+#[test]
+fn partially_sent_batches_pop_only_what_was_sent() {
+    // The uplink is offered up to 8 fixes but its byte budget only takes 3.
+    let mut rig = Rig::<8>::new();
+    rig.respond(|batch| {
+        Ok(UplinkResponse::new(UploadOutcome::Accepted).with_fixes_sent(batch.len().min(3)))
+    });
+    rig.backlog(1..=7);
+    rig.next_fix(fix_at(0, 0, 8));
+    let summary = rig.wake();
+
+    assert_eq!(
+        rig.uploads(),
+        vec![
+            (1..=8).collect::<Vec<_>>(),
+            (4..=8).collect(),
+            (7..=8).collect(),
+        ],
+        "each request re-offers from the first unsent fix"
+    );
+    assert_eq!(summary.flush.status, FlushStatus::Drained);
+    assert_eq!(summary.flush.accepted, 8);
+    assert!(rig.queued().is_empty());
+}
+
+#[test]
+fn an_overstated_sent_count_is_clamped_to_the_batch() {
+    let mut rig = Rig::<2>::new();
+    rig.respond(|_| Ok(UplinkResponse::new(UploadOutcome::Accepted).with_fixes_sent(99)));
+    rig.backlog([1, 2, 3]);
+    rig.next_fix(fix_at(0, 0, 4));
+    let summary = rig.wake();
+    assert_eq!(rig.uploads(), vec![vec![1, 2], vec![3, 4]]);
+    assert_eq!(summary.flush.accepted, 4);
+}
+
+#[test]
+fn nothing_sent_is_a_transport_failure_and_keeps_the_queue() {
+    let mut rig = Rig::<4>::new();
+    rig.respond(|_| Ok(UplinkResponse::new(UploadOutcome::Accepted).with_fixes_sent(0)));
     rig.backlog([1, 2]);
     rig.next_fix(fix_at(0, 0, 3));
     let summary = rig.wake();
+    assert_eq!(summary.flush.status, FlushStatus::TransportError);
+    assert_eq!(summary.flush.accepted, 0);
+    assert_eq!(rig.queued(), vec![1, 2, 3]);
+    assert_eq!(rig.rtc.backoff.consecutive_failures(), 1);
+}
 
-    assert_eq!(summary.flush.requests, 3);
-    assert_eq!(summary.config_update, Some(newer));
-    assert_eq!(summary.config_updates_rejected, 2);
+#[test]
+fn malformed_isolation_covers_only_the_fixes_sent() {
+    // 2 of 3 offered fixes are sent and rejected: those two are retried one
+    // at a time; the third was never part of the rejected request.
+    let mut rig = Rig::<3>::new();
+    rig.respond(|batch| {
+        let secs: Vec<u32> = batch.iter().map(|f| f.recorded_at().as_secs()).collect();
+        Ok(match secs.as_slice() {
+            [_, _, ..] => UplinkResponse::new(UploadOutcome::MalformedRejected).with_fixes_sent(2),
+            [2] => UplinkResponse::new(UploadOutcome::MalformedRejected),
+            _ => UplinkResponse::new(UploadOutcome::Accepted),
+        })
+    });
+    rig.backlog([1, 2]);
+    rig.next_fix(fix_at(0, 0, 3));
+    let summary = rig.wake();
+    assert_eq!(
+        rig.uploads(),
+        vec![vec![1, 2, 3], vec![1], vec![2], vec![3]],
+        "isolation of the 2 sent fixes, then normal batching resumes"
+    );
+    assert_eq!(summary.flush.dropped_malformed, 1);
+    assert_eq!(summary.flush.accepted, 2);
+    assert!(rig.queued().is_empty());
 }

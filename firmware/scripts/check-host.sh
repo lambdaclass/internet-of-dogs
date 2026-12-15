@@ -28,4 +28,9 @@ cargo test --workspace --locked
 step "host-sim summary"
 cargo run --quiet --locked -p host-sim
 
+step "host-sim e2e --mock (in-process HTTP backend on 127.0.0.1, no Docker)"
+# The live variant runs against backend/docker-compose.yml:
+#   cargo run -p host-sim -- e2e --backend-url http://localhost:8080
+cargo run --quiet --locked -p host-sim -- e2e --mock
+
 printf '\nAll host checks passed.\n'

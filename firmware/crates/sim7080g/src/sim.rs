@@ -35,6 +35,10 @@ const CMD_CAPACITY: usize = 384;
 pub const SIM_BODY_CAPACITY: usize = 1024;
 /// Bytes of command transcript kept (later commands are not recorded).
 pub const SIM_TRANSCRIPT_CAPACITY: usize = 2048;
+/// Largest response body [`SimModem::set_http_response`] accepts.
+pub const SIM_RESPONSE_CAPACITY: usize = 8192;
+/// Longest `+CGNSINF` body [`SimModem::set_gnss_report`] accepts.
+pub const SIM_GNSS_REPORT_CAPACITY: usize = 160;
 
 /// PWRKEY hold time that boots the modem.
 const PWRKEY_ON_MS: u64 = 1_000;
@@ -102,9 +106,10 @@ pub struct SimConfig {
     /// `+CGNSINF` bodies returned in turn once GNSS runs with the antenna
     /// powered; the last one repeats.
     pub gnss_reports: &'static [&'static str],
-    /// Status of every HTTP request.
+    /// Status of every HTTP request (unless [`SimModem::set_http_response`]
+    /// overrides it).
     pub http_status: u16,
-    /// Body of every HTTP response.
+    /// Body of every HTTP response (unless overridden likewise).
     pub http_body: &'static [u8],
     /// `AT+SHREQ` drops the PDP context instead of answering.
     pub drop_pdp_on_request: bool,
@@ -162,6 +167,8 @@ pub struct SimStats {
     pub http_requests: u32,
     /// Certificate bytes written through `AT+CFSWFILE`.
     pub cert_bytes: usize,
+    /// `AT+SHREAD` commands answered with data.
+    pub http_reads: u32,
     /// The modem-to-host queue overflowed (a test bug).
     pub rx_overflow: bool,
 }
@@ -278,6 +285,13 @@ struct SimCore {
     cmd_overflow: bool,
     body: [u8; SIM_BODY_CAPACITY],
     body_len: usize,
+    /// Response set at run time; `None`: use the configured one.
+    response_status: Option<u16>,
+    response: [u8; SIM_RESPONSE_CAPACITY],
+    response_len: usize,
+    /// `+CGNSINF` body set at run time; `None`: use the configured reports.
+    gnss_report: Option<usize>,
+    gnss_buf: [u8; SIM_GNSS_REPORT_CAPACITY],
     transcript: [u8; SIM_TRANSCRIPT_CAPACITY],
     transcript_len: usize,
     stats: SimStats,
@@ -307,6 +321,11 @@ impl SimCore {
             cmd_overflow: false,
             body: [0; SIM_BODY_CAPACITY],
             body_len: 0,
+            response_status: None,
+            response: [0; SIM_RESPONSE_CAPACITY],
+            response_len: 0,
+            gnss_report: None,
+            gnss_buf: [0; SIM_GNSS_REPORT_CAPACITY],
             transcript: [0; SIM_TRANSCRIPT_CAPACITY],
             transcript_len: 0,
             stats: SimStats {
@@ -318,6 +337,7 @@ impl SimCore {
                 commands: 0,
                 http_requests: 0,
                 cert_bytes: 0,
+                http_reads: 0,
                 rx_overflow: false,
             },
         }
@@ -701,10 +721,16 @@ impl SimCore {
 
     fn cgnsinf(&mut self) {
         let reports = self.config.gnss_reports;
+        let mut report = [0_u8; SIM_GNSS_REPORT_CAPACITY];
         let body = if !self.gnss_on {
             "0,,,,,,,,,,,,,,,,,,,,"
         } else if !self.antenna {
             NO_FIX_CGNSINF
+        } else if let Some(len) = self.gnss_report {
+            let src = self.gnss_buf.get(..len).unwrap_or(&[]);
+            let dst = report.get_mut(..src.len()).unwrap_or(&mut []);
+            dst.copy_from_slice(src);
+            core::str::from_utf8(dst).unwrap_or(NO_FIX_CGNSINF)
         } else {
             let index = self.gnss_index.min(reports.len().saturating_sub(1));
             self.gnss_index = self.gnss_index.saturating_add(1);
@@ -727,32 +753,64 @@ impl SimCore {
             self.error();
             return;
         }
-        let status = self.config.http_status;
-        let len = self.config.http_body.len();
+        let status = self.response_status.unwrap_or(self.config.http_status);
+        let len = self.response_body().len();
         self.ok();
         self.info(format_args!("+SHREQ: \"POST\",{status},{len}"));
     }
 
+    /// The body of the current HTTP response.
+    fn response_body(&self) -> &[u8] {
+        match self.response_status {
+            Some(_) => self.response.get(..self.response_len).unwrap_or(&[]),
+            None => self.config.http_body,
+        }
+    }
+
+    /// `AT+SHREAD=<offset>,<len>`: up to `len` bytes from `offset`. Like the
+    /// SIM7080G, an offset past the end or a zero length is an `ERROR`.
     fn shread(&mut self, args: &str) {
-        let requested = args
+        let mut fields = args
             .split(',')
-            .nth(1)
-            .and_then(|len| len.parse::<usize>().ok());
-        let Some(requested) = requested.filter(|_| self.http_connected) else {
+            .map(|field| field.trim().parse::<usize>().ok());
+        let (Some(Some(offset)), Some(Some(requested)), None) =
+            (fields.next(), fields.next(), fields.next())
+        else {
             self.error();
             return;
         };
-        let body = self.config.http_body;
-        let len = requested.min(body.len());
+        let total = self.response_body().len();
+        if !self.http_connected || requested == 0 || offset >= total {
+            self.error();
+            return;
+        }
+        let len = requested.min(total - offset);
+        // Copied out first: the response and the RX queue are both fields of
+        // `self`.
+        let mut chunk = [0_u8; 512];
+        let mut sent = 0;
         if !self.config.shread_before_ok {
             self.ok();
         }
         self.info(format_args!("+SHREAD: {len}"));
-        self.rx.push(body.get(..len).unwrap_or(&[]));
+        while sent < len {
+            let start = offset + sent;
+            let step = (len - sent).min(chunk.len());
+            let src = self.response_body().get(start..start + step).unwrap_or(&[]);
+            let dst = chunk.get_mut(..src.len()).unwrap_or(&mut []);
+            dst.copy_from_slice(src);
+            let copied = dst.len();
+            self.rx.push(chunk.get(..copied).unwrap_or(&[]));
+            if copied == 0 {
+                break;
+            }
+            sent += copied;
+        }
         self.rx.push(b"\r\n");
         if self.config.shread_before_ok {
             self.ok();
         }
+        self.stats.http_reads += 1;
     }
 }
 
@@ -835,6 +893,51 @@ impl SimModem {
             core.config.hang = hang;
             core.hung = core.running && !matches!(hang, Hang::None);
         });
+    }
+
+    /// Makes every later HTTP request answer `status` with `body` (instead of
+    /// [`SimConfig::http_status`] / [`SimConfig::http_body`]). Returns
+    /// `false`, changing nothing, if `body` exceeds [`SIM_RESPONSE_CAPACITY`].
+    pub fn set_http_response(&self, status: u16, body: &[u8]) -> bool {
+        self.with(|core| {
+            let Some(dst) = core.response.get_mut(..body.len()) else {
+                return false;
+            };
+            dst.copy_from_slice(body);
+            core.response_len = body.len();
+            core.response_status = Some(status);
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Returns to the configured HTTP response.
+    pub fn clear_http_response(&self) {
+        let _ = self.with(|core| core.response_status = None);
+    }
+
+    /// Makes `AT+CGNSINF` answer `report` (the text after `+CGNSINF: `)
+    /// while the engine runs with the antenna powered, instead of
+    /// [`SimConfig::gnss_reports`]. Returns `false`, changing nothing, if it
+    /// exceeds [`SIM_GNSS_REPORT_CAPACITY`] or contains a line break.
+    pub fn set_gnss_report(&self, report: &str) -> bool {
+        if report.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
+            return false;
+        }
+        self.with(|core| {
+            let Some(dst) = core.gnss_buf.get_mut(..report.len()) else {
+                return false;
+            };
+            dst.copy_from_slice(report.as_bytes());
+            core.gnss_report = Some(report.len());
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Returns to the configured `+CGNSINF` reports.
+    pub fn clear_gnss_report(&self) {
+        let _ = self.with(|core| core.gnss_report = None);
     }
 
     /// Queues raw modem-to-host bytes (e.g. an unsolicited URC).

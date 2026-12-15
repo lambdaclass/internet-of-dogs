@@ -46,13 +46,29 @@ esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3", "log-04"] }
 # Raw SPI NOR access (the version esp-bootloader-esp-idf 0.6 already uses).
 esp-storage = { version = "0.10.0", features = ["esp32s3"] }
 esp-println = { version = "0.18.0", features = ["esp32s3", "log-04"] }
-esp-backtrace = { version = "0.20.0", features = ["esp32s3", "panic-handler", "println"] }
+# Backtrace capture only: the panic handler is the board's own (`src/panic.rs`),
+# which records the crash in RTC memory before it resets.
+esp-backtrace = { version = "0.20.0", features = ["esp32s3", "println"] }
 embassy-executor = { version = "0.10.0", features = ["log"] }
 embassy-time = { version = "0.5.0", features = ["log"] }
 # Async mutex sharing the PMU between the battery reader and the modem rails
 # (the version esp-rtos 0.4 already uses).
 embassy-sync = "0.8.0"
 log = "0.4.27"
+# The atomics esp-hal implements `Persistable` for: the RTC slow-memory images
+# (`src/rtc_mem.rs`) are arrays of `portable_atomic::AtomicU8`, so they need no
+# `static mut` (the version esp-hal 1.2.3 already uses).
+portable-atomic = { version = "1.15.0", default-features = false }
+
+[features]
+# Unprovisioned bench builds only (both are ignored by provisioned builds):
+# - `bench-deep-sleep`: instead of the heartbeat, read the battery once and
+#   deep sleep for 5 s, forever (RTC-memory persistence and wake-source soak).
+# - `bench-panic-test`: a press-and-release of the user button panics, to
+#   exercise the panic handler and the boot-loop breaker. With
+#   `bench-deep-sleep`, a button wake panics once the button is released.
+bench-deep-sleep = []
+bench-panic-test = []
 
 [profile.dev]
 # Unoptimised Xtensa code is too slow and too large to be useful on target.

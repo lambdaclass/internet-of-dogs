@@ -1,5 +1,6 @@
-//! Driver tests against [`SimPmu`], which logs every register write and flags
-//! any write that reaches DC1.
+//! Driver tests against [`SimPmu`], which logs every register write, flags
+//! any write that reaches DC1 and models the write-1-to-clear interrupt
+//! status registers.
 
 use std::vec::Vec;
 
@@ -15,8 +16,19 @@ use crate::sim::{PmuWrite, SimPmu};
 const DCDC_EN: u8 = Register::DcdcEnable.addr();
 const LDO_EN: u8 = Register::LdoEnable0.addr();
 
+const IRQ_EN: [u8; 3] = [
+    Register::IrqEnable1.addr(),
+    Register::IrqEnable2.addr(),
+    Register::IrqEnable3.addr(),
+];
+const IRQ_STS: [u8; 3] = [
+    Register::IrqStatus1.addr(),
+    Register::IrqStatus2.addr(),
+    Register::IrqStatus3.addr(),
+];
+
 /// Registers the driver is allowed to write.
-const WRITABLE: [Register; 8] = [
+const WRITABLE: [Register; 14] = [
     Register::AdcChannelCtrl,
     Register::TsPinCtrl,
     Register::DcdcEnable,
@@ -25,6 +37,12 @@ const WRITABLE: [Register; 8] = [
     Register::Aldo3Voltage,
     Register::Bldo1Voltage,
     Register::Bldo2Voltage,
+    Register::IrqEnable1,
+    Register::IrqEnable2,
+    Register::IrqEnable3,
+    Register::IrqStatus1,
+    Register::IrqStatus2,
+    Register::IrqStatus3,
 ];
 
 fn pmu() -> Axp2101<SimPmu> {
@@ -52,6 +70,12 @@ fn assert_power_safety(bus: &SimPmu, initial: &SimPmu) {
                 write.before & bldo1 == 0 || write.after & bldo1 != 0,
                 "BLDO1 disabled: {write:?}"
             );
+        }
+        if IRQ_STS.contains(&write.addr) {
+            // Write-1-to-clear: only bits that were pending, never an
+            // empty write.
+            assert_ne!(write.after, 0, "empty status clear {write:?}");
+            assert_eq!(write.after & !write.before, 0, "cleared {write:?}");
         }
     }
     assert_eq!(
@@ -314,6 +338,155 @@ fn write_guard_refuses_any_dc1_change() {
 }
 
 // ----------------------------------------------------------------------
+// Interrupts
+// ----------------------------------------------------------------------
+
+#[test]
+fn irq_enable_writes_exactly_the_mask_bytes() {
+    // Power-on: everything disabled, so only INTEN2 changes.
+    let mut pmu = pmu();
+    block_on(pmu.set_irq_enable(IrqMask::SLEEP_WAKE_DEFAULTS)).unwrap();
+    assert_eq!(
+        block_on(pmu.irq_enabled()),
+        Ok(IrqMask::SLEEP_WAKE_DEFAULTS)
+    );
+    let bus = pmu.release();
+    assert_eq!(
+        bus.writes(),
+        &[PmuWrite {
+            addr: Register::IrqEnable2.addr(),
+            before: 0x00,
+            after: 0xC8,
+        }]
+    );
+
+    // Everything enabled (XPowersLib leaves several sources on): all three
+    // registers are rewritten, other sources disabled.
+    let mut bus = SimPmu::new();
+    for addr in IRQ_EN {
+        bus.set_register(addr, 0xFF);
+    }
+    let initial = bus.clone();
+    let mut pmu = Axp2101::new(bus);
+    block_on(pmu.set_irq_enable(IrqMask::SLEEP_WAKE_DEFAULTS)).unwrap();
+    let bus = pmu.release();
+    let written: Vec<(u8, u8)> = bus.writes().iter().map(|w| (w.addr, w.after)).collect();
+    assert_eq!(written, [(0x40, 0x00), (0x41, 0xC8), (0x42, 0x00)]);
+    assert_power_safety(&bus, &initial);
+
+    // Idempotent.
+    let mut bus = bus;
+    bus.clear_log();
+    let mut pmu = Axp2101::new(bus);
+    block_on(pmu.set_irq_enable(IrqMask::SLEEP_WAKE_DEFAULTS)).unwrap();
+    assert_eq!(pmu.release().write_count(), 0);
+}
+
+#[test]
+fn irq_status_is_one_read_and_does_not_clear() {
+    let mut bus = SimPmu::new();
+    bus.raise_irq(IrqMask::VBUS_INSERT.union(IrqMask::WARNING_LEVEL1));
+    let mut pmu = Axp2101::new(bus);
+    let expected = IrqMask::VBUS_INSERT.union(IrqMask::WARNING_LEVEL1);
+    assert_eq!(block_on(pmu.irq_status()), Ok(expected));
+    assert_eq!(block_on(pmu.irq_status()), Ok(expected));
+    let bus = pmu.release();
+    assert_eq!(bus.transactions(), 2);
+    assert_eq!(bus.write_count(), 0);
+}
+
+#[test]
+fn clear_writes_back_only_the_pending_bytes() {
+    let mut bus = SimPmu::new();
+    let pending = IrqMask::VBUS_INSERT
+        .union(IrqMask::PKEY_SHORT)
+        .union(IrqMask::WARNING_LEVEL1);
+    bus.raise_irq(pending);
+    let initial = bus.clone();
+    let mut pmu = Axp2101::new(bus);
+    assert_eq!(block_on(pmu.clear_irq_status()), Ok(pending));
+    let bus = pmu.release();
+    assert_eq!(
+        bus.writes(),
+        &[
+            PmuWrite {
+                addr: Register::IrqStatus1.addr(),
+                before: 0x40,
+                after: 0x40,
+            },
+            PmuWrite {
+                addr: Register::IrqStatus2.addr(),
+                before: 0x88,
+                after: 0x88,
+            },
+        ],
+        "INTSTS3 had nothing pending and is not written"
+    );
+    assert_eq!(bus.irq_status(), IrqMask::NONE);
+    assert_power_safety(&bus, &initial);
+}
+
+#[test]
+fn clear_with_nothing_pending_only_reads() {
+    let mut pmu = pmu();
+    assert_eq!(block_on(pmu.clear_irq_status()), Ok(IrqMask::NONE));
+    let bus = pmu.release();
+    assert_eq!(bus.transactions(), 1);
+    assert_eq!(bus.write_count(), 0);
+}
+
+#[test]
+fn write_one_to_clear_keeps_events_it_did_not_name() {
+    // An event that arrives between the status read and the clear is not in
+    // the clear mask, so it stays pending.
+    let mut bus = SimPmu::new();
+    bus.raise_irq(IrqMask::VBUS_INSERT.union(IrqMask::PKEY_SHORT));
+    let mut pmu = Axp2101::new(bus);
+    block_on(pmu.write_one_to_clear(IrqStatusRegister::Status2, 0x80)).unwrap();
+    assert_eq!(block_on(pmu.irq_status()), Ok(IrqMask::PKEY_SHORT));
+}
+
+#[test]
+fn irq_line_follows_enabled_pending_events() {
+    let mut pmu = pmu();
+    block_on(pmu.set_irq_enable(IrqMask::SLEEP_WAKE_DEFAULTS)).unwrap();
+    let mut bus = pmu.release();
+    assert!(!bus.irq_line_asserted());
+    // Pending but not enabled: no wake.
+    bus.raise_irq(IrqMask::WARNING_LEVEL1);
+    assert!(!bus.irq_line_asserted());
+    bus.raise_irq(IrqMask::PKEY_SHORT);
+    assert!(bus.irq_line_asserted());
+    let mut pmu = Axp2101::new(bus);
+    let cleared = block_on(pmu.clear_irq_status()).unwrap();
+    assert_eq!(cleared, IrqMask::WARNING_LEVEL1.union(IrqMask::PKEY_SHORT));
+    assert!(!pmu.release().irq_line_asserted());
+}
+
+#[test]
+fn irq_calls_surface_bus_errors_without_writing() {
+    let mut bus = SimPmu::new();
+    bus.raise_irq(IrqMask::ALL);
+    bus.set_bus_failure(true);
+    let mut pmu = Axp2101::new(bus);
+    assert_eq!(
+        block_on(pmu.set_irq_enable(IrqMask::ALL)),
+        Err(Error::Bus(ErrorKind::Other))
+    );
+    assert_eq!(
+        block_on(pmu.irq_status()),
+        Err(Error::Bus(ErrorKind::Other))
+    );
+    assert_eq!(
+        block_on(pmu.clear_irq_status()),
+        Err(Error::Bus(ErrorKind::Other))
+    );
+    let bus = pmu.release();
+    assert_eq!(bus.write_count(), 0);
+    assert_eq!(bus.irq_status(), IrqMask::ALL);
+}
+
+// ----------------------------------------------------------------------
 // Board bring-up
 // ----------------------------------------------------------------------
 
@@ -394,6 +567,10 @@ enum Op {
     TsDisable,
     VbatEnable,
     Init,
+    IrqEnable(u32),
+    IrqClear,
+    /// Not a driver call: an interrupt event arrives.
+    IrqRaise(u32),
 }
 
 fn rail() -> impl Strategy<Value = ControllableRail> {
@@ -408,13 +585,16 @@ fn op() -> impl Strategy<Value = Op> {
         Just(Op::TsDisable),
         Just(Op::VbatEnable),
         Just(Op::Init),
+        any::<u32>().prop_map(Op::IrqEnable),
+        Just(Op::IrqClear),
+        any::<u32>().prop_map(Op::IrqRaise),
     ]
 }
 
 proptest! {
     #[test]
     fn no_operation_sequence_touches_dc1(
-        registers in prop::array::uniform8(any::<u8>()),
+        registers in prop::array::uniform14(any::<u8>()),
         dc1_voltage in any::<u8>(),
         ops in prop::collection::vec(op(), 0..24),
     ) {
@@ -442,6 +622,25 @@ proptest! {
                 Op::TsDisable => block_on(pmu.disable_ts_pin_measure()),
                 Op::VbatEnable => block_on(pmu.enable_battery_voltage_measure()),
                 Op::Init => block_on(pmu.init_t_sim7080g_s3()),
+                Op::IrqEnable(bits) => {
+                    let mask = IrqMask::from_bits(bits);
+                    let result = block_on(pmu.set_irq_enable(mask));
+                    prop_assert_eq!(block_on(pmu.irq_enabled()), Ok(mask));
+                    result
+                }
+                Op::IrqClear => {
+                    let before = block_on(pmu.irq_status());
+                    let result = block_on(pmu.clear_irq_status());
+                    prop_assert_eq!(result, before);
+                    prop_assert_eq!(block_on(pmu.irq_status()), Ok(IrqMask::NONE));
+                    result.map(|_| ())
+                }
+                Op::IrqRaise(bits) => {
+                    let mut bus = pmu.release();
+                    bus.raise_irq(IrqMask::from_bits(bits));
+                    pmu = Axp2101::new(bus);
+                    Ok(())
+                }
             };
             prop_assert!(!matches!(result, Err(Error::Bus(_))));
             prop_assert_ne!(result, Err(Error::Rail(RailError::Dc1Protected)));

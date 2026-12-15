@@ -7,6 +7,12 @@
 //! (the ESP32-S3 core supply), so callers can prove the driver never
 //! touches it.
 //!
+//! The interrupt status registers (`0x48..=0x4A`) are write-1-to-clear as
+//! on the real chip: writing a byte clears the bits set in it and leaves the
+//! rest pending. [`SimPmu::raise_irq`] marks events pending, and
+//! [`SimPmu::irq_line_asserted`] reports whether the open-drain `IRQ` pin
+//! would be pulled low (any pending event that is also enabled).
+//!
 //! ```
 //! use axp2101::{sim::SimPmu, Axp2101, ControllableRail, Error, RailError};
 //! # embassy_futures::block_on(async {
@@ -24,6 +30,7 @@
 
 use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, NoAcknowledgeSource, Operation};
 
+use crate::irq::IrqMask;
 use crate::rail::DC1_ENABLE_MASK;
 use crate::register::{DC1_VOLTAGE_ADDR, Register};
 use crate::{CHIP_ID, I2C_ADDR};
@@ -38,7 +45,8 @@ pub struct PmuWrite {
     pub addr: u8,
     /// Value before the write.
     pub before: u8,
-    /// Value written.
+    /// Value written. For the write-1-to-clear interrupt status registers
+    /// this is the clear mask, not the resulting register value.
     pub after: u8,
 }
 
@@ -163,6 +171,38 @@ impl SimPmu {
         self.bus_failure = fail;
     }
 
+    /// Marks the interrupt events in `mask` pending, as the chip does when
+    /// they occur (whether or not they are enabled). Not logged.
+    pub fn raise_irq(&mut self, mask: IrqMask) {
+        let current = self.irq_status();
+        let raised = current.union(mask).to_registers();
+        for (addr, value) in IRQ_STATUS_ADDRS.into_iter().zip(raised) {
+            self.set_register(addr, value);
+        }
+    }
+
+    /// The pending interrupt events.
+    #[must_use]
+    pub fn irq_status(&self) -> IrqMask {
+        IrqMask::from_registers(IRQ_STATUS_ADDRS.map(|addr| self.register(addr)))
+    }
+
+    /// The enabled interrupt sources.
+    #[must_use]
+    pub fn irq_enabled(&self) -> IrqMask {
+        IrqMask::from_registers(IRQ_ENABLE_ADDRS.map(|addr| self.register(addr)))
+    }
+
+    /// Whether the `IRQ` pin would be asserted: some pending event is
+    /// enabled.
+    #[must_use]
+    pub fn irq_line_asserted(&self) -> bool {
+        !self
+            .irq_status()
+            .intersection(self.irq_enabled())
+            .is_empty()
+    }
+
     /// Clears the write log and counters (register contents are kept).
     pub fn clear_log(&mut self) {
         self.log = [PmuWrite::EMPTY; WRITE_LOG_LEN];
@@ -185,9 +225,29 @@ impl SimPmu {
             };
         }
         self.write_count = self.write_count.saturating_add(1);
-        self.set_register(addr, value);
+        let stored = if IRQ_STATUS_ADDRS.contains(&addr) {
+            // Write-1-to-clear.
+            before & !value
+        } else {
+            value
+        };
+        self.set_register(addr, stored);
     }
 }
+
+/// Addresses of the three interrupt enable registers.
+const IRQ_ENABLE_ADDRS: [u8; 3] = [
+    Register::IrqEnable1.addr(),
+    Register::IrqEnable2.addr(),
+    Register::IrqEnable3.addr(),
+];
+
+/// Addresses of the three write-1-to-clear interrupt status registers.
+const IRQ_STATUS_ADDRS: [u8; 3] = [
+    Register::IrqStatus1.addr(),
+    Register::IrqStatus2.addr(),
+    Register::IrqStatus3.addr(),
+];
 
 impl ErrorType for SimPmu {
     type Error = ErrorKind;

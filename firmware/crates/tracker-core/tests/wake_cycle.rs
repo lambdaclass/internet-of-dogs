@@ -856,3 +856,70 @@ fn malformed_isolation_covers_only_the_fixes_sent() {
     assert_eq!(summary.flush.accepted, 2);
     assert!(rig.queued().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 4: the board's boot path around the controller
+// ---------------------------------------------------------------------------
+
+#[test]
+fn reconciled_early_wake_keeps_the_upload_backoff() {
+    let mut rig = Rig::<4>::new();
+    rig.always(UploadOutcome::TransientFailure);
+    rig.next_fix(fix_at(0, 0, 100));
+    let first = rig.wake();
+    assert_eq!(first.flush.status, FlushStatus::TransientFailure);
+    let retry_at = rig.rtc.backoff.next_attempt_s();
+    // GNSS 20 s + one request 5 s, then the 300 s projection.
+    assert_eq!(rig.rtc.monotonic_secs, 25 + first.next_sleep_s);
+    assert!(
+        rig.rtc.backoff.is_due(rig.rtc.monotonic_secs),
+        "the projection alone would retry at once"
+    );
+
+    // The charger ends the 300 s sleep after 30 s; the board measures it.
+    rig.rtc.reconcile_sleep(first.next_sleep_s, 30);
+    assert_eq!(rig.rtc.monotonic_secs, 25 + 30);
+    rig.always(UploadOutcome::Accepted);
+    rig.next_fix(fix_at(500, 0, 200));
+    let early = rig.wake();
+    assert_eq!(
+        early.flush.status,
+        FlushStatus::BackoffActive {
+            remaining_s: retry_at - (55 + 20)
+        }
+    );
+    assert!(rig.uploads().is_empty());
+    assert_eq!(rig.queued(), vec![100, 200]);
+
+    // The next sleep runs to term: uploads resume and drain the backlog.
+    rig.rtc
+        .reconcile_sleep(early.next_sleep_s, early.next_sleep_s);
+    rig.next_fix(fix_at(1_000, 0, 300));
+    let resumed = rig.wake();
+    assert_eq!(resumed.flush.status, FlushStatus::Drained);
+    assert_eq!(rig.uploads(), vec![vec![100, 200, 300]]);
+    assert_eq!(rig.rtc.backoff, BackoffState::IDLE);
+}
+
+#[test]
+fn crash_loop_recorded_by_the_panic_handler_parks_the_next_wake() {
+    let mut rig = Rig::<4>::new();
+    rig.rtc.monotonic_secs = 5_000;
+    // Three boots crash 10-30 s in (the panic handler's bookkeeping).
+    for uptime in [10, 30, 20] {
+        rig.rtc.record_panic_at_uptime(uptime, 0x0B01);
+    }
+    rig.backlog([1]);
+    let parked = rig.wake();
+    assert!(parked.boot_loop);
+    assert!(rig.events().is_empty(), "not even the PMU is touched");
+    assert_eq!(parked.next_sleep_s, BOOT_LOOP_SLEEP_S);
+
+    // The cooldown sleep runs to term: the window has expired.
+    rig.rtc
+        .reconcile_sleep(BOOT_LOOP_SLEEP_S, BOOT_LOOP_SLEEP_S);
+    rig.next_fix(fix_at(0, 0, 2));
+    let next = rig.wake();
+    assert!(!next.boot_loop);
+    assert_eq!(rig.uploads(), vec![vec![1, 2]]);
+}

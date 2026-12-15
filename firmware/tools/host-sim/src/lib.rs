@@ -19,8 +19,15 @@
 //! - [`mock_backend`]: an in-process model of the backend on
 //!   `127.0.0.1:0`, so `cargo test` and `check-host.sh` run the same
 //!   end-to-end flow without Docker (`host-sim e2e --mock`).
+//! - [`deep_sleep`]: the milestone 4 boot path over simulated RTC memory.
+//!   The board's boot, panic and sleep steps, repeated with the same
+//!   `tracker-core` calls on byte images, around the real wake cycle: an
+//!   early wake inside an upload backoff, a crash loop that trips the
+//!   breaker and recovers after the cooldown, an unannounced watchdog reset
+//!   and a power loss.
 
 pub mod backend_api;
+pub mod deep_sleep;
 pub mod drivers;
 pub mod e2e;
 pub mod http_client;

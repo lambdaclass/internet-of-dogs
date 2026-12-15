@@ -1,8 +1,11 @@
 //! The real SIM7080G wiring of the T-SIM7080G-S3.
 //!
-//! - [`modem_uart`]: `UART1`, RX = GPIO4 (modem TXD), TX = GPIO5 (modem
+//! [`ModemPins`] owns the ESP32-S3 side of the modem for the whole boot and
+//! lends it to the drivers for one wake ([`ModemPins::attach`]):
+//!
+//! - the AT-command UART: `UART1`, RX = GPIO4 (modem TXD), TX = GPIO5 (modem
 //!   RXD), 115200 baud 8N1, async. esp-hal's async UART implements
-//!   `embedded-io-async` 0.7, i.e. `sim7080g::Transport`.
+//!   `embedded-io-async` 0.7, i.e. `sim7080g::Transport`;
 //! - [`BoardModemControl`]: `sim7080g::ModemControl` over
 //!   - PWRKEY on GPIO41, through an inverting transistor: *asserting*
 //!     PWRKEY drives the GPIO **high**; released (low) at rest;
@@ -13,15 +16,22 @@
 //!     [`PMU_TIMEOUT`];
 //!   - `embassy_time` for delays and deadlines.
 //!
-//! Constructing these touches only the GPIOs and the UART. Power reaches the
-//! modem only when the driver's `Modem::power_on` switches `DC3` on.
+//! Once the drivers are dropped (the modem powered off),
+//! [`ModemPins::isolate`] takes the four pins back and leaves them
+//! high-impedance for deep sleep: output driver off, input buffer off, no
+//! pull resistor. esp-hal isolates GPIO41/42 (digital pads) at sleep entry by
+//! itself, but GPIO4/5 are RTC-capable pads that it leaves alone, and a UART
+//! TX left driving high into an unpowered modem's level shifter can leak.
+//!
+//! Attaching touches only the GPIOs and the UART. Power reaches the modem
+//! only when the driver's `Modem::power_on` switches `DC3` on.
 
 use axp2101::{Axp2101, ControllableRail};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Timer, with_timeout};
 use esp_hal::Async;
-use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::gpio::{Flex, InputConfig, Level, Output, OutputConfig, Pin, Pull};
 use esp_hal::i2c::master::I2c;
 use esp_hal::peripherals::{GPIO4, GPIO5, GPIO41, GPIO42, UART1};
 use esp_hal::uart::{Config as UartConfig, ConfigError, Uart};
@@ -41,26 +51,95 @@ pub type SharedPmu = Mutex<NoopRawMutex, Pmu>;
 /// timeout by default, so a stuck bus must not stall the executor.
 pub const PMU_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// The modem's AT-command UART.
-pub type ModemUart = Uart<'static, Async>;
+/// The modem's AT-command UART, borrowed from [`ModemPins`] for `'d`.
+pub type ModemUart<'d> = Uart<'d, Async>;
 
-/// Configures `UART1` on the modem pins.
-///
-/// # Errors
-///
-/// The UART rejected the configuration.
-pub fn modem_uart(
+/// The ESP32-S3 side of the SIM7080G: `UART1` and the four signal pins.
+pub struct ModemPins {
     uart: UART1<'static>,
     rx: GPIO4<'static>,
     tx: GPIO5<'static>,
-) -> Result<ModemUart, ConfigError> {
-    crate::check_pin_map(&rx, board::modem::UART_RX, "modem UART RX");
-    crate::check_pin_map(&tx, board::modem::UART_TX, "modem UART TX");
-    let config = UartConfig::default().with_baudrate(board::modem::UART_BAUD);
-    Ok(Uart::new(uart, config)?
-        .with_rx(rx)
-        .with_tx(tx)
-        .into_async())
+    pwrkey: GPIO41<'static>,
+    dtr: GPIO42<'static>,
+}
+
+impl ModemPins {
+    /// Takes the peripherals. Configures nothing.
+    pub fn new(
+        uart: UART1<'static>,
+        rx: GPIO4<'static>,
+        tx: GPIO5<'static>,
+        pwrkey: GPIO41<'static>,
+        dtr: GPIO42<'static>,
+    ) -> Self {
+        crate::check_pin_map(&rx, board::modem::UART_RX, "modem UART RX");
+        crate::check_pin_map(&tx, board::modem::UART_TX, "modem UART TX");
+        crate::check_pin_map(&pwrkey, board::modem::PWRKEY, "modem PWRKEY");
+        crate::check_pin_map(&dtr, board::modem::DTR, "modem DTR");
+        Self {
+            uart,
+            rx,
+            tx,
+            pwrkey,
+            dtr,
+        }
+    }
+
+    /// Lends the pins to the drivers: configures `UART1` on GPIO4/5 and
+    /// drives PWRKEY released (low) and DTR low (UART awake). The pins come
+    /// back when both values are dropped.
+    ///
+    /// # Errors
+    ///
+    /// The UART rejected the configuration.
+    pub fn attach<'a>(
+        &'a mut self,
+        pmu: &'a SharedPmu,
+    ) -> Result<(ModemUart<'a>, BoardModemControl<'a>), ConfigError> {
+        let config = UartConfig::default().with_baudrate(board::modem::UART_BAUD);
+        let uart = Uart::new(self.uart.reborrow(), config)?
+            .with_rx(self.rx.reborrow())
+            .with_tx(self.tx.reborrow())
+            .into_async();
+        let control = BoardModemControl {
+            pwrkey: Output::new(self.pwrkey.reborrow(), Level::Low, OutputConfig::default()),
+            _dtr: Output::new(self.dtr.reborrow(), Level::Low, OutputConfig::default()),
+            pmu,
+        };
+        Ok((uart, control))
+    }
+
+    /// Leaves the four pins high-impedance (see the module docs) and
+    /// releases `UART1`.
+    pub fn isolate(self) -> IsolatedModemPins {
+        IsolatedModemPins {
+            _pins: [
+                high_impedance(self.rx),
+                high_impedance(self.tx),
+                high_impedance(self.pwrkey),
+                high_impedance(self.dtr),
+            ],
+        }
+    }
+}
+
+/// The modem pins after [`ModemPins::isolate`]. The configuration is in the
+/// GPIO registers; keeping the drivers only documents that the pins are
+/// spoken for.
+pub struct IsolatedModemPins {
+    _pins: [Flex<'static>; 4],
+}
+
+/// Output driver off, input buffer off, no pull: the pad neither drives nor
+/// loads the line.
+fn high_impedance<'d>(pin: impl Pin + 'd) -> Flex<'d> {
+    // `Flex::new` resets the pad to plain GPIO with the output driver and
+    // the input buffer off; the rest makes that explicit and drops the pull.
+    let mut flex = Flex::new(pin);
+    flex.apply_input_config(&InputConfig::default().with_pull(Pull::None));
+    flex.set_output_enable(false);
+    flex.set_input_enable(false);
+    flex
 }
 
 /// A failed control line.
@@ -81,26 +160,16 @@ impl core::fmt::Display for ControlError {
     }
 }
 
-/// PWRKEY, DTR and the PMU rails of the SIM7080G.
+/// PWRKEY, DTR and the PMU rails of the SIM7080G, from
+/// [`ModemPins::attach`].
 pub struct BoardModemControl<'a> {
-    pwrkey: Output<'static>,
+    pwrkey: Output<'a>,
     /// Held low for the whole session; kept so the pin stays driven.
-    _dtr: Output<'static>,
+    _dtr: Output<'a>,
     pmu: &'a SharedPmu,
 }
 
-impl<'a> BoardModemControl<'a> {
-    /// Drives PWRKEY released (low) and DTR low (UART awake).
-    pub fn new(pwrkey: GPIO41<'static>, dtr: GPIO42<'static>, pmu: &'a SharedPmu) -> Self {
-        crate::check_pin_map(&pwrkey, board::modem::PWRKEY, "modem PWRKEY");
-        crate::check_pin_map(&dtr, board::modem::DTR, "modem DTR");
-        Self {
-            pwrkey: Output::new(pwrkey, Level::Low, OutputConfig::default()),
-            _dtr: Output::new(dtr, Level::Low, OutputConfig::default()),
-            pmu,
-        }
-    }
-
+impl BoardModemControl<'_> {
     /// Switches one rail. A failure is logged here with its cause: the
     /// driver only sees `ModemError::Control`.
     async fn set_rail(

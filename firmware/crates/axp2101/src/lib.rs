@@ -24,12 +24,18 @@
 //!
 //! [`driver::Axp2101`] reads chip ID, battery status and battery voltage,
 //! and performs **guarded** writes: TS-pin disable, rail enable/disable, DC3
-//! and LDO voltages, and the [`Axp2101::init_t_sim7080g_s3`] bring-up
-//! sequence. Every write is a read-modify-write through one function that
+//! and LDO voltages, the [`Axp2101::init_t_sim7080g_s3`] bring-up
+//! sequence, and the interrupt setup that deep sleep needs
+//! ([`Axp2101::set_irq_enable`], [`Axp2101::clear_irq_status`], over
+//! [`IrqMask`]). Every other write is a read-modify-write through one function that
 //! refuses to change DC1's enable bit, and policy violations (disabling
 //! BLDO1, an LDO voltage for DC3, retuning BLDO1) are rejected before any
-//! I2C traffic. The `sim` feature adds `sim::SimPmu`, an in-memory register
-//! file that logs writes and flags DC1 violations.
+//! I2C traffic. Clearing interrupts is the one write that is not a
+//! read-modify-write: the status registers are write-1-to-clear, so a
+//! dedicated path writes back exactly the pending bits and can address
+//! nothing but those three registers. The `sim` feature adds
+//! `sim::SimPmu`, an in-memory register file that logs writes, models the
+//! write-1-to-clear status registers, and flags DC1 violations.
 
 #![no_std]
 
@@ -38,6 +44,7 @@ extern crate std;
 
 pub mod battery;
 pub mod driver;
+pub mod irq;
 pub mod rail;
 pub mod register;
 #[cfg(any(test, feature = "sim"))]
@@ -45,6 +52,7 @@ pub mod sim;
 
 pub use battery::{BatteryStatus, ChargeState, decode_battery_voltage_mv};
 pub use driver::{Axp2101, Error};
+pub use irq::IrqMask;
 pub use rail::{ControllableRail, Dc3VoltageMv, LdoVoltageMv, RailError};
 pub use register::Register;
 

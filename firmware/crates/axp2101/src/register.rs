@@ -22,6 +22,18 @@ pub enum Register {
     BatteryVoltageHigh = 0x34,
     /// Battery voltage ADC result, low byte (`ADC_DATA_RELUST1`).
     BatteryVoltageLow = 0x35,
+    /// Interrupt enable 1 (`INTEN1`): [`crate::IrqMask`] bits 0..7.
+    IrqEnable1 = 0x40,
+    /// Interrupt enable 2 (`INTEN2`): [`crate::IrqMask`] bits 8..15.
+    IrqEnable2 = 0x41,
+    /// Interrupt enable 3 (`INTEN3`): [`crate::IrqMask`] bits 16..23.
+    IrqEnable3 = 0x42,
+    /// Interrupt status 1 (`INTSTS1`), write 1 to clear.
+    IrqStatus1 = 0x48,
+    /// Interrupt status 2 (`INTSTS2`), write 1 to clear.
+    IrqStatus2 = 0x49,
+    /// Interrupt status 3 (`INTSTS3`), write 1 to clear.
+    IrqStatus3 = 0x4A,
     /// TS-pin function control.
     TsPinCtrl = 0x50,
     /// DC-DC enable bits. Bit 0 is DC1 (ESP32-S3 core): never clear it.

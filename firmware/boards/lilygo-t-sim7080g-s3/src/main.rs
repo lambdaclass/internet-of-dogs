@@ -1,41 +1,49 @@
 //! pet-tracker collar firmware for the LILYGO T-SIM7080G-S3.
 //!
-//! Milestone 3 wires the drivers to the real board and runs the real wake
-//! cycle against the backend:
+//! Milestone 4: one wake per boot, deep sleep in between, and the
+//! controller's [`RtcState`] kept across both in RTC slow memory.
 //!
 //! 1. Initialise esp-hal, start the esp-rtos scheduler and Embassy executor.
-//! 2. Log the board pin map, power domains, storage format and the
+//! 2. Take the RTC timer, the low-power controller and the wake pins
+//!    ([`sleep::WakePins`]: user button GPIO0, PMU `IRQ` GPIO6, modem `RI`
+//!    GPIO3).
+//! 3. Inspect the boot ([`sleep::inspect_boot`]): reset reason and wake
+//!    source; the [`RtcState`] and `SleepMeta` images in RTC slow memory
+//!    ([`rtc_mem`]); the clock reconciled with the RTC timer after a deep
+//!    sleep (an early wake cannot shorten an upload backoff); an unannounced
+//!    watchdog or brown-out reset counted like a panic.
+//! 4. Boot-loop breaker: after three panics within 120 s
+//!    ([`panic`] records each one in RTC memory), sleep 900 s on the timer
+//!    alone, before any other peripheral is touched.
+//! 5. Log the banner (compact on a provisioned deep-sleep wake) and the
 //!    build-time [`provisioning`] (the bearer token is always redacted).
-//! 3. Self-tests on target ([`self_test`]): RTC state CRC, record codecs,
-//!    `+CGNSINF` -> JSON, the `Modem` typestate over the simulated SIM7080G,
-//!    the AXP2101 bring-up on the simulated PMU, the streaming `"config"`
-//!    downlink extractor, and a `ModemSession` batch upload with chunked
-//!    `AT+SHREAD` over the simulated modem.
-//! 4. Bring up the real AXP2101: identify it, then
-//!    `Axp2101::init_t_sim7080g_s3` (battery ADC on, level shifter on, modem
-//!    `DC3` and GNSS antenna `BLDO2` **off** and preset, microSD off; `DC1`
-//!    is never touched).
-//! 5. Mount the real SPI flash ([`flash`]): read the MD5-checked partition
-//!    table, locate the `config` and `telemetry` partitions, open the
-//!    `ConfigStore` and the `TelemetryQueue` on them and read both back.
-//! 6. Dry-run one wake cycle on RAM flash with the real battery reading
-//!    ([`self_test::dry_run_wake`]).
-//! 7. Then, depending on the build:
+//! 6. Self-tests on target ([`self_test`]: codecs, the drivers over their
+//!    simulators, the M4 clock, panic-code and breaker logic, the AXP2101
+//!    interrupt registers) and a wake-cycle dry run on RAM flash. Skipped
+//!    on a provisioned collar's deep-sleep wakes, which keep the radio-off
+//!    time short.
+//! 7. Bring up the real AXP2101 (`Axp2101::init_t_sim7080g_s3`: battery ADC
+//!    on, level shifter on, modem `DC3` and GNSS antenna `BLDO2` off and
+//!    preset, microSD off; `DC1` is never touched), then log and clear its
+//!    pending interrupts (they tell why GPIO6 woke the collar).
+//! 8. Mount the real SPI flash ([`flash`]): the `config` and `telemetry`
+//!    partitions, the `ConfigStore` and the `TelemetryQueue`.
+//! 9. Then, depending on the build:
 //!    - **Provisioned** (`PET_TRACKER_*` set and valid, PMU initialised,
-//!      flash mounted): the collar loop. Each wake runs
-//!      `tracker_core::run_wake_cycle` with the real PMU battery reader, the
-//!      real SIM7080G (`UART1`, PWRKEY, DTR and the PMU rails, see
-//!      [`modem_hw`]) through `sim7080g::ModemSession` (GNSS fix, then
-//!      `POST /api/v1/telemetry/batch` with the piggybacked `"config"`
-//!      adopted), and the flash-backed queue and config store. The modem is
-//!      powered off after every wake and a configuration update is persisted
-//!      before sleeping. Sleep is an `embassy_time` timer for now: deep
-//!      sleep with the `RtcState` in RTC RAM arrives in M4, so the RTC state
-//!      lives in RAM and resets with the chip.
+//!      flash mounted): one `tracker_core::run_wake_cycle` with the real PMU
+//!      battery reader, the real SIM7080G ([`modem_hw`]) through
+//!      `sim7080g::ModemSession`, and the flash-backed queue and config
+//!      store; the modem powered off (rails cut directly if it does not
+//!      confirm); a configuration update persisted; the modem pins isolated;
+//!      then [`sleep::enter_deep_sleep`] for the controller's
+//!      `next_sleep_s`.
 //!    - **Unprovisioned** (the default build) or anything missing: bench
 //!      mode. A 10 s heartbeat reports uptime, the user button, the battery
 //!      tier (with hysteresis) and the effective tracking mode. No modem pin
-//!      is driven and the radio is never powered.
+//!      is driven and the radio is never powered. Feature
+//!      `bench-deep-sleep` (unprovisioned only) replaces the heartbeat with
+//!      a 5 s deep-sleep loop; feature `bench-panic-test` panics on a button
+//!      press, to exercise the panic handler and the breaker.
 
 #![no_std]
 #![no_main]
@@ -43,8 +51,11 @@
 mod board;
 mod flash;
 mod modem_hw;
+mod panic;
 mod provisioning;
+mod rtc_mem;
 mod self_test;
+mod sleep;
 
 use core::cell::RefCell;
 
@@ -52,12 +63,14 @@ use axp2101::{Axp2101, BatteryStatus, ControllableRail};
 use embassy_executor::Spawner;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
-use esp_backtrace as _;
 use esp_hal::clock::CpuClock;
-use esp_hal::gpio::{Input, InputConfig, Pin, Pull};
+use esp_hal::gpio::{Input, Pin};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
-use esp_hal::peripherals::{GPIO0, GPIO7, GPIO15, I2C0};
+use esp_hal::peripherals::{GPIO7, GPIO15, I2C0};
+use esp_hal::rtc_cntl::Rtc;
+use esp_hal::rtc_cntl::sleep::LowPower;
 use esp_hal::timer::timg::TimerGroup;
+use esp_hal::uart::ConfigError;
 use esp_storage::FlashStorage;
 use log::{error, info, warn};
 use sim7080g::{CellularConfig, Modem, ModemSession, ModemSlot, SessionSettings};
@@ -65,19 +78,27 @@ use storage::{ConfigStore, RecordKind, StorageError, StoredRecordHeader, Telemet
 use tracker_core::cycle::FlushStatus;
 use tracker_core::ports::{BatteryReader, WakeClock};
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, BatteryTier, DeviceConfig, RtcState, TrackingMode, WakePorts,
-    WakeSummary, classify_battery_tier_with_hysteresis, effective_mode, run_wake_cycle,
+    BatteryPercent, BatterySnapshot, BatteryTier, DeviceConfig, ResetCause, RtcState, TrackingMode,
+    WakePorts, WakeSummary, classify_battery_tier_with_hysteresis, effective_mode, run_wake_cycle,
 };
 
 use crate::flash::{PartitionFlash, SharedFlash};
-use crate::modem_hw::{BoardModemControl, ModemUart, PMU_TIMEOUT, Pmu, SharedPmu};
+use crate::modem_hw::{BoardModemControl, ModemPins, ModemUart, PMU_TIMEOUT, Pmu, SharedPmu};
 use crate::provisioning::{Credentials, Provisioning};
+use crate::sleep::{BootReport, WakePins};
 
 // Application descriptor required by the ESP-IDF second-stage bootloader.
 esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Interval between bench-mode heartbeat log lines.
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(10);
+
+/// `bench-panic-test`: how often the heartbeat polls the user button.
+#[cfg(feature = "bench-panic-test")]
+const BUTTON_POLL_PERIOD: Duration = Duration::from_millis(50);
+
+/// `bench-deep-sleep`: the sleep between two bench wakes, seconds.
+const BENCH_SLEEP_S: u32 = 5;
 
 /// Upper bound for the whole AXP2101 bring-up (about twenty transactions).
 const PMU_INIT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -87,7 +108,7 @@ const PMU_INIT_TIMEOUT: Duration = Duration::from_millis(500);
 // fails to compile if the versions ever diverge.
 const _: () = {
     const fn assert_transport<T: sim7080g::Transport>() {}
-    assert_transport::<ModemUart>();
+    assert_transport::<ModemUart<'static>>();
 };
 
 /// The flash-backed durable stores.
@@ -97,7 +118,7 @@ struct Stores<'f, 'd> {
 }
 
 /// The modem in whichever state it is, shared by the wake's port adapters.
-type BoardModemSlot<'p> = RefCell<ModemSlot<ModemUart, BoardModemControl<'p>>>;
+type BoardModemSlot<'p> = RefCell<ModemSlot<ModemUart<'p>, BoardModemControl<'p>>>;
 
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
@@ -107,13 +128,32 @@ async fn main(_spawner: Spawner) -> ! {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
+    let rtc_timer = Rtc::new(peripherals.RTC_TIMER);
+    let lpwr = LowPower::new(peripherals.LPWR);
+    let wake_pins = WakePins::new(peripherals.GPIO0, peripherals.GPIO6, peripherals.GPIO3);
+
+    let (mut rtc, boot) = sleep::inspect_boot(&rtc_timer, &wake_pins);
+    boot.log(&rtc);
+    if boot.boot_looping {
+        sleep::enter_boot_loop_sleep(lpwr, &rtc_timer, rtc);
+    }
+
     let provisioning = provisioning::load();
-    log_banner(&provisioning);
-    run_self_tests().await;
+    let lean_wake = matches!(provisioning, Provisioning::Provisioned(_))
+        && boot.cause == ResetCause::DeepSleepWake;
+    log_banner(&provisioning, lean_wake);
+    if lean_wake {
+        info!("provisioned deep-sleep wake: self-tests and dry run skipped");
+    } else {
+        run_self_tests().await;
+    }
 
     let (pmu, pmu_ready) =
         bring_up_pmu(peripherals.I2C0, peripherals.GPIO15, peripherals.GPIO7).await;
     let pmu: Option<SharedPmu> = pmu.map(Mutex::new);
+    if let Some(pmu) = pmu.as_ref() {
+        sleep::clear_pmu_irqs(pmu, "at boot").await;
+    }
 
     let flash: SharedFlash<'static> = RefCell::new(FlashStorage::new(peripherals.FLASH));
     let mut stores = mount_stores(&flash);
@@ -122,24 +162,48 @@ async fn main(_spawner: Spawner) -> ! {
         None => None,
     };
 
-    let tier = dry_run_wake(&mut PmuBattery(pmu.as_ref())).await;
+    let tier = if lean_wake {
+        rtc.last_battery_tier
+    } else {
+        dry_run_wake(&mut PmuBattery(pmu.as_ref())).await
+    };
+
+    let mut modem_pins = ModemPins::new(
+        peripherals.UART1,
+        peripherals.GPIO4,
+        peripherals.GPIO5,
+        peripherals.GPIO41,
+        peripherals.GPIO42,
+    );
 
     match (provisioning, pmu.as_ref(), stores) {
         (Provisioning::Provisioned(credentials), Some(pmu), Some(mut stores)) if pmu_ready => {
-            let uart =
-                modem_hw::modem_uart(peripherals.UART1, peripherals.GPIO4, peripherals.GPIO5);
-            match uart {
-                Ok(uart) => {
-                    let control =
-                        BoardModemControl::new(peripherals.GPIO41, peripherals.GPIO42, pmu);
-                    let slot: BoardModemSlot<'_> =
-                        RefCell::new(ModemSlot::Off(Modem::new(uart, control)));
-                    let config = boot_config(stored_config, &credentials);
-                    run_tracker(&credentials, &mut stores, pmu, &slot, config).await
+            let config = boot_config(stored_config, &credentials);
+            let wake = run_wake(
+                &credentials,
+                &mut stores,
+                pmu,
+                &mut modem_pins,
+                &mut rtc,
+                config,
+            )
+            .await;
+            match wake {
+                Ok(next_sleep_s) => {
+                    sleep::enter_deep_sleep(
+                        lpwr,
+                        &rtc_timer,
+                        wake_pins,
+                        modem_pins,
+                        Some(pmu),
+                        rtc,
+                        next_sleep_s,
+                    )
+                    .await
                 }
                 Err(error) => {
                     error!("modem UART configuration failed: {error:?}; bench mode");
-                    bench_mode(peripherals.GPIO0, Some(pmu), tier).await
+                    bench_mode(&wake_pins, Some(pmu), tier).await
                 }
             }
         }
@@ -154,101 +218,110 @@ async fn main(_spawner: Spawner) -> ! {
                     "a precondition failed"
                 }
             );
-            bench_mode(peripherals.GPIO0, pmu, tier).await
+            bench_mode(&wake_pins, pmu, tier).await
         }
         (Provisioning::Invalid(problem), pmu, _) => {
             error!("provisioning rejected ({problem}): bench mode, the radio stays off");
-            bench_mode(peripherals.GPIO0, pmu, tier).await
+            bench_mode(&wake_pins, pmu, tier).await
         }
         (Provisioning::Unprovisioned, pmu, _) => {
             info!("unprovisioned build: bench mode, the radio stays off");
-            bench_mode(peripherals.GPIO0, pmu, tier).await
+            if cfg!(feature = "bench-deep-sleep") {
+                let sleep_s = bench_deep_sleep_wake(&boot, &wake_pins, pmu, &mut rtc).await;
+                sleep::enter_deep_sleep(lpwr, &rtc_timer, wake_pins, modem_pins, pmu, rtc, sleep_s)
+                    .await
+            } else {
+                bench_mode(&wake_pins, pmu, tier).await
+            }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Collar loop (provisioned builds)
+// Collar wake (provisioned builds)
 // ---------------------------------------------------------------------------
 
-/// The provisioned collar: one [`run_wake_cycle`] per period, forever.
-async fn run_tracker(
+/// One provisioned wake: [`run_wake_cycle`] over the real radio, the modem
+/// powered off, and a configuration update persisted. Returns the sleep the
+/// controller chose. The modem drivers are dropped on return, so the pins
+/// are back in `modem_pins`.
+///
+/// # Errors
+///
+/// The modem UART rejected its configuration (nothing was powered).
+async fn run_wake(
     credentials: &Credentials,
     stores: &mut Stores<'_, '_>,
     pmu: &SharedPmu,
-    slot: &BoardModemSlot<'_>,
-    mut config: DeviceConfig,
-) -> ! {
+    modem_pins: &mut ModemPins,
+    rtc: &mut RtcState,
+    config: DeviceConfig,
+) -> Result<u32, ConfigError> {
     info!(
-        "collar mode: config v{} {:?} for device {}",
+        "collar wake: config v{} {:?} for device {}",
         config.config_version,
         config.tracking_mode,
         config.device_uuid()
     );
-    // M4 keeps this in RTC RAM across deep sleep; until then it lives in
-    // RAM and resets with the chip.
-    let mut rtc = RtcState::DEFAULT;
-    loop {
-        let session = ModemSession::new(
-            slot,
-            SessionSettings::new(
-                credentials.device_id,
-                credentials.endpoint,
-                CellularConfig::new(credentials.apn),
-            ),
-        );
-        let summary = run_wake_cycle(
-            &mut rtc,
-            &config,
-            WakePorts {
-                gnss: &mut session.position_source(),
-                uplink: &mut session.uplink(),
-                queue: &mut stores.queue,
-                battery: &mut PmuBattery(Some(pmu)),
-                clock: &mut UptimeClock(Instant::now()),
-            },
-        )
-        .await;
+    let (uart, control) = modem_pins.attach(pmu)?;
+    let slot: BoardModemSlot<'_> = RefCell::new(ModemSlot::Off(Modem::new(uart, control)));
+    let session = ModemSession::new(
+        &slot,
+        SessionSettings::new(
+            credentials.device_id,
+            credentials.endpoint,
+            CellularConfig::new(credentials.apn),
+        ),
+    );
+    let summary = run_wake_cycle(
+        rtc,
+        &config,
+        WakePorts {
+            gnss: &mut session.position_source(),
+            uplink: &mut session.uplink(),
+            queue: &mut stores.queue,
+            battery: &mut PmuBattery(Some(pmu)),
+            clock: &mut UptimeClock(Instant::now()),
+        },
+    )
+    .await;
 
-        // Whatever happened, the radio is off before the collar sleeps.
-        let shutdown = session.power_off().await;
-        let stats = session.stats();
-        rtc.modem_hard_resets = rtc
-            .modem_hard_resets
-            .saturating_add(u32::from(stats.hard_resets));
-        match shutdown {
-            Ok(report) if report.rails_off => {
-                if !report.graceful {
-                    warn!("modem did not confirm NORMAL POWER DOWN; rails cut");
-                }
-            }
-            Ok(_) => {
-                error!("modem rails not confirmed off; cutting them directly");
-                cut_modem_rails(pmu).await;
-            }
-            Err(error) => {
-                error!("modem power-off failed ({error}); cutting the rails directly");
-                cut_modem_rails(pmu).await;
+    // Whatever happened, the radio is off before the collar sleeps.
+    let shutdown = session.power_off().await;
+    let stats = session.stats();
+    rtc.modem_hard_resets = rtc
+        .modem_hard_resets
+        .saturating_add(u32::from(stats.hard_resets));
+    match shutdown {
+        Ok(report) if report.rails_off => {
+            if !report.graceful {
+                warn!("modem did not confirm NORMAL POWER DOWN; rails cut");
             }
         }
-        log_wake(&summary, &stats);
-
-        if let Some(update) = summary.config_update {
-            match stores.config.save(&update).await {
-                Ok(()) => info!(
-                    "config v{} ({:?}) adopted and saved",
-                    update.config_version, update.tracking_mode
-                ),
-                Err(error) => error!(
-                    "config v{} adopted but not saved ({error}); the backend resends it",
-                    update.config_version
-                ),
-            }
-            config = update;
+        Ok(_) => {
+            error!("modem rails not confirmed off; cutting them directly");
+            cut_modem_rails(pmu).await;
         }
-
-        Timer::after(Duration::from_secs(u64::from(summary.next_sleep_s))).await;
+        Err(error) => {
+            error!("modem power-off failed ({error}); cutting the rails directly");
+            cut_modem_rails(pmu).await;
+        }
     }
+    log_wake(&summary, &stats);
+
+    if let Some(update) = summary.config_update {
+        match stores.config.save(&update).await {
+            Ok(()) => info!(
+                "config v{} ({:?}) adopted and saved",
+                update.config_version, update.tracking_mode
+            ),
+            Err(error) => error!(
+                "config v{} adopted but not saved ({error}); the backend resends it",
+                update.config_version
+            ),
+        }
+    }
+    Ok(summary.next_sleep_s)
 }
 
 /// The configuration to boot with: the stored one if it belongs to this
@@ -332,9 +405,8 @@ fn log_wake(summary: &WakeSummary, stats: &sim7080g::session::SessionStats) {
 // ---------------------------------------------------------------------------
 
 /// Heartbeat forever, radio off.
-async fn bench_mode(button: GPIO0<'static>, pmu: Option<&SharedPmu>, mut tier: BatteryTier) -> ! {
-    check_pin_map(&button, board::USER_BUTTON, "user button");
-    let button = Input::new(button, InputConfig::default().with_pull(Pull::Up));
+async fn bench_mode(wake_pins: &WakePins, pmu: Option<&SharedPmu>, mut tier: BatteryTier) -> ! {
+    let button = &wake_pins.button;
     let requested_mode = TrackingMode::default();
 
     let mut beat: u32 = 0;
@@ -353,28 +425,94 @@ async fn bench_mode(button: GPIO0<'static>, pmu: Option<&SharedPmu>, mut tier: B
         info!(
             "heartbeat #{beat}: uptime={}s button={} battery={} tier={:?} mode={:?}",
             Instant::now().as_secs(),
-            if button.is_low() {
-                "pressed"
-            } else {
-                "released"
-            },
+            ButtonDisplay(button),
             BatteryDisplay(battery.as_ref()),
             tier,
             mode,
         );
+        wait_for_next_heartbeat(button).await;
+    }
+}
+
+/// Waits [`HEARTBEAT_PERIOD`]. With `bench-panic-test`, polls the button
+/// meanwhile and panics on a press (once it is released).
+async fn wait_for_next_heartbeat(button: &Input<'_>) {
+    #[cfg(feature = "bench-panic-test")]
+    {
+        let deadline = Instant::now() + HEARTBEAT_PERIOD;
+        while Instant::now() < deadline {
+            if button.is_low() {
+                panic::panic_after_release(button).await;
+            }
+            Timer::after(BUTTON_POLL_PERIOD).await;
+        }
+    }
+    #[cfg(not(feature = "bench-panic-test"))]
+    {
+        let _ = button;
         Timer::after(HEARTBEAT_PERIOD).await;
     }
+}
+
+/// `bench-deep-sleep`: the whole bench wake. Reads the battery once, counts
+/// the wake and projects the clock over the coming sleep, as
+/// [`run_wake_cycle`] would. Returns the sleep ([`BENCH_SLEEP_S`]).
+///
+/// With `bench-panic-test`, a wake by the user button panics once the button
+/// is released: three such wakes within two minutes trip the boot-loop
+/// breaker.
+async fn bench_deep_sleep_wake(
+    boot: &BootReport,
+    wake_pins: &WakePins,
+    pmu: Option<&SharedPmu>,
+    rtc: &mut RtcState,
+) -> u32 {
+    #[cfg(feature = "bench-panic-test")]
+    if boot.woke_by_button {
+        panic::panic_after_release(&wake_pins.button).await;
+    }
+    let battery = match pmu {
+        Some(pmu) => read_pmu_battery(pmu).await,
+        None => None,
+    };
+    rtc.boot_count = rtc.boot_count.wrapping_add(1);
+    rtc.monotonic_secs = rtc.monotonic_secs.saturating_add(BENCH_SLEEP_S);
+    info!(
+        "bench deep-sleep wake #{}: reset={:?} button={} battery={} clock after sleep={}s \
+         panics in window={}",
+        rtc.boot_count,
+        boot.cause,
+        ButtonDisplay(&wake_pins.button),
+        BatteryDisplay(battery.as_ref()),
+        rtc.monotonic_secs,
+        rtc.panic_count_window,
+    );
+    BENCH_SLEEP_S
 }
 
 // ---------------------------------------------------------------------------
 // Boot: banner, self-tests, PMU, flash
 // ---------------------------------------------------------------------------
 
-fn log_banner(provisioning: &Provisioning) {
+/// Logs the firmware, board and provisioning summary; `compact` (a
+/// provisioned deep-sleep wake) skips the static board description.
+fn log_banner(provisioning: &Provisioning, compact: bool) {
     info!(
         "pet-tracker firmware v{} on LILYGO T-SIM7080G-S3 (ESP32-S3)",
         env!("CARGO_PKG_VERSION")
     );
+    if !compact {
+        log_board();
+    }
+    match provisioning {
+        Provisioning::Unprovisioned => info!("provisioning: none (bench image)"),
+        Provisioning::Invalid(problem) => error!("provisioning: invalid: {problem}"),
+        Provisioning::Provisioned(credentials) => info!("provisioning: {credentials}"),
+    }
+}
+
+/// The pin map, power domains, modem and storage parameters.
+fn log_board() {
     info!("pin map:");
     for (signal, gpio) in board::SIGNALS {
         info!("  {signal:<14} GPIO{gpio}");
@@ -417,11 +555,15 @@ fn log_banner(provisioning: &Provisioning) {
         storage::CONFIG_PARTITION_LABEL,
         storage::TELEMETRY_PARTITION_LABEL
     );
-    match provisioning {
-        Provisioning::Unprovisioned => info!("provisioning: none (bench image)"),
-        Provisioning::Invalid(problem) => error!("provisioning: invalid: {problem}"),
-        Provisioning::Provisioned(credentials) => info!("provisioning: {credentials}"),
-    }
+    info!(
+        "RTC slow memory: RtcState {} B + SleepMeta {} B; wake sources: timer, GPIO{} \
+         (button), GPIO{} (PMU IRQ), GPIO{} (modem RI)",
+        RtcState::ENCODED_LEN,
+        tracker_core::SleepMeta::ENCODED_LEN,
+        board::USER_BUTTON,
+        board::pmu::IRQ,
+        board::modem::RI,
+    );
 }
 
 /// Runs every on-target self-test and logs the results.
@@ -460,6 +602,17 @@ async fn run_self_tests() {
             run.http_status, run.response_len, run.reads, run.config_version, run.virtual_ms
         ),
         Err(reason) => error!("ModemSession batch self-test (simulated modem): {reason}"),
+    }
+
+    report_self_test("deep-sleep clock reconciliation", self_test::reconcile());
+    report_self_test("panic location codes", self_test::panic_codes());
+    report_self_test("boot-loop breaker", self_test::boot_loop_breaker());
+    match self_test::pmu_irq().await {
+        Ok(writes) => info!(
+            "AXP2101 IRQ self-test (simulated PMU): ok (enable + write-1-to-clear, {writes} \
+             writes, DC1 untouched)"
+        ),
+        Err(reason) => error!("AXP2101 IRQ self-test (simulated PMU): {reason}"),
     }
 }
 
@@ -768,13 +921,26 @@ impl core::fmt::Display for SnapshotDisplay<'_> {
         match (self.0, self.1) {
             (Some(snapshot), _) => write!(
                 f,
-                "{}%{}",
+                "{}{}",
                 snapshot.level,
                 if snapshot.charging { " charging" } else { "" }
             ),
             (None, true) => f.write_str("read failed"),
             (None, false) => f.write_str("unknown"),
         }
+    }
+}
+
+/// `Display` adapter for the user button level.
+struct ButtonDisplay<'a, 'd>(&'a Input<'d>);
+
+impl core::fmt::Display for ButtonDisplay<'_, '_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(if self.0.is_low() {
+            "pressed"
+        } else {
+            "released"
+        })
     }
 }
 

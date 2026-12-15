@@ -336,6 +336,20 @@ request merges.
   battery thresholds and alerts, and the status codes it emits against the
   same files.
 
+**Hardware, dev-kit prototype enclosure** (not yet merged; details in [hardware/enclosure/prototype/README.md](hardware/enclosure/prototype/README.md))
+
+- `hardware/enclosure/prototype/`: a parametric OpenSCAD draft
+  (`pet-tracker-case.scad`), a two-part shell for the LILYGO T-SIM7080G-S3
+  and an 18650 cell. Its parameters compute to a 117.4 x 39.4 x 45.9 mm
+  outer envelope, with USB-C, collar-strap, and GNSS-window cutouts. Also a
+  concept render (`concept-render.jpg`) and a README with the parameters,
+  OpenSCAD export steps, and the CAD gaps to fix before a first print. The
+  enclosure has not been printed or fit-checked on hardware, and the render
+  is a concept image, not a printed unit. It is a bulky bench housing that
+  comes before H2's custom PCB and IP67 enclosure, not the production
+  design. Linked from the new "Prototype enclosure" subsection of
+  [README.md](README.md#prototype-enclosure).
+
 ### Changed
 
 - Backend schema management: the first-boot init script was replaced by

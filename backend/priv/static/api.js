@@ -3,6 +3,10 @@
 // Every call resolves with the parsed JSON body (or null for 204 No Content)
 // and rejects with an ApiError carrying the HTTP status and the server's
 // `{"error": "..."}` message when there is one.
+//
+// The owner session travels in the `pt_session` cookie (HttpOnly, set by
+// login and register), so requests are sent with same-origin credentials and
+// the session token itself is never handled by this code.
 
 export class ApiError extends Error {
   constructor(status, message, path) {
@@ -13,8 +17,19 @@ export class ApiError extends Error {
   }
 }
 
+let unauthorizedHandler = null;
+
+/**
+ * Register a callback for any `401` response (for example an expired or
+ * revoked session). It runs before the request rejects; callers still get
+ * the ApiError.
+ */
+export function onUnauthorized(handler) {
+  unauthorizedHandler = typeof handler === "function" ? handler : null;
+}
+
 async function request(method, path, body) {
-  const init = { method, headers: { Accept: "application/json" } };
+  const init = { method, credentials: "same-origin", headers: { Accept: "application/json" } };
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
@@ -42,7 +57,15 @@ async function request(method, path, body) {
       data && typeof data.error === "string" && data.error
         ? data.error
         : `${method} ${path} returned HTTP ${response.status}`;
-    throw new ApiError(response.status, message, path);
+    const error = new ApiError(response.status, message, path);
+    if (response.status === 401 && unauthorizedHandler) {
+      try {
+        unauthorizedHandler(error);
+      } catch {
+        // A failing hook must not hide the original error from the caller.
+      }
+    }
+    throw error;
   }
   return data;
 }
@@ -51,12 +74,22 @@ const device = (id) => `/api/v1/devices/${encodeURIComponent(id)}`;
 const zone = (id, zoneId) => `${device(id)}/safe-zones/${encodeURIComponent(zoneId)}`;
 
 export const api = {
+  // Owner session
+  me: () => request("GET", "/api/v1/auth/me"),
+  login: (email, password) => request("POST", "/api/v1/auth/login", { email, password }),
+  register: (email, password, displayName) =>
+    request("POST", "/api/v1/auth/register", { email, password, display_name: displayName }),
+  logout: () => request("POST", "/api/v1/auth/logout"),
+  /** 200 only while the server runs with DEMO_MODE=true, 404 otherwise. */
+  demoAccounts: () => request("GET", "/api/v1/auth/demo-accounts"),
+
   // Devices
   listDevices: () => request("GET", "/api/v1/devices"),
   createDevice: (name, hardwareId) =>
     request("POST", "/api/v1/devices", { name, hardware_id: hardwareId }),
   deleteDevice: (id) => request("DELETE", device(id)),
   rotateToken: (id) => request("POST", `${device(id)}/rotate-token`),
+  patchSharing: (id, patch) => request("PATCH", `${device(id)}/sharing`, patch),
 
   // Tracking configuration
   getConfig: (id) => request("GET", `${device(id)}/config`),
@@ -83,4 +116,17 @@ export const api = {
     request("GET", `${device(id)}/alerts?${new URLSearchParams({ limit: String(limit) })}`),
   ackAlert: (id, alertId) =>
     request("POST", `${device(id)}/alerts/${encodeURIComponent(alertId)}/ack`),
+
+  // Community map: other owners' pets, sanitized by the server.
+  listCommunityPets: ({ lostOnly = false, limit = 200, bbox = null } = {}) => {
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (lostOnly) query.set("lost_only", "true");
+    if (bbox) {
+      query.set("min_lat", String(bbox.minLat));
+      query.set("max_lat", String(bbox.maxLat));
+      query.set("min_lng", String(bbox.minLng));
+      query.set("max_lng", String(bbox.maxLng));
+    }
+    return request("GET", `/api/v1/community/pets?${query}`);
+  },
 };

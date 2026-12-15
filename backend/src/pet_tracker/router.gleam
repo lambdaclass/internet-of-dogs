@@ -1,9 +1,10 @@
 //// Path and method dispatch.
 ////
 //// Public routes: `/`, `/static/*`, `/health`, `/api/v1/auth/register`,
-//// `/api/v1/auth/login`, and the collar telemetry endpoints (authenticated
-//// by the collar's own `ptk_` token). Every other `/api/v1` route requires
-//// an owner session; the handlers check it with `web.require_owner`.
+//// `/api/v1/auth/login`, `/api/v1/auth/demo-accounts` (`404` unless
+//// `DEMO_MODE` is on), and the collar telemetry endpoints (authenticated by
+//// the collar's own `ptk_` token). Every other `/api/v1` route requires an
+//// owner session; the handlers check it with `web.require_owner`.
 
 import gleam/http.{Delete, Get, Patch, Post}
 import gleam/http/request
@@ -48,6 +49,9 @@ pub fn handle_request(request: Request, context: Context) -> Response {
 
     ["api", "v1", "auth", "me"], Get -> auth.me(request, context)
     ["api", "v1", "auth", "me"], _ -> web.method_not_allowed([Get])
+
+    ["api", "v1", "auth", "demo-accounts"], Get -> auth.demo_accounts(context)
+    ["api", "v1", "auth", "demo-accounts"], _ -> web.method_not_allowed([Get])
 
     ["api", "v1", "community", "pets"], Get -> community.list(request, context)
     ["api", "v1", "community", "pets"], _ -> web.method_not_allowed([Get])

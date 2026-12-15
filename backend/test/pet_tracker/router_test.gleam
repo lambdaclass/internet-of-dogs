@@ -176,6 +176,8 @@ pub fn new_routes_answer_405_for_other_methods_test() {
     #(Get, "/api/v1/auth/login", "POST"),
     #(Get, "/api/v1/auth/logout", "POST"),
     #(Post, "/api/v1/auth/me", "GET"),
+    #(Post, "/api/v1/auth/demo-accounts", "GET"),
+    #(Delete, "/api/v1/auth/demo-accounts", "GET"),
     #(Post, "/api/v1/community/pets", "GET"),
     #(Put, "/api/v1/devices/" <> device <> "/sharing", "PATCH"),
   ]
@@ -185,4 +187,23 @@ pub fn new_routes_answer_405_for_other_methods_test() {
     assert response.status == 405 as path
     assert response.get_header(response, "allow") == Ok(allow) as path
   })
+}
+
+pub fn demo_accounts_are_hidden_outside_demo_mode_test() {
+  // `demo_mode` is off in `context()`, and no database runs: a 404 (rather
+  // than a 500) shows the handler never queried it. Neither a session nor
+  // HEAD changes that.
+  let response = send(Get, "/api/v1/auth/demo-accounts", [])
+  assert response.status == 404
+  assert error_message(response) == "Not found"
+  let cookie = #("cookie", "pt_session=pts_" <> string.repeat("a", 64))
+  assert send(Get, "/api/v1/auth/demo-accounts", [cookie]).status == 404
+  assert send(http.Head, "/api/v1/auth/demo-accounts", []).status == 404
+}
+
+pub fn demo_accounts_rejects_other_methods_test() {
+  let response = send(Post, "/api/v1/auth/demo-accounts", [])
+  assert response.status == 405
+  assert response.get_header(response, "allow") == Ok("GET")
+  assert error_message(response) == "Method not allowed"
 }

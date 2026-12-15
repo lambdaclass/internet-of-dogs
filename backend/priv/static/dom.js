@@ -70,9 +70,27 @@ const ICONS = {
   gauge: ["M4 17a8 8 0 1 1 16 0", "M12 17l4-5"],
   info: ["M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0", "M12 11v5", "M12 8h.01"],
   key: ["M5 15a4 4 0 1 0 8 0a4 4 0 1 0-8 0", "M12 12l8-8", "M17 7l2 2", "M15 9l1.5 1.5"],
+  paw: [
+    "M7.5 9.5a1.75 2.25 0 1 0 3.5 0a1.75 2.25 0 1 0-3.5 0",
+    "M13 9.5a1.75 2.25 0 1 0 3.5 0a1.75 2.25 0 1 0-3.5 0",
+    "M3.75 13a1.6 2 0 1 0 3.2 0a1.6 2 0 1 0-3.2 0",
+    "M17.05 13a1.6 2 0 1 0 3.2 0a1.6 2 0 1 0-3.2 0",
+    "M12 13.5c-2.4 0-4.5 2.6-4.5 4.4 0 1.3 1 2.1 2.3 2.1.8 0 1.4-.4 2.2-.4s1.4.4 2.2.4c1.3 0 2.3-.8 2.3-2.1 0-1.8-2.1-4.4-4.5-4.4z",
+  ],
+  users: [
+    "M4 20v-1a5 5 0 0 1 10 0v1",
+    "M5.5 8.5a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0-7 0",
+    "M16 4.3a3.5 3.5 0 0 1 0 8.4",
+    "M17.5 14.6A5 5 0 0 1 20 19v1",
+  ],
+  lock: ["M5.5 11h13v9.5h-13z", "M8.5 11V7.5a3.5 3.5 0 0 1 7 0V11"],
+  siren: ["M12 3.5L2.5 20h19z", "M12 10v4.5", "M12 17.5v.01"],
+  logout: ["M14 4.5h4.5v15H14", "M10 16.5L5.5 12 10 7.5", "M5.5 12H15"],
 };
 
 const FILLED = new Set(["play"]);
+/** Filled without an outline, so small shapes keep their gaps. */
+const SOLID = new Set(["paw"]);
 
 /** An inline SVG icon (decorative: hidden from assistive technology). */
 export function icon(name, { size = 16, className = "" } = {}) {
@@ -88,6 +106,10 @@ export function icon(name, { size = 16, className = "" } = {}) {
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("focusable", "false");
   svg.setAttribute("class", `icon ${className}`.trim());
+  if (SOLID.has(name)) {
+    svg.setAttribute("fill", "currentColor");
+    svg.setAttribute("stroke", "none");
+  }
   for (const d of ICONS[name] ?? ICONS.info) {
     const path = document.createElementNS(SVG_NS, "path");
     path.setAttribute("d", d);

@@ -4,7 +4,9 @@ import gleam/dynamic/decode.{type Decoder}
 import gleam/result
 import gleam/string
 import pet_tracker/db.{type DbError}
-import pet_tracker/domain/owner.{type NewOwner, type Owner, Owner}
+import pet_tracker/domain/owner.{
+  type DemoAccount, type NewOwner, type Owner, DemoAccount, Owner,
+}
 import pet_tracker/domain/session_token
 import pet_tracker/domain/uuid.{type Uuid}
 import pog
@@ -156,6 +158,32 @@ pub fn delete_session(
   |> pog.execute(conn)
   |> result.replace(Nil)
   |> result.map_error(db.QueryFailed)
+}
+
+/// The seeded demo accounts (emails ending in `owner.demo_email_suffix`)
+/// with how many devices each owns, ordered by display name. Never reads
+/// password hashes.
+pub fn list_demo_accounts(
+  conn: pog.Connection,
+) -> Result(List(DemoAccount), DbError) {
+  pog.query(
+    "SELECT o.email, o.display_name, COUNT(d.id)::int
+     FROM owners o
+     LEFT JOIN devices d ON d.owner_id = o.id
+     WHERE right(o.email, char_length($1)) = $1
+     GROUP BY o.id, o.email, o.display_name
+     ORDER BY o.display_name ASC, o.email ASC
+     LIMIT 50",
+  )
+  |> pog.parameter(pog.text(owner.demo_email_suffix))
+  |> pog.returning({
+    use email <- decode.field(0, decode.string)
+    use display_name <- decode.field(1, decode.string)
+    use pet_count <- decode.field(2, decode.int)
+    decode.success(DemoAccount(email:, display_name:, pet_count:))
+  })
+  |> pog.execute(conn)
+  |> db.all
 }
 
 fn decoder() -> Decoder(Owner) {

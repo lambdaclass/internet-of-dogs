@@ -16,7 +16,7 @@ which.
 
 ## [Unreleased]
 
-Everything on `main` from `08fe8f9` to `dc4e893` (2026-12-11 to 2026-12-14).
+Everything on `main` from `08fe8f9` to `9379c1d` (2026-12-11 to 2026-12-15).
 
 ### Added
 
@@ -160,7 +160,7 @@ Everything on `main` from `08fe8f9` to `dc4e893` (2026-12-11 to 2026-12-14).
   `201` with `accepted` and `duplicates` counts, all duplicates return `409`,
   and one malformed point rejects the whole batch with `400` naming
   `points[i]`. The body is `{"device_id": ..., "points": [...]}`, which the
-  M2 firmware batch encoder does not produce (ROADMAP gap 2).
+  M2 firmware batch encoder did not produce; [#13] aligned it.
 - Remote configuration: `GET` and `PATCH /api/v1/devices/:id/config` for the
   Eco, Normal, and Live modes and interval and timeout tuning. Each change
   bumps `config_version` and is broadcast as `config_updated` over
@@ -229,7 +229,7 @@ Everything on `main` from `08fe8f9` to `dc4e893` (2026-12-11 to 2026-12-14).
     960 B body budget, checked against `serde_json` and by property tests,
     plus `encode_telemetry_batch_json`, which packs up to four full fixes
     into a bare JSON array (not the envelope the B1 batch endpoint expects;
-    ROADMAP gap 2).
+    [#13] switched it to that envelope).
   - `SimModem` (feature `sim`): a fault-injecting modem simulator on a
     virtual clock.
 - `axp2101`:
@@ -250,6 +250,48 @@ Everything on `main` from `08fe8f9` to `dc4e893` (2026-12-11 to 2026-12-14).
   and by cross-compiling only. Not tested on physical hardware or a cellular
   network. The firmware does not yet power the modem, write PMU registers or
   the SPI flash, upload telemetry, or deep-sleep.
+
+**Firmware, Milestone M3 (code complete, host E2E verified; hardware bring-up pending)** ([#13]; details in [firmware/README.md](firmware/README.md))
+
+- `tracker-core`:
+  - `UplinkResponse::fixes_sent`: when a request carries only part of the
+    batch, only those fixes are popped.
+  - A last-gasp fix on the wake that enters the Critical battery tier, so the
+    backend receives a point with `battery_pct <= 10` and raises
+    `critical_battery`.
+  - Allocation-free `parse_uuid` and `format_uuid`.
+- `sim7080g`:
+  - An encoder for the `POST /api/v1/telemetry/batch` body
+    (`{"device_id", "points"}`) within the 960 B budget: at least 4
+    worst-case points, about 5 typical fixes.
+  - Chunked response streaming with `AT+SHREAD=<offset>,<len>` (512 B reads,
+    at most 16 KiB scanned).
+  - An allocation-free streaming `"config"` extractor and strict parser
+    (`config_json`). Only the root-level `"config"` is taken, every field is
+    required, and the result must pass `DeviceConfig::validate`.
+  - `ModemSession` and `ModemSlot`: adapters that implement `PositionSource`
+    and `TelemetryUplink` over the `Modem` typestate through a panic-free
+    `RefCell::try_borrow_mut`. Two more `compile_fail` doctests (4 in
+    `sim7080g` in total) check that the adapters preserve RF exclusivity.
+- `tools/host-sim`:
+  - A std-only HTTP client (`http_client`, `backend_api`).
+  - A 19-wake `e2e` flow, run either against the live Dockerized backend
+    (`--backend-url`) or against an in-process mock (`--mock`, run by
+    `check-host.sh` and therefore by CI).
+- Board crate (`boards/lilygo-t-sim7080g-s3`):
+  - `esp-storage` and an MD5-checked `esp-bootloader-esp-idf` partition
+    lookup back the real `TelemetryQueue` and `ConfigStore` (`src/flash.rs`).
+  - Real `UART1`, PWRKEY, DTR, and `SharedPmu` (`embassy-sync` mutex) wiring
+    (`src/modem_hw.rs`).
+  - Optional build-time `PET_TRACKER_*` provisioning with token redaction
+    (`src/provisioning.rs`).
+  - In `src/main.rs`: the real `Axp2101::init_t_sim7080g_s3()`, the M3
+    on-target self-tests, and a provisioned wake loop alongside a safe
+    unprovisioned bench mode.
+- Verified on the host, locally against the Dockerized backend
+  (`host-sim e2e --backend-url`), and by a Docker Xtensa cross-compile only.
+  Not yet run on physical ESP32-S3 hardware or a cellular network. There is
+  no deep sleep and no RTC memory persistence yet (M4).
 
 ### Changed
 
@@ -278,6 +320,12 @@ Everything on `main` from `08fe8f9` to `dc4e893` (2026-12-11 to 2026-12-14).
 - Firmware roadmap in [firmware/README.md](firmware/README.md#roadmap):
   cellular attach and HTTPS moved from M3 into M2, and `esp-storage` and all
   hardware wiring moved into M3 ([#8]).
+- [ROADMAP.md](ROADMAP.md), this changelog, and [README.md](README.md) were
+  synced after [#7], [#8], [#10], and [#11] ([#12]).
+- `sim7080g::encode_telemetry_batch_json` now emits the B1
+  `{"device_id", "points"}` batch envelope instead of a bare JSON array.
+  [check-host.sh](firmware/scripts/check-host.sh), which CI `firmware-host`
+  runs, now also executes `host-sim e2e --mock` ([#13]).
 
 ### Removed
 
@@ -296,9 +344,9 @@ Everything on `main` from `08fe8f9` to `dc4e893` (2026-12-11 to 2026-12-14).
 ### Verification and size history
 
 Rows follow merge order on `main`: [#4] merged before [#2]. [#9] and [#10]
-merged between `ce4866b` and `1ea5c7f`, and [#11] between `1ea5c7f` and
-`dc4e893`. They change documentation only (no tests, image size, or CI
-jobs), so they have no rows.
+merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
+`dc4e893`, and [#12] (`476661b`) between `dc4e893` and `9379c1d`. They change
+documentation only (no tests, image size, or CI jobs), so they have no rows.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -308,15 +356,25 @@ jobs), so they have no rows.
 | `ce4866b` | [#6] M1 | 171 + 2 doctests | 26 (19 `tracker-core`, 7 `storage`) | 2 x 6,702 | 160,784 B (5.11 %) | 130 | 3, green |
 | `1ea5c7f` | [#7] B1 + F1 | unchanged | unchanged | unchanged | unchanged | 208 | 3, green |
 | `dc4e893` | [#8] M2 | 290 + 4 doctests | 40 (19 `tracker-core`, 7 `storage`, 13 `sim7080g`, 1 `axp2101`) | 2 x 6,702 | 225,376 B (7.16 %) | 208 | 3, green |
+| `9379c1d` | [#13] M3 (code + host E2E) | 353 + 8 doctests | 45 (19 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`) | 2 x 6,702 | 463,856 B (14.75 %) | 208 | 3, green |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
 119 tests, 2 doctests, and 14 property tests, and the image grew by
-64,592 B (+2.05 percentage points of `app0`). From the backend prototype to
+64,592 B (+2.05 percentage points of `app0`). From M2 to M3, firmware gained
+63 tests, 4 doctests, and 5 property tests, and the image grew by
+238,480 B (+7.59 percentage points of `app0`). From the backend prototype to
 migrations, the backend gained 43 tests; B1 added 78 more.
 
 Where each number comes from:
 
+- **Firmware tests at `9379c1d`:** measured for this changelog by running
+  `cargo test --workspace --locked` on the host (rustc 1.99.1): 361 passed
+  (353 tests plus 8 doctests), 0 failed, 0 ignored. By crate: `tracker-core`
+  103, `sim7080g` 148, `storage` 41, `axp2101` 30, `host-sim` 31. The
+  doctests are 7 in `sim7080g` (4 of them `compile_fail`) and 1 in
+  `axp2101`. This matches the "353 unit/integration tests + 8 doctests"
+  reported in [#13].
 - **Firmware tests at `dc4e893`:** measured for this changelog by running
   `cargo test --workspace --locked` on the host: 294 passed (290 tests plus 4
   doctests), 0 failed, 0 ignored. By crate: `tracker-core` 96, `sim7080g`
@@ -333,35 +391,52 @@ Where each number comes from:
   matching the "50 unit/integration tests + 2 doctests" reported in [#4]. Not
   re-run.
 - **Property tests:** the number of test functions inside `proptest!` blocks
-  in the tree at each commit: 26 at `ce4866b` and 40 at `dc4e893`, matching
-  the "40 `proptest` suites" reported in [#8]. They run as part of the
-  measured totals above.
+  in the tree at each commit: 26 at `ce4866b`, 40 at `dc4e893` (matching the
+  "40 `proptest` suites" reported in [#8]), and 45 at `9379c1d` (19
+  `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`). They run as part
+  of the measured totals above.
 - **Power-loss replays:** `storage/tests/power_loss.rs` runs a 690-operation
   workload and cuts power at each of its 2,234 flash writes and erases, in
   three tear modes (6,702 replays). It does this once with 1-byte and once with
-  4-byte read granularity. [#8] does not touch `storage`, so the figure is
-  unchanged at `dc4e893`.
+  4-byte read granularity. Neither [#8] nor [#13] touches `storage`, so the
+  figure is unchanged at `dc4e893` and `9379c1d`.
 - **Backend tests:** the number of `gleeunit` test functions in the tree at
   each commit, matching the passing counts reported in [#2] (87), [#5]
-  (130), and [#7] (208). Not re-run for this changelog. [#8] does not touch
-  `backend/`, so `dc4e893` has the same 208.
+  (130), and [#7] (208). Not re-run for this changelog. Neither [#8] nor
+  [#13] touches `backend/`, so `dc4e893` and `9379c1d` have the same 208.
+- **Live host-to-backend E2E:** quoted from [#13], not reproduced for this
+  changelog. [#13] ran `host-sim e2e --backend-url http://localhost:8080`
+  locally against Docker Compose:
+  - 19 wakes, with responses `201` x10, `409` x1, and `403` x1 followed by
+    recovery;
+  - 16/16 durably queued fixes reconciled through `GET /history`;
+  - `exited_safe_zone`, `low_battery`, and `critical_battery` verified
+    through `GET /alerts`.
+
+  This run is not in CI. CI `firmware-host` runs `host-sim e2e --mock`
+  instead.
 - **CI jobs:** all three jobs (`backend-unit`, `backend-e2e`,
-  `firmware-host`) are green on `b7b8069`, `ce4866b`, `1ea5c7f`, and
-  `dc4e893`. Of the docs-only merges, `2a0f9ec` ([#9]) and `4756254` ([#11])
-  are green. The run for `2f072d2` ([#10]) was cancelled while still pending,
-  superseded under the workflow's `concurrency` group by the run for
-  `1ea5c7f`, which is green and contains the same files.
-- **Xtensa image sizes:** quoted from [#4], [#6], and [#8], which ran
-  `espflash save-image` in local Docker builds with the pinned toolchain. Not
-  reproduced for this changelog. CI does not build the Xtensa image yet
-  (ROADMAP gap 3, milestone V1).
+  `firmware-host`) are green on `b7b8069`, `ce4866b`, `1ea5c7f`, `dc4e893`,
+  and `9379c1d`. Of the docs-only merges, `2a0f9ec` ([#9]), `4756254` ([#11]),
+  and `476661b` ([#12]) are green. The run for `2f072d2` ([#10]) was
+  cancelled while still pending, superseded under the workflow's
+  `concurrency` group by the run for `1ea5c7f`, which is green and contains
+  the same files.
+- **Xtensa image sizes:** quoted from [#4], [#6], [#8], and [#13] (463,856 B,
+  14.75 % of `app0`), which ran `espflash save-image` in local Docker builds
+  with the pinned toolchain. Not reproduced for this changelog. CI does not
+  build the Xtensa image yet (ROADMAP gap 3, milestone V1).
 - **Browser checks:** the 82 headless Chromium checks for F1 are quoted from
   [#7], which ran them locally. Not reproduced for this changelog, and not in
   CI (ROADMAP milestone F2).
-- **Not verified at any commit:** physical ESP32-S3 hardware, a live cellular
-  network, field power or TTFF measurements, firmware-encoded requests
-  against the real backend, and owner authentication (there is none; collar
-  tokens since [#7] cover the two telemetry endpoints only).
+- **Not verified at any commit:**
+  - physical ESP32-S3 hardware;
+  - a live cellular network;
+  - field power or TTFF measurements;
+  - firmware-encoded requests against the real backend in CI (they ran only
+    locally, in [#13], through `host-sim e2e --backend-url`);
+  - owner authentication: there is none, and since [#7] collar tokens cover
+    only the two telemetry endpoints.
 
 [Unreleased]: https://github.com/lambdaclass/pet-tracker/commits/main
 [#1]: https://github.com/lambdaclass/pet-tracker/pull/1
@@ -375,3 +450,5 @@ Where each number comes from:
 [#9]: https://github.com/lambdaclass/pet-tracker/pull/9
 [#10]: https://github.com/lambdaclass/pet-tracker/pull/10
 [#11]: https://github.com/lambdaclass/pet-tracker/pull/11
+[#12]: https://github.com/lambdaclass/pet-tracker/pull/12
+[#13]: https://github.com/lambdaclass/pet-tracker/pull/13

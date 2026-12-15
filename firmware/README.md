@@ -25,6 +25,11 @@ Rust firmware for the pet-tracker collar, targeting the **LILYGO T-SIM7080G-S3**
 
 ## Architecture
 
+For the design trade-offs (firmware stack, HTTPS versus MQTT, NOR flash
+versus SD card), the verified hardware invariants, and the field
+failure-modes matrix, see
+[research/firmware-architecture.md](../research/firmware-architecture.md).
+
 The firmware is **host-first**: all domain logic and driver logic that can be
 expressed without registers lives in portable `#![no_std]`, allocation-free,
 `unsafe`-free crates that build and test on the development machine. Only the

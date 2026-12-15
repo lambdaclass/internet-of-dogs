@@ -10,13 +10,15 @@ web/companion app, and the verification infrastructure that ties them together.
 - **Why the design looks the way it does:**
   [research/hardware-research.md](research/hardware-research.md) (collar
   hardware, radios, power budget),
+  [research/firmware-architecture.md](research/firmware-architecture.md)
+  (firmware stack, transport, storage, and failure-mode design),
   [research/COMPARISONS.md](research/COMPARISONS.md) (commercial trackers and
   the head-to-head trial protocol), and
   [research/backend-and-database.md](research/backend-and-database.md)
   (database and runtime choice).
 - **What CI runs:** [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
-Snapshot: `main` at `dc4e893` (2026-12-14), with no open PRs.
+Snapshot: `main` at `9379c1d` (2026-12-15), with no open PRs.
 
 ## Status legend
 
@@ -33,7 +35,7 @@ published measurement with its method. A PR description alone does not count.
 
 ## Trust model and verification matrix
 
-What each layer of `main` (`dc4e893`) guarantees, and how we know.
+What each layer of `main` (`9379c1d`) guarantees, and how we know.
 "Enforced by construction" means a compiler, linter, or database constraint
 rejects the violation before it can run. "Tested or simulated" means an
 executable check exercises it; the column says whether that check runs in CI.
@@ -41,33 +43,38 @@ executable check exercises it; the column says whether that check runs in CI.
 
 | Layer | Enforced by construction | Tested or simulated | Assumed or unverified |
 | --- | --- | --- | --- |
-| **Firmware logic** (`tracker-core`, `storage`) | `#![no_std]`, no allocation; `unsafe_code = "forbid"`; `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` and the rest of the panic family denied ([firmware/Cargo.toml](firmware/Cargo.toml)); `clippy -D warnings`. | CI `firmware-host`: unit, integration, and `proptest` property tests; power-loss replay at every flash write and erase over `SimNorFlash`; the 10-wake `host-sim` fault scenario. | That `SimNorFlash` matches real ESP32-S3 SPI flash behavior under power loss. That the CRC-protected `RtcState` survives in real RTC memory (not wired until M4). |
-| **Firmware drivers and board** (`sim7080g`, `axp2101`, board crate) | RF exclusivity: a GNSS-to-cellular handover that skips `Idle` does not compile (`compile_fail` doctests). DC1 (ESP32-S3 core rail) is not representable in `axp2101::ControllableRail`, and the guarded read-modify-write path only accepts a `Register` variant, of which there is none for DC1's voltage register (`0x82`). The board crate proves at compile time that esp-hal's async UART implements `sim7080g::Transport`. `src/board.rs` rejects invalid, duplicate, and reserved GPIOs at compile time. | CI `firmware-host`, on the host only: the `sim7080g` AT/URC engine, typestate recovery, `+CGNSINF` parser, LTE-M/NB-IoT attach and TLS 1.2/HTTPS command sequences against the fault-injecting `SimModem`; the JSON encoder against `serde_json` and property tests; `axp2101` register helpers, the guard that refuses DC1 enable-bit changes, and `init_t_sim7080g_s3` against `SimPmu`; the [`partitions.csv`](firmware/boards/lilygo-t-sim7080g-s3/partitions.csv) layout. On-target self-tests over `SimModem` and `SimPmu` are built into the Xtensa image but have never run, because no board is in hand. Xtensa release build and the `espflash save-image` fit check: **local Docker only, not in CI**. | Everything on silicon. No firmware has run on a physical board, and no AT command has reached a real modem or network. That `SimModem` and `SimPmu` match the real SIM7080G and AXP2101 (AT timings, URC ordering, register behavior). On `main` the real PMU is only read, the modem is never powered, and there is no SPI flash wiring, no `PositionSource` or `TelemetryUplink` adapter over the drivers, and no deep sleep. |
+| **Firmware logic** (`tracker-core`, `storage`) | `#![no_std]`, no allocation; `unsafe_code = "forbid"`; `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` and the rest of the panic family denied ([firmware/Cargo.toml](firmware/Cargo.toml)); `clippy -D warnings`. | CI `firmware-host`: unit, integration, and `proptest` property tests; power-loss replay at every flash write and erase over `SimNorFlash`; the 10-wake `host-sim` fault scenario; the 19-wake `host-sim e2e --mock` flow against an in-process model of the backend. `host-sim e2e --backend-url` ran the same flow against the Compose backend locally in [#13], **not in CI**. | That `SimNorFlash` matches real ESP32-S3 SPI flash behavior under power loss. That the CRC-protected `RtcState` survives in real RTC memory (not wired until M4). |
+| **Firmware drivers and board** (`sim7080g`, `axp2101`, board crate) | RF exclusivity: a GNSS-to-cellular handover that skips `Idle` does not compile. Since [#13], neither does a `ModemSlot` variant that holds a modem in another state, nor starting GNSS on a modem taken out of the cellular slot. Four `compile_fail` doctests check this: 2 for RF exclusivity and 2 for `ModemSession` typestate preservation. DC1 (ESP32-S3 core rail) is not representable in `axp2101::ControllableRail`, and the guarded read-modify-write path only accepts a `Register` variant, of which there is none for DC1's voltage register (`0x82`). The board crate proves at compile time that esp-hal's async UART implements `sim7080g::Transport`. `src/board.rs` rejects invalid, duplicate, and reserved GPIOs at compile time. | CI `firmware-host`, on the host only: the `sim7080g` AT/URC engine, typestate recovery, `+CGNSINF` parser, LTE-M/NB-IoT attach and TLS 1.2/HTTPS command sequences against the fault-injecting `SimModem`, including the chunked `AT+SHREAD=<offset>,<len>` response reads; the single-fix encoder and the `POST /api/v1/telemetry/batch` envelope encoder against `serde_json` and property tests; the streaming `"config"` downlink extractor and its strict parser; `ModemSession` (`PositionSource` and `TelemetryUplink` adapters) driving `run_wake_cycle` over `SimModem` ([#13]); `axp2101` register helpers, the guard that refuses DC1 enable-bit changes, and `init_t_sim7080g_s3` against `SimPmu`; the [`partitions.csv`](firmware/boards/lilygo-t-sim7080g-s3/partitions.csv) layout. The M1, M2, and M3 on-target self-tests over `SimModem` and `SimPmu` are built into the Xtensa image but have never run, because no board is in hand. Xtensa release build and the `espflash save-image` fit check: **local Docker only, not in CI**. | Everything on silicon. No firmware has run on a physical board, and no AT command has reached a real modem or network. That `SimModem` and `SimPmu` match the real SIM7080G and AXP2101 (AT timings, URC ordering, register behavior). The board wiring from [#13] compiles in the local Docker build but has never executed: `esp-storage` and the partition table (`src/flash.rs`); the real `UART1`, PWRKEY, DTR, and `SharedPmu` (`src/modem_hw.rs`); build-time `PET_TRACKER_*` provisioning (`src/provisioning.rs`); the real `init_t_sim7080g_s3()`; and the provisioned wake loop and the unprovisioned bench mode (`src/main.rs`). There has been no power-cut test on the real SPI flash. There is no deep sleep and no `RtcState` persistence in RTC memory yet (M4). |
 | **Backend** (Gleam + TimescaleDB + PostGIS) | Gleam type checking with `--warnings-as-errors` and `gleam format --check`. Schema constraints in [001_initial_schema.sql](backend/priv/migrations/001_initial_schema.sql): coordinate and `battery_pct` range checks, `radius_m > 0`, `PRIMARY KEY (device_id, recorded_at)` (the basis of `409` deduplication), foreign-key cascades. [003_device_config_auth_and_battery_alerts.sql](backend/priv/migrations/003_device_config_auth_and_battery_alerts.sql): `DeviceConfig` field bounds and cross-field `CHECK` constraints (live <= normal <= eco, normal <= stationary max, warm <= cold timeout), `token_hash` format, `tracking_mode` and `battery_tier` domains, `alert_type` check extended with the battery alerts. | CI `backend-unit`: `gleeunit` suite, including the 45,360-config grid that checks the `DeviceConfig` validator against a Gleam port of the firmware rules (gap 2). CI `backend-e2e`: real Compose stack, migration checksums and schema checks, [`simulate_collar.py`](backend/scripts/simulate_collar.py) `--verify-ws` (token provisioning and `401`/`403` checks, geofence exit and re-entry, Live-mode config piggybacked on upload responses, battery-tier alerts, `POST /api/v1/telemetry/batch`, safe-zone `PATCH`, alert `ack`, token rotation, WebSocket fan-out and per-device isolation), API restart idempotency. Against a live database, concurrent startup, legacy-database upgrade, and checksum-mismatch rejection were verified by hand in [#5], and the `002` to `003` upgrade in [#7], **not in CI** (the mismatch detection logic itself is unit-tested). | Owner authentication and tenant isolation: none exist. Every dashboard REST route and both WebSocket routes are open (gap 8). Collar tokens are checked on the two telemetry endpoints only, and token-less legacy devices bypass that check. Rate limiting. Behavior under load. Production deployment and TLS. Retention and compression. |
 | **Web map** (`backend/priv/static/`: `index.html`, `app.js`, `api.js`, `dom.js`, `format.js`, `zone-editor.js`, `history.js`, `notify.js`, `manifest.webmanifest`) | Content Security Policy (a `<meta>` tag in `index.html`) limits scripts, styles, and images to the server, unpkg (Leaflet pinned with SRI), and the OSM tile server. | **No automated browser test in CI**, and no CI step requests `/` or the static assets (`backend-e2e` exercises the API and WebSockets only). [#7]'s 82 headless Chromium checks (1440, 1280, and 390 px) ran locally, not in CI. "No `innerHTML`" is a code convention, checked by a grep in [#7], not by CI. | Cross-browser behavior; accessibility; offline behavior (there is a manifest but no service worker); notifications with the tab closed (no Web Push). |
-| **Collar-backend protocol** | Nothing shared. Rust `TelemetryFix` / `DeviceConfig` and the `sim7080g` JSON encoders, and the Gleam domain modules, are maintained by hand in two languages. | Each side tests its own half: firmware against scripted ports, `SimModem`, and `serde_json`; backend against a Python simulator and a hand-written Gleam port of `DeviceConfig::validate`. No test sends firmware-encoded bytes to the backend. | Wire compatibility between the real implementations, which already fails for batches (gap 2). Safety of at-least-once upload plus deduplication under arbitrary loss and reordering (argued in prose, never model-checked). |
-| **RF, power, field** | n/a | Nothing. The M2 AT sequences, PMU register values, and `SimModem` timings have not been observed on hardware (M3 confirms them). | Cellular attach and roaming in the target region, TLS on the modem, TTFF, current draw, battery life. All figures in [research/hardware-research.md](research/hardware-research.md) are datasheet-derived estimates. |
+| **Collar-backend protocol** | Nothing shared. Rust `TelemetryFix` / `DeviceConfig`, the `sim7080g` JSON encoders and `"config"` parser, and the Gleam domain modules each maintain the schema and its bounds by hand, in two languages. There is no `protocol/` source of truth yet (V2). | Each side tests its own half: firmware against scripted ports, `SimModem`, and `serde_json`; backend against a Python simulator and a hand-written Gleam port of `DeviceConfig::validate`. [#13] aligned the batch envelope (`{"device_id", "points"}`). It then verified, locally, that real firmware-encoded batch requests and the piggybacked `"config"` responses work end to end against the Dockerized backend through `host-sim e2e` (19 wakes, 16/16 fixes reconciled). **That run is not in CI.** CI `firmware-host` runs `host-sim e2e --mock`, against an in-process model of the backend written on the firmware side. | That the two hand-maintained copies stay compatible: nothing in CI fails if one side changes a field, bound, or status rule without the other (gap 2). Safety of at-least-once upload plus deduplication under arbitrary loss and reordering (argued in prose, never model-checked). |
+| **RF, power, field** | n/a | Nothing. The M2 and M3 AT sequences, PMU register values, and `SimModem` timings have not been observed on hardware (the M3 hardware half confirms them). | Cellular attach and roaming in the target region, TLS on the modem, TTFF, current draw, battery life. All figures in [research/hardware-research.md](research/hardware-research.md) are datasheet-derived estimates. |
 
 ### Current verification gaps
 
 1. **No physical hardware run.** Every firmware claim on `main` comes from host
-   tests or a Docker cross-compile. [#4], [#6], and [#8] each say this
-   explicitly: the board and SIM are not in hand yet. The on-target self-tests
-   from M1 and M2 have never executed.
-2. **The protocol contract is duplicated by hand, and the copies already
-   disagree on `main`.** `tracker-core` and `sim7080g` (Rust) and
-   `backend/src/pet_tracker/domain/` (Gleam) each define the telemetry shape,
-   `DeviceConfig` bounds, battery thresholds, and status-code semantics. Since
-   [#8] merged, `main` (`dc4e893`) carries a live batch-envelope divergence:
-   `sim7080g::encode_telemetry_batch_json` emits a bare JSON array of telemetry
-   objects, while `POST /api/v1/telemetry/batch` (from [#7]) expects
-   `{"device_id": ..., "points": [...]}`. It stays latent only because the
-   firmware does not call the batch endpoint yet: only `host-sim` calls the
-   encoder, and [firmware/README.md](firmware/README.md) still says "the
-   backend has no batch endpoint yet". CI is green because neither side's
-   tests consume the other side's output. [#7]'s 45,360-config parity test
-   compares the backend validator against a hand-written Gleam port of
-   `DeviceConfig::validate`, so it cannot detect a change on the Rust side.
+   tests (including the host-to-backend `host-sim e2e` run) or a Docker
+   cross-compile. [#4], [#6], [#8], and [#13] each say this explicitly: the
+   board and SIM are not in hand yet. The on-target self-tests from M1, M2,
+   and M3 have never executed.
+2. **The protocol contract is duplicated by hand.** `tracker-core` and
+   `sim7080g` (Rust) and `backend/src/pet_tracker/domain/` (Gleam) each define
+   the telemetry shape, `DeviceConfig` bounds, battery thresholds, and
+   status-code semantics.
+   - **What [#13] fixed:** the batch-envelope divergence that [#8] had left on
+     `main`. `sim7080g::encode_telemetry_batch_json` now emits the
+     `{"device_id": ..., "points": [...]}` envelope that
+     `POST /api/v1/telemetry/batch` (from [#7]) expects. `host-sim e2e`
+     verified real firmware-encoded requests and piggybacked `"config"`
+     responses against the Dockerized backend, but only locally.
+   - **What is still open:** nothing in CI prevents the next drift. CI runs
+     `host-sim e2e` only against the in-process mock, which is a firmware-side
+     model of the backend, and backend CI still uses the Python simulator. If
+     one side changes a field, bound, or status rule without updating the
+     other, CI stays green. [#7]'s 45,360-config parity test compares the
+     backend validator against a hand-written Gleam port of
+     `DeviceConfig::validate`, so it cannot detect a change on the Rust side.
+
    Fixed by V2.
 3. **The Xtensa build is not in CI.** `firmware-host` runs
    [check-host.sh](firmware/scripts/check-host.sh) only. The board crate is
@@ -89,14 +96,23 @@ executable check exercises it; the column says whether that check runs in CI.
    policy"). No CI job shows that the typestate, the DC1 write guard, PostGIS
    predicates, geofence ordering rules, hysteresis thresholds, or the collar
    token check are guarded by a test that would fail. Fixed by V3.
-6. **No end-to-end run across the real implementations.** The `host-sim`
-   uplink is a scripted port, and backend E2E uses a Python simulator. Nothing
-   drives the real `tracker-core` and `storage` code against the real Gleam
-   backend and TimescaleDB under faults. Fixed by V4 (host) and M3 (hardware).
+6. **No seeded, fault-injecting end-to-end run against the real backend in
+   CI.**
+   - **What exists:** [#13] added `host-sim e2e --backend-url`. It drives the
+     real `tracker-core`, `storage`, and `sim7080g` code (over `SimModem`)
+     against the real Gleam backend and TimescaleDB, through a scripted
+     sequence of faults. It ran locally against the Dockerized backend in
+     [#13] (19 wakes, 16/16 fixes reconciled). `host-sim e2e --mock` runs in
+     CI, against an in-process model of the backend. Backend E2E in CI still
+     uses the Python simulator.
+   - **What is still open:** a deterministic, seeded, fault-injecting proxy
+     run in CI against the real backend (V4), and an end-to-end run on
+     physical hardware (the M3 hardware half).
 7. **No formal model of the upload protocol.** At-least-once delivery, `409`
    deduplication, config piggybacking, and alert non-duplication are tested on
-   examples (10 scripted wakes in `host-sim`, 15 stored points in
-   `simulate_collar.py`), not model-checked. Fixed by V5.
+   examples (the 10-wake `host-sim` scenario, the 19-wake `host-sim e2e`
+   flow, 15 stored points in `simulate_collar.py`), not model-checked. Fixed
+   by V5.
 8. **Only collar ingestion is authenticated; the dashboard API and WebSockets
    are not.** Since [#7], `POST /api/v1/telemetry` and
    `POST /api/v1/telemetry/batch` require the device's `ptk_` token, but
@@ -194,9 +210,9 @@ Acceptance criteria:
   table ([firmware/README.md](firmware/README.md), "Wake cycle"); batches of
   one point, of the maximum size, with partial duplicates, and with only
   duplicates; optional fields both absent and `null`.
-- The batch-envelope divergence on `main` described in gap 2 is settled by
-  one vector, the firmware batch encoder and the backend batch decoder both
-  pass it, and [firmware/README.md](firmware/README.md) and
+- The batch envelope that [#13] aligned by hand (gap 2) is pinned by vectors,
+  the firmware batch encoder and the backend batch decoder both pass them,
+  and [firmware/README.md](firmware/README.md) and
   [backend/README.md](backend/README.md) describe the same batch format.
 - Changing a protocol constant on only one side (for example, the maximum
   `stationary_radius_m`) fails CI. This is shown by a V3 mutant.
@@ -294,27 +310,59 @@ left all hardware wiring to M3. See [CHANGELOG.md](CHANGELOG.md).
 
 #### M3: Uplink against the real backend, first physical board bring-up. `Next`
 
+Status: the software and ESP32-S3 wiring work landed in [#13]:
+
+- batched uploads to `POST /api/v1/telemetry/batch`, and the streaming
+  `"config"` downlink;
+- `ModemSession`;
+- `esp-storage` on the flash partitions;
+- the real `UART1`, PMU, and PWRKEY wiring;
+- build-time provisioning;
+- `host-sim e2e`, which passed locally against Compose and runs in CI against
+  the in-process mock.
+
+The item stays `Next` because no acceptance criterion below is fully backed by
+an artifact on `main`. The physical board bring-up is still open, and so is
+the CI `make e2e` run with the V2 vectors. Each criterion notes what landed in
+[#13] and what remains.
+
 Acceptance criteria:
 
 - **Host half (no hardware needed):** the `host-sim` multi-wake scenario runs
   with its uplink pointed at the `backend/docker-compose.yml` stack, using the
   V2 wire format, from `make e2e` in CI. Every durably queued fix is returned
   by `GET /api/v1/devices/:id/history`.
+  - *Landed in [#13]:* `host-sim e2e --backend-url` runs the flow against the
+    Compose stack and reconciles every durably queued fix through `GET /history`.
+    [#13] reports a local pass: 19 wakes, 16/16 fixes.
+  - *Open:* running it from `make e2e` in CI (V1), with the wire format pinned
+    by V2 vectors.
 - **Board bring-up:** a captured boot log from a physical LILYGO
   T-SIM7080G-S3, committed under `docs/`, shows every on-target self-test
   passing.
+  - *Landed in [#13]:* the M3 self-tests are built into the image.
+  - *Open:* the boot log.
 - `init_t_sim7080g_s3` runs on the real AXP2101. Register readback matches the
   expected values (TS-pin measurement disabled, DC3 at 3000 mV, BLDO2 at
   3300 mV, BLDO1 on) and DC1 is unchanged.
+  - *Landed in [#13]:* the board calls it on the real PMU at every boot.
+  - *Open:* the hardware readback.
 - `esp-storage` backs `TelemetryQueue` and `ConfigStore` on the real
   `telemetry` and `config` partitions. Queue and config contents survive at
   least 20 physical power cuts made during flash writes, with the same
   pre-state-or-post-state check as `storage/tests/power_loss.rs`.
+  - *Landed in [#13]:* the partition lookup and the stores on `esp-storage`
+    (`src/flash.rs`).
+  - *Open:* the physical power cuts.
 - A first real GNSS fix is uploaded over LTE-M or NB-IoT and accepted with
   `201` by a backend instance. The AT transcript and the HTTP exchange are
   committed with credentials redacted.
+  - *Landed in [#13]:* the code path, meaning `ModemSession`, the `UART1`,
+    PWRKEY, and DTR wiring, provisioning, and the provisioned wake loop.
+  - *Open:* doing it on hardware.
 - AT command timings measured on hardware are compared with the `SimModem`
   defaults, and `SimModem` is updated to match what was observed.
+  - *Open.*
 
 #### M4: Deep sleep, RTC memory, wake sources, measured power. `Planned`
 
@@ -592,13 +640,16 @@ flowchart LR
 Sequencing, in order:
 
 1. **V1 and V2 first.** Every later acceptance criterion assumes one command
-   per check and one protocol definition. The batch wire format is already
-   inconsistent on `main` (gap 2); it is latent only because the firmware
-   uploads one fix per `POST /api/v1/telemetry`. V2 must settle it before M3
-   turns batching on.
-2. **The M3 host half does not need hardware.** Running `host-sim` against the
-   Compose backend can start as soon as V2 lands. The bring-up half of M3, and
-   H1, wait for the board and SIM.
+   per check and one protocol definition. [#13] aligned the batch wire format
+   by hand and added `host-sim e2e`, so batching works end to end on the host
+   today. Nothing in CI keeps the two sides aligned, though (gap 2), and the
+   Xtensa build is still local only (gap 3). V1 (`make` and CI Xtensa) and V2
+   (`protocol/` golden vectors) remain the immediate verification priorities
+   before hardware bring-up (the M3 hardware half and H1).
+2. **The M3 host half exists; its CI gate does not.** `host-sim e2e` against
+   the Compose backend landed in [#13] and runs locally. Moving it into
+   `make e2e` in CI, with the V2 vectors, closes the host half. The bring-up
+   half of M3, and H1, wait for the board and SIM.
 3. **H1 decides the radio.** Its LTE-M/NB-IoT versus Cat-1 bis decision gates
    H2. If Cat-1 bis wins, the firmware gains a second modem driver and M4's
    power numbers have to be measured again on the new radio.
@@ -622,3 +673,4 @@ Sequencing, in order:
 [#7]: https://github.com/lambdaclass/pet-tracker/pull/7
 [#8]: https://github.com/lambdaclass/pet-tracker/pull/8
 [#11]: https://github.com/lambdaclass/pet-tracker/pull/11
+[#13]: https://github.com/lambdaclass/pet-tracker/pull/13

@@ -13,10 +13,21 @@ import pet_tracker/domain/uuid.{type Uuid}
 
 pub const max_display_name_length = 60
 
+/// Accounts whose email ends with this suffix are the local demo accounts
+/// that `scripts/simulate_community.py` seeds. `GET
+/// /api/v1/auth/demo-accounts` lists them, and only when `DEMO_MODE` is on.
+pub const demo_email_suffix = "@demo.local"
+
 const max_email_bytes = 254
 
 pub type Owner {
   Owner(id: Uuid, email: String, display_name: String, created_at: Timestamp)
+}
+
+/// A seeded demo account, as listed by `GET /api/v1/auth/demo-accounts`.
+/// Carries no password: the dashboard signs in with a normal login.
+pub type DemoAccount {
+  DemoAccount(email: String, display_name: String, pet_count: Int)
 }
 
 /// An authenticated request: the owner and the digest of the session token
@@ -117,5 +128,13 @@ pub fn to_json(owner: Owner) -> Json {
     #("email", json.string(owner.email)),
     #("display_name", json.string(owner.display_name)),
     #("created_at", time.to_json(owner.created_at)),
+  ])
+}
+
+pub fn demo_account_to_json(account: DemoAccount) -> Json {
+  json.object([
+    #("email", json.string(account.email)),
+    #("display_name", json.string(account.display_name)),
+    #("pet_count", json.int(account.pet_count)),
   ])
 }

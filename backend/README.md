@@ -73,7 +73,7 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `DB_POOL_SIZE` | `10` | Connection pool size |
 | `SECRET_KEY_BASE` | insecure development value | Wisp signing key and the key of the community map's location fuzzing. Set a long random value outside local development |
 | `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, and makes `COOKIE_SECURE` default to `true` |
-| `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported to the dashboard by `GET /api/v1/auth/me` |
+| `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported by `GET /api/v1/auth/me`; enables `GET /api/v1/auth/demo-accounts` (one-click demo logins and the user switcher in the web map). Refused with `APP_ENV=production` |
 | `COOKIE_SECURE` | `true` when `APP_ENV=production`, else `false` | `true`/`1` or `false`/`0`. Adds `Secure` to the session cookie (needed behind HTTPS) |
 
 The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
@@ -109,9 +109,14 @@ GitHub Actions (`.github/workflows/ci.yml`) runs this build on every pull
 request and push to `main`. It also runs an end-to-end job that starts the
 Compose stack, checks the migrated schema, checks that unauthenticated
 dashboard requests get `401`, runs the collar simulator with `--verify-ws` as a
-fixed owner account, and restarts the API. After the restart it confirms that
-migrations are idempotent and unauthenticated requests still get `401`, then
-logs in as that owner and reads back the devices the simulator registered.
+fixed owner account, runs the multi-user community simulator with `--verify`
+(see [Community map demo](#community-map-demo)), and restarts the API. After
+the restart it confirms that migrations are idempotent and unauthenticated
+requests still get `401`, then logs in as that owner and reads back the
+devices the simulator registered. It also checks that
+`/api/v1/auth/demo-accounts` answers `404` without `DEMO_MODE`, and the unit
+job fails if any file in `priv/static/` mentions an HTML string sink
+(`innerHTML`, `outerHTML`, `insertAdjacentHTML`).
 
 ## Collar simulator
 
@@ -217,22 +222,12 @@ client built on the Python standard library. It:
 
 ## Live map
 
-> **Login screen pending.** The dashboard endpoints now require an owner
-> session, and the bundled page has no login screen yet (it comes in the
-> next change), so on its own it gets `401` and shows no data. Until then you
-> can log in from the browser console on <http://localhost:8080/>, which sets
-> the `pt_session` cookie that the page's requests and WebSocket then carry:
->
-> ```js
-> await fetch("/api/v1/auth/register", {method: "POST", headers: {"Content-Type": "application/json"},
->   body: JSON.stringify({email: "me@example.com", password: "correct horse", display_name: "Me"})});
-> // later sessions: the same call to /api/v1/auth/login with {email, password}
-> ```
->
-> Reload the page, and run the simulator as the same owner.
-
-Open <http://localhost:8080/> in a browser, then run the simulator slowly
-enough to watch:
+Open <http://localhost:8080/>. Without a session the page shows a sign-in
+screen (**Sign in** or **Create account**: display name, email, and a password
+of at least 8 characters) and opens no WebSocket. Signing in is a normal
+`POST /api/v1/auth/login`, which sets the HttpOnly `pt_session` cookie; the
+page never sees the session token. Then run the collar simulator as the same
+owner to watch a pet move:
 
 ```sh
 python3 scripts/simulate_collar.py --interval 1 \
@@ -240,33 +235,110 @@ python3 scripts/simulate_collar.py --interval 1 \
 ```
 
 The page is served by the Gleam application itself from `priv/static/`
-(`index.html`, `styles.css`, `app.js`). It loads Leaflet 1.9.4 from unpkg
-(pinned with SRI hashes) and standard OpenStreetMap raster tiles, so the
-browser needs internet access.
+(`index.html`, `styles.css`, and the ES modules `app.js`, `auth.js`,
+`community.js`, `api.js`, ...). It loads Leaflet 1.9.4 from unpkg (pinned with
+SRI hashes) and standard OpenStreetMap raster tiles, so the browser needs
+internet access.
 
-- **Connection indicator:** shows `Connected`, `Reconnecting...` (exponential
-  backoff from 0.5 s up to 10 s) or `Disconnected` (browser offline).
+- **Account bar:** the signed-in owner's display name and **Sign out**. With
+  `DEMO_MODE=true` it also has a **Switch user** picker listing the
+  `@demo.local` accounts.
+- **Connection indicator:** shows `Live`, `Reconnecting...` (exponential
+  backoff from 0.5 s up to 10 s), `Offline` (browser offline) or `Signed out`.
 - **Devices panel:** a card per device with a status badge (`Inside`,
   `Outside`, or `No fix`), battery, distance to the nearest safe zone center,
-  and time of the last fix. Click a card to select the device and zoom to it.
-  `Follow` (on by default) keeps the selected device centered as fixes arrive;
-  dragging the map turns it off.
+  and time of the last fix; `Private` and `Lost only` pets carry a chip. Click
+  a card to select the device and zoom to it. `Follow` (on by default) keeps
+  the selected device centered as fixes arrive; dragging the map turns it off.
+- **Inspector** (selected device): tracking mode, intervals, **Community map
+  sharing** (`Community`, `Lost only`, `Private`, plus **Approximate location
+  (~150 m)**, saved with `PATCH /api/v1/devices/:id/sharing`), safe zones,
+  token rotation, and deletion. Sharing changes made in another tab arrive as
+  `device_updated` and update the controls live.
 - **Map:** a colored marker per device with a details popup, the GPS trail,
   an accuracy ring, and safe zone circles drawn at their real radius. A zone
   is green while its device is inside it and red while it is outside.
+- **Community layer:** other owners' pets from `GET /api/v1/community/pets`,
+  kept live by `community_pet_updated` / `community_pet_removed`. An
+  approximate pet is a teal paw pin inside a dashed ~150 m circle (drawn below
+  the safe zones so it never looks like one); an exact pet is a solid teal
+  pin; a lost pet is a pulsing red pin at its exact position, above your own
+  markers, and its arrival raises a "Lost pet alert" toast (and a desktop
+  notification when alerts are on). Popups are read-only: name, owner,
+  status, and "Updated ... ago", with a **Center** button. The map toolbar
+  has **Community** (show or hide the layer, with a count) and **Lost only**
+  (with a count of lost pets) toggles, and the sidebar lists the same pets,
+  lost first; clicking one turns `Follow` off and opens its popup. History
+  mode hides the layer.
 - **Live alerts:** newest first. `exited_safe_zone` alerts are red and
   `entered_safe_zone` alerts are green.
 
-If the page is opened before any device exists, it shows the simulator command
-and centers on the first safe zone or fix that arrives.
+The first view fits your own pets and the community pets within about 5 km
+of them, or the community pets when you have no fixes yet. If the page is
+opened before anything has a position, it centers on the first safe zone,
+fix or community pet that arrives.
+
+Signing out (or switching demo user) closes the WebSocket, cancels any
+reconnect, and clears every device, trail, zone, alert, inspector and history
+state and community pet before the next owner's data loads. A `401` from any
+request, or a WebSocket that cannot open while `/auth/me` answers `401`, means
+the session ended: the page returns to the sign-in screen instead of
+reconnecting forever.
 
 On every (re)connect the page loads a full snapshot over REST: devices, safe
-zones, the last 6 hours of history (at most 5000 points), and recent alerts.
-After that, WebSocket events keep it current. Events that arrive while the
-snapshot loads are buffered and replayed. Every API string is rendered with
-`textContent` or passed to Leaflet as a DOM node, never as HTML. A Content
-Security Policy restricts scripts, styles, and images to this server, unpkg,
-and the OpenStreetMap tile server.
+zones, the last 6 hours of history (at most 5000 points), recent alerts, and
+up to 200 community pets. After that, WebSocket events keep it current. Events
+that arrive while the snapshot loads are buffered and replayed. Every API
+string is rendered with `textContent` or passed to Leaflet as a DOM node,
+never as HTML. A Content Security Policy restricts scripts, styles, and images
+to this server, unpkg, and the OpenStreetMap tile server.
+
+### Community map demo
+
+`scripts/simulate_community.py` seeds five demo owners in Buenos Aires, two
+pets each, and keeps every collar reporting (standard library only):
+
+```sh
+DEMO_MODE=true docker compose up --build -d --wait
+python3 scripts/simulate_community.py            # one tick every 2 s until Ctrl+C
+```
+
+| Login | Name | Pets |
+| --- | --- | --- |
+| `sofia@demo.local` | Sofía | Luna (community, ~150 m), Milo (private) |
+| `mateo@demo.local` | Mateo | Rocky (community, exact), Nina (community, ~150 m) |
+| `valentina@demo.local` | Valentina | Coco (community, ~150 m; gets lost), Lola (lost only) |
+| `lucas@demo.local` | Lucas | Max (community, exact), Toby (community, ~150 m) |
+| `camila@demo.local` | Camila | Kira (community, ~150 m), Simón (private) |
+
+Every demo account uses the **local demo password `demo-pet-tracker`**. Open
+<http://localhost:8080/>: with `DEMO_MODE=true` the sign-in screen lists the
+demo accounts (one click performs a real login with that password) and the
+account bar can switch between them. Without `DEMO_MODE`, sign in with the
+email and password above.
+
+Setup is idempotent: owners are registered or logged in, existing `demo-*`
+collars are reused with a freshly rotated token, and sharing settings, one
+safe zone per pet, and `normal` tracking mode are enforced. Coco switches to
+`live` (Lost Pet) mode at tick 5 (`--lost-at`), wanders out of its safe zone,
+and is found at tick 15 (`--found-at`); the story repeats every 30 ticks
+(`--cycle`), and Lola (lost only) also goes missing at ticks 20 to 25 of each
+cycle, appearing on other owners' maps only then. Pets left in `live` mode are
+reset to `normal` on exit.
+
+`--verify` runs 8 ticks without delay and checks, as every owner: each sees
+exactly their own two devices; the community list holds other owners'
+`community` pets (and `lost_only` pets only while lost) but never their own or
+`private` ones; approximate pets are within 160 m of the real fix with
+`approximate_radius_m: 150` and exact pets at the real fix; once Coco is lost
+it is exact with `is_lost: true` and `?lost_only=true` lists only Coco among
+the demo pets; and no community pet carries a private field. It also checks
+`/api/v1/auth/demo-accounts` (listed with 2 pets each in demo mode, `404`
+otherwise). It exits 0 on success and 1 on the first failure:
+
+```sh
+python3 scripts/simulate_community.py --interval 0 --verify
+```
 
 ## WebSockets
 
@@ -377,6 +449,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/auth/login` | 200 (`owner`, `session_token`, cookie) | 400, 401 (wrong email or password), 415 |
 | `POST` | `/api/v1/auth/logout` | 204 (clears the cookie) | 401, 403 (cross-origin cookie request) |
 | `GET` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 401 |
+| `GET` | `/api/v1/auth/demo-accounts` | 200 (`demo_mode`, `accounts`), only with `DEMO_MODE=true` | 404 (demo mode off) |
 | `GET` | `/api/v1/community/pets` | 200 | 400 (invalid filter), 401 |
 | `POST` | `/api/v1/devices` | 201 (includes `device_token`) | 400, 409 (duplicate `hardware_id`), 415 |
 | `GET` | `/api/v1/devices` | 200 | |
@@ -405,7 +478,8 @@ Request bodies must be sent with `Content-Type: application/json`.
 
 Authentication:
 
-- `/`, `/static/*`, `/health`, `register`, and `login` are public.
+- `/`, `/static/*`, `/health`, `register`, `login`, and `demo-accounts` are
+  public.
 - The two telemetry endpoints require the collar's device token (see
   [Collar authentication](#collar-authentication)).
 - Every other endpoint (`/api/v1/devices*`, `/api/v1/community/pets`,
@@ -466,6 +540,22 @@ hex characters (32 random bytes). Only their SHA-256 is stored, and a session
 expires 7 days after it was created; logging in prunes the owner's expired
 sessions. Logout ends only the session it was called with and clears the
 cookie (`Max-Age=0`).
+
+#### Demo accounts (`DEMO_MODE=true` only)
+
+```sh
+curl http://localhost:8080/api/v1/auth/demo-accounts
+# 200 {"demo_mode": true, "accounts": [
+#   {"email": "camila@demo.local", "display_name": "Camila", "pet_count": 2}, ...]}
+```
+
+Lists the owners whose email ends in `@demo.local` (seeded by
+`scripts/simulate_community.py`), ordered by display name, with how many
+devices each owns. It never returns passwords: the web map signs in to a demo
+account with a normal `POST /api/v1/auth/login` and the documented local demo
+password. Without `DEMO_MODE=true` (the default, and always in production) it
+answers `404 {"error": "Not found"}` without touching the database. Other
+methods get `405` with `allow: GET`.
 
 Requests present the session as `Authorization: Bearer pts_...` (checked
 first) or as the `pt_session` cookie. A cookie-authenticated request with a
@@ -1095,9 +1185,12 @@ backend/
 ├── docker-compose.yml         # db (TimescaleDB + PostGIS) and api services
 ├── scripts/simulate_collar.py # end-to-end simulator: owners, tenant isolation, community map
 │                              # (+ --verify-ws WebSocket checks)
+├── scripts/simulate_community.py # five demo owners and ten live pets for the community map
+│                              # (+ --verify multi-user checks)
 ├── priv/
 │   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
-│   └── static/                # live map: index.html, styles.css, app.js (Leaflet + OSM)
+│   └── static/                # live map: index.html, styles.css, app.js, auth.js (sign-in),
+│                              # community.js (community layer), api.js, ... (Leaflet + OSM)
 ├── src/
 │   ├── pet_tracker.gleam      # entrypoint: config, pog pool, migrations, then PubSub and mist
 │   ├── pet_tracker_crypto_ffi.erl  # PBKDF2-HMAC-SHA256 through OTP's crypto module

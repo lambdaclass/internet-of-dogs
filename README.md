@@ -2,7 +2,7 @@
 
 Open-source hardware and app for real-time GPS pet tracking.
 
-> **Status: early development, not yet tested on physical hardware.** `main` has Rust `#![no_std]` collar firmware for the LILYGO T-SIM7080G-S3 dev kit (milestones M0-M3: wake-cycle logic, power-loss-safe storage, SIM7080G and AXP2101 drivers, and, from M3, the backend batch/config protocol and ESP32-S3 peripheral wiring), verified by host tests, a `host-sim e2e` run against the live Dockerized backend, and a Docker Xtensa build, but not yet on physical hardware; a Gleam + TimescaleDB + PostGIS backend with versioned migrations and the collar protocol (B0-B1); a single collar-backend protocol specification with golden test vectors that both test suites check ([protocol/](protocol/README.md), V2); an interactive OpenStreetMap PWA served by the backend (F0-F1); GitHub Actions CI; and hardware, firmware architecture, backend, and commercial-comparison research under [`research/`](research/). Still pending: physical board bring-up, a custom PCB and production enclosure (so far there is only an unprinted dev-kit enclosure CAD draft, in [hardware/enclosure/prototype/](hardware/enclosure/prototype/README.md)), owner authentication, and field validation. [ROADMAP.md](ROADMAP.md) has what comes next, the trust model, and the known verification gaps; [CHANGELOG.md](CHANGELOG.md) has what has landed.
+> **Status: early development, not yet tested on physical hardware.** `main` has Rust `#![no_std]` collar firmware for the LILYGO T-SIM7080G-S3 dev kit (milestones M0-M3: wake-cycle logic, power-loss-safe storage, SIM7080G and AXP2101 drivers, and, from M3, the backend batch/config protocol and ESP32-S3 peripheral wiring), verified by host tests, a `host-sim e2e` run against the live Dockerized backend, and a Docker Xtensa build, but not yet on physical hardware; a Gleam + TimescaleDB + PostGIS backend with versioned migrations, the collar protocol (B0-B1), owner accounts and sessions with per-owner tenant isolation, and a community pet map API with per-pet sharing; a single collar-backend protocol specification with golden test vectors that both test suites check ([protocol/](protocol/README.md), V2); an interactive OpenStreetMap PWA served by the backend (F0-F1), with sign-in and a community pet map; GitHub Actions CI; and hardware, firmware architecture, backend, and commercial-comparison research under [`research/`](research/). Still pending: physical board bring-up, a custom PCB and production enclosure (so far there is only an unprinted dev-kit enclosure CAD draft, in [hardware/enclosure/prototype/](hardware/enclosure/prototype/README.md)), and field validation. [ROADMAP.md](ROADMAP.md) has what comes next, the trust model, and the known verification gaps; [CHANGELOG.md](CHANGELOG.md) has what has landed.
 
 ![Concept render of the dev-kit prototype enclosure for the LILYGO T-SIM7080G-S3 + 18650](hardware/enclosure/prototype/concept-render.jpg)
 
@@ -18,6 +18,30 @@ pet-tracker aims to be an open alternative:
 - **Privacy-first:** location data belongs to the owner. The backend code that stores and processes it is open source and open to review.
 - **No lock-in:** open protocols, open data formats, and an open-source backend keep your data portable, with no mandatory subscription.
 - **Hackable:** built to be understood, repaired, modified, and extended.
+
+## Try the live simulation
+
+No collar needed: a simulator drives the real backend and web map with several owners' pets. You need Docker with Compose v2 and Python 3 (standard library only, nothing to install). From the repository root:
+
+1. Start the backend and TimescaleDB + PostGIS with demo mode on:
+
+   ```sh
+   cd backend
+   DEMO_MODE=true docker compose up --build -d --wait
+   ```
+
+2. In the same `backend/` directory, start the community simulator. It seeds 5 demo owners with 10 pets in Buenos Aires and uploads a fix for every pet every 2 s until Ctrl+C:
+
+   ```sh
+   python3 scripts/simulate_community.py
+   ```
+
+3. Open <http://localhost:8080/> and click a demo owner, for example Sofía (local demo password `demo-pet-tracker`), to perform a real login. Use **Switch user** in the account bar to compare each owner's view:
+   - **Own pets:** safe zones, GPS trails, and per-pet sharing controls: `Community`, `Lost only`, `Private`, and `~150 m` approximate location.
+   - **Other owners' shared pets:** a teal pin inside a dashed ~150 m halo, or an exact teal pin. `Private` pets, and `Lost only` pets that are not lost, stay hidden.
+   - **Lost Pet events:** Coco goes missing in every cycle (about once a minute), and so does Lola, a `Lost only` pet that appears on other owners' maps only then. While lost, a pet shows as a pulsing red pin at its exact location and raises a Lost pet alert.
+
+For a quick bounded check instead, `python3 scripts/simulate_community.py --interval 0 --verify` runs 8 ticks, checks every owner's view through the API, and exits 0 on success. Stop the stack with `docker compose down -v`, which also deletes the demo database. The demo account table and the Lost Pet timing flags are in [backend/README.md](backend/README.md#community-map-demo) (`--help` lists every flag), and the single-collar simulator is in [Collar simulator](backend/README.md#collar-simulator).
 
 ## Architecture
 
@@ -48,8 +72,8 @@ flowchart LR
 | --- | --- | --- |
 | **Collar hardware** | Small, lightweight, weather-resistant device worn on the collar. Combines a GNSS receiver, microcontroller, wireless radio, battery, and charging circuitry. | LILYGO T-SIM7080G-S3 dev kit (ESP32-S3, SIM7080G LTE-M/NB-IoT + GNSS, AXP2101 PMU), described in [firmware/README.md](firmware/README.md#hardware-lilygo-t-sim7080g-s3). An early dev-kit prototype enclosure (OpenSCAD CAD draft and concept render, not yet printed or fit-checked) is in [hardware/enclosure/prototype/](hardware/enclosure/prototype/README.md); the custom PCB and the miniaturized production enclosure are planned for H2 in [ROADMAP.md](ROADMAP.md). Trade-offs in [research/hardware-research.md](research/hardware-research.md). |
 | **Firmware** | Acquires position fixes, manages power states, buffers data while offline, and reports location and device telemetry (battery level, signal quality) to the backend. | Rust `#![no_std]` with Embassy; logic and drivers verified on the host and against simulators, not yet on a board. See [firmware/README.md](firmware/README.md). |
-| **Backend / telemetry service** | Ingests and stores location data, evaluates geofences, triggers alerts, and exposes an API for clients. Hosted by the project, with an open-source codebase. | Gleam on the BEAM with TimescaleDB + PostGIS; dashboard endpoints are not authenticated yet. See [backend/README.md](backend/README.md). |
-| **Companion app** | Shows live location and history on a map, manages safe zones, delivers notifications, and configures the device. | A web PWA served by the backend; no native app. See [backend/README.md](backend/README.md#live-map). |
+| **Backend / telemetry service** | Ingests and stores location data, evaluates geofences, triggers alerts, and exposes an API for clients. Hosted by the project, with an open-source codebase. | Gleam on the BEAM with TimescaleDB + PostGIS. Every dashboard REST and WebSocket endpoint requires an owner session and only ever returns that owner's devices (tenant isolation); a community pet map API shares other owners' pets at an approximate (~150 m) or, while lost, exact position. See [backend/README.md](backend/README.md). |
+| **Companion app** | Shows live location and history on a map, manages safe zones, delivers notifications, and configures the device. | A web PWA served by the backend, with owner sign-in, live location, history, safe zones, alerts, and a read-only community pet map; no native app. See [backend/README.md](backend/README.md#live-map). |
 
 The wire contract between the collar and the backend (telemetry requests, upload responses with the piggybacked configuration, configuration bounds, battery tiers, and status codes) is specified once, in [protocol/README.md](protocol/README.md). Its golden vectors in `protocol/vectors/` are read by both the firmware's `cargo test` and the backend's `gleam test`, so neither side can change the contract alone.
 
@@ -112,7 +136,7 @@ For the decision records, hardware safety invariants, wake cycle, and the field 
 
 ### Backend and database
 
-The Phase 1 / MVP backend stack is **Gleam on the BEAM** with **PostgreSQL / TimescaleDB + PostGIS**. TimescaleDB + PostGIS was chosen over ClickHouse, QuestDB, InfluxDB, and VictoriaMetrics because it keeps append-heavy time-series telemetry (hypertables), geodetic geofencing (PostGIS `GEOGRAPHY` on WGS 84), and ACID relational state (devices, safe zones, zone state, and alerts) in a single database, so telemetry ingestion, deduplication, geofence evaluation, and alert creation run in one transaction. The BEAM's lightweight processes and OTP supervision suit concurrent telemetry ingestion and live WebSocket fan-out, and Gleam adds static typing plus a native PostgreSQL driver (`pog`). The stack is validated in the containerized [`backend/`](backend/README.md) prototype; the device ingress protocol, authentication, and scaling remain open. For the full database comparison, runtime evaluation, and open questions, see [research/backend-and-database.md](research/backend-and-database.md).
+The Phase 1 / MVP backend stack is **Gleam on the BEAM** with **PostgreSQL / TimescaleDB + PostGIS**. TimescaleDB + PostGIS was chosen over ClickHouse, QuestDB, InfluxDB, and VictoriaMetrics because it keeps append-heavy time-series telemetry (hypertables), geodetic geofencing (PostGIS `GEOGRAPHY` on WGS 84), and ACID relational state (devices, safe zones, zone state, and alerts) in a single database, so telemetry ingestion, deduplication, geofence evaluation, and alert creation run in one transaction. The BEAM's lightweight processes and OTP supervision suit concurrent telemetry ingestion and live WebSocket fan-out, and Gleam adds static typing plus a native PostgreSQL driver (`pog`). The stack is validated in the containerized [`backend/`](backend/README.md) prototype, which has since added owner authentication and tenant isolation; the device ingress protocol and scaling remain open. For the full database comparison, runtime evaluation, and open questions, see [research/backend-and-database.md](research/backend-and-database.md).
 
 ## Planned features
 

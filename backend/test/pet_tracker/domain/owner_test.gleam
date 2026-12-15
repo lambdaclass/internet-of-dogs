@@ -4,7 +4,7 @@ import gleam/json
 import gleam/list
 import gleam/string
 import gleam/time/timestamp
-import pet_tracker/domain/owner.{NewOwner, Owner, RegisterRequest}
+import pet_tracker/domain/owner.{DemoAccount, NewOwner, Owner, RegisterRequest}
 import pet_tracker/domain/uuid
 
 pub fn normalize_email_test() {
@@ -112,4 +112,21 @@ pub fn to_json_never_carries_the_password_hash_test() {
   assert list.sort(dict.keys(fields), string.compare)
     == ["created_at", "display_name", "email", "id"]
   assert !string.contains(encoded, "password")
+}
+
+pub fn demo_account_to_json_lists_only_public_fields_test() {
+  let encoded =
+    owner.demo_account_to_json(DemoAccount(
+      email: "sofia@demo.local",
+      display_name: "Sofía",
+      pet_count: 2,
+    ))
+    |> json.to_string
+  let assert Ok(fields) =
+    json.parse(encoded, decode.dict(decode.string, decode.dynamic))
+  assert list.sort(dict.keys(fields), string.compare)
+    == ["display_name", "email", "pet_count"]
+  assert json.parse(encoded, decode.at(["pet_count"], decode.int)) == Ok(2)
+  assert !string.contains(encoded, "password")
+  assert owner.demo_email_suffix == "@demo.local"
 }

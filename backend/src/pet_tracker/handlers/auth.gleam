@@ -1,4 +1,5 @@
-//// Owner accounts and sessions: register, log in, log out, and who am I.
+//// Owner accounts and sessions: register, log in, log out, who am I, and
+//// the demo account list of `DEMO_MODE`.
 
 import gleam/json
 import pet_tracker/db
@@ -100,6 +101,30 @@ pub fn me(request: Request, context: Context) -> Response {
   ])
   |> web.json_response(200)
   |> web.no_store
+}
+
+/// `GET /api/v1/auth/demo-accounts`: the seeded `@demo.local` accounts, so
+/// the dashboard can offer one-click demo logins.
+///
+/// Exists only while `DEMO_MODE` is on (which `config` forbids in
+/// production): otherwise it answers `404` without touching the database.
+/// It never returns passwords; the dashboard signs in to a demo account with
+/// a normal `POST /api/v1/auth/login` and the documented demo password.
+pub fn demo_accounts(context: Context) -> Response {
+  case context.demo_mode {
+    False -> web.not_found("Not found")
+    True ->
+      case owners.list_demo_accounts(context.db) {
+        Ok(accounts) ->
+          json.object([
+            #("demo_mode", json.bool(True)),
+            #("accounts", json.array(accounts, owner.demo_account_to_json)),
+          ])
+          |> web.json_response(200)
+          |> web.no_store
+        Error(error) -> web.database_error(error)
+      }
+  }
 }
 
 /// The body and cookie of a successful register or login. The token is in

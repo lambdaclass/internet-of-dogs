@@ -3,21 +3,40 @@
 Rust firmware for the pet-tracker collar, targeting the **LILYGO T-SIM7080G-S3**
 (ESP32-S3 + SIMCom SIM7080G LTE-M/NB-IoT/GNSS modem + X-Powers AXP2101 PMU).
 
-> **Status: Milestone 5 (M5): code complete, verified on host + Docker
-> Xtensa; hardware validation (console provisioning over USB, the CA upload
-> into a real SIM7080G, and Normal/Live/Eco switching on a live backend)
-> pending hardware in hand.**
-> A collar is now provisioned **at runtime**: its identity, bearer token,
-> backend URL, APN and the backend's CA certificate live in the `config`
-> partition, written either from a USB-Serial console on the collar or by
-> flashing an image built with `host-sim provision`. The build-time
-> `PET_TRACKER_*` variables remain as a fallback. On every provisioned wake
-> the stored CA certificate is synced to the modem if (and only if) it
-> changed, and a mode change downlinked by the backend sizes the very next
-> sleep (Live takes effect within one interval). The token never leaves the
-> collar or the tools in clear text: every log, console reply, report and
-> error prints it as `<redacted, 68 chars>`. See
-> [Provisioning](#provisioning).
+> **Status: Milestone 6 (M6): code complete, verified on host + Docker
+> Xtensa; the 72 h hardware soak, the physical watchdog, brown-out and OTA
+> rollback demos, and the production flash encryption burn pending hardware
+> in hand.**
+> M6 hardens the collar for the field:
+>
+> - **Two hardware watchdogs** guard every wake: a 45 s phase watchdog
+>   (TIMG0 MWDT) fed only at real progress boundaries, and a 300 s wake
+>   ceiling (RTC WDT) that no provisioned wake can feed. Both are disabled
+>   right before deep sleep. Watchdog and brown-out resets are counted as
+>   faults in the `RtcState`.
+> - **Dual-slot OTA with automatic rollback** in the ESP-IDF layout
+>   (`app0`/`app1`/`otadata`): an image is streamed over HTTPS `GET` into the
+>   slot that is not running and checked against its SHA-256 twice, on the
+>   stream and on a full read-back from flash. Only then is it activated, and
+>   it is confirmed only after its first boot passes every self-test. An
+>   image that fails that gate is rolled back to the previous one.
+> - The **stack high-water mark** is logged before every sleep. Two opt-in
+>   bench features, `bench-wdt-test` and `bench-ota-rollback-test`,
+>   demonstrate the watchdog reset and the rollback on a bench board.
+>
+> The backend has no firmware endpoint yet, so the download path runs only
+> in the on-target self-test and in `host-sim`. Flash encryption is
+> documented but not enabled: burning it is irreversible and needs
+> encrypted-write support first. See
+> [Watchdogs, brown-out and OTA](#watchdogs-brown-out-and-ota-m6) and
+> [Flash encryption](#flash-encryption-production).
+>
+> Since M5 a collar is provisioned **at runtime**. Its identity, bearer
+> token, backend URL, APN and the backend's CA certificate live in the
+> `config` partition. They are written from a USB-Serial console on the
+> collar or by flashing an image built with `host-sim provision`, with the
+> build-time `PET_TRACKER_*` variables as a fallback. The token never leaves
+> the collar or the tools in clear text (see [Provisioning](#provisioning)).
 >
 > Since M4 every boot is one wake: the board runs `run_wake_cycle` once and
 > deep sleeps for `WakeSummary::next_sleep_s`, with the controller's
@@ -28,14 +47,14 @@ Rust firmware for the pet-tracker collar, targeting the **LILYGO T-SIM7080G-S3**
 > uploads to `POST /api/v1/telemetry/batch` with a bearer token, and the
 > piggybacked `"config"` adopted). An **unprovisioned** collar runs the
 > self-tests and a heartbeat with the radio off and serves the provisioning
-> console; the bench features `bench-deep-sleep` and `bench-panic-test`
-> exercise deep sleep and the panic path without a modem. The whole stack
-> is verified on the host (`host-sim`, including the M4 boot path over
-> simulated RTC memory, the M5 provisioning flows, and `host-sim e2e`
-> against the real backend). It builds warning-free for Xtensa (666 KiB,
-> 21.7 % of `app0`). Verification milestone V4 adds `host-sim vopr`, a
-> seeded, deterministic fault simulation of the same stack, which CI runs
-> against the real Docker Compose backend (see
+> console; the bench features exercise deep sleep, the panic path, the
+> watchdog and the rollback without a modem. The whole stack is verified on
+> the host (`host-sim`, including the M4 boot path over simulated RTC
+> memory, the M5 provisioning flows, the M6 OTA lifecycle, and
+> `host-sim e2e` against the real backend). It builds warning-free for
+> Xtensa (690 KiB, 22.45 % of `app0`). Verification milestone V4 adds
+> `host-sim vopr`, a seeded, deterministic fault simulation of the same
+> stack, which CI runs against the real Docker Compose backend (see
 > [Deterministic fault simulation](#deterministic-fault-simulation-host-sim-vopr)).
 > See [Roadmap](#roadmap).
 
@@ -80,11 +99,11 @@ flowchart TB
 | Crate | Kind | Responsibility |
 | --- | --- | --- |
 | `crates/tracker-core` | `no_std` lib | Domain model (validated `TelemetryFix` mirroring the backend `POST /api/v1/telemetry` fields, `TrackingMode`, `BatteryTier`) and the collar's decision logic: `DeviceConfig`, battery hysteresis, deterministic upload backoff (`backoff`), stationary detection and adaptive sleep (`policy`), CRC32-protected `RtcState` with the boot-loop breaker, the M4 boot bookkeeping (`boot`: the `SleepMeta` record, `ResetCause`, `RtcState::apply_boot`, `reconcile_sleep`; `panic_code` and `panic_location_code`), and the async wake-cycle controller `run_wake_cycle` over five ports (`PositionSource`, `TelemetryUplink`, `TelemetryQueuePort`, `BatteryReader`, `WakeClock`). `UplinkResponse` reports how many fixes a request carried (`fixes_sent`) and any piggybacked `DeviceConfig`; `parse_uuid` / `format_uuid` convert device IDs without allocating. See [Collar logic](#collar-logic). |
-| `crates/sim7080g` | `no_std` lib | Async SIM7080G driver over any `embedded-io-async` 0.7 UART: AT/URC engine, `Modem<T, C, S>` typestate (`PoweredOff`, `Idle`, `GnssActive`, `CellularActive`) with fallible transitions that hand the modem back on failure, power sequencing and escalating recovery through the `ModemControl` trait (PWRKEY, DC3, BLDO2, delays, timeouts), `+CGNSINF` parser and `acquire_fix`, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 client (`AT+SH*`) with the response streamed in `AT+SHREAD=<offset>,<len>` chunks, the backend JSON encoders (one fix, and the `/api/v1/telemetry/batch` envelope), the streaming `"config"` downlink extractor and strict parser (`config_json`), and `ModemSession`, the `PositionSource` / `TelemetryUplink` adapters through which `run_wake_cycle` drives the modem. GNSS and LTE share one RF front end, so a GNSS-to-cellular handover without passing through `Idle` does not compile (`compile_fail` doctests). Feature `sim`: `SimModem`, a deterministic simulated modem with fault injection. See [SIM7080G driver](#sim7080g-driver). |
+| `crates/sim7080g` | `no_std` lib | Async SIM7080G driver over any `embedded-io-async` 0.7 UART: AT/URC engine, `Modem<T, C, S>` typestate (`PoweredOff`, `Idle`, `GnssActive`, `CellularActive`) with fallible transitions that hand the modem back on failure, power sequencing and escalating recovery through the `ModemControl` trait (PWRKEY, DC3, BLDO2, delays, timeouts), `+CGNSINF` parser and `acquire_fix`, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 client (`AT+SH*`) with the response streamed in `AT+SHREAD=<offset>,<len>` chunks (M6: also streaming `GET` downloads of any size, such as a firmware image, into a `DownloadSink`), the backend JSON encoders (one fix, and the `/api/v1/telemetry/batch` envelope), the streaming `"config"` downlink extractor and strict parser (`config_json`), and `ModemSession`, the `PositionSource` / `TelemetryUplink` adapters through which `run_wake_cycle` drives the modem (plus `http_get_stream` for downloads). GNSS and LTE share one RF front end, so a GNSS-to-cellular handover without passing through `Idle` does not compile (`compile_fail` doctests). Feature `sim`: `SimModem`, a deterministic simulated modem with fault injection. See [SIM7080G driver](#sim7080g-driver). |
 | `crates/axp2101` | `no_std` lib | AXP2101 register map, `ControllableRail` (DC3, BLDO1, BLDO2, ALDO3, with **no DC1 variant**), validated `Dc3VoltageMv` / `LdoVoltageMv`, `BatteryStatus` and battery-voltage decoding, and an async driver over `embedded-hal-async` I2C whose writes all go through one guarded read-modify-write path: TS-pin disable, rail enable/disable, DC3 and LDO voltages, and the `init_t_sim7080g_s3` bring-up. Interrupts: `IrqMask` (24 sources) with `set_irq_enable`, `irq_status` and `clear_irq_status`, whose write-1-to-clear path can address only the three status registers. Feature `sim`: `SimPmu`, a register file that logs writes, flags any DC1 change and models the write-1-to-clear status registers. See [AXP2101 driver](#axp2101-driver). |
-| `crates/storage` | `no_std` lib | `TelemetryQueue` (FIFO, drop-oldest when full) and `ConfigStore` on `sequential-storage` over any `embedded-storage-async` `NorFlash`; compact versioned record codecs for fixes and configuration (`StoredRecordHeader`, `codec`); `SimNorFlash`, a fault-injecting NOR flash model. M5: `ProvisioningData` (validated identity, token, backend, APN, CA name; the token redacted by every `Debug`/`Display`), the chunked CA certificate with its SHA-256 (`ca_cert`, `sha256`) and modem sync record, all in the same `ConfigStore`; and `ProvisioningConsole` (`console`), the line-oriented provisioning console the board serves on USB. Partition labels are shared with `partitions.csv`. See [Persistence](#persistence) and [Provisioning](#provisioning). |
-| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`); the M4 boot path over simulated RTC memory (`deep_sleep`); M5 `provision` / `inspect-config` (`provision`): verified `config` partition images and the CA sync flow; the V4 deterministic fault simulation (`vopr`): a seeded workload, a fault-injecting TCP reverse proxy in front of the backend, and an independent oracle. See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e), [Provisioning](#provisioning) and [Deterministic fault simulation](#deterministic-fault-simulation-host-sim-vopr). |
-| `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. It contains:<br/>• the verified pin and power map (`src/board.rs`), with compile-time checks;<br/>• the SPI flash partitions under the stores (`src/flash.rs`, `esp-storage`);<br/>• the SIM7080G UART, PWRKEY, DTR and PMU rails, lent to the drivers for one wake and isolated for sleep (`src/modem_hw.rs`);<br/>• the `RtcState` and `SleepMeta` images in RTC slow memory (`src/rtc_mem.rs`);<br/>• the panic handler (`src/panic.rs`);<br/>• boot inspection, wake sources and deep-sleep entry (`src/sleep.rs`);<br/>• provisioning resolution, flash first and build time as the fallback (`src/provisioning.rs`);<br/>• the provisioning console on USB-Serial-JTAG (`src/console_io.rs`) and the CA certificate sync to the modem (`src/ca_sync.rs`);<br/>• on-target self-tests (`src/self_test.rs`).<br/>The Embassy `main` (`src/main.rs`) inspects the boot, applies the boot-loop breaker, mounts the flash and resolves the provisioning, then runs (except on a provisioned collar's deep-sleep wakes) the self-tests and the PMU bring-up. Then it runs either one collar wake and deep sleep (provisioned; after a button wake on USB power, a console maintenance window first) or a heartbeat with the radio off and the console on (unprovisioned). A compile-time check proves that esp-hal's async UART is a `sim7080g::Transport`. |
+| `crates/storage` | `no_std` lib | `TelemetryQueue` (FIFO, drop-oldest when full) and `ConfigStore` on `sequential-storage` over any `embedded-storage-async` `NorFlash`; compact versioned record codecs for fixes and configuration (`StoredRecordHeader`, `codec`); `SimNorFlash`, a fault-injecting NOR flash model. M5: `ProvisioningData` (validated identity, token, backend, APN, CA name; the token redacted by every `Debug`/`Display`), the chunked CA certificate with its SHA-256 (`ca_cert`, `sha256`) and modem sync record, all in the same `ConfigStore`; and `ProvisioningConsole` (`console`), the line-oriented provisioning console the board serves on USB. M6: `ota`, the dual-slot OTA engine: `OtaWriter` streams an image into the inactive slot (image magic, per-sector erase, SHA-256 on the stream and on a full flash read-back), and `OtaDataStore` reads and writes the ESP-IDF `otadata` (CRC, activation writing only the inactive copy, confirmation, rollback, the update guard, and a model of the bootloader's selection). Partition labels are shared with `partitions.csv`. See [Persistence](#persistence) and [Provisioning](#provisioning). |
+| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`); the M4 boot path over simulated RTC memory (`deep_sleep`); M5 `provision` / `inspect-config` (`provision`): verified `config` partition images and the CA sync flow; the V4 deterministic fault simulation (`vopr`): a seeded workload, a fault-injecting TCP reverse proxy in front of the backend, and an independent oracle; M6: the OTA download, activation, confirmation and rollback end to end, and watchdog and brown-out resets (`tests/ota.rs`, `SimChip::hang_until_watchdog` / `brownout`). See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e), [Provisioning](#provisioning) and [Deterministic fault simulation](#deterministic-fault-simulation-host-sim-vopr). |
+| `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. It contains:<br/>• the verified pin and power map (`src/board.rs`), with compile-time checks;<br/>• the SPI flash partitions under the stores, and the OTA layout with the booted slot (`src/flash.rs`, `esp-storage`);<br/>• the SIM7080G UART, PWRKEY, DTR and PMU rails, lent to the drivers for one wake and isolated for sleep (`src/modem_hw.rs`);<br/>• the `RtcState` and `SleepMeta` images in RTC slow memory (`src/rtc_mem.rs`);<br/>• the panic handler (`src/panic.rs`);<br/>• boot inspection, wake sources and deep-sleep entry (`src/sleep.rs`);<br/>• provisioning resolution, flash first and build time as the fallback (`src/provisioning.rs`);<br/>• the provisioning console on USB-Serial-JTAG (`src/console_io.rs`) and the CA certificate sync to the modem (`src/ca_sync.rs`);<br/>• M6: the two-layer hardware watchdog (`src/watchdog.rs`), the stack high-water monitor (`src/stack.rs`), and the OTA boot gate and download into the inactive slot (`src/ota.rs`);<br/>• on-target self-tests (`src/self_test.rs`).<br/>The Embassy `main` (`src/main.rs`) arms the watchdogs, inspects the boot, applies the boot-loop breaker, mounts the flash, reads `otadata` and resolves the provisioning. It then runs the self-tests and the PMU bring-up (skipped on a provisioned collar's deep-sleep wakes, unless a new OTA image awaits verification), then the OTA boot gate. Then it runs either one collar wake and deep sleep (provisioned; after a button wake on USB power, a console maintenance window first) or a heartbeat with the radio off and the console on (unprovisioned). A compile-time check proves that esp-hal's async UART is a `sim7080g::Transport`. |
 
 ### Robustness policy
 
@@ -206,13 +225,21 @@ it (step 6).
 | `ProvisioningData` (key 2, ≤ 317 B) | `config` partition (M5) | Everything but `wipe confirm` | Record header and version; every field re-validated on load. Carried across a format of the partition. |
 | CA certificate: metadata (key 3) + up to 8 chunks of 384 B (keys 16..23), ≤ 3072 B PEM | `config` partition (M5) | Everything but `wipe confirm` | Chunks written first, metadata (name, length, chunk count, SHA-256) last, so a cut save leaves the old certificate or none, never a mixed one; every load re-hashes the chunks (`Corrupted` on any mismatch). |
 | CA sync record (key 4) | `config` partition (M5) | Everything but `wipe confirm` | Name and SHA-256 of the certificate last written into the modem; removed when a different certificate is saved. Carried across a format. |
+| `otadata`: two 32 B `esp_ota_select_entry_t` copies | `otadata` partition, 8 KiB (M6) | Everything | Read by the ESP-IDF bootloader: the valid copy (CRC-32 of `ota_seq`) with the highest sequence that is not `Invalid`/`Aborted` selects the slot. Every change erases and rewrites one copy only, so a power cut leaves the other intact (see [OTA](#dual-slot-ota-with-automatic-rollback)). |
+| Firmware images | `app0` / `app1`, 3 MiB each (M6) | Everything | An update is written only into the slot that is not running, and selected only after its SHA-256 matched on the stream and on a full read-back. |
 
 **On the board** (`src/flash.rs`):
 
 - **Lookup.** The board reads the ESP-IDF partition table
   (`esp-bootloader-esp-idf`, MD5-checked) and finds `config` and
   `telemetry` by label. Each must be a raw `data`/`undefined` partition,
-  neither encrypted nor read-only, and 4 KiB aligned.
+  neither encrypted nor read-only, and 4 KiB aligned. Since M6 it also
+  finds `otadata` (`data`/`ota`, exactly 8 KiB), `app0` (`app`/`ota_0`) and
+  `app1` (`app`/`ota_1`), and the slot the bootloader booted
+  (`PartitionTable::booted_partition`, matched by offset). Every entry is
+  matched on its raw type and subtype bytes, because
+  `PartitionEntry::partition_type` panics on subtypes it does not know. A
+  missing or unusable OTA layout disables updates and nothing else.
 - **Windows.** Each store gets a bounds-checked `PartitionFlash` window
   that implements the async `NorFlash` / `MultiwriteNorFlash` traits over
   `esp_storage::FlashStorage`. Offsets are relative to the partition, so
@@ -221,7 +248,10 @@ it (step 6).
   borrowed for one blocking ROM call at a time, never across an `.await`.
   A reentrant access returns an error instead of panicking.
 - **Cost.** An erase blocks the executor for tens of milliseconds. The
-  collar runs a single task, so nothing else waits.
+  collar runs a single task, so nothing else waits. Every operation feeds
+  the phase watchdog afterwards (M6). Formatting the 1 MiB `telemetry`
+  partition takes far longer than one watchdog period, but each erase
+  proves progress.
 
 Opening the stores and reading them back at boot writes nothing.
 
@@ -292,6 +322,9 @@ memory, the RTC timer and the AXP2101's registers carry anything across.
    the modem drivers dropped; then `sleep::enter_deep_sleep(next_sleep_s)`.
    **Unprovisioned:** the bench heartbeat, or the bench features below.
 
+M6 adds the watchdogs, the `otadata` read, the OTA boot gate and the stack
+report to this sequence (see [the M6 boot order](#watchdogs-brown-out-and-ota-m6)).
+
 ### RTC memory layout
 
 Two `#[esp_hal::ram(unstable(rtc_slow, persistent))]` statics in
@@ -348,8 +381,11 @@ off):
 
 A watchdog or brown-out reset that no panic announced is counted by
 `apply_boot` as `WDT_RESET` or `BROWNOUT_RESET`. One that follows an
-announced panic is not counted twice. esp-hal disables the watchdogs at init
-and M4 does not re-enable them (M6), so for now a hang does not reset.
+announced panic is not counted twice. Since M6 a hang is reset by the
+hardware watchdogs (see [Two-layer hardware watchdog](#two-layer-hardware-watchdog)),
+including a panic handler that hangs in step 4. The phase watchdog is not
+fed there and resets the chip within 45 s, and the panic recorded in step 3
+is counted once.
 
 ### Wake sources and the anti-wake-storm guard
 
@@ -402,15 +438,344 @@ At boot the pending set is logged and cleared again.
 | *(none)* | Heartbeat every 10 s, radio off. |
 | `bench-deep-sleep` | Each boot: one battery read, `boot_count += 1`, clock `+= 5 s`, then `enter_deep_sleep(5)` with every wake source. Soaks RTC-memory persistence, the reconciliation and the wake pins. |
 | `bench-panic-test` | A press-and-release of the user button panics, so the handler, the RTC record and the breaker can be watched. With `bench-deep-sleep`, a button wake panics once the button is released (GPIO0 is a strapping pin, so the chip never resets while it is held). Three presses within two minutes trip the breaker. Only this feature allows `clippy::panic`, on that one function. |
+| `bench-wdt-test` (M6) | In bench mode, a press-and-release of the user button hangs the main task in a spin loop that feeds nothing (log: `bench-wdt-test: inducing hang to test hardware watchdog`). The phase watchdog resets the chip within 45 s. The next boot reports a `CoreMwdt0` reset and counts it as `WDT_RESET`, with the `RtcState` intact. The hang starts only after the release (strapping pin); a button held for 10 s cancels it. |
+| `bench-ota-rollback-test` (M6) | **Any build, provisioned or not.** The OTA boot gate always fails: the running image is marked `Invalid` and the chip resets into the other slot, if `otadata` holds a bootable entry for it (see [OTA](#dual-slot-ota-with-automatic-rollback)). Never ship it: it rejects every image it runs on. |
 
 ```sh
 # inside the toolchain container (see below), from the board directory
 cargo build --release --locked --features bench-deep-sleep
 cargo build --release --locked --features bench-deep-sleep,bench-panic-test
+cargo build --release --locked --features bench-wdt-test
+cargo build --release --locked --features bench-ota-rollback-test
 ```
 
 The USB-Serial-JTAG console disconnects during deep sleep. A monitor that
 reconnects shows each wake's log.
+
+## Watchdogs, brown-out and OTA (M6)
+
+M6 adds what a collar needs to survive unattended in the field: hardware
+watchdogs, brown-out accounting, firmware updates that cannot brick it, and
+stack headroom reporting. Everything here is `unsafe`-free. The portable
+parts (`storage::ota`, the `GET` download in `sim7080g`) are tested on the
+host, and the board parts (`src/watchdog.rs`, `src/stack.rs`, `src/ota.rs`)
+build warning-free for Xtensa. None of it has run on hardware yet.
+
+On every boot, `main` now runs:
+
+1. `StackMonitor::init`, esp-hal init, the scheduler.
+2. **Watchdogs armed** (`Watchdogs::arm`), before the boot is inspected.
+3. Boot inspection and the boot-loop breaker, as in M4.
+4. Flash mount, plus the OTA layout and **`otadata` read**
+   (`OtaBootGate::inspect`): the running slot, its sequence and state, the
+   fallback. The banner shows them.
+5. Provisioning. An image awaiting verification (`New` or
+   `PendingVerify`) forces a **full boot**, even on a provisioned deep-sleep
+   wake.
+6. Self-tests (now returning pass or fail), PMU bring-up, stores read
+   back, the wake-cycle dry run.
+7. **OTA boot gate** (`OtaBootGate::confirm`), then the wake or bench
+   mode, as before.
+8. Before every deep sleep: `stack high-water observed: N B`, then both
+   watchdogs disabled, then `sleep_deep`.
+
+### Two-layer hardware watchdog
+
+`esp_hal::init` disables every watchdog the ROM and the bootloader left
+running. `src/watchdog.rs` enables two of them again, right after the
+scheduler starts:
+
+| Layer | Timer | Timeout | On expiry | Fed |
+| --- | --- | --- | --- | --- |
+| Phase watchdog | TIMG0 MWDT | 45 s | Stage 0 `ResetSystem`: a core reset (`CoreMwdt0`); RTC slow memory kept | At every progress boundary |
+| Wake ceiling | RTC WDT (RWDT) | 300 s | Stage 0 `ResetCore` (`CoreRtcWdt`): main system reset; PMU, RTC peripherals and RTC slow memory kept | Never during a provisioned wake |
+
+- **Phase watchdog.** It catches a stalled executor: a blocking loop, a ROM
+  call that never returns, a driver deadlock. `Watchdogs::feed` runs:
+  - between boot phases and between self-tests;
+  - after every flash operation (`PartitionFlash`);
+  - in every modem delay, and every 5 s while a modem command waits on its
+    deadline (an HTTP request may legitimately wait 60 s);
+  - per downloaded OTA block;
+  - on every poll of bench mode and of the maintenance window.
+- **Wake ceiling.** It bounds the whole provisioned wake. Feeding it takes
+  `&mut Rwdt`, which only bench mode and the USB maintenance window are
+  lent (`AttendedWatchdogs`). A wake that keeps "making progress" forever
+  (a retry loop, a modem that answers but never attaches) therefore still
+  ends in a reset instead of draining the battery. `ResetCore` is set
+  after `Rwdt::enable`, because `enable` rewrites the configuration with
+  stage 0 = `ResetSystem`, which would also reset the RTC domain and lose
+  RTC memory.
+- **Sleep and intentional resets.** Both watchdogs are disabled immediately
+  before `LowPower::sleep_deep` (`Watchdogs::disable_for_sleep`). The RWDT
+  lives in the RTC domain, which stays powered in deep sleep, so it must not
+  reset the chip during or right out of a long sleep. Both are also
+  disabled before every intentional `software_reset` (console `reboot`,
+  OTA rollback). Every boot arms them again.
+- **After the reset.** `sleep::reset_cause` maps every MWDT, RWDT and
+  super-watchdog reason to `ResetCause::Watchdog`. An unannounced one is
+  counted as `panic_code::WDT_RESET` in the restored `RtcState` and feeds
+  the boot-loop breaker like a panic.
+
+**Budget caveat.** The 300 s ceiling is shorter than the worst case of one
+wake's timeouts added up:
+
+| Phase | Timeout |
+| --- | --- |
+| GNSS fix | `gnss_timeout_cold_s`: 90 s by default, up to 300 s by downlinked config |
+| LTE attach | 180 s |
+| PDP context | 30 s |
+| `AT+SHCONN` | 60 s |
+| HTTP request | 60 s |
+
+A wake that hits several of these limits in a row is cut by the RWDT and
+counted as `WDT_RESET`. The 72 h soak has to show how often that happens in
+real coverage before the ceiling is tuned (or derived from the
+configuration).
+
+### Brown-out handling
+
+A weak battery sags under a modem transmit burst, and the ESP32-S3
+brown-out detector resets the chip. esp-hal 1.2.3 has no brown-out API, so
+the detector keeps its default threshold. The firmware handles the
+consequences:
+
+- **Accounting.** `SysBrownOut` maps to `ResetCause::Brownout`. An
+  unannounced one is counted as `panic_code::BROWNOUT_RESET` and feeds the
+  boot-loop breaker, like a watchdog reset. If the RTC domain kept its
+  contents, the `RtcState` is restored. A supply that collapses completely
+  reads as a power-on (`ChipPowerOn`, which also covers a chip-level
+  brown-out) and starts from the defaults.
+- **Persistence.** Every flash structure is power-loss safe and tested with
+  a power cut at every write and erase: the telemetry queue
+  (`power_loss.rs`), the `config` records (`config_power_loss.rs`) and
+  `otadata` (`ota_power_loss.rs`). `host-sim`'s `tests/ota.rs` adds a
+  brown-out torn into a queue write. It also checks that the `RtcState`
+  (recording `WDT_RESET` / `BROWNOUT_RESET`), the queue and the
+  `ConfigStore` survive watchdog and brown-out resets intact.
+
+The physical brown-out demo is pending hardware: a bench supply swept below
+the threshold under modem load. It will show which reset reason a real sag
+produces and whether RTC memory survives it.
+
+### Dual-slot OTA with automatic rollback
+
+`partitions.csv` has had the ESP-IDF OTA layout since M0. M6 uses it:
+
+| Partition | Offset | Size | Role |
+| --- | --- | --- | --- |
+| `otadata` | `0x009000` | 8 KiB | Which slot the bootloader boots |
+| `app0` (`ota_0`) | `0x010000` | 3 MiB | What `espflash flash` writes |
+| `app1` (`ota_1`) | `0x310000` | 3 MiB | The other slot |
+
+**`otadata`.** It holds two copies, one per 4 KiB sector, each a 32 B
+`esp_ota_select_entry_t`:
+
+- `ota_seq`: a `u32` sequence number;
+- `seq_label`: 20 B, unused;
+- `ota_state`: `New` 0, `PendingVerify` 1, `Valid` 2, `Invalid` 3,
+  `Aborted` 4, `Undefined` `0xFFFF_FFFF`;
+- `crc`: a CRC-32 of the four `ota_seq` bytes only.
+
+The CRC uses ESP-IDF's parameters: reflected `0xEDB8_8320`, **initial value
+0**, final XOR `0xFFFF_FFFF`. That is not the IEEE CRC-32. It is checked
+against esp-bootloader-esp-idf 0.6.0's own byte vectors.
+
+The bootloader picks the copy with the highest valid `ota_seq` that is not
+`Invalid` or `Aborted` (the second copy wins a tie) and boots slot
+`(ota_seq - 1) % 2`. With both copies erased (a fresh flash) it boots `app0`.
+The board never calls the panicking `PartitionEntry::partition_type`
+(`config` and `telemetry` are `data/undefined`) or
+`esp_bootloader_esp_idf::ota_updater`. It drives the portable
+`storage::ota` engine over its own partition windows instead.
+
+**Installing an update** (`ota::apply_ota_from_modem`):
+
+1. **Refused while the running image is unconfirmed** (`New` or
+   `PendingVerify`; `OtaDataStore::check_update_allowed`). The other slot
+   then still holds the image a rollback boots. ESP-IDF's `esp_ota_begin`
+   refuses the same case.
+2. `OtaWriter::new` refuses to target the running slot, before any flash
+   access.
+3. `ModemSession::http_get_stream` streams the body in 512 B `AT+SHREAD`
+   blocks straight into the writer. A body larger than the slot is refused
+   from its announced length before any of it is read. Every block feeds
+   the phase watchdog.
+4. The writer checks the first byte for the ESP image magic `0xE9`. It
+   erases each 4 KiB sector right before programming its first 256 B page,
+   and hashes the stream with SHA-256.
+5. `finish_and_verify` pads the last page with `0xFF` (not hashed) and
+   compares the stream's SHA-256 with the expected digest. It then reads
+   the whole image back from flash in 256 B pieces and compares again.
+6. Only then, `select_next_slot` writes the next `ota_seq` (strictly above
+   every valid one, with the target slot's parity) in state `New`. It writes
+   it into the `otadata` copy that is **not** active.
+
+Any failure leaves `otadata` and the running slot untouched. Those failures
+are a refused update, a non-`200` answer, a short body, a bad magic, an
+oversized image, a SHA-256 mismatch on the stream or the read-back, a flash
+error, or a dropped PDP context.
+
+**Boot verification gate** (`ota::OtaBootGate`). With a bootloader built
+with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`:
+
+| Event | New image's `otadata` entry | Next boot runs |
+| --- | --- | --- |
+| Update activated | `New` | the new slot |
+| Bootloader boots it | `PendingVerify` | a full boot, the self-tests being its health gates |
+| Gate passes: every self-test and the dry run passed, the PMU came up, the stores mounted | `Valid` (`OTA: image on appX verified and marked Valid`) | the new slot, from now on |
+| Gate fails | `Invalid`, then `software_reset` | the previous slot |
+| Panic or hang before the gate (panic handler or watchdog reset) | turned into `Aborted` by the bootloader | the previous slot |
+
+A rollback (`mark_current_invalid_and_rollback`) is refused unless it is
+certain to boot the other slot. That is the case when the other copy holds a
+bootable entry for that slot, or, while running `app1`, when there is no
+bootable entry at all, so the bootloader falls back to `app0`. A confirmed
+image is never rolled back by a later failing gate.
+
+**Power loss.** Every `otadata` change erases and rewrites a single copy.
+A cut leaves that copy intact, erased or torn (CRC mismatch), and the
+bootloader then uses the other copy, or `app0`. `ota_power_loss.rs` cuts
+power at every write and erase of:
+
+- `select_next_slot`, `mark_current_valid` and
+  `mark_current_invalid_and_rollback`;
+- the bootloader's own `New` → `PendingVerify` and `PendingVerify` →
+  `Aborted` writes.
+
+It runs all three tear modes with 1- and 4-byte reads, 84 replays in all. It
+also cuts power during the image write itself. After every cut the
+simulated bootloader (`OtaDataStore::simulate_bootloader_boot`, a model of
+ESP-IDF v5's selection, writes included) boots a slot that holds a
+complete, verified image.
+
+**Status.** The banner and the console `status` show the firmware line, for
+example:
+
+```text
+v0.1.0 on app1; otadata: seq 2 -> app1, Valid in copy 1; fallback seq 1 -> app0, Valid
+```
+
+**Not wired yet.** The backend has no firmware endpoint, and the protocol
+has no way to deliver the expected SHA-256. No production wake calls
+`apply_ota_from_modem` yet. It runs in the on-target self-test
+(`HTTPS GET into OTA slot`, over the simulated modem and RAM flash) and end
+to end in `host-sim` (`tests/ota.rs`). The boot gate runs on every boot.
+
+**Bootloader caveat (hardware).** The `New` → `PendingVerify` → `Aborted`
+transitions are done by the second-stage bootloader, and only if it was
+built with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`. That option is off in
+ESP-IDF's defaults. Whether the bootloader espflash bundles enables it must
+be confirmed on the bench. Without it:
+
+- the gate still confirms a `New` image, or rejects it with `Invalid`, and
+  the bootloader skips `Invalid` entries;
+- an image that panics or hangs **before** its gate is booted again
+  instead of being aborted.
+
+A bootloader built with rollback enabled (and, for production, flash
+encryption, below) is flashed with `espflash flash --bootloader <file>`.
+
+### Streaming HTTPS `GET`
+
+`Modem::http_get_with` (state `CellularActive`) uses the same TLS 1.2, SNI,
+bearer token, URL and path validation, and unconditional `AT+SHDISC`, as the
+`POST`. It omits the `Content-Type` header and body, and sends
+`AT+SHREQ="<path>",1` (`HttpMethod::Get`). A `content_length` above the
+caller's `max_bytes` is refused (`ModemError::BodyTooLarge`) before any
+`AT+SHREAD`. The body is read to its end in 512 B blocks, without the 16 KiB
+scan cap of `POST` answers. Each block goes to a `DownloadSink`, which may
+`.await` (program flash, feed a watchdog) between two `AT+SHREAD` commands,
+while the modem sends nothing. Every `BodySink` is also a `DownloadSink`.
+
+`ModemSession::http_get_stream` keeps the compile-time RF exclusivity: any
+state goes to `Idle`, then `CellularActive`, the download runs, and the modem
+detaches back to `Idle` whether it worked or not. A failed detach recovers
+(or parks the modem off), and a PDP context dropped mid-download is
+reported as `ModemError::PdpDeactivated` and re-established by the next
+call.
+
+### Stack high-water mark
+
+`src/stack.rs` records the address of a local at the very start of `main`
+(`StackMonitor::init`). It then samples the current depth at every phase
+watchdog feed: between boot phases, after every flash operation, in every
+modem delay and deadline, and per OTA block. The deepest sample is logged
+before every sleep as `stack high-water observed: N B`, so the 72 h soak
+reports real headroom. It is plain address arithmetic on references
+(`core::ptr::addr`): no `unsafe`, no stack painting, no linker symbols.
+
+The measurement covers the synchronous call chain of the main task's polls
+(driver code, ROM flash calls, formatting). The locals of `async fn`s live
+in the task's future, in static memory. It is a lower bound: an interrupt
+handler, or a frame between two samples, can go deeper.
+
+### Flash encryption (production)
+
+> **Warning: enabling flash encryption burns eFuses, and eFuses are
+> one-time programmable.** A burned bit can never be cleared. A wrong key,
+> mode or bootloader can leave a module that no longer boots, or that can
+> never be reflashed over USB again. Nothing in this repository can undo
+> it. Practise the whole flow on spare modules first, in development mode,
+> and never on a collar you cannot afford to lose.
+
+**Status.** M6 does not enable flash encryption: every build here is
+plaintext, and no script burns an eFuse. The firmware is not ready for it
+yet:
+
+- The board reads and writes flash in plaintext (`esp-storage`'s
+  `read`/`write`).
+- With encryption enabled, `flash::locate` refuses `app0` and `app1`
+  (always encrypted then), so OTA is disabled.
+- `config` and `telemetry` are not flagged `encrypted` in `partitions.csv`,
+  so they would stay plaintext, **including the bearer token** in `config`.
+- `otadata` is encrypted by the bootloader, so the plaintext `OtaDataStore`
+  could not use it.
+
+Before production, the OTA writer, `otadata` and the `config` store need
+`esp-storage` 0.10's `read_encrypted` / `write_encrypted`, with `config`
+flagged `encrypted`, all tested on a development-mode module.
+
+**How it works on the ESP32-S3.** Flash contents are encrypted with
+XTS-AES (128 or 256 bit) under a key stored in an eFuse key block. The
+cache decrypts transparently when code and data are read. Encryption is on
+while the 3-bit `SPI_BOOT_CRYPT_CNT` eFuse has an odd number of bits set.
+On its first boot, a bootloader built with `CONFIG_SECURE_FLASH_ENC_ENABLED`:
+
+1. generates the key on the chip (it never leaves it), or uses one burned
+   beforehand;
+2. encrypts the bootloader, the partition table, `otadata`, every app
+   partition and every partition flagged `encrypted`, in place;
+3. burns `SPI_BOOT_CRYPT_CNT` and the key block's read and write
+   protection.
+
+A plaintext app image flashed afterwards will not boot.
+
+**Development versus release mode.**
+
+| | Development mode | Release mode |
+| --- | --- | --- |
+| `SPI_BOOT_CRYPT_CNT` | One bit set; it can be turned off and on again, but the three bits allow very few such cycles | All bits set and write-protected: permanent |
+| Reflashing over USB | Possible, with images encrypted by the host tools on the way in | Not in practice: serial-loader encryption and cache access are disabled by eFuse. Updates only through OTA, written encrypted by the app |
+| Use | Bench bring-up of the encrypted-write path | Shipped collars, together with Secure Boot v2, JTAG disabled and a bootloader built with rollback enabled |
+
+**Production checklist.**
+
+1. The firmware writes encrypted (see Status above), and the rollback
+   bootloader works.
+2. Build an ESP-IDF v5 bootloader for the ESP32-S3 with flash encryption
+   (release mode), `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` and Secure Boot
+   v2, and flash it with `espflash flash --bootloader <file>`.
+3. Flag `config` (and `telemetry` if location history is sensitive)
+   `encrypted` in `partitions.csv`.
+4. Run the full flow on development-mode modules first: provisioning, a
+   wake, an OTA update, a forced rollback (`bench-ota-rollback-test`).
+5. Read the eFuse summary with esptool's `espefuse.py summary` (espflash
+   4.4 has no eFuse command) **before** and after the first release-mode
+   boot of every unit, and keep it with the unit's records.
+6. Decide on the key: generated on the chip (never readable, never
+   recoverable) or generated on the host per device (it can pre-encrypt
+   images, but must then be guarded like a signing key).
 
 ## SIM7080G driver
 
@@ -493,6 +858,11 @@ The APN is validated before any I/O.
   9. `AT+SHREAD=<offset>,512`, repeated. The body is streamed straight out
      of the 128 B receive buffer into a `BodySink`, which decides from the
      status and length how much it wants. At most 16 KiB are scanned.
+- **Download (M6):** `http_get_with` runs the same set-up without the
+  `Content-Type` header and body, then `AT+SHREQ="<path>",1` (GET). It
+  refuses a body above the caller's limit before reading any of it, then
+  streams the whole body, with no 16 KiB cap, into a `DownloadSink` (see
+  [Streaming HTTPS GET](#streaming-https-get)).
 - **Disconnect:** `AT+SHDISC` always runs, before and after the request.
 - **Status mapping:** the status becomes `tracker_core::UploadOutcome`. If
   the network dropped the PDP context during the request, the result is
@@ -577,8 +947,13 @@ overlong line, one-byte reads, boot garbage, interleaved URCs, slow
 registration, a missing SIM, and a PDP drop mid-request. The HTTP response
 and the `+CGNSINF` report can be changed at run time (`set_http_response`,
 `set_gnss_report`), and `AT+SHREAD=<offset>,<len>` behaves like the modem
-(an offset past the end is an `ERROR`). It runs the driver tests,
-`host-sim`, and the on-target self-tests.
+(an offset past the end is an `ERROR`). Since M6 it also answers `GET`
+with a configurable status and body. `SimBody::Image` is generated on the
+fly: the image magic first, and AT framing planted every 4 KiB to catch a
+driver that parses the body as text. It can also drop the PDP context once
+at a chosen body offset (`get_drop_pdp_at`) and corrupt one byte
+(`get_corrupt_at`). It runs the driver tests, `host-sim`, and the on-target
+self-tests.
 
 ## AXP2101 driver
 
@@ -715,7 +1090,9 @@ alignment, 4 KiB data alignment, no overlap with the bootloader or partition
 table, no overlaps between partitions, the 16 MiB bound, equal OTA slot sizes,
 an 8 KiB `otadata`, and `config`/`telemetry` labels matching `crates/storage`.
 The Docker build also runs `espflash save-image` against the table, which fails
-if the app outgrows `app0`.
+if the app outgrows `app0`. Since M6 `otadata`, `app0` and `app1` carry
+over-the-air updates (see
+[Dual-slot OTA with automatic rollback](#dual-slot-ota-with-automatic-rollback)).
 
 ## Building and testing
 
@@ -744,8 +1121,8 @@ The script runs, in order:
 
 `host-sim` exits non-zero if a driver run fails, a power-safety invariant
 breaks, the deep-sleep timeline breaks an invariant, an end-to-end check
-fails, or a VOPR invariant breaks. The test suites (501 tests, 55 of them
-`proptest` properties, and 9 doctests in total):
+fails, or a VOPR invariant breaks. The test suites (552 tests, 55 of them
+`proptest` properties, and 10 doctests in total):
 
 | Suite | Covers | Tests |
 | --- | --- | --- |
@@ -753,14 +1130,15 @@ fails, or a VOPR invariant breaks. The test suites (501 tests, 55 of them
 | `tracker-core/tests/wake_cycle.rs` | Controller over scripted ports: step order, every upload outcome, malformed-fix isolation, backoff, critical battery and its last-gasp fix, boot loop, hysteresis and stationary stretch across wakes, port failures, partial batches (`fixes_sent`), config fallback, updates and echoes; M4: a reconciled early wake keeps the backoff, a crash loop recorded by the panic handler parks the next wake; M5: a downlinked Live/Eco mode or interval sizes the very same sleep (Live demoted on a Low battery, Critical still an hour, rejected updates ignored) | 33 |
 | `tracker-core/tests/protocol_vectors.rs` | The shared protocol vectors ([../protocol/README.md](../protocol/README.md)): `DeviceConfig` bounds, defaults, every validation and update case; battery thresholds, every transition, charging and chatter sequence; every status row and every backend status through `UploadOutcome::from_http_status` | 11 |
 | `tracker-core/tests/properties.rs` | `proptest`: hysteresis bands and stability, backoff and jitter bounds, RTC state round trip and all 472 single-bit flips, re-signed garbage, boot-loop window, distance vs. haversine, sleep bounds and monotonicity, `validate()` vs. an independent spec, UUID text; M4: reconciled clock = pre-sleep + actual sleep, early wakes never expire a backoff or a window early, location codes outside the reserved range and distinct per line, three quick crashes trip and the cooldown clears, `SleepMeta` bit flips and garbage, deep-sleep wakes land on real time, faults counted once | 29 |
-| `storage` unit tests | Header, codecs (stable wire bytes), `SimNorFlash`, queue (FIFO, reopen, eviction, corruption recovery), config store; M5: SHA-256 (NIST vectors, one million `a`, streaming splits), `ProvisioningData` rules, codec and redaction, CA certificate metadata, chunk and sync codecs, PEM validation, every record kind coexisting in one store, a format that carries provisioning and the sync record over, damaged chunks detected, clearing and wiping, and the console (a full session, token rotation, refusals that write nothing, line editing and overflow, oversized and malformed certificates, `wipe confirm`, the token never echoed) | 58 + 1 doctest |
+| `storage` unit tests | Header, codecs (stable wire bytes), `SimNorFlash`, queue (FIFO, reopen, eviction, corruption recovery), config store; M5: SHA-256 (NIST vectors, one million `a`, streaming splits), `ProvisioningData` rules, codec and redaction, CA certificate metadata, chunk and sync codecs, PEM validation, every record kind coexisting in one store, a format that carries provisioning and the sync record over, damaged chunks detected, clearing and wiping, and the console (a full session, token rotation, refusals that write nothing, line editing and overflow, oversized and malformed certificates, `wipe confirm`, the token never echoed); M6: the `otadata` codec against esp-bootloader-esp-idf 0.6.0's byte vectors and the ESP-IDF CRC (not IEEE), slot and sequence arithmetic, the bootloader's selection (CRC, `Invalid`/`Aborted`, the second copy on a tie), activation writing only the inactive copy, the confirmation and rollback rules, the update guard, the simulated bootloader's transitions, region checks, and the image writer (padding, magic, oversize, the running slot refused before any flash access, stream and read-back digests, word reads); the console's firmware line | 79 + 2 doctests |
 | `storage/tests/properties.rs` | `proptest`: codec round trips; corrupted and arbitrary bytes never panic and decode only to canonical values; queue against a FIFO model with reopens and eviction | 7 |
 | `storage/tests/power_loss.rs` | Power cut at every flash write and erase (above) | 2 × 6702 replays |
+| `storage/tests/ota_power_loss.rs` | M6: the full dual-slot lifecycle (fresh `app0` → update into `app1` → `Valid` → update into `app0` → gate fails, rolled back to `app1` → update into `app0` that dies before its gate, aborted by the bootloader); rejected images (wrong SHA-256, a bit flipped in flash before the read-back, a foreign image, an oversized one) leave `otadata` byte-identical with zero writes; the running slot is never read, written or erased; a power cut at every write and erase of every `otadata` operation and of the bootloader's own writes, in all three tear modes with 1- and 4-byte reads, and during the image write: the simulated bootloader always boots a complete, verified image | 6 (84 `otadata` replays) |
 | `storage/tests/config_power_loss.rs` | M5: `DeviceConfig`, `ProvisioningData`, a chunked CA certificate (1 to 8 chunks, rotations, identical re-saves) and its sync record side by side on four 4 KiB pages; a power cut at every write and erase of every save and removal, in all three tear modes, with 1- and 4-byte reads. Each record ends up old or new, a certificate never fails its SHA-256 check, nothing needs a format, and the store keeps working | 2 × 906 replays |
-| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing and fix gates; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction; M5: `ModemSession::provision_ca_cert` from off, cellular and GNSS, bad input refused with no AT traffic, soft recovery after an AT failure, a hung modem power-cycled, a dead one parked off); 18 of them `proptest` | 153 + 7 doctests (4 `compile_fail`) |
+| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing and fix gates; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction; M5: `ModemSession::provision_ca_cert` from off, cellular and GNSS, bad input refused with no AT traffic, soft recovery after an AT failure, a hung modem power-cycled, a dead one parked off; M6: streaming `GET` of a multi-chunk binary image past the scan cap, byte-at-a-time reads and URCs, a static body into a `SliceSink`, an oversized body refused before reading, a sink that stops early, a PDP drop and a failed read mid-download, a corrupted byte delivered as such, invalid input refused before any I/O; `ModemSession::http_get_stream` from off and from GNSS, oversized, a PDP drop recovered by the next attempt, a modem hung mid-download power-cycled back to `Idle`, a bad path with no AT traffic); 18 of them `proptest` | 170 + 7 doctests (4 `compile_fail`) |
 | `sim7080g/tests/protocol_vectors.rs` | The shared protocol vectors: exact bytes of every single and batch request vector (and the packed count), batch constants, the empty batch; `ConfigExtractor` on every upload response (whole, 7- and 1-byte chunks) and the exact `ConfigParseError` of every refused one; `parse_device_config_json` on every config and tracking mode; out-of-range fixes the firmware cannot even construct | 11 |
 | `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 42 + 1 doctest |
-| `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`), and M5 provisioning (`tests/provisioning.rs`: the `provision` and `inspect-config` binary, every argument error, a flash-provisioned collar syncing its CA once and uploading with the flash token, a full console session, and every rendering, each asserting that neither the token nor any piece of it is printed) | 16 + 8 + 5 + 2 + 10 + 6 |
+| `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`), and M5 provisioning (`tests/provisioning.rs`: the `provision` and `inspect-config` binary, every argument error, a flash-provisioned collar syncing its CA once and uploading with the flash token, a full console session, and every rendering, each asserting that neither the token nor any piece of it is printed); M6 (`tests/ota.rs`): an update downloaded over the simulated modem, verified, activated, confirmed and kept, and refused while the running image is unconfirmed; a failed gate rolled back; an image that hangs before its gate aborted after the watchdog reset; bad downloads (a `404`, bad magic, wrong SHA-256, oversized, a PDP drop, a byte corrupted in transit) never touching `otadata`; a bit flipped in flash failing the read-back; watchdog and brown-out resets keeping the `RtcState`, the queue and the `ConfigStore`; a brown-out torn into a queue write | 16 + 8 + 5 + 2 + 10 + 6 + 7 |
 | `host-sim` VOPR (`src/vopr/`, `tests/vopr_mock.rs`) | Library units (cargo reports them together with the 16 above, 34 in all): SHA-256 against the NIST vectors (empty, `abc`, 448-bit, one million `a`), xoshiro256** determinism and ranges, schedule determinism, geofence clearance, battery threshold crossings, patch validity, the proxy's batch parsing and passthrough, storm and drop actions over a real socket, oracle rules (stale points raise no alert, every transition one alert, unexplained disappearance and config regressions caught), CLI parsing. Integration (`tests/vopr_mock.rs`): all five profiles pass against the mock with their fault classes exercised; same seed, same trace hash; different seeds, different hashes; the oracle rejects injected violations (missing, fabricated and duplicate rows, a changed payload, a stored malformed fix, a regressed `config_version`, missing, duplicate and retyped alerts); the concurrency smoke; a failure prints its seed and replay command | 18 + 6 |
 
 The `host-sim` scenario drives the real controller, queue and config store
@@ -1230,7 +1608,21 @@ The bench feature images (see
 the same toolchain, with
 `cargo clippy --release --locked --features bench-deep-sleep -- -D warnings`
 and `cargo build --release --locked --features bench-deep-sleep` (likewise
-`bench-deep-sleep,bench-panic-test`).
+`bench-deep-sleep,bench-panic-test`, `bench-wdt-test` and
+`bench-ota-rollback-test`).
+
+M6 sizes (`espflash save-image`, `app0` is 3,145,728 B):
+
+| Image | App image | Share of `app0` |
+| --- | --- | --- |
+| Default (runtime provisioning) | 706,144 B | 22.45 % |
+| Build-time `PET_TRACKER_*` fallback | 706,752 B | 22.47 % |
+| `--features bench-wdt-test` | 706,752 B | 22.47 % |
+| `--features bench-ota-rollback-test` | 706,256 B | 22.45 % |
+| `--features bench-deep-sleep,bench-panic-test` | 706,672 B | 22.46 % |
+
+Each slot can hold an image four times this size, so OTA has ample
+headroom.
 
 To re-resolve the board's `Cargo.lock` inside the pinned toolchain:
 
@@ -1267,13 +1659,16 @@ add `--erase-parts otadata` so that the bootloader returns to `app0`. The
 queue and the configuration survive reflashing. Logs come out of the USB-C
 port (USB-Serial-JTAG). The boot log shows, in order:
 
-1. The boot report: reset reason and wake cause, the pin that woke the
+1. `watchdogs armed: phase (TIMG0 MWDT) 45 s, wake ceiling (RWDT) 300 s`,
+   then the boot report: reset reason and wake cause, the pin that woke the
    collar, the RTC state (restored or defaults, boot count, clock, panic
    window, last panic code), the sleep record, the reconciled sleep, any
    counted watchdog or brown-out reset, and the breaker state. With the
    breaker open, the log ends with the 900 s cooldown sleep.
-2. The flash mount (partition offsets) and the provisioning resolution:
-   the record in flash, or why the build-time fallback is used.
+2. The flash mount (partition offsets), the `otadata` state
+   (`OTA: running app0; otadata: ...`) and the provisioning resolution:
+   the record in flash, or why the build-time fallback is used. The banner
+   adds the firmware line (version, slot, `otadata`).
 3. The pin map, the power domains, the RTC-memory layout and the
    provisioning with its source (token redacted). A provisioned collar's
    deep-sleep wakes print a one-line banner instead and skip the self-tests
@@ -1292,11 +1687,18 @@ port (USB-Serial-JTAG). The boot log shows, in order:
      config side by side on RAM flash (token redacted everywhere); a whole
      console session with tokens pasted into the wrong fields; the CA sync
      over the simulated modem (uploaded once, then skipped).
+   - M6: the OTA lifecycle on RAM flash (write and verify, activate, roll
+     back, re-activate, confirm), and an HTTPS `GET` from the simulated
+     modem into an OTA slot (`AT+SHREAD` blocks, stream and read-back
+     SHA-256, activation), ending with `self-tests: all passed` or
+     `at least one FAILED`.
 5. The real AXP2101 bring-up, the battery voltage, and the PMU interrupts
    pending at boot (cleared).
 6. The stores read back: the stored config, the CA certificate (and
    whether the modem holds it) and the number of queued fixes.
-7. The wake-cycle dry run.
+7. The wake-cycle dry run, then the OTA boot gate (silent unless an image
+   awaits verification: `OTA: image on appX verified and marked Valid`, or
+   a rollback and reset).
 8. Then one of:
    - **unprovisioned:** the console greeting, then a heartbeat every 10 s
      with the hysteresis-filtered battery tier, the console answering in
@@ -1307,7 +1709,8 @@ port (USB-Serial-JTAG). The boot log shows, in order:
      mode, GNSS, queue, flush, HTTP status, `AT+SHREAD` count, next sleep)
      and any adopted config version.
 9. Before each deep sleep: the PMU wake sources and cleared interrupts, each
-   wake pin armed or skipped, and the sleep duration.
+   wake pin armed or skipped, the sleep duration, and
+   `stack high-water observed: N B`.
 
 **None of this has been run on hardware yet.**
 
@@ -1318,8 +1721,8 @@ port (USB-Serial-JTAG). The boot log shows, in order:
 | Xtensa toolchain | `esp` Rust 1.95.0.0, `xtensa-esp-elf-gcc` 15.2.0 | `espressif/idf-rust:esp32s3_1.95.0.0@sha256:ee04f9c2bd68…1372793a` |
 | `esp-hal` | 1.2.3 | Features `esp32s3`, `log-04`, `unstable` (async UART `embedded-io-async` 0.7 impls) |
 | `esp-rtos` | 0.4.0 | Features `embassy`, `esp32s3`, `log-04` |
-| `esp-bootloader-esp-idf` | 0.6.0 | `esp_app_desc!()`; MD5-checked partition table reader (`src/flash.rs`) |
-| `esp-storage` | 0.10.0 | Raw SPI NOR access through the ROM routines; the version `esp-bootloader-esp-idf` 0.6 already uses. Its optional `embedded-storage` feature is not needed: `src/flash.rs` implements the async traits itself |
+| `esp-bootloader-esp-idf` | 0.6.0 | `esp_app_desc!()`; MD5-checked partition table reader and `PartitionTable::booted_partition` (`src/flash.rs`). Its `ota_updater` is not used: the board drives `storage::ota` |
+| `esp-storage` | 0.10.0 | Raw SPI NOR access through the ROM routines; the version `esp-bootloader-esp-idf` 0.6 already uses. Its optional `embedded-storage` feature is not needed: `src/flash.rs` implements the async traits itself. M6 reads `flash_encryption()` to refuse the app slots when encryption is on |
 | `embassy-sync` | 0.8.0 | Async mutex sharing the PMU between the battery reader and the modem rails (the version esp-rtos 0.4 already uses) |
 | `esp-println` / `esp-backtrace` | 0.18.0 / 0.20.0 | `esp-backtrace` without `panic-handler`: only `Backtrace::capture`, for the board's own handler |
 | `portable-atomic` | 1.15.0 | `default-features = false`; the `AtomicU8` that esp-hal implements `Persistable` for (RTC-memory images); the version esp-hal 1.2.3 already uses |
@@ -1348,5 +1751,5 @@ at 1.93), so the firmware stays on the 1.2 release train used by the matching
 | M2 (done) | Drivers, verified against simulators: async SIM7080G AT/URC engine, PWRKEY/DC3 power sequencing and escalating recovery, ownership-preserving fallible typestate transitions, `+CGNSINF` parsing and fix acquisition, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 via `AT+SH*`, backend JSON encoder within 960 B; guarded AXP2101 writes and `init_t_sim7080g_s3`; `SimModem` / `SimPmu`; `host-sim` driver runs; on-target driver self-tests. |
 | M3 (code complete) | Backend protocol and hardware wiring:<br/>• Batch uploads to `POST /api/v1/telemetry/batch` with a bearer token; the `"config"` downlink streamed from chunked `AT+SHREAD`, adopted and persisted; partial-batch accounting and the last-gasp critical fix in the controller.<br/>• `ModemSession` port adapters.<br/>• The board `ModemControl` (PWRKEY GPIO41, DTR GPIO42, DC3 and BLDO2 through the shared PMU) and the async `UART1` on GPIO4/5.<br/>• `init_t_sim7080g_s3` on the real PMU; `esp-storage` under `TelemetryQueue` / `ConfigStore` through the partition table.<br/>• Build-time provisioning; the provisioned wake loop and the unprovisioned bench mode.<br/>• `host-sim e2e`, verified against `backend/docker-compose.yml` and an in-process mock.<br/>**Still open, needs a board:** the first real fix and upload, and confirming the AT sequences, timings and PMU bring-up on hardware. |
 | M4 (code complete) | **M4 code complete, verified on host + Docker Xtensa; hardware bring-up, 1,000-wake bench soak, wake-source demos, and power profiling pending hardware in hand.**<br/>• Duty cycle: `run_wake_cycle` once per boot, deep sleep for `WakeSummary::next_sleep_s`.<br/>• `RtcState` and `SleepMeta` in RTC slow memory; the clock reconciled with the RTC timer on every deep-sleep wake.<br/>• The board's panic handler records a location code before resetting; unannounced watchdog and brown-out resets are counted; the breaker runs before any peripheral.<br/>• Wake on timer, button (GPIO0), PMU IRQ (GPIO6) and modem RI (GPIO3), with the anti-wake-storm guard; AXP2101 interrupt enable and write-1-to-clear.<br/>• Modem pins isolated for sleep.<br/>• `bench-deep-sleep` / `bench-panic-test`; the `host-sim` deep-sleep timeline.<br/>**Still open, needs a board:** confirming that RTC memory survives deep sleep (1,000-wake soak), the wake-source demos, and the sleep current against the budget in the root README (BLDO1 left on, the isolated pads). |
-| **M5** (this) | **M5 code complete, verified on host + Docker Xtensa; hardware validation (console provisioning over USB-Serial-JTAG, the CA upload into a real SIM7080G, and Normal/Live/Eco switching against a live backend) pending hardware in hand.**<br/>• Runtime provisioning: `ProvisioningData` in the `config` partition, resolved flash first with the build-time variables as a fallback; a flash-provisioned collar gets the same lean deep-sleep wakes.<br/>• The USB-Serial-JTAG provisioning console: in bench mode, and in a 60 s maintenance window after a button wake on USB power.<br/>• `host-sim provision` / `inspect-config`: verified 64 KiB `config` images for `espflash write-bin 0x610000`.<br/>• The CA certificate stored in 384 B chunks with its SHA-256, synced to the modem through `ModemSession::provision_ca_cert` only when it changed.<br/>• Zero token leakage: every log, console reply, report, error and `Debug` prints `<redacted, 68 chars>`; token-like values are refused in every other field.<br/>• Remote mode changes take effect within one interval: the adopted config sizes the same wake's sleep.<br/>• Multi-record power-loss injection over the `config` partition.<br/>**Still open, needs a board:** the console over a real USB host, the `AT+CFSWFILE` upload and TLS against the real backend, and mode switching observed on hardware. |
-| M6 | Field hardening and OTA: watchdog, brownout handling, flash encryption, OTA into `app0`/`app1` with rollback, long-run soak tests. |
+| M5 (code complete) | **M5 code complete, verified on host + Docker Xtensa; hardware validation (console provisioning over USB-Serial-JTAG, the CA upload into a real SIM7080G, and Normal/Live/Eco switching against a live backend) pending hardware in hand.**<br/>• Runtime provisioning: `ProvisioningData` in the `config` partition, resolved flash first with the build-time variables as a fallback; a flash-provisioned collar gets the same lean deep-sleep wakes.<br/>• The USB-Serial-JTAG provisioning console: in bench mode, and in a 60 s maintenance window after a button wake on USB power.<br/>• `host-sim provision` / `inspect-config`: verified 64 KiB `config` images for `espflash write-bin 0x610000`.<br/>• The CA certificate stored in 384 B chunks with its SHA-256, synced to the modem through `ModemSession::provision_ca_cert` only when it changed.<br/>• Zero token leakage: every log, console reply, report, error and `Debug` prints `<redacted, 68 chars>`; token-like values are refused in every other field.<br/>• Remote mode changes take effect within one interval: the adopted config sizes the same wake's sleep.<br/>• Multi-record power-loss injection over the `config` partition.<br/>**Still open, needs a board:** the console over a real USB host, the `AT+CFSWFILE` upload and TLS against the real backend, and mode switching observed on hardware. |
+| **M6** (this) | **M6 code complete, verified on host + Docker Xtensa; 72 h hardware soak, physical WDT/brownout/OTA rollback demos, and production flash encryption burn pending hardware in hand.**<br/>• Two-layer hardware watchdog: TIMG0 MWDT 45 s phase watchdog fed at every progress boundary, RWDT 300 s hard wake ceiling that no provisioned wake can feed (`ResetCore`, RTC memory kept), both disabled before deep sleep and before intentional resets.<br/>• Brown-out and watchdog resets classified and counted (`BROWNOUT_RESET`, `WDT_RESET`); every flash structure power-loss tested.<br/>• Dual-slot OTA (`app0`/`app1`/`otadata`) in the ESP-IDF format: `OtaWriter` (image magic, per-sector erase, SHA-256 on the stream and on a full flash read-back) and `OtaDataStore` (activation writing only the inactive copy, `Valid`/`Invalid` confirmation, the update guard); the boot gate confirms a new image only after every self-test passed, or rolls it back; 84 `otadata` power-cut replays.<br/>• Streaming HTTPS `GET` (`Modem::http_get_with`, `ModemSession::http_get_stream`) for images of any size.<br/>• Stack high-water mark logged before every sleep.<br/>• `bench-wdt-test` / `bench-ota-rollback-test`; `host-sim` OTA and reset scenarios; a [flash encryption guide](#flash-encryption-production).<br/>**Still open, needs a board:** the 72 h soak (stack headroom, the wake ceiling against real coverage), the watchdog, brown-out and rollback demos, confirming the bootloader's rollback support, a backend firmware endpoint to wire `apply_ota_from_modem` into the wake, encrypted flash writes, and the production eFuse burn. |

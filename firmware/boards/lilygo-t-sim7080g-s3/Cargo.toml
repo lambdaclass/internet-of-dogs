@@ -61,14 +61,22 @@ log = "0.4.27"
 portable-atomic = { version = "1.15.0", default-features = false }
 
 [features]
-# Unprovisioned bench builds only (both are ignored by provisioned builds):
+# Unprovisioned bench builds only (all three are ignored by provisioned builds):
 # - `bench-deep-sleep`: instead of the heartbeat, read the battery once and
 #   deep sleep for 5 s, forever (RTC-memory persistence and wake-source soak).
 # - `bench-panic-test`: a press-and-release of the user button panics, to
 #   exercise the panic handler and the boot-loop breaker. With
 #   `bench-deep-sleep`, a button wake panics once the button is released.
+# - `bench-wdt-test`: a press-and-release of the user button hangs the main
+#   task in a busy loop, to show the phase watchdog resetting the chip within
+#   45 s (`RtcState` reports `WDT_RESET` on the next boot).
 bench-deep-sleep = []
 bench-panic-test = []
+bench-wdt-test = []
+# Any build, provisioned or not: the OTA boot gate always fails, marks the
+# running image `Invalid` and resets into the previous slot, to demonstrate
+# automatic rollback on hardware. Never ship it: it rolls back every image.
+bench-ota-rollback-test = []
 
 [profile.dev]
 # Unoptimised Xtensa code is too slow and too large to be useful on target.

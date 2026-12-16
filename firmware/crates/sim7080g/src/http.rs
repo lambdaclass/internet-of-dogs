@@ -22,6 +22,13 @@
 //! AT+SHDISC                                  (always attempted)
 //! ```
 //!
+//! A download ([`Modem::http_get_with`], e.g. a firmware image) runs the
+//! same session set-up without the `Content-Type` header and body, then
+//! `AT+SHREQ="<path>",1` (`+SHREQ: "GET",<status>,<len>`), refuses a body
+//! longer than the caller's `max_bytes` before reading any of it, and reads
+//! the whole body in [`SHREAD_CHUNK_BYTES`] blocks into a [`DownloadSink`],
+//! with no [`MAX_RESPONSE_SCAN_BYTES`] cap.
+//!
 //! # Reading the response
 //!
 //! The modem keeps the whole response body and hands it out with
@@ -34,6 +41,12 @@
 //! buffer. The sink decides how much it wants from the status and length,
 //! and can stop early; at most [`MAX_RESPONSE_SCAN_BYTES`] are read. A
 //! plain `&mut [u8]` buffer works through [`SliceSink`].
+//!
+//! A [`DownloadSink`] gets each block **between** two AT commands instead,
+//! once the block has been read completely, and may `.await` (program
+//! flash, feed a watchdog) for as long as it needs: the modem sends nothing
+//! until the next `AT+SHREAD`, so nothing can overrun the UART receive
+//! buffer meanwhile. Every [`BodySink`] is also a [`DownloadSink`].
 //!
 //! Every caller-provided string (URL, path, token, certificate name) is
 //! validated before the first byte is sent, so no input can inject a quote,
@@ -106,6 +119,16 @@ impl HttpMethod {
     pub const fn shreq_code(self) -> u8 {
         self as u8
     }
+
+    /// The method name, as the modem reports it in `+SHREQ: "<method>",..`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Put => "PUT",
+            Self::Post => "POST",
+        }
+    }
 }
 
 /// Backend telemetry ingestion path (`POST`, one `TelemetryRequest` object).
@@ -136,6 +159,33 @@ pub trait BodySink {
     /// the current `AT+SHREAD` block is still drained, but no further chunk
     /// is requested.
     fn consume(&mut self, chunk: &[u8]) -> bool;
+}
+
+/// Where a downloaded body goes, block by block ([`Modem::http_get_with`];
+/// see the module docs for how it differs from [`BodySink`]).
+#[allow(
+    async_fn_in_trait,
+    reason = "single-core Embassy executor: futures never cross threads, so no Send bound is needed"
+)]
+pub trait DownloadSink {
+    /// Called once the status is known and the length is within the
+    /// caller's limit: how many bytes of the `content_length`-byte body to
+    /// read from offset 0 (`0` skips the body). Clamped to `content_length`.
+    fn begin(&mut self, status: u16, content_length: usize) -> usize;
+
+    /// The next block of the body (at most [`SHREAD_CHUNK_BYTES`] bytes),
+    /// in order. Return `false` to stop: no further block is requested.
+    async fn write_block(&mut self, block: &[u8]) -> bool;
+}
+
+impl<B: BodySink + ?Sized> DownloadSink for B {
+    fn begin(&mut self, status: u16, content_length: usize) -> usize {
+        self.wanted(status, content_length)
+    }
+
+    async fn write_block(&mut self, block: &[u8]) -> bool {
+        self.consume(block)
+    }
 }
 
 /// A [`BodySink`] that copies the start of the body into a buffer and
@@ -318,7 +368,8 @@ pub struct HttpResponse {
     pub status: u16,
     /// Response body length reported by the modem, bytes.
     pub content_length: u32,
-    /// Bytes of the body handed to the caller's buffer or [`BodySink`].
+    /// Bytes of the body handed to the caller's buffer, [`BodySink`] or
+    /// [`DownloadSink`].
     pub body_len: usize,
     /// `AT+SHREAD` commands issued.
     pub reads: u16,
@@ -442,13 +493,57 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         }
     }
 
-    async fn post_steps<B: BodySink + ?Sized>(
+    /// GETs `endpoint` + `path` and streams the whole response body into
+    /// `sink` in [`SHREAD_CHUNK_BYTES`] blocks (`AT+SHREAD=<offset>,<len>`),
+    /// as much as [`DownloadSink::begin`] asks for. A body longer than
+    /// `max_bytes` is refused from its announced length before any of it is
+    /// read. There is no [`MAX_RESPONSE_SCAN_BYTES`] cap: a firmware image
+    /// is read to its end. The sink may stop early
+    /// ([`DownloadSink::write_block`] returning `false`); the response then
+    /// reports the bytes handed over in [`HttpResponse::body_len`].
+    ///
+    /// `AT+SHDISC` is always attempted before the request (a stale session
+    /// makes `AT+SHCONF` fail) and before returning, success or not.
+    ///
+    /// # Errors
+    ///
+    /// Validation errors before any I/O ([`ModemError::InvalidArgument`]);
+    /// [`ModemError::BodyTooLarge`] if the announced length exceeds
+    /// `max_bytes`; [`ModemError::PdpDeactivated`] when the network dropped
+    /// the data session before or during the request or the download;
+    /// otherwise the failing step.
+    pub async fn http_get_with<D: DownloadSink + ?Sized>(
         &mut self,
         endpoint: &HttpEndpoint<'_>,
         path: &str,
-        body: &[u8],
-        sink: &mut B,
+        max_bytes: usize,
+        sink: &mut D,
     ) -> Result<HttpResponse, ModemError> {
+        endpoint.validate()?;
+        check_path(path)?;
+        if self.pdp_dropped() {
+            return Err(ModemError::PdpDeactivated);
+        }
+
+        let _ = self.exec_ok(b"AT+SHDISC").await;
+        let result = self.get_steps(endpoint, path, max_bytes, sink).await;
+        let _ = self.exec_ok(b"AT+SHDISC").await;
+        match result {
+            // Refused from the announced length: not a network failure.
+            Err(error @ ModemError::BodyTooLarge { .. }) => Err(error),
+            Err(_) if self.pdp_dropped() => Err(ModemError::PdpDeactivated),
+            other => other,
+        }
+    }
+
+    /// Configures the `AT+SH*` client for `endpoint` (URL, buffer sizes,
+    /// TLS), connects, and sets the request headers: `Content-Type` if
+    /// given, then the bearer token if any.
+    async fn open_session(
+        &mut self,
+        endpoint: &HttpEndpoint<'_>,
+        content_type: Option<&str>,
+    ) -> Result<(), ModemError> {
         let config = self.config;
         let timeout_ms = config.command_timeout_ms;
         self.exec_fmt(
@@ -496,8 +591,13 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         self.exec_fmt(config.http_connect_timeout_ms, format_args!("AT+SHCONN"))
             .await?;
         self.exec_ok(b"AT+SHCHEAD").await?;
-        self.exec_ok(b"AT+SHAHEAD=\"Content-Type\",\"application/json\"")
+        if let Some(content_type) = content_type {
+            self.exec_fmt(
+                timeout_ms,
+                format_args!("AT+SHAHEAD=\"Content-Type\",\"{content_type}\""),
+            )
             .await?;
+        }
         if let Some(token) = endpoint.bearer_token {
             // `CmdBuf` wipes the token from RAM when dropped.
             self.exec_fmt(
@@ -506,6 +606,48 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
             )
             .await?;
         }
+        Ok(())
+    }
+
+    /// Sends `AT+SHREQ="<path>",<method>` and waits for its `+SHREQ` result
+    /// (or a PDP drop).
+    async fn request(
+        &mut self,
+        path: &str,
+        method: HttpMethod,
+    ) -> Result<crate::urc::HttpResult, ModemError> {
+        let config = self.config;
+        self.at.urcs_mut().http_response = None;
+        self.exec_fmt(
+            config.command_timeout_ms,
+            format_args!("AT+SHREQ=\"{path}\",{}", method.shreq_code()),
+        )
+        .await?;
+        if let Some(result) = self.at.urcs().http_response {
+            return Ok(result);
+        }
+        let urc = self
+            .wait_urc(config.http_request_timeout_ms, &mut |urc| {
+                matches!(urc, crate::urc::Urc::HttpResponse(_))
+                    || *urc == crate::urc::Urc::PdpDeactive { context: 0 }
+            })
+            .await?;
+        match urc {
+            crate::urc::Urc::HttpResponse(result) => Ok(result),
+            _ => Err(ModemError::PdpDeactivated),
+        }
+    }
+
+    async fn post_steps<B: BodySink + ?Sized>(
+        &mut self,
+        endpoint: &HttpEndpoint<'_>,
+        path: &str,
+        body: &[u8],
+        sink: &mut B,
+    ) -> Result<HttpResponse, ModemError> {
+        let timeout_ms = self.config.command_timeout_ms;
+        self.open_session(endpoint, Some("application/json"))
+            .await?;
         if !body.is_empty() {
             let command = CmdBuf::format(format_args!(
                 "AT+SHBOD={},{DATA_INPUT_TIMEOUT_MS}",
@@ -520,27 +662,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
             .await?;
         }
 
-        self.at.urcs_mut().http_response = None;
-        self.exec_fmt(
-            timeout_ms,
-            format_args!("AT+SHREQ=\"{path}\",{}", HttpMethod::Post.shreq_code()),
-        )
-        .await?;
-        let result = match self.at.urcs().http_response {
-            Some(result) => result,
-            None => {
-                let urc = self
-                    .wait_urc(config.http_request_timeout_ms, &mut |urc| {
-                        matches!(urc, crate::urc::Urc::HttpResponse(_))
-                            || *urc == crate::urc::Urc::PdpDeactive { context: 0 }
-                    })
-                    .await?;
-                match urc {
-                    crate::urc::Urc::HttpResponse(result) => result,
-                    _ => return Err(ModemError::PdpDeactivated),
-                }
-            }
-        };
+        let result = self.request(path, HttpMethod::Post).await?;
 
         let content_length = usize::try_from(result.data_len).unwrap_or(usize::MAX);
         let wanted = sink
@@ -583,6 +705,61 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         })
     }
 
+    async fn get_steps<D: DownloadSink + ?Sized>(
+        &mut self,
+        endpoint: &HttpEndpoint<'_>,
+        path: &str,
+        max_bytes: usize,
+        sink: &mut D,
+    ) -> Result<HttpResponse, ModemError> {
+        self.open_session(endpoint, None).await?;
+        let result = self.request(path, HttpMethod::Get).await?;
+        let content_length = usize::try_from(result.data_len).unwrap_or(usize::MAX);
+        if content_length > max_bytes {
+            return Err(ModemError::BodyTooLarge {
+                len: content_length,
+                max: max_bytes,
+            });
+        }
+        let wanted = sink
+            .begin(result.status, content_length)
+            .min(content_length);
+        let mut block = [0_u8; SHREAD_CHUNK_BYTES];
+        let mut offset = 0_usize;
+        let mut reads: u16 = 0;
+        while offset < wanted {
+            let len = (wanted - offset).min(SHREAD_CHUNK_BYTES);
+            let command = CmdBuf::format(format_args!("AT+SHREAD={offset},{len}"))?;
+            let mut filled = 0_usize;
+            self.read_body(command.as_bytes(), &mut |chunk: &[u8]| {
+                // Never more than was asked for, even if the modem sends a
+                // longer block.
+                let free = block.get_mut(filled..len).unwrap_or(&mut []);
+                let take = chunk.len().min(free.len());
+                if let (Some(dst), Some(src)) = (free.get_mut(..take), chunk.get(..take)) {
+                    dst.copy_from_slice(src);
+                    filled += take;
+                }
+            })
+            .await?;
+            reads = reads.saturating_add(1);
+            if filled == 0 {
+                break;
+            }
+            offset += filled;
+            if !sink.write_block(block.get(..filled).unwrap_or(&[])).await {
+                break;
+            }
+        }
+        Ok(HttpResponse {
+            status: result.status,
+            content_length: result.data_len,
+            body_len: offset,
+            reads,
+            outcome: UploadOutcome::from_http_status(result.status),
+        })
+    }
+
     async fn read_body(
         &mut self,
         command: &[u8],
@@ -614,6 +791,9 @@ mod tests {
         assert_eq!(HttpMethod::Get.shreq_code(), 1);
         assert_eq!(HttpMethod::Put.shreq_code(), 2);
         assert_eq!(HttpMethod::Post.shreq_code(), 3);
+        assert_eq!(HttpMethod::Get.as_str(), "GET");
+        assert_eq!(HttpMethod::Put.as_str(), "PUT");
+        assert_eq!(HttpMethod::Post.as_str(), "POST");
     }
 
     #[test]

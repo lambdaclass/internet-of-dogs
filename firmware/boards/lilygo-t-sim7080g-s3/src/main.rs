@@ -1,39 +1,52 @@
 //! pet-tracker collar firmware for the LILYGO T-SIM7080G-S3.
 //!
-//! Milestone 5: runtime provisioning. One wake per boot, deep sleep in
+//! Milestone 6: field robustness. One wake per boot, deep sleep in
 //! between, the controller's [`RtcState`] kept across both in RTC slow
-//! memory, and the collar's identity read from flash.
+//! memory, the collar's identity read from flash, two hardware watchdogs
+//! and dual-slot OTA updates with automatic rollback.
 //!
-//! 1. Initialise esp-hal, start the esp-rtos scheduler and Embassy executor.
-//! 2. Take the RTC timer, the low-power controller and the wake pins
-//!    ([`sleep::WakePins`]: user button GPIO0, PMU `IRQ` GPIO6, modem `RI`
-//!    GPIO3).
+//! 1. Initialise the stack monitor ([`stack`]), esp-hal, start the esp-rtos
+//!    scheduler and Embassy executor.
+//! 2. Take the RTC timer and arm the watchdogs ([`watchdog`]: the 45 s
+//!    phase watchdog fed at every progress boundary, and the 300 s wake
+//!    ceiling no provisioned wake can feed), then the low-power controller
+//!    and the wake pins ([`sleep::WakePins`]: user button GPIO0, PMU `IRQ`
+//!    GPIO6, modem `RI` GPIO3).
 //! 3. Inspect the boot ([`sleep::inspect_boot`]): reset reason and wake
 //!    source; the [`RtcState`] and `SleepMeta` images in RTC slow memory
 //!    ([`rtc_mem`]); the clock reconciled with the RTC timer after a deep
 //!    sleep (an early wake cannot shorten an upload backoff); an unannounced
-//!    watchdog or brown-out reset counted like a panic.
+//!    watchdog or brown-out reset (`SysBrownOut`) counted like a panic.
 //! 4. Boot-loop breaker: after three panics within 120 s
 //!    ([`panic`] records each one in RTC memory), sleep 900 s on the timer
 //!    alone, before any other peripheral is touched.
 //! 5. Mount the real SPI flash ([`flash`]): the `config` and `telemetry`
-//!    partitions, the `ConfigStore` and the `TelemetryQueue` (read-only).
+//!    partitions, the `ConfigStore` and the `TelemetryQueue` (read-only),
+//!    and the OTA layout; read `otadata` ([`ota::OtaBootGate`]): the
+//!    running slot, its sequence and state.
 //! 6. Resolve the [`provisioning`]: the `ProvisioningData` record in flash
 //!    first, the `PET_TRACKER_*` build environment as a fallback. This
 //!    decides whether the wake is lean, so a flash-provisioned collar skips
-//!    the self-tests on its deep-sleep wakes exactly like a build-time one.
+//!    the self-tests on its deep-sleep wakes exactly like a build-time one,
+//!    unless the running image is a new OTA image awaiting verification,
+//!    which always boots in full.
 //! 7. Log the banner (compact on a provisioned deep-sleep wake) and the
 //!    provisioning with its source (the bearer token is always redacted).
 //! 8. Self-tests on target ([`self_test`]: codecs, the drivers over their
 //!    simulators, the M4 clock, panic-code and breaker logic, the AXP2101
-//!    interrupt registers, the M5 provisioning store, console and CA sync)
-//!    and a wake-cycle dry run on RAM flash. Skipped on a provisioned
-//!    collar's deep-sleep wakes, which keep the radio-off time short.
+//!    interrupt registers, the M5 provisioning store, console and CA sync,
+//!    the M6 OTA lifecycle and modem download) and a wake-cycle dry run on
+//!    RAM flash. Skipped on a provisioned collar's deep-sleep wakes, which
+//!    keep the radio-off time short.
 //! 9. Bring up the real AXP2101 (`Axp2101::init_t_sim7080g_s3`: battery ADC
 //!    on, level shifter on, modem `DC3` and GNSS antenna `BLDO2` off and
 //!    preset, microSD off; `DC1` is never touched), then log and clear its
 //!    pending interrupts (they tell why GPIO6 woke the collar).
-//! 10. Then, depending on the provisioning:
+//! 10. OTA boot gate ([`ota::OtaBootGate::confirm`]): an image awaiting
+//!     verification is marked `Valid` if every self-test passed, the PMU
+//!     came up and the stores mounted; otherwise it is marked `Invalid` and
+//!     the chip resets into the previous image.
+//! 11. Then, depending on the provisioning:
 //!     - **Provisioned** (flash or build time, PMU initialised, flash
 //!       mounted): after a wake by the user button with USB power present,
 //!       a maintenance window serves the provisioning console
@@ -45,7 +58,9 @@
 //!       store; the modem is powered off (rails cut directly if it does not
 //!       confirm); a configuration update is persisted (and already sized
 //!       this very sleep); the modem pins are isolated; then
-//!       [`sleep::enter_deep_sleep`] for the controller's `next_sleep_s`.
+//!       [`sleep::enter_deep_sleep`] for the controller's `next_sleep_s`
+//!       (the stack high-water mark logged and both watchdogs disabled
+//!       right before the sleep).
 //!     - **Unprovisioned** or anything missing: bench mode. A 10 s heartbeat
 //!       reports uptime, the user button, the battery tier (with hysteresis)
 //!       and the effective tracking mode, and the provisioning console
@@ -53,7 +68,9 @@
 //!       the radio is never powered. Feature `bench-deep-sleep`
 //!       (unprovisioned only, no console) replaces the heartbeat with a 5 s
 //!       deep-sleep loop; feature `bench-panic-test` panics on a button
-//!       press, to exercise the panic handler and the breaker.
+//!       press, to exercise the panic handler and the breaker;
+//!       `bench-wdt-test` hangs on a button press, to exercise the phase
+//!       watchdog. `bench-ota-rollback-test` fails the OTA gate on purpose.
 
 #![no_std]
 #![no_main]
@@ -63,11 +80,14 @@ mod ca_sync;
 mod console_io;
 mod flash;
 mod modem_hw;
+mod ota;
 mod panic;
 mod provisioning;
 mod rtc_mem;
 mod self_test;
 mod sleep;
+mod stack;
+mod watchdog;
 
 use core::cell::RefCell;
 
@@ -103,10 +123,13 @@ use tracker_core::{
 
 use crate::ca_sync::CaSync;
 use crate::console_io::{ConsoleIo, POLL_PERIOD, WindowOutcome};
-use crate::flash::{PartitionFlash, SharedFlash};
+use crate::flash::{OtaPartitions, PartitionFlash, SharedFlash};
 use crate::modem_hw::{BoardModemControl, ModemPins, ModemUart, PMU_TIMEOUT, Pmu, SharedPmu};
+use crate::ota::{FirmwareInfo, OtaBootGate};
 use crate::provisioning::{Provisioning, RuntimeCredentials};
-use crate::sleep::{BootReport, WakePins};
+use crate::sleep::{BootReport, SleepControl, WakePins};
+use crate::stack::StackMonitor;
+use crate::watchdog::{AttendedWatchdogs, Watchdogs};
 
 // Application descriptor required by the ESP-IDF second-stage bootloader.
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -139,35 +162,65 @@ type BoardModemSlot<'p> = RefCell<ModemSlot<ModemUart<'p>, BoardModemControl<'p>
 
 #[esp_rtos::main]
 async fn main(_spawner: Spawner) -> ! {
+    StackMonitor::init();
     esp_println::logger::init_logger_from_env();
 
     let peripherals = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
-    let rtc_timer = Rtc::new(peripherals.RTC_TIMER);
+    // `esp_hal::init` disabled every watchdog; both layers are armed again
+    // before anything that could hang.
+    let mut rtc_timer = Rtc::new(peripherals.RTC_TIMER);
+    let watchdogs = Watchdogs::arm(timg0.wdt, &mut rtc_timer.rwdt);
     let lpwr = LowPower::new(peripherals.LPWR);
     let wake_pins = WakePins::new(peripherals.GPIO0, peripherals.GPIO6, peripherals.GPIO3);
 
     let (mut rtc, boot) = sleep::inspect_boot(&rtc_timer, &wake_pins);
     boot.log(&rtc);
     if boot.boot_looping {
-        sleep::enter_boot_loop_sleep(lpwr, &rtc_timer, rtc);
+        sleep::enter_boot_loop_sleep(
+            SleepControl {
+                lpwr,
+                rtc: &mut rtc_timer,
+                watchdogs: &watchdogs,
+            },
+            rtc,
+        );
     }
+    watchdogs.feed();
 
     // The provisioning lives in the `config` partition and decides how lean
     // this wake is, so the stores are mounted (read-only) first.
     let flash: SharedFlash<'static> = RefCell::new(FlashStorage::new(peripherals.FLASH));
-    let mut stores = mount_stores(&flash);
+    let (mut stores, ota_partitions) = mount_stores(&flash, &watchdogs);
+    let ota_gate = match ota_partitions {
+        Some(partitions) => OtaBootGate::inspect(&flash, partitions, &watchdogs).await,
+        None => None,
+    };
+    let firmware = ota_gate
+        .as_ref()
+        .map_or_else(FirmwareInfo::without_ota, OtaBootGate::firmware_info);
+    let verifying = ota_gate
+        .as_ref()
+        .is_some_and(OtaBootGate::awaiting_verification);
     let provisioning =
         provisioning::resolve(stores.as_mut().map(|stores| &mut stores.config)).await;
-    let lean_wake = provisioning.credentials().is_some() && boot.cause == ResetCause::DeepSleepWake;
-    log_banner(&provisioning, lean_wake);
+    let lean_wake = provisioning.credentials().is_some()
+        && boot.cause == ResetCause::DeepSleepWake
+        && !verifying;
+    log_banner(&provisioning, lean_wake, &firmware);
+    watchdogs.feed();
+    let mut all_self_tests_ok = true;
     if lean_wake {
         info!("provisioned deep-sleep wake: self-tests and dry run skipped");
     } else {
-        run_self_tests().await;
+        if verifying {
+            info!("OTA: new image awaiting verification: full boot, the self-tests are its gate");
+        }
+        all_self_tests_ok = run_self_tests(&watchdogs).await;
     }
+    watchdogs.feed();
 
     let (pmu, pmu_ready) =
         bring_up_pmu(peripherals.I2C0, peripherals.GPIO15, peripherals.GPIO7).await;
@@ -175,6 +228,7 @@ async fn main(_spawner: Spawner) -> ! {
     if let Some(pmu) = pmu.as_ref() {
         sleep::clear_pmu_irqs(pmu, "at boot").await;
     }
+    watchdogs.feed();
 
     let stored_config = match stores.as_mut() {
         Some(stores) => verify_stores(stores).await,
@@ -184,8 +238,26 @@ async fn main(_spawner: Spawner) -> ! {
     let tier = if lean_wake {
         rtc.last_battery_tier
     } else {
-        dry_run_wake(&mut PmuBattery(pmu.as_ref())).await
+        let (tier, drained) = dry_run_wake(&mut PmuBattery(pmu.as_ref())).await;
+        all_self_tests_ok &= drained;
+        tier
     };
+    watchdogs.feed();
+
+    // The OTA health gate: a new image is confirmed only after everything
+    // above succeeded; a failed one resets into the previous image here.
+    if let Some(gate) = ota_gate.as_ref() {
+        let healthy = all_self_tests_ok && pmu_ready && stores.is_some();
+        if gate.awaiting_verification() && !healthy {
+            error!(
+                "OTA: health gates failed (self-tests ok={all_self_tests_ok}, PMU ready={pmu_ready}, \
+                 stores mounted={})",
+                stores.is_some()
+            );
+        }
+        gate.confirm(&flash, &watchdogs, healthy, &mut rtc_timer.rwdt)
+            .await;
+    }
 
     let mut modem_pins = ModemPins::new(
         peripherals.UART1,
@@ -196,10 +268,19 @@ async fn main(_spawner: Spawner) -> ! {
     );
     let mut console = ConsoleIo::new(peripherals.USB_DEVICE);
 
+    let firmware = firmware.as_str();
     match (provisioning, pmu.as_ref(), stores) {
         (Provisioning::Provisioned(credentials), Some(pmu), Some(mut stores)) if pmu_ready => {
             if boot.woke_by_button {
-                maintenance_window_on_usb(pmu, &mut console, &mut stores.config).await;
+                let mut attended = AttendedWatchdogs::new(&watchdogs, &mut rtc_timer.rwdt);
+                maintenance_window_on_usb(
+                    pmu,
+                    &mut console,
+                    &mut stores.config,
+                    &mut attended,
+                    firmware,
+                )
+                .await;
             }
             let config = boot_config(stored_config, &credentials);
             let wake = run_wake(
@@ -209,13 +290,17 @@ async fn main(_spawner: Spawner) -> ! {
                 &mut modem_pins,
                 &mut rtc,
                 config,
+                &watchdogs,
             )
             .await;
             match wake {
                 Ok(next_sleep_s) => {
                     sleep::enter_deep_sleep(
-                        lpwr,
-                        &rtc_timer,
+                        SleepControl {
+                            lpwr,
+                            rtc: &mut rtc_timer,
+                            watchdogs: &watchdogs,
+                        },
                         wake_pins,
                         modem_pins,
                         Some(pmu),
@@ -227,7 +312,15 @@ async fn main(_spawner: Spawner) -> ! {
                 Err(error) => {
                     error!("modem UART configuration failed: {error:?}; bench mode");
                     let store = Some(&mut stores.config);
-                    bench_mode(&wake_pins, Some(pmu), tier, &mut console, store).await
+                    let attended = AttendedWatchdogs::new(&watchdogs, &mut rtc_timer.rwdt);
+                    let bench = Bench {
+                        wake_pins: &wake_pins,
+                        pmu: Some(pmu),
+                        io: &mut console,
+                        watchdogs: attended,
+                        firmware,
+                    };
+                    bench_mode(bench, tier, store).await
                 }
             }
         }
@@ -243,22 +336,54 @@ async fn main(_spawner: Spawner) -> ! {
                 }
             );
             let store = stores.as_mut().map(|stores| &mut stores.config);
-            bench_mode(&wake_pins, pmu, tier, &mut console, store).await
+            let bench = Bench {
+                wake_pins: &wake_pins,
+                pmu,
+                io: &mut console,
+                watchdogs: AttendedWatchdogs::new(&watchdogs, &mut rtc_timer.rwdt),
+                firmware,
+            };
+            bench_mode(bench, tier, store).await
         }
         (Provisioning::Invalid(problem), pmu, mut stores) => {
             error!("provisioning rejected ({problem}): bench mode, the radio stays off");
             let store = stores.as_mut().map(|stores| &mut stores.config);
-            bench_mode(&wake_pins, pmu, tier, &mut console, store).await
+            let bench = Bench {
+                wake_pins: &wake_pins,
+                pmu,
+                io: &mut console,
+                watchdogs: AttendedWatchdogs::new(&watchdogs, &mut rtc_timer.rwdt),
+                firmware,
+            };
+            bench_mode(bench, tier, store).await
         }
         (Provisioning::Unprovisioned, pmu, mut stores) => {
             info!("unprovisioned: bench mode, the radio stays off");
             if cfg!(feature = "bench-deep-sleep") {
                 let sleep_s = bench_deep_sleep_wake(&boot, &wake_pins, pmu, &mut rtc).await;
-                sleep::enter_deep_sleep(lpwr, &rtc_timer, wake_pins, modem_pins, pmu, rtc, sleep_s)
-                    .await
+                sleep::enter_deep_sleep(
+                    SleepControl {
+                        lpwr,
+                        rtc: &mut rtc_timer,
+                        watchdogs: &watchdogs,
+                    },
+                    wake_pins,
+                    modem_pins,
+                    pmu,
+                    rtc,
+                    sleep_s,
+                )
+                .await
             } else {
                 let store = stores.as_mut().map(|stores| &mut stores.config);
-                bench_mode(&wake_pins, pmu, tier, &mut console, store).await
+                let bench = Bench {
+                    wake_pins: &wake_pins,
+                    pmu,
+                    io: &mut console,
+                    watchdogs: AttendedWatchdogs::new(&watchdogs, &mut rtc_timer.rwdt),
+                    firmware,
+                };
+                bench_mode(bench, tier, store).await
             }
         }
     }
@@ -274,6 +399,8 @@ async fn main(_spawner: Spawner) -> ! {
 /// (already sized by a downlinked mode change). The modem drivers are
 /// dropped on return, so the pins are back in `modem_pins`.
 ///
+/// The wake ceiling is not fed in here: the whole wake must end within it.
+///
 /// # Errors
 ///
 /// The modem UART rejected its configuration (nothing was powered).
@@ -284,6 +411,7 @@ async fn run_wake(
     modem_pins: &mut ModemPins,
     rtc: &mut RtcState,
     config: DeviceConfig,
+    watchdogs: &Watchdogs,
 ) -> Result<u32, ConfigError> {
     info!(
         "collar wake: config v{} {:?} for device {}",
@@ -291,7 +419,7 @@ async fn run_wake(
         config.tracking_mode,
         config.device_uuid()
     );
-    let (uart, control) = modem_pins.attach(pmu)?;
+    let (uart, control) = modem_pins.attach(pmu, watchdogs)?;
     let slot: BoardModemSlot<'_> = RefCell::new(ModemSlot::Off(Modem::new(uart, control)));
     let session = ModemSession::new(
         &slot,
@@ -323,6 +451,7 @@ async fn run_wake(
         },
     )
     .await;
+    watchdogs.feed();
 
     // Whatever happened, the radio is off before the collar sleeps.
     let shutdown = session.power_off().await;
@@ -398,6 +527,8 @@ async fn maintenance_window_on_usb<F: MultiwriteNorFlash>(
     pmu: &SharedPmu,
     io: &mut ConsoleIo<'_>,
     store: &mut ConfigStore<F>,
+    watchdogs: &mut AttendedWatchdogs<'_>,
+    firmware: &str,
 ) {
     let on_usb = read_pmu_battery(pmu)
         .await
@@ -407,8 +538,9 @@ async fn maintenance_window_on_usb<F: MultiwriteNorFlash>(
         return;
     }
     let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
-    if console_io::maintenance_window(io, store, &mut pem).await == WindowOutcome::Reboot {
-        console_io::reboot().await
+    let outcome = console_io::maintenance_window(io, store, &mut pem, watchdogs, firmware).await;
+    if outcome == WindowOutcome::Reboot {
+        console_io::reboot(watchdogs).await
     }
 }
 
@@ -493,21 +625,37 @@ fn log_wake(summary: &WakeSummary, stats: &sim7080g::session::SessionStats) {
 // Bench mode (no usable provisioning)
 // ---------------------------------------------------------------------------
 
+/// What bench mode runs on.
+struct Bench<'a, 'd> {
+    wake_pins: &'a WakePins,
+    pmu: Option<&'a SharedPmu>,
+    io: &'a mut ConsoleIo<'d>,
+    /// Both layers: bench mode runs for as long as someone is at the bench.
+    watchdogs: AttendedWatchdogs<'a>,
+    /// The console's `status` firmware line.
+    firmware: &'a str,
+}
+
 /// Heartbeat forever, radio off, with the provisioning console on
 /// USB-Serial-JTAG in between (if the `config` partition is mounted).
 async fn bench_mode<F: MultiwriteNorFlash>(
-    wake_pins: &WakePins,
-    pmu: Option<&SharedPmu>,
+    bench: Bench<'_, '_>,
     mut tier: BatteryTier,
-    io: &mut ConsoleIo<'_>,
     mut store: Option<&mut ConfigStore<F>>,
 ) -> ! {
+    let Bench {
+        wake_pins,
+        pmu,
+        io,
+        mut watchdogs,
+        firmware,
+    } = bench;
     let button = &wake_pins.button;
     let requested_mode = TrackingMode::default();
     // The console's certificate buffer lives here, in the bench-mode future,
     // not inside the console.
     let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
-    let mut console = ProvisioningConsole::new(&mut pem);
+    let mut console = ProvisioningConsole::new(&mut pem).with_firmware_info(firmware);
     if store.is_some() {
         info!("provisioning console: on the USB serial port (`espflash monitor`), type `help`");
         io.greet(&console);
@@ -536,31 +684,45 @@ async fn bench_mode<F: MultiwriteNorFlash>(
             tier,
             mode,
         );
-        wait_for_next_heartbeat(button, io, &mut console, store.as_deref_mut()).await;
+        wait_for_next_heartbeat(
+            button,
+            io,
+            &mut console,
+            store.as_deref_mut(),
+            &mut watchdogs,
+        )
+        .await;
     }
 }
 
 /// Waits [`HEARTBEAT_PERIOD`], serving the console every [`POLL_PERIOD`]
-/// meanwhile (`reboot` resets the chip). With `bench-panic-test`, also
-/// polls the button and panics on a press (once it is released).
+/// meanwhile (`reboot` resets the chip) and feeding both watchdogs. With
+/// `bench-panic-test`, also polls the button and panics on a press (once it
+/// is released); with `bench-wdt-test`, hangs instead.
 async fn wait_for_next_heartbeat<F: MultiwriteNorFlash>(
     button: &Input<'_>,
     io: &mut ConsoleIo<'_>,
     console: &mut ProvisioningConsole<'_>,
     mut store: Option<&mut ConfigStore<F>>,
+    watchdogs: &mut AttendedWatchdogs<'_>,
 ) {
     let deadline = Instant::now() + HEARTBEAT_PERIOD;
     while Instant::now() < deadline {
+        watchdogs.feed();
+        #[cfg(feature = "bench-wdt-test")]
+        if button.is_low() {
+            watchdog::hang_after_release(button).await;
+        }
         #[cfg(feature = "bench-panic-test")]
         if button.is_low() {
             panic::panic_after_release(button).await;
         }
-        #[cfg(not(feature = "bench-panic-test"))]
+        #[cfg(not(any(feature = "bench-panic-test", feature = "bench-wdt-test")))]
         let _ = button;
         if let Some(store) = store.as_deref_mut()
             && io.poll(console, store).await == Some(ConsoleAction::Reboot)
         {
-            console_io::reboot().await
+            console_io::reboot(watchdogs).await
         }
         Timer::after(POLL_PERIOD).await;
     }
@@ -606,13 +768,15 @@ async fn bench_deep_sleep_wake(
 // Boot: banner, self-tests, PMU, flash
 // ---------------------------------------------------------------------------
 
-/// Logs the firmware, board and provisioning summary; `compact` (a
-/// provisioned deep-sleep wake) skips the static board description.
-fn log_banner(provisioning: &Provisioning, compact: bool) {
+/// Logs the firmware (with its OTA slot and `otadata` state), board and
+/// provisioning summary; `compact` (a provisioned deep-sleep wake) skips
+/// the static board description.
+fn log_banner(provisioning: &Provisioning, compact: bool, firmware: &FirmwareInfo) {
     info!(
         "pet-tracker firmware v{} on LILYGO T-SIM7080G-S3 (ESP32-S3)",
         env!("CARGO_PKG_VERSION")
     );
+    info!("firmware: {}", firmware.as_str());
     if !compact {
         log_board();
     }
@@ -682,101 +846,211 @@ fn log_board() {
     );
 }
 
-/// Runs every on-target self-test and logs the results.
-async fn run_self_tests() {
-    storage_self_test();
-    report_self_test("RTC state", self_test::rtc_state());
-    report_self_test("record codecs", self_test::record_codecs());
+/// Runs every on-target self-test and logs the results, feeding the phase
+/// watchdog between them. Returns whether every one passed (an OTA image
+/// awaiting verification is confirmed only then).
+async fn run_self_tests(watchdogs: &Watchdogs) -> bool {
+    // Three groups, each its own future: a single body awaiting every
+    // self-test would exceed `large_stack_frames`.
+    let mut ok = driver_self_tests(watchdogs).await;
+    watchdogs.feed();
+    ok &= provisioning_self_tests(watchdogs).await;
+    watchdogs.feed();
+    ok &= ota_self_tests(watchdogs).await;
+    watchdogs.feed();
+    if ok {
+        info!("self-tests: all passed");
+    } else {
+        error!("self-tests: at least one FAILED");
+    }
+    ok
+}
 
-    match self_test::gnss_json() {
-        Ok(len) => info!("+CGNSINF -> JSON self-test: ok ({len} B body)"),
-        Err(reason) => error!("+CGNSINF -> JSON self-test: {reason}"),
-    }
-    match self_test::modem_round_trip().await {
-        Ok(run) => info!(
-            "SIM7080G typestate self-test (simulated modem): ok (HTTP {}, {} B, {} AT commands, \
-             {} ms virtual)",
-            run.http_status, run.body_len, run.at_commands, run.virtual_ms
-        ),
-        Err(reason) => error!("SIM7080G typestate self-test (simulated modem): {reason}"),
-    }
-    match self_test::pmu_bring_up().await {
-        Ok(writes) => {
-            info!("AXP2101 bring-up self-test (simulated PMU): ok ({writes} writes, DC1 untouched)")
+/// The M1–M4 self-tests: codecs, modem, PMU, session, deep sleep, panics.
+async fn driver_self_tests(watchdogs: &Watchdogs) -> bool {
+    let mut ok = storage_self_test();
+    ok &= report_self_test("RTC state", self_test::rtc_state());
+    ok &= report_self_test("record codecs", self_test::record_codecs());
+
+    ok &= report(self_test::gnss_json(), "+CGNSINF -> JSON", |len| {
+        info!("+CGNSINF -> JSON self-test: ok ({len} B body)");
+    });
+    watchdogs.feed();
+    ok &= report(
+        self_test::modem_round_trip().await,
+        "SIM7080G typestate (simulated modem)",
+        |run| {
+            info!(
+                "SIM7080G typestate self-test (simulated modem): ok (HTTP {}, {} B, {} AT \
+                 commands, {} ms virtual)",
+                run.http_status, run.body_len, run.at_commands, run.virtual_ms
+            );
+        },
+    );
+    watchdogs.feed();
+    ok &= report(
+        self_test::pmu_bring_up().await,
+        "AXP2101 bring-up (simulated PMU)",
+        |writes| {
+            info!(
+                "AXP2101 bring-up self-test (simulated PMU): ok ({writes} writes, DC1 untouched)"
+            );
+        },
+    );
+
+    ok &= report(self_test::config_downlink(), "config downlink", |scanned| {
+        info!("config downlink self-test: ok ({scanned} B scanned, root v2 live)");
+    });
+    watchdogs.feed();
+    ok &= report(
+        self_test::session_round_trip().await,
+        "ModemSession batch (simulated modem)",
+        |run| {
+            info!(
+                "ModemSession batch self-test (simulated modem): ok (HTTP {}, {} B answer in {} \
+                 AT+SHREAD, config v{} adopted, {} ms virtual)",
+                run.http_status, run.response_len, run.reads, run.config_version, run.virtual_ms
+            );
+        },
+    );
+    watchdogs.feed();
+
+    ok &= report_self_test("deep-sleep clock reconciliation", self_test::reconcile());
+    ok &= report_self_test("panic location codes", self_test::panic_codes());
+    ok &= report_self_test("boot-loop breaker", self_test::boot_loop_breaker());
+    ok &= report(
+        self_test::pmu_irq().await,
+        "AXP2101 IRQ (simulated PMU)",
+        |writes| {
+            info!(
+                "AXP2101 IRQ self-test (simulated PMU): ok (enable + write-1-to-clear, {writes} \
+                 writes, DC1 untouched)"
+            );
+        },
+    );
+    ok
+}
+
+/// The M5 self-tests: provisioning store, console, CA sync.
+async fn provisioning_self_tests(watchdogs: &Watchdogs) -> bool {
+    let mut ok = report(
+        self_test::provisioning_store().await,
+        "provisioning store (RAM flash)",
+        |run| {
+            info!(
+                "provisioning store self-test (RAM flash): ok (provisioning + {} B CA in {} \
+                 chunk(s) + sync + config, token redacted)",
+                run.ca_bytes, run.ca_chunks
+            );
+        },
+    );
+    watchdogs.feed();
+    ok &= report(
+        self_test::console_flow().await,
+        "provisioning console (RAM flash)",
+        |output_len| {
+            info!(
+                "provisioning console self-test (RAM flash): ok ({output_len} B of replies, no \
+                 token in them)"
+            );
+        },
+    );
+    watchdogs.feed();
+    ok &= report(
+        self_test::ca_sync().await,
+        "CA sync (simulated modem)",
+        |cert_bytes| {
+            info!(
+                "CA sync self-test (simulated modem): ok ({cert_bytes} B uploaded once, then \
+                 already synced)"
+            );
+        },
+    );
+    ok
+}
+
+/// The M6 self-tests: the OTA lifecycle and the download into a slot.
+async fn ota_self_tests(watchdogs: &Watchdogs) -> bool {
+    let mut ok = report(
+        self_test::ota_lifecycle().await,
+        "OTA lifecycle (RAM flash)",
+        |run| {
+            info!(
+                "OTA lifecycle self-test (RAM flash): ok (write + verify, activate, rollback, \
+                 re-activate, confirmed as seq {}, {} otadata writes/erases)",
+                run.confirmed_seq, run.otadata_ops
+            );
+        },
+    );
+    watchdogs.feed();
+    ok &= report(
+        self_test::session_http_get(watchdogs).await,
+        "HTTPS GET into OTA slot (simulated modem)",
+        |run| {
+            info!(
+                "HTTPS GET into OTA slot self-test (simulated modem): ok ({} B in {} AT+SHREAD, \
+                 stream + read-back SHA-256, {} activated as seq {}, {} ms virtual)",
+                run.installed.len, run.reads, run.installed.slot, run.installed.seq, run.virtual_ms
+            );
+        },
+    );
+    ok
+}
+
+/// Logs a self-test result; `true` if it passed.
+fn report_self_test(name: &str, result: Result<(), &'static str>) -> bool {
+    match result {
+        Ok(()) => {
+            info!("{name} self-test: ok");
+            true
         }
-        Err(reason) => error!("AXP2101 bring-up self-test (simulated PMU): {reason}"),
-    }
-
-    match self_test::config_downlink() {
-        Ok(scanned) => info!("config downlink self-test: ok ({scanned} B scanned, root v2 live)"),
-        Err(reason) => error!("config downlink self-test: {reason}"),
-    }
-    match self_test::session_round_trip().await {
-        Ok(run) => info!(
-            "ModemSession batch self-test (simulated modem): ok (HTTP {}, {} B answer in {} \
-             AT+SHREAD, config v{} adopted, {} ms virtual)",
-            run.http_status, run.response_len, run.reads, run.config_version, run.virtual_ms
-        ),
-        Err(reason) => error!("ModemSession batch self-test (simulated modem): {reason}"),
-    }
-
-    report_self_test("deep-sleep clock reconciliation", self_test::reconcile());
-    report_self_test("panic location codes", self_test::panic_codes());
-    report_self_test("boot-loop breaker", self_test::boot_loop_breaker());
-    match self_test::pmu_irq().await {
-        Ok(writes) => info!(
-            "AXP2101 IRQ self-test (simulated PMU): ok (enable + write-1-to-clear, {writes} \
-             writes, DC1 untouched)"
-        ),
-        Err(reason) => error!("AXP2101 IRQ self-test (simulated PMU): {reason}"),
-    }
-
-    match self_test::provisioning_store().await {
-        Ok(run) => info!(
-            "provisioning store self-test (RAM flash): ok (provisioning + {} B CA in {} \
-             chunk(s) + sync + config, token redacted)",
-            run.ca_bytes, run.ca_chunks
-        ),
-        Err(reason) => error!("provisioning store self-test (RAM flash): {reason}"),
-    }
-    match self_test::console_flow().await {
-        Ok(output_len) => info!(
-            "provisioning console self-test (RAM flash): ok ({output_len} B of replies, no \
-             token in them)"
-        ),
-        Err(reason) => error!("provisioning console self-test (RAM flash): {reason}"),
-    }
-    match self_test::ca_sync().await {
-        Ok(cert_bytes) => info!(
-            "CA sync self-test (simulated modem): ok ({cert_bytes} B uploaded once, then \
-             already synced)"
-        ),
-        Err(reason) => error!("CA sync self-test (simulated modem): {reason}"),
+        Err(reason) => {
+            error!("{name} self-test: {reason}");
+            false
+        }
     }
 }
 
-fn report_self_test(name: &str, result: Result<(), &'static str>) {
+/// Logs a self-test result with `on_ok`, or its failure; `true` if it
+/// passed.
+fn report<T>(result: Result<T, &'static str>, name: &str, on_ok: impl FnOnce(T)) -> bool {
     match result {
-        Ok(()) => info!("{name} self-test: ok"),
-        Err(reason) => error!("{name} self-test: {reason}"),
+        Ok(value) => {
+            on_ok(value);
+            true
+        }
+        Err(reason) => {
+            error!("{name} self-test: {reason}");
+            false
+        }
     }
 }
 
 /// Round-trips a record header through the codec on the target.
-fn storage_self_test() {
+fn storage_self_test() -> bool {
     let result = StoredRecordHeader::new(RecordKind::Telemetry, 32).and_then(|header| {
         StoredRecordHeader::decode(&header.encode()).map(|decoded| (header, decoded))
     });
     match result {
-        Ok((header, decoded)) if header == decoded => info!("storage codec self-test: ok"),
-        Ok(_) => error!("storage codec self-test: round trip mismatch"),
-        Err(error) => error!("storage codec self-test: {error}"),
+        Ok((header, decoded)) if header == decoded => {
+            info!("storage codec self-test: ok");
+            true
+        }
+        Ok(_) => {
+            error!("storage codec self-test: round trip mismatch");
+            false
+        }
+        Err(error) => {
+            error!("storage codec self-test: {error}");
+            false
+        }
     }
 }
 
 /// Runs [`self_test::dry_run_wake`] and logs what the controller did.
-/// Returns the battery tier it settled on, to seed the heartbeat.
-async fn dry_run_wake(battery: &mut PmuBattery<'_>) -> BatteryTier {
+/// Returns the battery tier it settled on, to seed the heartbeat, and
+/// whether the dry run passed.
+async fn dry_run_wake(battery: &mut PmuBattery<'_>) -> (BatteryTier, bool) {
     match self_test::dry_run_wake(battery).await {
         Ok(run) => {
             let summary = &run.summary;
@@ -801,7 +1075,7 @@ async fn dry_run_wake(battery: &mut PmuBattery<'_>) -> BatteryTier {
                     summary.flush.status,
                     FlushStatus::Drained | FlushStatus::QueueEmpty
                 );
-            report_self_test(
+            let passed = report_self_test(
                 "wake-cycle dry run",
                 if drained {
                     Ok(())
@@ -809,11 +1083,11 @@ async fn dry_run_wake(battery: &mut PmuBattery<'_>) -> BatteryTier {
                     Err("queue not drained")
                 },
             );
-            summary.tier
+            (summary.tier, passed)
         }
         Err(error) => {
             error!("wake-cycle dry run: storage error: {error}");
-            BatteryTier::Normal
+            (BatteryTier::Normal, false)
         }
     }
 }
@@ -891,22 +1165,36 @@ async fn log_battery_voltage(pmu: &mut Pmu) {
     }
 }
 
-/// Locates the data partitions and opens the stores on them. Nothing is
-/// written.
-fn mount_stores<'f, 'd>(flash: &'f SharedFlash<'d>) -> Option<Stores<'f, 'd>> {
+/// Locates the partitions and opens the stores on the data partitions.
+/// Nothing is written. Returns the stores (if they mounted) and the OTA
+/// layout (if usable).
+fn mount_stores<'f, 'd>(
+    flash: &'f SharedFlash<'d>,
+    watchdogs: &'f Watchdogs,
+) -> (Option<Stores<'f, 'd>>, Option<OtaPartitions>) {
     let capacity = flash.try_borrow().map_or(0, |flash| flash.capacity());
     info!("SPI flash: {} KiB", capacity / 1024);
     let partitions = match flash::locate(flash) {
         Ok(partitions) => partitions,
         Err(error) => {
             error!("flash mount: {error}");
-            return None;
+            return (None, None);
         }
     };
+    let ota_regions = partitions.ota.map(|ota| {
+        [
+            (storage::ota::OTADATA_PARTITION_LABEL, ota.otadata),
+            (storage::ota::APP0_PARTITION_LABEL, ota.app0),
+            (storage::ota::APP1_PARTITION_LABEL, ota.app1),
+        ]
+    });
     for (label, region) in [
         (storage::CONFIG_PARTITION_LABEL, partitions.config),
         (storage::TELEMETRY_PARTITION_LABEL, partitions.telemetry),
-    ] {
+    ]
+    .into_iter()
+    .chain(ota_regions.into_iter().flatten())
+    {
         info!(
             "flash partition `{label}`: {:#08x}..{:#08x} ({} KiB)",
             region.offset,
@@ -914,23 +1202,25 @@ fn mount_stores<'f, 'd>(flash: &'f SharedFlash<'d>) -> Option<Stores<'f, 'd>> {
             region.len / 1024
         );
     }
-    match open_stores(flash, partitions) {
+    let stores = match open_stores(flash, &partitions, watchdogs) {
         Ok(stores) => Some(stores),
         Err(error) => {
             error!("flash mount: {error}");
             None
         }
-    }
+    };
+    (stores, partitions.ota)
 }
 
 /// Opens the config store and the telemetry queue on their partitions.
 fn open_stores<'f, 'd>(
     flash: &'f SharedFlash<'d>,
-    partitions: flash::DataPartitions,
+    partitions: &flash::BoardPartitions,
+    watchdogs: &'f Watchdogs,
 ) -> Result<Stores<'f, 'd>, StorageError> {
-    let config_flash = PartitionFlash::new(flash, partitions.config);
+    let config_flash = PartitionFlash::new(flash, partitions.config, watchdogs);
     let config_range = config_flash.store_range();
-    let queue_flash = PartitionFlash::new(flash, partitions.telemetry);
+    let queue_flash = PartitionFlash::new(flash, partitions.telemetry, watchdogs);
     let queue_range = queue_flash.store_range();
     Ok(Stores {
         config: ConfigStore::new(config_flash, config_range)?,

@@ -29,6 +29,11 @@
 //!   sleeps [`tracker_core::rtc_state::BOOT_LOOP_SLEEP_S`] on the timer
 //!   alone, before any other peripheral is touched.
 //!
+//! Both hardware watchdogs ([`crate::watchdog`]) are disabled immediately
+//! before `LowPower::sleep_deep`, the last call of every boot: the RTC
+//! watchdog would otherwise reset the chip in the middle of a long sleep.
+//! The stack high-water mark ([`StackMonitor`]) is logged just before.
+//!
 //! Deep sleep keeps RTC slow memory powered: the sleep configuration clears
 //! `rtc_slowmem_pd_en` explicitly (esp-hal 1.2.3's ESP32-S3 sleep code does
 //! not act on that flag, so this is belt and braces; the 1,000-wake bench
@@ -57,6 +62,8 @@ use axp2101::IrqMask;
 use crate::board;
 use crate::modem_hw::{ModemPins, PMU_TIMEOUT, SharedPmu};
 use crate::rtc_mem::{self, RtcLoadOutcome};
+use crate::stack::StackMonitor;
+use crate::watchdog::Watchdogs;
 
 /// The shortest sleep armed: the timer needs a deadline the sleep
 /// transition can still catch.
@@ -114,6 +121,17 @@ impl WakePins {
             }
         }
     }
+}
+
+/// What putting the chip to sleep takes: the low-power controller, the RTC
+/// (its timer, and its watchdog to disable) and the phase watchdog.
+pub struct SleepControl<'a, 'd> {
+    /// The low-power controller.
+    pub lpwr: LowPower<'d>,
+    /// The RTC timer and the RTC watchdog (the wake ceiling).
+    pub rtc: &'a mut Rtc<'d>,
+    /// The watchdogs, disabled right before the sleep.
+    pub watchdogs: &'a Watchdogs,
 }
 
 fn pull_up() -> InputConfig {
@@ -267,18 +285,14 @@ pub fn inspect_boot(rtc_timer: &Rtc<'_>, wake_pins: &WakePins) -> (RtcState, Boo
 /// ([`RtcState::begin_boot_loop_cooldown`]) and sleeps that long on the
 /// timer alone. No GPIO wake source is armed and no other peripheral is
 /// touched, since any of them may be what crashes.
-pub fn enter_boot_loop_sleep(
-    mut lpwr: LowPower<'_>,
-    rtc_timer: &Rtc<'_>,
-    mut state: RtcState,
-) -> ! {
+pub fn enter_boot_loop_sleep(mut control: SleepControl<'_, '_>, mut state: RtcState) -> ! {
     let sleep_s = state.begin_boot_loop_cooldown();
     error!(
         "boot loop (last panic code {:#06x}): timer-only deep sleep for {sleep_s} s, nothing \
          else touched",
         state.last_panic_code
     );
-    sleep_now(&mut lpwr, rtc_timer, &state, sleep_s)
+    sleep_now(&mut control, &state, sleep_s)
 }
 
 /// Ends the wake: prepares the wake sources and the pins, saves the state
@@ -292,13 +306,13 @@ pub fn enter_boot_loop_sleep(
 /// 3. Wake pins: GPIO0/6/3 armed as low-level RTC wake sources if high,
 ///    skipped (logged) if low.
 /// 4. The state and a [`SleepMeta::before_sleep`] record go to RTC memory,
-///    the log drains for [`LOG_FLUSH_MS`] ms, the timer deadline is armed
-///    and the chip enters deep sleep. The wake is a reset.
+///    the stack high-water mark is logged, the log drains for
+///    [`LOG_FLUSH_MS`] ms, the timer deadline is armed, both watchdogs are
+///    disabled and the chip enters deep sleep. The wake is a reset.
 ///
 /// BLDO1 stays on (see the module docs).
 pub async fn enter_deep_sleep(
-    mut lpwr: LowPower<'_>,
-    rtc_timer: &Rtc<'_>,
+    mut control: SleepControl<'_, '_>,
     mut wake_pins: WakePins,
     modem_pins: ModemPins,
     pmu: Option<&SharedPmu>,
@@ -317,24 +331,30 @@ pub async fn enter_deep_sleep(
         state.boot_count,
         state.monotonic_secs
     );
-    sleep_now(&mut lpwr, rtc_timer, &state, sleep_s)
+    sleep_now(&mut control, &state, sleep_s)
 }
 
-/// Saves `state` and the sleep record, drains the log, arms the timer and
-/// sleeps. `sleep_s` is what the clock projection assumed; the reconciliation
-/// on the next boot measures the real sleep against it.
-fn sleep_now(lpwr: &mut LowPower<'_>, rtc_timer: &Rtc<'_>, state: &RtcState, sleep_s: u32) -> ! {
+/// Saves `state` and the sleep record, logs the stack high-water mark,
+/// drains the log, arms the timer, disables both watchdogs and sleeps.
+/// `sleep_s` is what the clock projection assumed; the reconciliation on the
+/// next boot measures the real sleep against it.
+fn sleep_now(control: &mut SleepControl<'_, '_>, state: &RtcState, sleep_s: u32) -> ! {
+    StackMonitor::log();
     Delay::new().delay_millis(LOG_FLUSH_MS);
 
-    let pre_sleep_rtc_s = whole_secs(rtc_timer.time_since_power_up());
+    let pre_sleep_rtc_s = whole_secs(control.rtc.time_since_power_up());
     rtc_mem::save_rtc_state(state);
     rtc_mem::save_sleep_meta(&SleepMeta::before_sleep(sleep_s, pre_sleep_rtc_s));
 
     let duration = Duration::from_secs(u64::from(sleep_s.max(MIN_SLEEP_S)));
-    lpwr.set_wakeup_deadline(Instant::now() + duration);
+    control.lpwr.set_wakeup_deadline(Instant::now() + duration);
     let mut config = RtcSleepConfig::deep();
     config.set_rtc_slowmem_pd_en(false);
-    lpwr.sleep_deep(config)
+    // Last thing before the sleep: the RTC watchdog lives in the RTC domain
+    // and must not reset the chip during (or right out of) a long sleep;
+    // the next boot arms both watchdogs again.
+    control.watchdogs.disable_for_sleep(&mut control.rtc.rwdt);
+    control.lpwr.sleep_deep(config)
 }
 
 /// Enables the PMU's sleep wake interrupts and clears what is pending.

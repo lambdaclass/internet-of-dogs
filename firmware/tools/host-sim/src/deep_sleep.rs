@@ -14,6 +14,8 @@
 //! | [`SimChip::panic`]            | `panic.rs` + `rtc_mem::record_panic_in_rtc`   |
 //! | [`SimChip::deep_sleep`]       | `sleep::enter_deep_sleep` (`sleep_now`)       |
 //! | [`SimChip::boot_loop_sleep`]  | `sleep::enter_boot_loop_sleep`                |
+//! | [`SimChip::hang_until_watchdog`] | `watchdog.rs` (MWDT / RWDT reset)          |
+//! | [`SimChip::brownout`]         | `sleep::reset_cause` (`SysBrownOut`)          |
 //!
 //! [`Collar`] adds the flash queue and runs the real [`run_wake_cycle`] on
 //! each wake. [`run`] plays a timeline: an early (button) wake during an
@@ -55,7 +57,8 @@ const REQUEST_S: u32 = 4;
 const QUEUE_FLASH_BYTES: usize = 4 * SECTOR_SIZE;
 const QUEUE_REGION: Range<u32> = 0..QUEUE_FLASH_BYTES as u32;
 
-type QueueFlash = SimNorFlash<QUEUE_FLASH_BYTES>;
+/// The simulated telemetry partition (see [`Collar::queue_flash_mut`]).
+pub type QueueFlash = SimNorFlash<QUEUE_FLASH_BYTES>;
 
 /// What ends a deep sleep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +206,17 @@ impl SimChip {
         self.next_reset = ResetCause::Watchdog;
     }
 
+    /// The supply sags below the brown-out threshold `uptime_s` into the
+    /// boot (a weak battery under a modem transmit burst): the detector
+    /// resets the chip, nothing is recorded before the reset. RTC slow
+    /// memory and the RTC timer are kept, as for a watchdog reset (the
+    /// detector trips well above the RTC domain's retention voltage); a
+    /// battery that dies outright is [`Self::power_cycle`] instead.
+    pub const fn brownout(&mut self, uptime_s: u32) {
+        self.run_for(uptime_s);
+        self.next_reset = ResetCause::Brownout;
+    }
+
     /// `sleep_now`: saves `state` and a [`SleepMeta::before_sleep`] record,
     /// arms `max(sleep_s, 1)` s and sleeps until `wake`. Returns the seconds
     /// slept.
@@ -262,6 +276,25 @@ impl Collar {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The telemetry partition, for fault injection (a power cut torn into
+    /// a queue write).
+    pub const fn queue_flash_mut(&mut self) -> &mut QueueFlash {
+        &mut self.queue_flash
+    }
+
+    /// Fixes queued in the telemetry partition, read the way the next boot
+    /// reads them (the partition is reopened).
+    ///
+    /// # Errors
+    ///
+    /// A storage error from the simulated flash.
+    pub fn queue_len(&mut self) -> Result<usize, StorageError> {
+        let mut queue = TelemetryQueue::new(mem::take(&mut self.queue_flash), QUEUE_REGION)?;
+        let len = block_on(queue.len());
+        self.queue_flash = queue.into_flash();
+        len
     }
 
     /// The provisioned wake (`main.rs` `run_wake`): reopens the queue and

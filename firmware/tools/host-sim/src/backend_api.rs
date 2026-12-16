@@ -268,6 +268,21 @@ impl BackendApi {
         )
     }
 
+    /// `GET /api/v1/devices/:id/config`: the current configuration.
+    ///
+    /// # Errors
+    ///
+    /// Anything but `200`.
+    pub fn get_config(&self, device_id: &str) -> Result<Value, ApiError> {
+        self.call(
+            "GET /api/v1/devices/:id/config",
+            "GET",
+            &format!("/api/v1/devices/{device_id}/config"),
+            None,
+            200,
+        )
+    }
+
     /// `POST /api/v1/devices/:id/rotate-token`; returns the new token.
     ///
     /// # Errors

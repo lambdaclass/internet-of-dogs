@@ -10,6 +10,11 @@
 //! end-to-end flow against a real backend; `host-sim e2e --mock` runs it
 //! against the in-process mock backend. Exits non-zero on any failed
 //! expectation.
+//!
+//! `host-sim vopr (--backend-url http://localhost:8080 | --mock) [--seed S]
+//! ...` runs the milestone V4 deterministic fault simulation (see
+//! `host_sim::vopr::cli`). Exits non-zero on any broken invariant, after
+//! printing the seed and the command that replays it.
 
 use std::process::ExitCode;
 
@@ -20,8 +25,9 @@ use host_sim::mock_backend::MockBackend;
 use host_sim::partitions::{self, BOARD_PARTITIONS_CSV, FLASH_SIZE};
 use host_sim::report::Summary;
 use host_sim::scenario;
+use host_sim::vopr;
 
-const USAGE: &str = "usage: host-sim [e2e (--backend-url http://host:port | --mock)]";
+const USAGE: &str = "usage: host-sim [e2e (--backend-url http://host:port | --mock) | vopr ...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,6 +39,7 @@ fn main() -> ExitCode {
     {
         [] => summary(),
         ["e2e", "--backend-url", url] => run_e2e(url),
+        ["vopr", rest @ ..] => vopr::cli::main(rest),
         ["e2e", "--mock"] => match MockBackend::start() {
             Ok(mock) => run_e2e(&mock.base_url()),
             Err(error) => {
@@ -41,7 +48,7 @@ fn main() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{USAGE}\n{}", vopr::cli::USAGE);
             ExitCode::from(2)
         }
     }

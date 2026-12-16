@@ -221,3 +221,89 @@ jobs:
 
       - name: Run host checks
         run: ./firmware/scripts/check-host.sh
+
+  vopr-e2e:
+    name: VOPR fault simulation (Docker Compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware
+
+      - name: Start the stack
+        run: docker compose -f backend/docker-compose.yml up --build -d --wait
+
+      # Five curated seeds, one per profile (seed % 5), 50 wakes each, against
+      # the real Gleam backend through the fault-injecting proxy. The first
+      # seed runs twice and must reproduce the same trace hash; the
+      # concurrency smoke races PATCH config against POST telemetry.
+      - name: Run VOPR (5 curated seeds x 50 wakes)
+        run: |
+          cargo run --manifest-path firmware/Cargo.toml --locked -p host-sim -- vopr \
+            --backend-url http://localhost:8080 \
+            --seeds 0x5eed0000,0x5eed0001,0x5eed0002,0x5eed0003,0x5eed0004 \
+            --wakes 50 --check-determinism --concurrency-check 2>&1 | tee vopr.log
+
+      # The harness already compares every device's history with its model;
+      # this re-checks the database directly: the exact row and device counts
+      # the run reported, no (device_id, recorded_at) duplicates, and no
+      # malformed far-future fix stored.
+      - name: Check the database directly
+        run: |
+          q() { docker compose -f backend/docker-compose.yml exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          if ! backend_line="$(grep -E '^\[vopr\] BACKEND rows=[0-9]+ devices=[0-9]+' vopr.log)"; then
+            echo "::error::vopr.log has no '[vopr] BACKEND rows=N devices=M' line"
+            exit 1
+          fi
+          expected_rows="$(sed -E 's/.*rows=([0-9]+).*/\1/' <<< "$backend_line")"
+          expected_devices="$(sed -E 's/.*devices=([0-9]+).*/\1/' <<< "$backend_line")"
+          rows="$(q "SELECT count(*) FROM telemetry")"
+          distinct="$(q "SELECT count(DISTINCT (device_id, recorded_at)) FROM telemetry")"
+          devices="$(q "SELECT count(*) FROM devices")"
+          future="$(q "SELECT count(*) FROM telemetry WHERE recorded_at > now() + interval '5 minutes'")"
+          alerts="$(q "SELECT count(*) FROM alerts")"
+          {
+            echo '### VOPR (5 curated seeds x 50 wakes)'
+            echo
+            echo '| seed | profile | trace hash | elapsed |'
+            echo '| --- | --- | --- | --- |'
+            grep -E '^\[vopr\] PASS seed=' vopr.log \
+              | sed -E 's/^\[vopr\] PASS seed=([^ ]+) profile=([^ ]+) .* trace_hash=([0-9a-f]+) elapsed_ms=([0-9]+)$/| `\1` | \2 | `\3` | \4 ms |/'
+            echo
+            grep -E '^\[vopr\] (DETERMINISM|CONCURRENCY|ALL) PASS' vopr.log | sed -E 's/^\[vopr\] /- /'
+            echo
+            echo "Database: $rows telemetry rows (expected $expected_rows), $distinct distinct (device_id, recorded_at), $devices devices (expected $expected_devices), $alerts alerts, $future rows in the future."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "telemetry rows=$rows distinct=$distinct devices=$devices alerts=$alerts future=$future"
+          if [ "$rows" -le 0 ]; then
+            echo "::error::no telemetry rows were stored"
+            exit 1
+          fi
+          if [ "$rows" != "$distinct" ]; then
+            echo "::error::$((rows - distinct)) duplicate (device_id, recorded_at) row(s)"
+            exit 1
+          fi
+          if [ "$rows" != "$expected_rows" ] || [ "$devices" != "$expected_devices" ]; then
+            echo "::error::the database holds $rows rows on $devices devices; VOPR reported $expected_rows rows on $expected_devices devices"
+            exit 1
+          fi
+          if [ "$future" != 0 ]; then
+            echo "::error::$future malformed future-dated row(s) were stored"
+            exit 1
+          fi
+
+      - name: Dump Docker Compose logs
+        if: failure()
+        run: docker compose -f backend/docker-compose.yml logs --no-color
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f backend/docker-compose.yml down -v

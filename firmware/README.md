@@ -29,7 +29,11 @@ Rust firmware for the pet-tracker collar, targeting the **LILYGO T-SIM7080G-S3**
 > path without a modem. The whole stack is verified on the host (`host-sim`,
 > including the M4 boot path over simulated RTC memory, and `host-sim e2e`
 > against the real backend). It builds warning-free for Xtensa (487 KiB, 16 %
-> of `app0`). See [Roadmap](#roadmap).
+> of `app0`). Verification milestone V4 adds `host-sim vopr`, a seeded,
+> deterministic fault simulation of the same stack, which CI runs against the
+> real Docker Compose backend (see
+> [Deterministic fault simulation](#deterministic-fault-simulation-host-sim-vopr)).
+> See [Roadmap](#roadmap).
 
 ## Architecture
 
@@ -50,7 +54,7 @@ flowchart TB
         sim["sim7080g<br/>async AT/URC driver, RF typestate,<br/>GNSS, LTE-M, HTTPS, JSON, SimModem"]
         axp["axp2101<br/>guarded async driver,<br/>board bring-up, SimPmu"]
         st["storage<br/>flash queue + config store,<br/>record codecs, SimNorFlash"]
-        hs["tools/host-sim<br/>fault scenario, driver runs, partition checks,<br/>e2e flow (live backend or in-process mock)"]
+        hs["tools/host-sim<br/>fault scenario, driver runs, partition checks,<br/>e2e flow and VOPR fault simulation<br/>(live backend or in-process mock)"]
     end
     seq["sequential-storage 8<br/>(embedded-storage-async NorFlash)"]
     board["boards/lilygo-t-sim7080g-s3<br/>esp-hal + esp-rtos + Embassy + esp-storage<br/>real PMU, SPI flash and SIM7080G;<br/>one wake per boot, deep sleep, RTC memory<br/>(xtensa-esp32s3-none-elf, Docker)"]
@@ -65,7 +69,7 @@ flowchart TB
     sim --> hs
     axp --> hs
     st --> hs
-    hs -.->|HTTP, e2e| be
+    hs -.->|HTTP, e2e and vopr| be
     board -.->|LTE-M HTTPS| be
 ```
 
@@ -75,7 +79,7 @@ flowchart TB
 | `crates/sim7080g` | `no_std` lib | Async SIM7080G driver over any `embedded-io-async` 0.7 UART: AT/URC engine, `Modem<T, C, S>` typestate (`PoweredOff`, `Idle`, `GnssActive`, `CellularActive`) with fallible transitions that hand the modem back on failure, power sequencing and escalating recovery through the `ModemControl` trait (PWRKEY, DC3, BLDO2, delays, timeouts), `+CGNSINF` parser and `acquire_fix`, LTE-M/NB-IoT attach, HTTPS/TLS 1.2 client (`AT+SH*`) with the response streamed in `AT+SHREAD=<offset>,<len>` chunks, the backend JSON encoders (one fix, and the `/api/v1/telemetry/batch` envelope), the streaming `"config"` downlink extractor and strict parser (`config_json`), and `ModemSession`, the `PositionSource` / `TelemetryUplink` adapters through which `run_wake_cycle` drives the modem. GNSS and LTE share one RF front end, so a GNSS-to-cellular handover without passing through `Idle` does not compile (`compile_fail` doctests). Feature `sim`: `SimModem`, a deterministic simulated modem with fault injection. See [SIM7080G driver](#sim7080g-driver). |
 | `crates/axp2101` | `no_std` lib | AXP2101 register map, `ControllableRail` (DC3, BLDO1, BLDO2, ALDO3, with **no DC1 variant**), validated `Dc3VoltageMv` / `LdoVoltageMv`, `BatteryStatus` and battery-voltage decoding, and an async driver over `embedded-hal-async` I2C whose writes all go through one guarded read-modify-write path: TS-pin disable, rail enable/disable, DC3 and LDO voltages, and the `init_t_sim7080g_s3` bring-up. Interrupts: `IrqMask` (24 sources) with `set_irq_enable`, `irq_status` and `clear_irq_status`, whose write-1-to-clear path can address only the three status registers. Feature `sim`: `SimPmu`, a register file that logs writes, flags any DC1 change and models the write-1-to-clear status registers. See [AXP2101 driver](#axp2101-driver). |
 | `crates/storage` | `no_std` lib | `TelemetryQueue` (FIFO, drop-oldest when full) and `ConfigStore` on `sequential-storage` over any `embedded-storage-async` `NorFlash`; compact versioned record codecs for fixes and configuration (`StoredRecordHeader`, `codec`); `SimNorFlash`, a fault-injecting NOR flash model. Partition labels are shared with `partitions.csv`. See [Persistence](#persistence). |
-| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`); the M4 boot path over simulated RTC memory (`deep_sleep`). See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e). |
+| `tools/host-sim` | `std` bin + lib | Summary report that calls all four crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`); the M4 boot path over simulated RTC memory (`deep_sleep`); the V4 deterministic fault simulation (`vopr`): a seeded workload, a fault-injecting TCP reverse proxy in front of the backend, and an independent oracle. See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e) and [Deterministic fault simulation](#deterministic-fault-simulation-host-sim-vopr). |
 | `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. It contains:<br/>• the verified pin and power map (`src/board.rs`), with compile-time checks;<br/>• the SPI flash partitions under the stores (`src/flash.rs`, `esp-storage`);<br/>• the SIM7080G UART, PWRKEY, DTR and PMU rails, lent to the drivers for one wake and isolated for sleep (`src/modem_hw.rs`);<br/>• the `RtcState` and `SleepMeta` images in RTC slow memory (`src/rtc_mem.rs`);<br/>• the panic handler (`src/panic.rs`);<br/>• boot inspection, wake sources and deep-sleep entry (`src/sleep.rs`);<br/>• build-time provisioning (`src/provisioning.rs`);<br/>• on-target self-tests (`src/self_test.rs`).<br/>The Embassy `main` (`src/main.rs`) inspects the boot, applies the boot-loop breaker, then runs the PMU bring-up, the flash mount and (except on a provisioned collar's deep-sleep wakes) the self-tests. Then it runs either one collar wake and deep sleep (provisioned) or a heartbeat with the radio off (unprovisioned). A compile-time check proves that esp-hal's async UART is a `sim7080g::Transport`. |
 
 ### Robustness policy
@@ -720,11 +724,14 @@ The script runs, in order:
    and the PMU bring-up write log.
 5. `host-sim e2e --mock`, the [end-to-end flow](#end-to-end-against-the-backend-host-sim-e2e)
    against the in-process backend model. No Docker is needed.
+6. `host-sim vopr --mock`, the [deterministic fault simulation](#deterministic-fault-simulation-host-sim-vopr)
+   with the five curated CI seeds, the determinism re-run and the
+   concurrency smoke, against the in-process backend model.
 
 `host-sim` exits non-zero if a driver run fails, a power-safety invariant
-breaks, the deep-sleep timeline breaks an invariant, or an end-to-end check
-fails. The test suites (433 tests, 55 of them `proptest` properties, and 8
-doctests in total):
+breaks, the deep-sleep timeline breaks an invariant, an end-to-end check
+fails, or a VOPR invariant breaks. The test suites (457 tests, 55 of them
+`proptest` properties, and 8 doctests in total):
 
 | Suite | Covers | Tests |
 | --- | --- | --- |
@@ -739,6 +746,7 @@ doctests in total):
 | `sim7080g/tests/protocol_vectors.rs` | The shared protocol vectors: exact bytes of every single and batch request vector (and the packed count), batch constants, the empty batch; `ConfigExtractor` on every upload response (whole, 7- and 1-byte chunks) and the exact `ConfigParseError` of every refused one; `parse_device_config_json` on every config and tracking mode; out-of-range fixes the firmware cannot even construct | 11 |
 | `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 42 + 1 doctest |
 | `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), and the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`) | 16 + 8 + 5 + 2 + 10 |
+| `host-sim` VOPR (`src/vopr/`, `tests/vopr_mock.rs`) | Library units (cargo reports them together with the 16 above, 34 in all): SHA-256 against the NIST vectors (empty, `abc`, 448-bit, one million `a`), xoshiro256** determinism and ranges, schedule determinism, geofence clearance, battery threshold crossings, patch validity, the proxy's batch parsing and passthrough, storm and drop actions over a real socket, oracle rules (stale points raise no alert, every transition one alert, unexplained disappearance and config regressions caught), CLI parsing. Integration (`tests/vopr_mock.rs`): all five profiles pass against the mock with their fault classes exercised; same seed, same trace hash; different seeds, different hashes; the oracle rejects injected violations (missing, fabricated and duplicate rows, a changed payload, a stored malformed fix, a regressed `config_version`, missing, duplicate and retyped alerts); the concurrency smoke; a failure prints its seed and replay command | 18 + 6 |
 
 The `host-sim` scenario drives the real controller, queue and config store
 over `SimNorFlash` through ten wakes:
@@ -839,6 +847,158 @@ docker compose -p pet-tracker-e2e down -v --rmi local
 the run its own containers, image and database volume, so `down -v` cannot
 wipe a development database of the default project. The run exits non-zero
 on the first failed check.
+
+### Deterministic fault simulation (`host-sim vopr`)
+
+`host-sim vopr` is milestone V4 of [../ROADMAP.md](../ROADMAP.md): a seeded,
+deterministic simulator in the style of TigerBeetle's VOPR. One `u64` seed
+fixes a whole run. The collar is the same real stack as `host-sim e2e`:
+`run_wake_cycle`, the `TelemetryQueue` (8 flash sectors, 2 in the eviction
+profile) and `ConfigStore` reopened from raw `SimNorFlash` bytes every wake,
+`RtcState` decoded from its RTC-memory image, and `ModemSession` over
+`SimModem` with each upload bridged to real HTTP. The run has three parts:
+
+1. **Schedule.** The whole fault phase is generated from the seed up front
+   (`vopr/workload.rs`):
+   - a battery random walk across the 20/10/25/15 % tier thresholds, with
+     the charger;
+   - positions either inside the 150 m Home zone (0 to 110 m) or outside it
+     (200 to 500 m), never near the edge;
+   - wakes without a fix, and malformed fixes (timestamps in 2096, which
+     the backend refuses with `400`);
+   - coverage outages and `5xx`/`429` storms;
+   - power cuts armed at one of the first six telemetry-flash operations
+     of a wake, or during the config save, in every tear mode (a cut the
+     wake never reaches is counted as missed);
+   - owner `PATCH`es of the configuration.
+2. **Fault phase.** Every upload is a real HTTP request through a seeded
+   reverse proxy (`vopr/proxy.rs`, plain TCP on 127.0.0.1) in front of the
+   backend. Per request it picks one action:
+
+   | Action | Effect |
+   | --- | --- |
+   | `forward` | Pass through. |
+   | `drop` | Close the connection without contacting the backend (a transport error on the collar). |
+   | `lost504` | Forward; the backend commits, the collar gets `504`. |
+   | `inject:N` | `500`, `502`, `503` or `429` (with `Retry-After: 30`) without contacting the backend. Storm wakes use only this. |
+   | `hold504->wN` | `504` now; the request reaches the backend 1 to 4 wakes later, usually after newer requests. |
+   | `relay201->wN` | A relay-style `201` now and delivery 1 to 4 wakes later: out-of-order points that the backend must treat as stale for the geofence and the battery tier. Never used for a batch with a malformed fix. |
+   | `dup-late->wN` | Forward, and replay the same body 1 to 4 wakes later (a `409`). |
+   | `patch+forward` | `PATCH /api/v1/devices/:id/config` right before forwarding, or between two batches of one wake. |
+
+3. **Recovery tail.** Wakes without faults (charging, at Home) continue
+   until the queue is empty, the proxy holds nothing, and the collar runs
+   the backend's latest configuration. The tail must converge within a
+   bound computed when uploads resume:
+   `6 + ceil(queued / (4 x max_batches - 1)) + 8 x malformed queued`
+   wakes, counted from the first tail wake that is not waiting out an
+   upload backoff (hard cap: 300 tail wakes).
+
+A power cut ends the wake as a brown-out: RTC memory keeps the image of the
+last sleep and the next boot reopens both stores from the torn flash image.
+
+| Profile (`--profile`, `auto` = seed % 5) | Emphasis |
+| --- | --- |
+| `mix` (seed % 5 = 4) | Every fault class at a low rate, malformed fixes included. |
+| `storm` (0) | Two or three `5xx`/`429` storms of 6 to 12 wakes, drops, owner and proxy patches. |
+| `flash-cuts` (1) | Queue-flash cuts armed on 40 % of wakes, config-save cuts on 70 % of the wakes with an owner patch, in all three tear modes; frequent owner patches. |
+| `reorder-config` (2) | Held, relayed and late-duplicated requests, patches before and between uploads; produces stale geofence and battery points. |
+| `eviction-malformed` (3) | A 2-sector queue (204 fixes) pre-filled to 3 below capacity, then a 6 to 9 wake outage: the queue evicts a whole page (102 fixes). 15 % malformed fixes. |
+
+An oracle (`vopr/oracle.rs`) replays every response the backend committed
+through its own model of deduplication and the alert rules (written
+independently of the mock backend, which also models them). It then checks
+the backend's `GET /history`, `GET /alerts` and `GET /config`. A run fails
+with one of these invariants:
+
+- `telemetry-exactly-once`: every durably queued fix that was not evicted
+  or dropped as malformed is stored exactly once.
+- `no-fabricated-rows`, `row-payload`: no row the collar never queued; the
+  stored coordinates and battery equal the queued fix.
+- `malformed-isolation`: malformed fixes are never stored, only malformed
+  fixes are dropped as malformed, and the count matches
+  `RtcState::dropped_malformed`.
+- `fifo-eviction`, `eviction-accounting`: evictions remove only the oldest
+  fixes, as many as the push reported, and the total matches
+  `RtcState::dropped_queue_full`.
+- `power-cut-durability`, `flash-integrity`: a power cut removes no queued
+  fix except through an eviction the push needed; no flash bit is ever
+  written from 0 to 1 without an erase, and the queue is never
+  reformatted.
+- `config-monotonic`, `config-convergence`, `bounded-convergence`: the
+  collar's `config_version` never decreases, never exceeds the backend's,
+  and reaches the backend's latest (every field equal) within the bound.
+- `alerts-exactly-once`: each real zone or battery tier transition has
+  exactly one alert, and stale points raise none.
+- `backend-model`, `backend-status`: the backend's `accepted`/`duplicates`
+  counts and status codes match the model.
+- `gnss-pipeline`, `token-redaction`: harness consistency checks.
+
+Every run also hashes a logical trace with SHA-256 (`vopr/trace.rs`, with
+its own SHA-256 and xoshiro256** so no dependency is added). The trace holds
+wake numbers, time offsets from the epoch, statuses, actions and stored
+rows, never ids, tokens or wall-clock time, so the same seed gives the same
+hash against the mock and against the real backend.
+`--check-determinism` runs the first seed twice and compares hashes.
+`--concurrency-check` adds a separate smoke test outside the trace: 10
+rounds of a `PATCH` racing a `POST`, released together by a barrier; each
+upload must see config `r` or `r + 1`, and the backend must answer no
+`5xx` and store every point once.
+
+```sh
+# No Docker (also run by check-host.sh): the five curated seeds x 50 wakes.
+cargo run -p host-sim -- vopr --mock --check-determinism --concurrency-check
+
+# Live, as in CI job vopr-e2e (with your own -p project and ports).
+cd backend && docker compose -p pet-tracker-vopr up -d --build --wait && cd ..
+cargo run --manifest-path firmware/Cargo.toml -p host-sim -- vopr \
+  --backend-url http://localhost:8080 \
+  --seeds 0x5eed0000,0x5eed0001,0x5eed0002,0x5eed0003,0x5eed0004 \
+  --wakes 50 --check-determinism --concurrency-check
+cd backend && docker compose -p pet-tracker-vopr down -v --rmi local && cd ..
+
+# Random seeds (printed first), one profile, the full trace of each run.
+cargo run -p host-sim -- vopr --mock --random-seeds 20 --wakes 60 \
+  --profile reorder-config --dump-trace
+```
+
+Options: `--seed S`, `--seeds S1,S2,...` (hex or decimal), `--random-seeds N`,
+`--wakes N` (default 50), `--profile`, `--epoch-unix T` (default
+1775001600, 2026-04-01T00:00:00Z), `--dump-trace`. With no seed option the
+five curated seeds run. Every proxied request opens a new TCP connection,
+so a local sweep of hundreds of seeds can run out of ephemeral ports
+(sockets in `TIME_WAIT`, seen on macOS); run such sweeps in batches of about
+100 seeds. A failure prints the seed, profile, wake, invariant, details, the
+last 30 trace lines and the replay command, then exits 1:
+
+```text
+[vopr] FAIL seed=0x5eed0003 profile=eviction-malformed wakes=50
+  invariant: telemetry-exactly-once
+  ...
+  replay: cargo run --manifest-path firmware/Cargo.toml -p host-sim -- vopr --backend-url http://localhost:8080 --seed 0x5eed0003 --wakes 50 --profile eviction-malformed
+```
+
+In CI, job `vopr-e2e` in [ci.yml](../.github/workflows/ci.yml) runs the
+five curated seeds against the Compose backend on every PR. It then checks
+the database directly with `psql`: the exact row and device counts the run
+reported (`[vopr] BACKEND rows=N devices=M`), no duplicate
+`(device_id, recorded_at)`, and no future-dated row.
+[vopr-nightly.yml](../.github/workflows/vopr-nightly.yml) runs 30 random
+seeds x 60 wakes at 04:00 UTC. Run it by hand with `seeds_count`, `wakes`,
+or `seed` and `profile` to replay one seed on CI. Its step summary lists
+every seed, trace hash and failure block.
+
+What VOPR does not cover: the modem's real network, TLS and timing (the
+bridge, as in `host-sim e2e`); physical flash and RTC memory (`SimNorFlash`
+and byte images); concurrency inside the trace (proxy patches are sequenced
+deterministically; only the separate smoke test races requests). One
+firmware finding is reported rather than fixed: with
+`max_batches_per_wake = 1`, or in the Critical tier (one request per
+wake), a malformed fix in the oldest batch stalls the queue for as long as
+the setting or the tier lasts. The wake cycle isolates a rejected batch one
+fix at a time only within one wake, so every wake re-sends the same full
+batch and gets `400` again. Generated patches keep `max_batches_per_wake`
+in 2 to 6 for that reason.
 
 ### Provisioning (build time)
 

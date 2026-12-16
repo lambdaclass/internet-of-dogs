@@ -9,6 +9,7 @@
 //! - `GET /health`
 //! - `POST /api/v1/devices` (one-time `ptk_` token, config version 1)
 //! - `POST /api/v1/devices/:id/safe-zones` (circles)
+//! - `GET /api/v1/devices/:id/config`
 //! - `PATCH /api/v1/devices/:id/config` (version + 1 on every PATCH)
 //! - `POST /api/v1/devices/:id/rotate-token` (the old token fails at once)
 //! - `POST /api/v1/telemetry/batch`: body validated before the device and
@@ -500,6 +501,7 @@ impl State {
             ("GET", ["health"]) => (200, r#"{"status":"ok","database":"connected"}"#.to_owned()),
             ("POST", ["api", "v1", "devices"]) => self.create_device(request),
             ("POST", ["api", "v1", "devices", id, "safe-zones"]) => self.create_zone(id, request),
+            ("GET", ["api", "v1", "devices", id, "config"]) => self.show_config(id),
             ("PATCH", ["api", "v1", "devices", id, "config"]) => self.patch_config(id, request),
             ("POST", ["api", "v1", "devices", id, "rotate-token"]) => self.rotate_token(id),
             ("GET", ["api", "v1", "devices", id, "history"]) => self.history(id, request),
@@ -605,6 +607,13 @@ impl State {
         );
         device.zones.push(zone);
         (201, body)
+    }
+
+    fn show_config(&self, id: &str) -> Response {
+        match self.devices.get(id) {
+            Some(device) => (200, device.config.to_json(id)),
+            None => (404, error_json("Device not found")),
+        }
     }
 
     fn patch_config(&mut self, id: &str, request: &Request) -> Response {

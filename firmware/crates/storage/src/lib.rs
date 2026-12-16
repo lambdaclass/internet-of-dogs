@@ -5,7 +5,10 @@
 //! levelling, automatic repair after an interrupted write or erase):
 //!
 //! - [`CONFIG_PARTITION_LABEL`]: [`ConfigStore`], a key/value map holding
-//!   the [`tracker_core::DeviceConfig`].
+//!   the [`tracker_core::DeviceConfig`], the runtime [`ProvisioningData`]
+//!   (device identity, bearer token, backend, APN), and the backend's CA
+//!   certificate in chunks ([`ca_cert`]) with a record of the copy last
+//!   written into the modem ([`CaSyncState`]).
 //! - [`TELEMETRY_PARTITION_LABEL`]: [`TelemetryQueue`], a FIFO ring of
 //!   [`tracker_core::TelemetryFix`]es awaiting upload. It implements
 //!   [`tracker_core::ports::TelemetryQueuePort`]; when full it evicts the
@@ -22,13 +25,25 @@
 //! geometry and power-cut injection, used by the power-loss tests, the host
 //! simulator, and the board's on-target storage self-test.
 //!
+//! [`console::ProvisioningConsole`] is the line-oriented provisioning console
+//! the board serves on USB-Serial-JTAG (and the host tests drive directly);
+//! [`sha256`] identifies the stored CA certificate.
+//!
 //! The crate is `#![no_std]`, allocation-free and free of `unsafe`.
 
 #![no_std]
 
+// Unit tests use `std` (strings, vectors, formatting); the library never does.
+#[cfg(test)]
+extern crate std;
+
+pub mod ca_cert;
 pub mod codec;
 mod config_store;
+pub mod console;
+pub mod provisioning;
 mod queue;
+pub mod sha256;
 pub mod sim_flash;
 
 use core::fmt;
@@ -37,8 +52,15 @@ use core::ops::Range;
 use embedded_storage_async::nor_flash::{NorFlash, NorFlashError, NorFlashErrorKind};
 use tracker_core::{ConfigError, FixError};
 
+pub use ca_cert::{
+    CA_CHUNK_BYTES, CaCertError, CaCertMeta, CaSyncState, MAX_CA_CHUNKS, MAX_STORED_CA_PEM_BYTES,
+};
 pub use codec::{decode_config, decode_fix, encode_config, encode_fix};
-pub use config_store::ConfigStore;
+pub use config_store::{CaSyncStatus, ConfigStore, keys as config_keys};
+pub use provisioning::{
+    DEVICE_TOKEN_LEN, MAX_APN_LEN, MAX_BACKEND_URL_LEN, MAX_CA_CERT_NAME_LEN, ProvisioningData,
+    ProvisioningError, ProvisioningField, Redacted, decode_provisioning, encode_provisioning,
+};
 pub use queue::{QueueStats, TelemetryQueue};
 
 /// Current on-flash format version. Bump on any incompatible payload change.
@@ -67,6 +89,27 @@ pub enum RecordKind {
     Config = 1,
     /// Queued telemetry fix.
     Telemetry = 2,
+    /// Runtime provisioning ([`ProvisioningData`]).
+    Provisioning = 3,
+    /// Metadata (commit record) of the stored CA certificate
+    /// ([`CaCertMeta`]).
+    CaCertMeta = 4,
+    /// One chunk of the stored CA certificate ([`ca_cert`]).
+    CaCertChunk = 5,
+    /// The CA certificate last provisioned into the modem ([`CaSyncState`]).
+    CaSync = 6,
+}
+
+impl RecordKind {
+    /// Every kind, in code order.
+    pub const ALL: [Self; 6] = [
+        Self::Config,
+        Self::Telemetry,
+        Self::Provisioning,
+        Self::CaCertMeta,
+        Self::CaCertChunk,
+        Self::CaSync,
+    ];
 }
 
 impl TryFrom<u8> for RecordKind {
@@ -76,6 +119,10 @@ impl TryFrom<u8> for RecordKind {
         match value {
             1 => Ok(Self::Config),
             2 => Ok(Self::Telemetry),
+            3 => Ok(Self::Provisioning),
+            4 => Ok(Self::CaCertMeta),
+            5 => Ok(Self::CaCertChunk),
+            6 => Ok(Self::CaSync),
             other => Err(StorageError::UnknownRecordKind(other)),
         }
     }
@@ -239,6 +286,10 @@ pub enum StorageError {
     InvalidFix(FixError),
     /// The stored configuration fails [`tracker_core::DeviceConfig::validate`].
     InvalidConfig(ConfigError),
+    /// The provisioning record fails [`ProvisioningData::new`]'s validation.
+    InvalidProvisioning(ProvisioningError),
+    /// The CA certificate (or its name) is not storable.
+    InvalidCaCert(CaCertError),
     /// The flash range is not usable: misaligned to erase pages, fewer than
     /// two pages, or beyond the device.
     InvalidRegion,
@@ -284,6 +335,8 @@ impl fmt::Display for StorageError {
             Self::InvalidEncoding(what) => write!(f, "invalid encoding: {what}"),
             Self::InvalidFix(error) => write!(f, "stored fix is invalid: {error}"),
             Self::InvalidConfig(error) => write!(f, "stored configuration is invalid: {error}"),
+            Self::InvalidProvisioning(error) => write!(f, "provisioning is invalid: {error}"),
+            Self::InvalidCaCert(error) => write!(f, "{error}"),
             Self::InvalidRegion => f.write_str("flash region is misaligned or too small"),
             Self::Flash(kind) => write!(f, "flash driver error: {kind:?}"),
             Self::Corrupted => f.write_str("flash contents are corrupted"),
@@ -305,6 +358,18 @@ impl From<FixError> for StorageError {
 impl From<ConfigError> for StorageError {
     fn from(error: ConfigError) -> Self {
         Self::InvalidConfig(error)
+    }
+}
+
+impl From<ProvisioningError> for StorageError {
+    fn from(error: ProvisioningError) -> Self {
+        Self::InvalidProvisioning(error)
+    }
+}
+
+impl From<CaCertError> for StorageError {
+    fn from(error: CaCertError) -> Self {
+        Self::InvalidCaCert(error)
     }
 }
 
@@ -383,7 +448,7 @@ mod tests {
 
     #[test]
     fn header_round_trips() {
-        for kind in [RecordKind::Config, RecordKind::Telemetry] {
+        for kind in RecordKind::ALL {
             for len in [0, 1, 37, MAX_PAYLOAD_LEN] {
                 let header = StoredRecordHeader::new(kind, len).unwrap();
                 assert_eq!(StoredRecordHeader::decode(&header.encode()), Ok(header));
@@ -464,6 +529,18 @@ mod tests {
         assert_eq!(
             StoredRecordHeader::decode(&bad_kind),
             Err(StorageError::UnknownRecordKind(0xEE))
+        );
+    }
+
+    #[test]
+    fn record_kind_codes_are_stable() {
+        for (kind, code) in RecordKind::ALL.into_iter().zip(1_u8..) {
+            assert_eq!(kind as u8, code);
+            assert_eq!(RecordKind::try_from(code), Ok(kind));
+        }
+        assert_eq!(
+            RecordKind::try_from(7),
+            Err(StorageError::UnknownRecordKind(7))
         );
     }
 

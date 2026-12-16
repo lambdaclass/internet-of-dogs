@@ -16,6 +16,9 @@
 //!   response through [`ConfigExtractor`] and reports the backend verdict,
 //!   the number of fixes sent and the piggybacked `"config"`.
 //!
+//! [`ModemSession::provision_ca_cert`] uses the same slot to install the
+//! backend's CA certificate in the modem before the wake cycle runs.
+//!
 //! Every transition goes through the typestate API, so the adapters can only
 //! use the RF front end the way the type system allows: there is no path
 //! from GNSS to cellular that skips `Idle`. Failed transitions hand the
@@ -92,7 +95,9 @@ use crate::cellular::{AttachInfo, CellularConfig};
 use crate::config_json::{ConfigExtractor, ConfigParseError};
 use crate::error::ModemError;
 use crate::gnss::GnssCriteria;
-use crate::http::{HttpEndpoint, SAFE_BATCH_BODY_BYTES, TELEMETRY_BATCH_PATH};
+use crate::http::{
+    HttpEndpoint, MAX_CA_CERT_BYTES, SAFE_BATCH_BODY_BYTES, TELEMETRY_BATCH_PATH, check_file_name,
+};
 use crate::json::encode_telemetry_batch_json;
 use crate::modem::{Modem, ShutdownReport};
 use crate::platform::{ModemControl, Transport};
@@ -322,6 +327,41 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
         Ok(report)
     }
 
+    /// Stores the PEM CA certificate `pem` in the modem file system as
+    /// `name` and converts it for TLS (see [`Modem::provision_ca_cert`]),
+    /// so HTTPS uploads with [`TlsConfig::Tls12`]`{ ca_cert_name: name }`
+    /// can verify the backend.
+    ///
+    /// The modem is brought to [`Idle`] through the legal transitions
+    /// (powered on from [`PoweredOff`], GNSS stopped, or the data session
+    /// detached), the certificate is written, and the modem is left
+    /// [`Idle`]. If the upload fails, [`Modem::recover_to_idle`] brings it
+    /// back (a power cycle counts in [`SessionStats::hard_resets`]) or, as a
+    /// last resort, parks it powered off. A bad `name` or `pem` is refused
+    /// before any AT traffic, so a misconfigured collar never wakes the
+    /// modem for nothing.
+    ///
+    /// Needs no network. The certificate is public; nothing secret is
+    /// logged or sent.
+    ///
+    /// [`TlsConfig::Tls12`]: crate::http::TlsConfig::Tls12
+    ///
+    /// # Errors
+    ///
+    /// - [`SessionError::Unavailable`] if the slot cannot be taken;
+    /// - [`SessionError::Modem`] with [`ModemError::InvalidArgument`]
+    ///   (`"ca_cert_name"` or `"pem"`) or [`ModemError::BodyTooLarge`] for
+    ///   input the modem would refuse, without touching the modem;
+    /// - [`SessionError::Modem`] with the failing transition or AT command.
+    pub async fn provision_ca_cert(&self, name: &str, pem: &[u8]) -> Result<(), SessionError> {
+        if let Err(error) = check_ca_upload(name, pem) {
+            self.note_error(error);
+            return Err(SessionError::Modem(error));
+        }
+        self.with_modem(async |slot| self.upload_ca_cert(slot, name, pem).await)
+            .await
+    }
+
     fn update(&self, change: impl FnOnce(&mut SessionStats)) {
         let mut stats = self.stats.get();
         change(&mut stats);
@@ -472,6 +512,30 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
         (slot, fix)
     }
 
+    async fn upload_ca_cert(
+        &self,
+        slot: ModemSlot<T, C>,
+        name: &str,
+        pem: &[u8],
+    ) -> Outcome<T, C, ()> {
+        let mut idle = match self.to_idle(slot).await {
+            Ok(idle) => idle,
+            Err((slot, error)) => return (slot, Err(error)),
+        };
+        match idle.provision_ca_cert(name, pem).await {
+            Ok(()) => (ModemSlot::Idle(idle), Ok(())),
+            Err(error) => {
+                // A failed or timed-out `AT+CFSWFILE` can leave the modem
+                // waiting for file data: bring it back to a known `Idle`.
+                let slot = match self.recover(idle).await {
+                    Ok(idle) => ModemSlot::Idle(idle),
+                    Err((slot, _)) => slot,
+                };
+                (slot, Err(error))
+            }
+        }
+    }
+
     async fn post(&self, slot: ModemSlot<T, C>, body: &[u8]) -> Outcome<T, C, Posted> {
         let mut cellular = match self.to_cellular(slot).await {
             Ok(cellular) => cellular,
@@ -515,6 +579,21 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
 struct Posted {
     outcome: UploadOutcome,
     config: Option<tracker_core::DeviceConfig>,
+}
+
+/// The checks [`Modem::provision_ca_cert`] makes before any AT traffic.
+fn check_ca_upload(name: &str, pem: &[u8]) -> Result<(), ModemError> {
+    check_file_name(name)?;
+    if pem.is_empty() {
+        return Err(ModemError::InvalidArgument("pem"));
+    }
+    if pem.len() > MAX_CA_CERT_BYTES {
+        return Err(ModemError::BodyTooLarge {
+            len: pem.len(),
+            max: MAX_CA_CERT_BYTES,
+        });
+    }
+    Ok(())
 }
 
 /// Cuts the rails of a modem in any state.

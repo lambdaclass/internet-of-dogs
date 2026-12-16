@@ -16,7 +16,8 @@ use tracker_core::{
 use super::*;
 use crate::http::{MAX_HTTP_BODY_BYTES, TlsConfig};
 use crate::sim::{
-    Hang, NO_FIX_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimConfig, SimControl, SimModem, SimUart,
+    Hang, NO_FIX_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimConfig, SimControl, SimModem, SimReply,
+    SimUart,
 };
 
 type Slot<'a> = RefCell<ModemSlot<SimUart<'a>, SimControl<'a>>>;
@@ -375,6 +376,175 @@ fn an_empty_batch_is_refused_before_any_io() {
         Err(SessionError::Encode(ModemError::InvalidArgument("fixes")))
     );
     assert_eq!(sim.stats().commands, 0);
+}
+
+const CA_PEM: &[u8] =
+    b"-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ2E=\n-----END CERTIFICATE-----\n";
+
+#[test]
+fn a_ca_certificate_is_provisioned_and_the_modem_left_idle() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    assert_eq!(
+        block_on(session.provision_ca_cert("ca.pem", CA_PEM)),
+        Ok(())
+    );
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert_eq!(sim.stats().cert_bytes, CA_PEM.len());
+    assert_eq!(session.stats().power_ons, 1);
+    assert_eq!(session.stats().hard_resets, 0);
+    let log = transcript(&sim);
+    for command in [
+        "AT+CFSINIT",
+        &std::format!("AT+CFSWFILE=3,\"ca.pem\",0,{},10000", CA_PEM.len()),
+        "AT+CFSTERM",
+        "AT+CSSLCFG=\"convert\",2,\"ca.pem\"",
+    ] {
+        assert!(log.contains(command), "{command} missing from\n{log}");
+    }
+
+    // The wake cycle then runs on the same, already powered, modem.
+    let response = block_on(session.uplink().upload(&[fix(1)])).unwrap();
+    assert!(response.outcome.is_ack());
+    assert_eq!(session.stats().power_ons, 1);
+}
+
+#[test]
+fn a_ca_upload_detaches_an_active_data_session_first() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    block_on(session.uplink().upload(&[fix(1)])).unwrap();
+    assert_eq!(state(&slot), Some(StateKind::CellularActive));
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(session.provision_ca_cert("ca.pem", CA_PEM)),
+        Ok(())
+    );
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert!(!sim.snapshot().pdp_active);
+    let log = transcript(&sim);
+    let detach = log.find("AT+CNACT=0,0").expect("PDP context closed");
+    let write = log.find("AT+CFSINIT").expect("file system opened");
+    assert!(detach < write, "Idle is reached before the upload:\n{log}");
+
+    // And from GNSS: the engine is stopped first.
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let idle = block_on(Modem::new(sim.uart(), sim.control()).power_on()).unwrap();
+    let gnss = block_on(idle.start_gnss()).unwrap();
+    let gnss_slot = RefCell::new(ModemSlot::Gnss(gnss));
+    let session = ModemSession::new(&gnss_slot, settings());
+    assert_eq!(
+        block_on(session.provision_ca_cert("ca.pem", CA_PEM)),
+        Ok(())
+    );
+    assert_eq!(state(&gnss_slot), Some(StateKind::Idle));
+    assert!(!sim.snapshot().antenna);
+}
+
+#[test]
+fn bad_ca_input_is_refused_without_any_at_traffic() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let name_error = Err(SessionError::Modem(ModemError::InvalidArgument(
+        "ca_cert_name",
+    )));
+    let long_name = "c".repeat(33);
+    for name in [
+        "",
+        "ca pem",
+        "../ca.pem",
+        "ca\".pem",
+        "ca.pem\r",
+        &long_name,
+    ] {
+        assert_eq!(
+            block_on(session.provision_ca_cert(name, CA_PEM)),
+            name_error,
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        block_on(session.provision_ca_cert("ca.pem", b"")),
+        Err(SessionError::Modem(ModemError::InvalidArgument("pem")))
+    );
+    let huge = std::vec![b'A'; MAX_CA_CERT_BYTES + 1];
+    assert_eq!(
+        block_on(session.provision_ca_cert("ca.pem", &huge)),
+        Err(SessionError::Modem(ModemError::BodyTooLarge {
+            len: MAX_CA_CERT_BYTES + 1,
+            max: MAX_CA_CERT_BYTES,
+        }))
+    );
+    assert_eq!(sim.stats().commands, 0);
+    assert_eq!(sim.stats().boots, 0);
+    assert_eq!(state(&slot), Some(StateKind::PoweredOff), "never woken");
+    assert_eq!(
+        session.stats().last_error,
+        Some(ModemError::BodyTooLarge {
+            len: MAX_CA_CERT_BYTES + 1,
+            max: MAX_CA_CERT_BYTES,
+        })
+    );
+}
+
+#[test]
+fn a_failed_ca_upload_recovers_the_modem_to_idle() {
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+CFSWFILE", SimReply::Error)],
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    assert_eq!(
+        block_on(session.provision_ca_cert("ca.pem", CA_PEM)),
+        Err(SessionError::Modem(ModemError::CommandFailed))
+    );
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert!(
+        transcript(&sim).contains("AT+CFSTERM"),
+        "file system closed"
+    );
+    assert_eq!(session.stats().hard_resets, 0, "a soft recovery sufficed");
+    assert_eq!(session.stats().last_error, Some(ModemError::CommandFailed));
+
+    // The fault cleared, the next attempt succeeds on the same modem.
+    sim.configure(|config| config.faults = &[]);
+    assert_eq!(
+        block_on(session.provision_ca_cert("ca.pem", CA_PEM)),
+        Ok(())
+    );
+    assert_eq!(sim.stats().cert_bytes, CA_PEM.len());
+    assert_eq!(session.stats().power_ons, 1);
+}
+
+#[test]
+fn a_modem_hung_during_the_ca_upload_is_power_cycled() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    assert!(block_on(session.position_source().acquire_fix(10)).is_ok());
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+
+    sim.set_hang(Hang::UntilPowerCycle);
+    assert!(matches!(
+        block_on(session.provision_ca_cert("ca.pem", CA_PEM)),
+        Err(SessionError::Modem(_))
+    ));
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert_eq!(session.stats().hard_resets, 1);
+    assert_eq!(
+        block_on(session.provision_ca_cert("ca.pem", CA_PEM)),
+        Ok(())
+    );
+
+    // A modem that never comes back is parked with its rails cut.
+    sim.set_hang(Hang::Forever);
+    assert!(block_on(session.provision_ca_cert("ca.pem", CA_PEM)).is_err());
+    assert_eq!(state(&slot), Some(StateKind::PoweredOff));
+    assert!(!sim.snapshot().dc3, "rails cut");
 }
 
 #[test]

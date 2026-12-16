@@ -189,7 +189,6 @@ fn report_failure(failure: &Failure) {
 
 /// Runs `host-sim vopr` with the arguments after `vopr`; prints progress to
 /// stdout and failures to stderr.
-#[must_use]
 pub fn main(args: &[&str]) -> ExitCode {
     let options = match parse_args(args) {
         Ok(options) => options,

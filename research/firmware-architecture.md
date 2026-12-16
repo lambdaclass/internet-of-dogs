@@ -178,7 +178,7 @@ The cost is latency. An update arrives with the next successful upload and takes
 - **The Xtensa build is not in CI.** The board crate is only `rustfmt`-checked there, and image sizes come from local builds (ROADMAP gap 3, V1).
 - **Toolchain mismatch.** Host CI uses the latest stable Rust while the crates declare `rust-version = "1.95"` (gap 4).
 - **Simulator fidelity is unconfirmed.** The simulators encode our reading of datasheets and vendor code. Only hardware confirms them (M3 hardware half).
-- **Two lockfiles to keep in sync.** A provisioned image must be built with `docker run -e …`, not `build-esp32s3.sh`, so that the bearer token stays out of the Docker image history ([firmware/README.md](../firmware/README.md#provisioning-build-time)).
+- **Two lockfiles to keep in sync.** A provisioned image must be built with `docker run -e …`, not `build-esp32s3.sh`, so that the bearer token stays out of the Docker image history ([firmware/README.md](../firmware/README.md#build-time-fallback)).
 
 ## 3. Verified hardware profile and safety invariants (LILYGO T-SIM7080G-S3)
 

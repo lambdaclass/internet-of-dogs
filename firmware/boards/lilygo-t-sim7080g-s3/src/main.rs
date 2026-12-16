@@ -1,7 +1,8 @@
 //! pet-tracker collar firmware for the LILYGO T-SIM7080G-S3.
 //!
-//! Milestone 4: one wake per boot, deep sleep in between, and the
-//! controller's [`RtcState`] kept across both in RTC slow memory.
+//! Milestone 5: runtime provisioning. One wake per boot, deep sleep in
+//! between, the controller's [`RtcState`] kept across both in RTC slow
+//! memory, and the collar's identity read from flash.
 //!
 //! 1. Initialise esp-hal, start the esp-rtos scheduler and Embassy executor.
 //! 2. Take the RTC timer, the low-power controller and the wake pins
@@ -15,40 +16,51 @@
 //! 4. Boot-loop breaker: after three panics within 120 s
 //!    ([`panic`] records each one in RTC memory), sleep 900 s on the timer
 //!    alone, before any other peripheral is touched.
-//! 5. Log the banner (compact on a provisioned deep-sleep wake) and the
-//!    build-time [`provisioning`] (the bearer token is always redacted).
-//! 6. Self-tests on target ([`self_test`]: codecs, the drivers over their
+//! 5. Mount the real SPI flash ([`flash`]): the `config` and `telemetry`
+//!    partitions, the `ConfigStore` and the `TelemetryQueue` (read-only).
+//! 6. Resolve the [`provisioning`]: the `ProvisioningData` record in flash
+//!    first, the `PET_TRACKER_*` build environment as a fallback. This
+//!    decides whether the wake is lean, so a flash-provisioned collar skips
+//!    the self-tests on its deep-sleep wakes exactly like a build-time one.
+//! 7. Log the banner (compact on a provisioned deep-sleep wake) and the
+//!    provisioning with its source (the bearer token is always redacted).
+//! 8. Self-tests on target ([`self_test`]: codecs, the drivers over their
 //!    simulators, the M4 clock, panic-code and breaker logic, the AXP2101
-//!    interrupt registers) and a wake-cycle dry run on RAM flash. Skipped
-//!    on a provisioned collar's deep-sleep wakes, which keep the radio-off
-//!    time short.
-//! 7. Bring up the real AXP2101 (`Axp2101::init_t_sim7080g_s3`: battery ADC
+//!    interrupt registers, the M5 provisioning store, console and CA sync)
+//!    and a wake-cycle dry run on RAM flash. Skipped on a provisioned
+//!    collar's deep-sleep wakes, which keep the radio-off time short.
+//! 9. Bring up the real AXP2101 (`Axp2101::init_t_sim7080g_s3`: battery ADC
 //!    on, level shifter on, modem `DC3` and GNSS antenna `BLDO2` off and
 //!    preset, microSD off; `DC1` is never touched), then log and clear its
 //!    pending interrupts (they tell why GPIO6 woke the collar).
-//! 8. Mount the real SPI flash ([`flash`]): the `config` and `telemetry`
-//!    partitions, the `ConfigStore` and the `TelemetryQueue`.
-//! 9. Then, depending on the build:
-//!    - **Provisioned** (`PET_TRACKER_*` set and valid, PMU initialised,
-//!      flash mounted): one `tracker_core::run_wake_cycle` with the real PMU
-//!      battery reader, the real SIM7080G ([`modem_hw`]) through
-//!      `sim7080g::ModemSession`, and the flash-backed queue and config
-//!      store; the modem powered off (rails cut directly if it does not
-//!      confirm); a configuration update persisted; the modem pins isolated;
-//!      then [`sleep::enter_deep_sleep`] for the controller's
-//!      `next_sleep_s`.
-//!    - **Unprovisioned** (the default build) or anything missing: bench
-//!      mode. A 10 s heartbeat reports uptime, the user button, the battery
-//!      tier (with hysteresis) and the effective tracking mode. No modem pin
-//!      is driven and the radio is never powered. Feature
-//!      `bench-deep-sleep` (unprovisioned only) replaces the heartbeat with
-//!      a 5 s deep-sleep loop; feature `bench-panic-test` panics on a button
-//!      press, to exercise the panic handler and the breaker.
+//! 10. Then, depending on the provisioning:
+//!     - **Provisioned** (flash or build time, PMU initialised, flash
+//!       mounted): after a wake by the user button with USB power present,
+//!       a maintenance window serves the provisioning console
+//!       ([`console_io`]) until 60 s pass without input. Then the stored CA
+//!       certificate is synced to the modem if it changed ([`ca_sync`]),
+//!       one `tracker_core::run_wake_cycle` runs with the real PMU battery
+//!       reader, the real SIM7080G ([`modem_hw`]) through
+//!       `sim7080g::ModemSession`, and the flash-backed queue and config
+//!       store; the modem is powered off (rails cut directly if it does not
+//!       confirm); a configuration update is persisted (and already sized
+//!       this very sleep); the modem pins are isolated; then
+//!       [`sleep::enter_deep_sleep`] for the controller's `next_sleep_s`.
+//!     - **Unprovisioned** or anything missing: bench mode. A 10 s heartbeat
+//!       reports uptime, the user button, the battery tier (with hysteresis)
+//!       and the effective tracking mode, and the provisioning console
+//!       answers on USB-Serial-JTAG in between. No modem pin is driven and
+//!       the radio is never powered. Feature `bench-deep-sleep`
+//!       (unprovisioned only, no console) replaces the heartbeat with a 5 s
+//!       deep-sleep loop; feature `bench-panic-test` panics on a button
+//!       press, to exercise the panic handler and the breaker.
 
 #![no_std]
 #![no_main]
 
 mod board;
+mod ca_sync;
+mod console_io;
 mod flash;
 mod modem_hw;
 mod panic;
@@ -63,6 +75,7 @@ use axp2101::{Axp2101, BatteryStatus, ControllableRail};
 use embassy_executor::Spawner;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embedded_storage_async::nor_flash::MultiwriteNorFlash;
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Input, Pin};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
@@ -73,8 +86,14 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::ConfigError;
 use esp_storage::FlashStorage;
 use log::{error, info, warn};
-use sim7080g::{CellularConfig, Modem, ModemSession, ModemSlot, SessionSettings};
-use storage::{ConfigStore, RecordKind, StorageError, StoredRecordHeader, TelemetryQueue};
+use sim7080g::{
+    CellularConfig, Modem, ModemControl, ModemSession, ModemSlot, SessionSettings, Transport,
+};
+use storage::console::{ConsoleAction, ProvisioningConsole};
+use storage::{
+    CaSyncStatus, ConfigStore, MAX_STORED_CA_PEM_BYTES, RecordKind, StorageError,
+    StoredRecordHeader, TelemetryQueue,
+};
 use tracker_core::cycle::FlushStatus;
 use tracker_core::ports::{BatteryReader, WakeClock};
 use tracker_core::{
@@ -82,9 +101,11 @@ use tracker_core::{
     WakePorts, WakeSummary, classify_battery_tier_with_hysteresis, effective_mode, run_wake_cycle,
 };
 
+use crate::ca_sync::CaSync;
+use crate::console_io::{ConsoleIo, POLL_PERIOD, WindowOutcome};
 use crate::flash::{PartitionFlash, SharedFlash};
 use crate::modem_hw::{BoardModemControl, ModemPins, ModemUart, PMU_TIMEOUT, Pmu, SharedPmu};
-use crate::provisioning::{Credentials, Provisioning};
+use crate::provisioning::{Provisioning, RuntimeCredentials};
 use crate::sleep::{BootReport, WakePins};
 
 // Application descriptor required by the ESP-IDF second-stage bootloader.
@@ -92,10 +113,6 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Interval between bench-mode heartbeat log lines.
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(10);
-
-/// `bench-panic-test`: how often the heartbeat polls the user button.
-#[cfg(feature = "bench-panic-test")]
-const BUTTON_POLL_PERIOD: Duration = Duration::from_millis(50);
 
 /// `bench-deep-sleep`: the sleep between two bench wakes, seconds.
 const BENCH_SLEEP_S: u32 = 5;
@@ -138,9 +155,13 @@ async fn main(_spawner: Spawner) -> ! {
         sleep::enter_boot_loop_sleep(lpwr, &rtc_timer, rtc);
     }
 
-    let provisioning = provisioning::load();
-    let lean_wake = matches!(provisioning, Provisioning::Provisioned(_))
-        && boot.cause == ResetCause::DeepSleepWake;
+    // The provisioning lives in the `config` partition and decides how lean
+    // this wake is, so the stores are mounted (read-only) first.
+    let flash: SharedFlash<'static> = RefCell::new(FlashStorage::new(peripherals.FLASH));
+    let mut stores = mount_stores(&flash);
+    let provisioning =
+        provisioning::resolve(stores.as_mut().map(|stores| &mut stores.config)).await;
+    let lean_wake = provisioning.credentials().is_some() && boot.cause == ResetCause::DeepSleepWake;
     log_banner(&provisioning, lean_wake);
     if lean_wake {
         info!("provisioned deep-sleep wake: self-tests and dry run skipped");
@@ -155,8 +176,6 @@ async fn main(_spawner: Spawner) -> ! {
         sleep::clear_pmu_irqs(pmu, "at boot").await;
     }
 
-    let flash: SharedFlash<'static> = RefCell::new(FlashStorage::new(peripherals.FLASH));
-    let mut stores = mount_stores(&flash);
     let stored_config = match stores.as_mut() {
         Some(stores) => verify_stores(stores).await,
         None => None,
@@ -175,9 +194,13 @@ async fn main(_spawner: Spawner) -> ! {
         peripherals.GPIO41,
         peripherals.GPIO42,
     );
+    let mut console = ConsoleIo::new(peripherals.USB_DEVICE);
 
     match (provisioning, pmu.as_ref(), stores) {
         (Provisioning::Provisioned(credentials), Some(pmu), Some(mut stores)) if pmu_ready => {
+            if boot.woke_by_button {
+                maintenance_window_on_usb(pmu, &mut console, &mut stores.config).await;
+            }
             let config = boot_config(stored_config, &credentials);
             let wake = run_wake(
                 &credentials,
@@ -203,11 +226,12 @@ async fn main(_spawner: Spawner) -> ! {
                 }
                 Err(error) => {
                     error!("modem UART configuration failed: {error:?}; bench mode");
-                    bench_mode(&wake_pins, Some(pmu), tier).await
+                    let store = Some(&mut stores.config);
+                    bench_mode(&wake_pins, Some(pmu), tier, &mut console, store).await
                 }
             }
         }
-        (Provisioning::Provisioned(_), pmu, stores) => {
+        (Provisioning::Provisioned(_), pmu, mut stores) => {
             error!(
                 "provisioned, but {}: bench mode, the radio stays off",
                 if pmu.is_none() || !pmu_ready {
@@ -218,20 +242,23 @@ async fn main(_spawner: Spawner) -> ! {
                     "a precondition failed"
                 }
             );
-            bench_mode(&wake_pins, pmu, tier).await
+            let store = stores.as_mut().map(|stores| &mut stores.config);
+            bench_mode(&wake_pins, pmu, tier, &mut console, store).await
         }
-        (Provisioning::Invalid(problem), pmu, _) => {
+        (Provisioning::Invalid(problem), pmu, mut stores) => {
             error!("provisioning rejected ({problem}): bench mode, the radio stays off");
-            bench_mode(&wake_pins, pmu, tier).await
+            let store = stores.as_mut().map(|stores| &mut stores.config);
+            bench_mode(&wake_pins, pmu, tier, &mut console, store).await
         }
-        (Provisioning::Unprovisioned, pmu, _) => {
-            info!("unprovisioned build: bench mode, the radio stays off");
+        (Provisioning::Unprovisioned, pmu, mut stores) => {
+            info!("unprovisioned: bench mode, the radio stays off");
             if cfg!(feature = "bench-deep-sleep") {
                 let sleep_s = bench_deep_sleep_wake(&boot, &wake_pins, pmu, &mut rtc).await;
                 sleep::enter_deep_sleep(lpwr, &rtc_timer, wake_pins, modem_pins, pmu, rtc, sleep_s)
                     .await
             } else {
-                bench_mode(&wake_pins, pmu, tier).await
+                let store = stores.as_mut().map(|stores| &mut stores.config);
+                bench_mode(&wake_pins, pmu, tier, &mut console, store).await
             }
         }
     }
@@ -241,16 +268,17 @@ async fn main(_spawner: Spawner) -> ! {
 // Collar wake (provisioned builds)
 // ---------------------------------------------------------------------------
 
-/// One provisioned wake: [`run_wake_cycle`] over the real radio, the modem
-/// powered off, and a configuration update persisted. Returns the sleep the
-/// controller chose. The modem drivers are dropped on return, so the pins
-/// are back in `modem_pins`.
+/// One provisioned wake: the CA certificate synced if it changed,
+/// [`run_wake_cycle`] over the real radio, the modem powered off, and a
+/// configuration update persisted. Returns the sleep the controller chose
+/// (already sized by a downlinked mode change). The modem drivers are
+/// dropped on return, so the pins are back in `modem_pins`.
 ///
 /// # Errors
 ///
 /// The modem UART rejected its configuration (nothing was powered).
 async fn run_wake(
-    credentials: &Credentials,
+    credentials: &RuntimeCredentials,
     stores: &mut Stores<'_, '_>,
     pmu: &SharedPmu,
     modem_pins: &mut ModemPins,
@@ -268,11 +296,21 @@ async fn run_wake(
     let session = ModemSession::new(
         &slot,
         SessionSettings::new(
-            credentials.device_id,
-            credentials.endpoint,
-            CellularConfig::new(credentials.apn),
+            credentials.device_id(),
+            credentials.endpoint(),
+            CellularConfig::new(credentials.apn()),
         ),
     );
+    if let Some(name) = credentials.ca_cert_name() {
+        sync_ca_cert(
+            &session,
+            &mut stores.config,
+            name,
+            pmu,
+            rtc.last_battery_tier,
+        )
+        .await;
+    }
     let summary = run_wake_cycle(
         rtc,
         &config,
@@ -324,18 +362,69 @@ async fn run_wake(
     Ok(summary.next_sleep_s)
 }
 
-/// The configuration to boot with: the stored one if it belongs to this
-/// image's device, otherwise the defaults for the provisioned device.
-fn boot_config(stored: Option<DeviceConfig>, credentials: &Credentials) -> DeviceConfig {
+/// Before the wake cycle: uploads the CA certificate stored in flash to the
+/// modem if the modem does not hold this version yet (see [`ca_sync`]).
+/// Skipped on a critical battery, where the wake cycle keeps the radio off.
+async fn sync_ca_cert<T: Transport, C: ModemControl, F: MultiwriteNorFlash>(
+    session: &ModemSession<'_, T, C>,
+    store: &mut ConfigStore<F>,
+    name: &str,
+    pmu: &SharedPmu,
+    last_tier: BatteryTier,
+) {
+    let tier = match PmuBattery(Some(pmu)).read_battery().await {
+        Ok(Some(snapshot)) => {
+            classify_battery_tier_with_hysteresis(snapshot.level, snapshot.charging, last_tier)
+        }
+        Ok(None) | Err(_) => last_tier,
+    };
+    if tier == BatteryTier::Critical {
+        warn!("CA certificate sync: deferred (critical battery, the radio stays off)");
+        return;
+    }
+    match ca_sync::sync_ca_cert_to_modem(session, store, name).await {
+        outcome @ (CaSync::Synced(_) | CaSync::AlreadySynced(_) | CaSync::MissingInFlash) => {
+            info!("CA certificate sync: {outcome}");
+        }
+        outcome => warn!("CA certificate sync: {outcome}"),
+    }
+}
+
+/// A provisioned collar woken by its button: with USB power present, serves
+/// the provisioning console before the radio is used (see
+/// [`console_io::maintenance_window`]). Reboots after `reboot` or a change.
+#[inline(never)]
+async fn maintenance_window_on_usb<F: MultiwriteNorFlash>(
+    pmu: &SharedPmu,
+    io: &mut ConsoleIo<'_>,
+    store: &mut ConfigStore<F>,
+) {
+    let on_usb = read_pmu_battery(pmu)
+        .await
+        .is_some_and(|status| status.vbus_good);
+    if !on_usb {
+        info!("button wake on battery: no maintenance window (it needs USB power)");
+        return;
+    }
+    let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
+    if console_io::maintenance_window(io, store, &mut pem).await == WindowOutcome::Reboot {
+        console_io::reboot().await
+    }
+}
+
+/// The configuration to boot with: the stored one if it belongs to the
+/// provisioned device, otherwise the defaults for that device.
+fn boot_config(stored: Option<DeviceConfig>, credentials: &RuntimeCredentials) -> DeviceConfig {
+    let device_id = credentials.device_id();
     let fresh = DeviceConfig {
-        device_id: credentials.device_id,
+        device_id,
         ..DeviceConfig::DEFAULT
     };
     match stored {
-        Some(config) if config.device_id == credentials.device_id => config,
+        Some(config) if config.device_id == device_id => config,
         Some(config) => {
             warn!(
-                "stored config belongs to device {}, not this image's: using defaults",
+                "stored config belongs to device {}, not the provisioned one: using defaults",
                 config.device_uuid()
             );
             fresh
@@ -401,13 +490,30 @@ fn log_wake(summary: &WakeSummary, stats: &sim7080g::session::SessionStats) {
 }
 
 // ---------------------------------------------------------------------------
-// Bench mode (unprovisioned builds)
+// Bench mode (no usable provisioning)
 // ---------------------------------------------------------------------------
 
-/// Heartbeat forever, radio off.
-async fn bench_mode(wake_pins: &WakePins, pmu: Option<&SharedPmu>, mut tier: BatteryTier) -> ! {
+/// Heartbeat forever, radio off, with the provisioning console on
+/// USB-Serial-JTAG in between (if the `config` partition is mounted).
+async fn bench_mode<F: MultiwriteNorFlash>(
+    wake_pins: &WakePins,
+    pmu: Option<&SharedPmu>,
+    mut tier: BatteryTier,
+    io: &mut ConsoleIo<'_>,
+    mut store: Option<&mut ConfigStore<F>>,
+) -> ! {
     let button = &wake_pins.button;
     let requested_mode = TrackingMode::default();
+    // The console's certificate buffer lives here, in the bench-mode future,
+    // not inside the console.
+    let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
+    let mut console = ProvisioningConsole::new(&mut pem);
+    if store.is_some() {
+        info!("provisioning console: on the USB serial port (`espflash monitor`), type `help`");
+        io.greet(&console);
+    } else {
+        error!("provisioning console: unavailable (the config partition is not mounted)");
+    }
 
     let mut beat: u32 = 0;
     loop {
@@ -430,27 +536,33 @@ async fn bench_mode(wake_pins: &WakePins, pmu: Option<&SharedPmu>, mut tier: Bat
             tier,
             mode,
         );
-        wait_for_next_heartbeat(button).await;
+        wait_for_next_heartbeat(button, io, &mut console, store.as_deref_mut()).await;
     }
 }
 
-/// Waits [`HEARTBEAT_PERIOD`]. With `bench-panic-test`, polls the button
-/// meanwhile and panics on a press (once it is released).
-async fn wait_for_next_heartbeat(button: &Input<'_>) {
-    #[cfg(feature = "bench-panic-test")]
-    {
-        let deadline = Instant::now() + HEARTBEAT_PERIOD;
-        while Instant::now() < deadline {
-            if button.is_low() {
-                panic::panic_after_release(button).await;
-            }
-            Timer::after(BUTTON_POLL_PERIOD).await;
+/// Waits [`HEARTBEAT_PERIOD`], serving the console every [`POLL_PERIOD`]
+/// meanwhile (`reboot` resets the chip). With `bench-panic-test`, also
+/// polls the button and panics on a press (once it is released).
+async fn wait_for_next_heartbeat<F: MultiwriteNorFlash>(
+    button: &Input<'_>,
+    io: &mut ConsoleIo<'_>,
+    console: &mut ProvisioningConsole<'_>,
+    mut store: Option<&mut ConfigStore<F>>,
+) {
+    let deadline = Instant::now() + HEARTBEAT_PERIOD;
+    while Instant::now() < deadline {
+        #[cfg(feature = "bench-panic-test")]
+        if button.is_low() {
+            panic::panic_after_release(button).await;
         }
-    }
-    #[cfg(not(feature = "bench-panic-test"))]
-    {
+        #[cfg(not(feature = "bench-panic-test"))]
         let _ = button;
-        Timer::after(HEARTBEAT_PERIOD).await;
+        if let Some(store) = store.as_deref_mut()
+            && io.poll(console, store).await == Some(ConsoleAction::Reboot)
+        {
+            console_io::reboot().await
+        }
+        Timer::after(POLL_PERIOD).await;
     }
 }
 
@@ -505,8 +617,12 @@ fn log_banner(provisioning: &Provisioning, compact: bool) {
         log_board();
     }
     match provisioning {
-        Provisioning::Unprovisioned => info!("provisioning: none (bench image)"),
-        Provisioning::Invalid(problem) => error!("provisioning: invalid: {problem}"),
+        Provisioning::Unprovisioned => {
+            info!("provisioning: none (nothing in flash, no build-time credentials)");
+        }
+        Provisioning::Invalid(problem) => {
+            error!("provisioning: nothing usable in flash, build-time fallback invalid: {problem}");
+        }
         Provisioning::Provisioned(credentials) => info!("provisioning: {credentials}"),
     }
 }
@@ -613,6 +729,29 @@ async fn run_self_tests() {
              writes, DC1 untouched)"
         ),
         Err(reason) => error!("AXP2101 IRQ self-test (simulated PMU): {reason}"),
+    }
+
+    match self_test::provisioning_store().await {
+        Ok(run) => info!(
+            "provisioning store self-test (RAM flash): ok (provisioning + {} B CA in {} \
+             chunk(s) + sync + config, token redacted)",
+            run.ca_bytes, run.ca_chunks
+        ),
+        Err(reason) => error!("provisioning store self-test (RAM flash): {reason}"),
+    }
+    match self_test::console_flow().await {
+        Ok(output_len) => info!(
+            "provisioning console self-test (RAM flash): ok ({output_len} B of replies, no \
+             token in them)"
+        ),
+        Err(reason) => error!("provisioning console self-test (RAM flash): {reason}"),
+    }
+    match self_test::ca_sync().await {
+        Ok(cert_bytes) => info!(
+            "CA sync self-test (simulated modem): ok ({cert_bytes} B uploaded once, then \
+             already synced)"
+        ),
+        Err(reason) => error!("CA sync self-test (simulated modem): {reason}"),
     }
 }
 
@@ -820,6 +959,24 @@ async fn verify_stores(stores: &mut Stores<'_, '_>) -> Option<DeviceConfig> {
             None
         }
     };
+    match stores.config.load_ca_cert_meta().await {
+        Ok(Some(meta)) => {
+            let synced = matches!(
+                stores.config.ca_sync_status(meta.name()).await,
+                Ok(CaSyncStatus::Synced(_))
+            );
+            info!(
+                "config store: CA certificate {meta} ({})",
+                if synced {
+                    "in the modem"
+                } else {
+                    "not yet in the modem"
+                }
+            );
+        }
+        Ok(None) => info!("config store: no CA certificate"),
+        Err(error) => warn!("config store: CA certificate metadata: {error}"),
+    }
     match stores.queue.len().await {
         Ok(len) => info!("telemetry queue: {len} fix(es) pending"),
         Err(error) => warn!("telemetry queue: {error}"),

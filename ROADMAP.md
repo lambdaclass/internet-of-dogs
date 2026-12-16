@@ -21,12 +21,15 @@ web/companion app, and the verification infrastructure that ties them together.
   (database and runtime choice).
 - **What CI runs:** [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
-Snapshot: `main` at `9dcf0b4` (2026-12-15), after [#16] through [#21]
-merged on `main`, in this order: [#16] (V2 protocol), [#17] (power budget,
-docs only), [#19] (dev-kit enclosure CAD draft, CAD and docs only), [#18] (M4
-software half), [#20] (owner authentication, tenant isolation, and the
-community pet map API), and [#21] (sign-in, the community map UI, and the
-multi-user simulator).
+Snapshot: `main` at `4aaaf5d` (2026-12-16), after [#16] through [#23],
+[#25], and [#26] merged on `main`, in this order: [#16] (V2 protocol), [#17]
+(power budget, docs only), [#19] (dev-kit enclosure CAD draft, CAD and docs
+only), [#18] (M4 software half), [#20] (owner authentication, tenant
+isolation, and the community pet map API), [#21] (sign-in, the community map
+UI, and the multi-user simulator), [#23] (V4 deterministic fault simulation),
+[#22] (M5 software half), [#26] (owner sessions in `host-sim`, which turned
+CI `vopr-e2e` green), and [#25] (the production guard refuses
+`DEMO_MODE=true`).
 
 ## Status legend
 
@@ -43,7 +46,7 @@ published measurement with its method. A PR description alone does not count.
 
 ## Trust model and verification matrix
 
-What each layer of `main` (`9dcf0b4`) guarantees, and how we know.
+What each layer of `main` (`4aaaf5d`) guarantees, and how we know.
 "Enforced by construction" means a compiler, linter, or database constraint
 rejects the violation before it can run. "Tested or simulated" means an
 executable check exercises it; the column says whether that check runs in CI.
@@ -51,21 +54,21 @@ executable check exercises it; the column says whether that check runs in CI.
 
 | Layer | Enforced by construction | Tested or simulated | Assumed or unverified |
 | --- | --- | --- | --- |
-| **Firmware logic** (`tracker-core`, `storage`) | `#![no_std]`, no allocation; `unsafe_code = "forbid"`; `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` and the rest of the panic family denied ([firmware/Cargo.toml](firmware/Cargo.toml)); `clippy -D warnings`. | CI `firmware-host`: unit, integration, and `proptest` property tests; power-loss replay at every flash write and erase over `SimNorFlash`; the 10-wake `host-sim` fault scenario; the 19-wake `host-sim e2e --mock` flow against an in-process model of the backend; since [#18], the M4 boot path (`tracker-core::boot`: `SleepMeta`, `RtcState::apply_boot`, the clock reconciliation with the RTC timer, panic recording and reset counting) in unit and property tests, and the 14-boot `host-sim` deep-sleep timeline over simulated RTC memory (an early button wake during an upload backoff, a crash loop that trips the breaker and recovers after the 900 s cooldown, an unannounced watchdog reset, a power loss). `host-sim e2e --backend-url` ran the same flow against the Compose backend locally in [#13], **not in CI**. | That `SimNorFlash` matches real ESP32-S3 SPI flash behavior under power loss. That the CRC-protected `RtcState` and `SleepMeta` images survive real deep sleep in RTC slow memory: the board places them there since [#18], but no board has run it (the 1,000-wake soak, M4). |
-| **Firmware drivers and board** (`sim7080g`, `axp2101`, board crate) | RF exclusivity: a GNSS-to-cellular handover that skips `Idle` does not compile. Since [#13], neither does a `ModemSlot` variant that holds a modem in another state, nor starting GNSS on a modem taken out of the cellular slot. Four `compile_fail` doctests check this: 2 for RF exclusivity and 2 for `ModemSession` typestate preservation. DC1 (ESP32-S3 core rail) is not representable in `axp2101::ControllableRail`, and the guarded read-modify-write path only accepts a `Register` variant, of which there is none for DC1's voltage register (`0x82`). The board crate proves at compile time that esp-hal's async UART implements `sim7080g::Transport`. `src/board.rs` rejects invalid, duplicate, and reserved GPIOs at compile time. The board crate also has `unsafe_code = "forbid"`, so the RTC slow-memory images from [#18] are `[AtomicU8; N]` statics (esp-hal's `Persistable`), read and written without `unsafe`. | CI `firmware-host`, on the host only: the `sim7080g` AT/URC engine, typestate recovery, `+CGNSINF` parser, LTE-M/NB-IoT attach and TLS 1.2/HTTPS command sequences against the fault-injecting `SimModem`, including the chunked `AT+SHREAD=<offset>,<len>` response reads; the single-fix encoder and the `POST /api/v1/telemetry/batch` envelope encoder against `serde_json`, property tests, and the shared protocol vectors ([#16]); the streaming `"config"` downlink extractor and its strict parser, also against every upload-response and config vector ([#16]); `ModemSession` (`PositionSource` and `TelemetryUplink` adapters) driving `run_wake_cycle` over `SimModem` ([#13]); `axp2101` register helpers, the guard that refuses DC1 enable-bit changes, and `init_t_sim7080g_s3` against `SimPmu`; the `axp2101` interrupt enable and write-1-to-clear helpers (`irq.rs`, [#18]) against `SimPmu`; the [`partitions.csv`](firmware/boards/lilygo-t-sim7080g-s3/partitions.csv) layout. The M1 through M4 on-target self-tests over `SimModem` and `SimPmu` are built into the Xtensa image but have never run, because no board is in hand. Xtensa release build and the `espflash save-image` fit check: **local Docker only, not in CI**. | Everything on silicon. No firmware has run on a physical board, and no AT command has reached a real modem or network. That `SimModem` and `SimPmu` match the real SIM7080G and AXP2101 (AT timings, URC ordering, register behavior). The board wiring from [#13] compiles in the local Docker build but has never executed: `esp-storage` and the partition table (`src/flash.rs`); the real `UART1`, PWRKEY, DTR, and `SharedPmu` (`src/modem_hw.rs`); build-time `PET_TRACKER_*` provisioning (`src/provisioning.rs`); the real `init_t_sim7080g_s3()`; and the provisioned wake loop and the unprovisioned bench mode (`src/main.rs`). The M4 board code from [#18] is in the same state, built but never executed: deep-sleep entry and the boot-loop sleep (`src/sleep.rs`), the RTC slow-memory images (`src/rtc_mem.rs`), the custom panic handler (`src/panic.rs`), the timer, GPIO0, GPIO6, and GPIO3 wake sources with the anti-wake-storm guard, the AXP2101 interrupt setup, and modem pin isolation. Not shown on silicon: that RTC slow memory survives deep sleep (the 1,000-wake soak), that each wake source wakes the board, the 900 s boot-loop sleep after induced panics, and the deep-sleep current (power profiling). There has been no power-cut test on the real SPI flash. |
-| **Backend** (Gleam + TimescaleDB + PostGIS) | Gleam type checking with `--warnings-as-errors` and `gleam format --check`. Schema constraints in [001_initial_schema.sql](backend/priv/migrations/001_initial_schema.sql): coordinate and `battery_pct` range checks, `radius_m > 0`, `PRIMARY KEY (device_id, recorded_at)` (the basis of `409` deduplication), foreign-key cascades. [003_device_config_auth_and_battery_alerts.sql](backend/priv/migrations/003_device_config_auth_and_battery_alerts.sql): `DeviceConfig` field bounds and cross-field `CHECK` constraints (live <= normal <= eco, normal <= stationary max, warm <= cold timeout), `token_hash` format, `tracking_mode` and `battery_tier` domains, `alert_type` check extended with the battery alerts. [004_owners_sessions_and_community_map.sql](backend/priv/migrations/004_owners_sessions_and_community_map.sql) ([#20]): `owners` (unique, trimmed, lowercased `email`; `display_name` of 1 to 60 characters), `owner_sessions` (`token_hash` as 64 lowercase hex characters, cascading from its owner), `devices.owner_id`, the `map_visibility` domain (`community`, `private`, `lost_only`), `approximate_location`, and range checks on the device's last position. Devices created before `004` keep `owner_id = NULL`: their collars can still upload, but every owner route treats them as nonexistent. Fixed in code rather than by the compiler or a constraint, and unit-tested (next column): passwords stored as PBKDF2-HMAC-SHA256 with 600,000 iterations through OTP `crypto` ([pet_tracker_crypto_ffi.erl](backend/src/pet_tracker_crypto_ffi.erl)); owner sessions as an HttpOnly `pt_session` cookie or `Authorization: Bearer pts_...`, of which only the SHA-256 is stored; `403` for a cookie-authenticated write whose `Origin` does not match its `Host`, and for any WebSocket upgrade with a mismatched `Origin`; with `APP_ENV=production`, the API refuses to start if `SECRET_KEY_BASE` is unset, shorter than 32 characters, or the development value. | CI `backend-unit`: `gleeunit` suite, including the shared protocol vectors (`protocol_vectors_test.gleam`, V2, [#16]) and, as an auxiliary check, the 45,360-config grid against a hand-written Gleam port of the firmware's `DeviceConfig` rules. Since [#20] it also runs `router_test`, which needs no database: every owner route in a hand-written list returns `401` without a session, a collar `ptk_` token is not a session, a cookie write from another origin gets `403`, and the public routes stay public; since [#21] it also checks that `/api/v1/auth/demo-accounts` returns `404` outside `DEMO_MODE`. `config_test` covers the production startup guard, and `password_test`, `session_token_test`, `community_test`, and `pubsub_test` cover password hashing, session tokens, location fuzzing and the community projection, and per-owner WebSocket filters. CI `backend-e2e`: real Compose stack, migration checksums and schema checks (including the `004` tables and columns), unauthenticated `GET` of `/api/v1/devices`, `/api/v1/community/pets`, and `/api/v1/auth/me` returning `401` before and after the API restart ([#20]), `/api/v1/auth/demo-accounts` returning `404` without `DEMO_MODE` ([#21]), [`simulate_collar.py`](backend/scripts/simulate_collar.py) `--verify-ws` (token provisioning and `401`/`403` checks, geofence exit and re-entry, Live-mode config piggybacked on upload responses, battery-tier alerts, `POST /api/v1/telemetry/batch`, safe-zone `PATCH`, alert `ack`, token rotation, WebSocket fan-out and per-device isolation; since [#20] also owner registration and login, `401` on REST and on the WebSocket handshake, a cross-origin cookie logout refused with `403`, a second owner getting `404` on 14 REST calls and the WebSocket of the first owner's device, and the community map rules), [`simulate_community.py`](backend/scripts/simulate_community.py) `--verify` ([#21]: 5 owners and 10 pets; tenant isolation, visibility rules, the ~150 m approximation, and the Lost Pet transition, checked as every owner), and API restart idempotency followed by a login that reads the devices back. Against a live database, concurrent startup, legacy-database upgrade, and checksum-mismatch rejection were verified by hand in [#5], and the `002` to `003` upgrade in [#7], **not in CI** (the mismatch detection logic itself is unit-tested). | The rest of B2 (gap 8): no rate limiting (nothing returns `429` with `Retry-After`); no explicit CORS allowlist; no decision record for credential storage; no cutoff for token-less legacy collars, which still upload without a token until it is rotated. `router_test` lists the owner routes by hand rather than reading the router's route table, so a new route added without auth would not fail CI. `DEMO_MODE=true` with `APP_ENV=production`: [#20] and [backend/README.md](backend/README.md#configuration) say startup refuses it, but `config.check_production` checks only `SECRET_KEY_BASE`, so the API starts and serves `GET /api/v1/auth/demo-accounts` (a throwaway unit test confirmed this for this sync; no test in the tree covers it). Behavior under load. Production deployment and TLS. Retention and compression. |
+| **Firmware logic** (`tracker-core`, `storage`) | `#![no_std]`, no allocation; `unsafe_code = "forbid"`; `unwrap_used`, `expect_used`, `panic`, `indexing_slicing` and the rest of the panic family denied ([firmware/Cargo.toml](firmware/Cargo.toml)); `clippy -D warnings`. | CI `firmware-host`: unit, integration, and `proptest` property tests; power-loss replay at every flash write and erase over `SimNorFlash`; the 10-wake `host-sim` fault scenario; the 19-wake `host-sim e2e --mock` flow against an in-process model of the backend; since [#18], the M4 boot path (`tracker-core::boot`: `SleepMeta`, `RtcState::apply_boot`, the clock reconciliation with the RTC timer, panic recording and reset counting) in unit and property tests, and the 14-boot `host-sim` deep-sleep timeline over simulated RTC memory (an early button wake during an upload backoff, a crash loop that trips the breaker and recovers after the 900 s cooldown, an unannounced watchdog reset, a power loss); since [#22], power-loss replay of the multi-record `config` partition (configuration, provisioning record, CA certificate chunks and metadata, CA sync marker), the provisioning console, and a sleep sized by a config adopted in the same wake. `host-sim e2e --backend-url` ran the same flow against the Compose backend locally in [#13], **not in CI**. CI `vopr-e2e` (V4, [#23]): `host-sim vopr` drives the same stack against the real Compose backend through a seeded fault-injecting proxy (dropped, lost, delayed, reordered and duplicated uploads, `5xx`/`429` storms, owner config patches) and power cuts at flash operations in every tear mode, for 5 fixed seeds x 50 wakes on every PR, one re-run to compare trace hashes, and a direct `psql` row check; `vopr-nightly.yml` runs 30 random seeds x 60 wakes. `vopr-e2e` is green on `main` since [#26] (`178098a`); `vopr-nightly.yml` had no run on GitHub Actions yet at `4aaaf5d`. | That `SimNorFlash` matches real ESP32-S3 SPI flash behavior under power loss. That the CRC-protected `RtcState` and `SleepMeta` images survive real deep sleep in RTC slow memory: the board places them there since [#18], but no board has run it (the 1,000-wake soak, M4). |
+| **Firmware drivers and board** (`sim7080g`, `axp2101`, board crate) | RF exclusivity: a GNSS-to-cellular handover that skips `Idle` does not compile. Since [#13], neither does a `ModemSlot` variant that holds a modem in another state, nor starting GNSS on a modem taken out of the cellular slot. Four `compile_fail` doctests check this: 2 for RF exclusivity and 2 for `ModemSession` typestate preservation. DC1 (ESP32-S3 core rail) is not representable in `axp2101::ControllableRail`, and the guarded read-modify-write path only accepts a `Register` variant, of which there is none for DC1's voltage register (`0x82`). The board crate proves at compile time that esp-hal's async UART implements `sim7080g::Transport`. `src/board.rs` rejects invalid, duplicate, and reserved GPIOs at compile time. The board crate also has `unsafe_code = "forbid"`, so the RTC slow-memory images from [#18] are `[AtomicU8; N]` statics (esp-hal's `Persistable`), read and written without `unsafe`. | CI `firmware-host`, on the host only: the `sim7080g` AT/URC engine, typestate recovery, `+CGNSINF` parser, LTE-M/NB-IoT attach and TLS 1.2/HTTPS command sequences against the fault-injecting `SimModem`, including the chunked `AT+SHREAD=<offset>,<len>` response reads; the single-fix encoder and the `POST /api/v1/telemetry/batch` envelope encoder against `serde_json`, property tests, and the shared protocol vectors ([#16]); the streaming `"config"` downlink extractor and its strict parser, also against every upload-response and config vector ([#16]); `ModemSession` (`PositionSource` and `TelemetryUplink` adapters) driving `run_wake_cycle` over `SimModem` ([#13]); `axp2101` register helpers, the guard that refuses DC1 enable-bit changes, and `init_t_sim7080g_s3` against `SimPmu`; the `axp2101` interrupt enable and write-1-to-clear helpers (`irq.rs`, [#18]) against `SimPmu`; `ModemSession::provision_ca_cert`, the CA certificate upload ([#22]), against `SimModem`; the [`partitions.csv`](firmware/boards/lilygo-t-sim7080g-s3/partitions.csv) layout. The M1 through M5 on-target self-tests over `SimModem` and `SimPmu` are built into the Xtensa image but have never run, because no board is in hand. Xtensa release build and the `espflash save-image` fit check: **local Docker only, not in CI**. | Everything on silicon. No firmware has run on a physical board, and no AT command has reached a real modem or network. That `SimModem` and `SimPmu` match the real SIM7080G and AXP2101 (AT timings, URC ordering, register behavior). The board wiring from [#13] compiles in the local Docker build but has never executed: `esp-storage` and the partition table (`src/flash.rs`); the real `UART1`, PWRKEY, DTR, and `SharedPmu` (`src/modem_hw.rs`); build-time `PET_TRACKER_*` provisioning (`src/provisioning.rs`); the real `init_t_sim7080g_s3()`; and the provisioned wake loop and the unprovisioned bench mode (`src/main.rs`). The M4 board code from [#18] is in the same state, built but never executed: deep-sleep entry and the boot-loop sleep (`src/sleep.rs`), the RTC slow-memory images (`src/rtc_mem.rs`), the custom panic handler (`src/panic.rs`), the timer, GPIO0, GPIO6, and GPIO3 wake sources with the anti-wake-storm guard, the AXP2101 interrupt setup, and modem pin isolation. So is the M5 board code from [#22]: provisioning read from the `config` partition at runtime (`src/provisioning.rs`, with the build-time variables as a fallback), the USB-Serial-JTAG provisioning console (`src/console_io.rs`), and the CA certificate sync to the modem (`src/ca_sync.rs`). Not shown on silicon: that RTC slow memory survives deep sleep (the 1,000-wake soak), that each wake source wakes the board, the 900 s boot-loop sleep after induced panics, and the deep-sleep current (power profiling). There has been no power-cut test on the real SPI flash. |
+| **Backend** (Gleam + TimescaleDB + PostGIS) | Gleam type checking with `--warnings-as-errors` and `gleam format --check`. Schema constraints in [001_initial_schema.sql](backend/priv/migrations/001_initial_schema.sql): coordinate and `battery_pct` range checks, `radius_m > 0`, `PRIMARY KEY (device_id, recorded_at)` (the basis of `409` deduplication), foreign-key cascades. [003_device_config_auth_and_battery_alerts.sql](backend/priv/migrations/003_device_config_auth_and_battery_alerts.sql): `DeviceConfig` field bounds and cross-field `CHECK` constraints (live <= normal <= eco, normal <= stationary max, warm <= cold timeout), `token_hash` format, `tracking_mode` and `battery_tier` domains, `alert_type` check extended with the battery alerts. [004_owners_sessions_and_community_map.sql](backend/priv/migrations/004_owners_sessions_and_community_map.sql) ([#20]): `owners` (unique, trimmed, lowercased `email`; `display_name` of 1 to 60 characters), `owner_sessions` (`token_hash` as 64 lowercase hex characters, cascading from its owner), `devices.owner_id`, the `map_visibility` domain (`community`, `private`, `lost_only`), `approximate_location`, and range checks on the device's last position. Devices created before `004` keep `owner_id = NULL`: their collars can still upload, but every owner route treats them as nonexistent. Fixed in code rather than by the compiler or a constraint, and unit-tested (next column): passwords stored as PBKDF2-HMAC-SHA256 with 600,000 iterations through OTP `crypto` ([pet_tracker_crypto_ffi.erl](backend/src/pet_tracker_crypto_ffi.erl)); owner sessions as an HttpOnly `pt_session` cookie or `Authorization: Bearer pts_...`, of which only the SHA-256 is stored; `403` for a cookie-authenticated write whose `Origin` does not match its `Host`, and for any WebSocket upgrade with a mismatched `Origin`; with `APP_ENV=production`, the API refuses to start if `SECRET_KEY_BASE` is unset, shorter than 32 characters, or the development value ([#20]), or if `DEMO_MODE=true` ([#25]). | CI `backend-unit`: `gleeunit` suite, including the shared protocol vectors (`protocol_vectors_test.gleam`, V2, [#16]) and, as an auxiliary check, the 45,360-config grid against a hand-written Gleam port of the firmware's `DeviceConfig` rules. Since [#20] it also runs `router_test`, which needs no database: every owner route in a hand-written list returns `401` without a session, a collar `ptk_` token is not a session, a cookie write from another origin gets `403`, and the public routes stay public; since [#21] it also checks that `/api/v1/auth/demo-accounts` returns `404` outside `DEMO_MODE`. `config_test` covers both refusals of the production startup guard (the `SECRET_KEY_BASE` checks from [#20] and `DEMO_MODE=true` from [#25]), and `password_test`, `session_token_test`, `community_test`, and `pubsub_test` cover password hashing, session tokens, location fuzzing and the community projection, and per-owner WebSocket filters. CI `backend-e2e`: real Compose stack, migration checksums and schema checks (including the `004` tables and columns), unauthenticated `GET` of `/api/v1/devices`, `/api/v1/community/pets`, and `/api/v1/auth/me` returning `401` before and after the API restart ([#20]), `/api/v1/auth/demo-accounts` returning `404` without `DEMO_MODE` ([#21]), [`simulate_collar.py`](backend/scripts/simulate_collar.py) `--verify-ws` (token provisioning and `401`/`403` checks, geofence exit and re-entry, Live-mode config piggybacked on upload responses, battery-tier alerts, `POST /api/v1/telemetry/batch`, safe-zone `PATCH`, alert `ack`, token rotation, WebSocket fan-out and per-device isolation; since [#20] also owner registration and login, `401` on REST and on the WebSocket handshake, a cross-origin cookie logout refused with `403`, a second owner getting `404` on 14 REST calls and the WebSocket of the first owner's device, and the community map rules), [`simulate_community.py`](backend/scripts/simulate_community.py) `--verify` ([#21]: 5 owners and 10 pets; tenant isolation, visibility rules, the ~150 m approximation, and the Lost Pet transition, checked as every owner), and API restart idempotency followed by a login that reads the devices back. CI `vopr-e2e` (V4, [#23]): firmware-encoded batches against the same stack under seeded loss, delay, reordering and duplication: deduplication on `(device_id, recorded_at)`, `400` for future-dated points, stale points ignored by the geofence and battery tiers, `PATCH /config` interleaved with uploads, and a 10-round smoke test of `PATCH` racing `POST` under the device row lock. Since [#26], `host-sim` signs in as an owner for these calls. Against a live database, concurrent startup, legacy-database upgrade, and checksum-mismatch rejection were verified by hand in [#5], and the `002` to `003` upgrade in [#7], **not in CI** (the mismatch detection logic itself is unit-tested). | The rest of B2 (gap 8): no rate limiting (nothing returns `429` with `Retry-After`); no explicit CORS allowlist; no decision record for credential storage; no cutoff for token-less legacy collars, which still upload without a token until it is rotated. `router_test` lists the owner routes by hand rather than reading the router's route table, so a new route added without auth would not fail CI. Behavior under load. Production deployment and TLS. Retention and compression. |
 | **Web map** (`backend/priv/static/`: `index.html`, `styles.css`, `app.js`, `auth.js`, `community.js`, `api.js`, `dom.js`, `format.js`, `zone-editor.js`, `history.js`, `notify.js`, `manifest.webmanifest`) | Content Security Policy (a `<meta>` tag in `index.html`) limits scripts, styles, and images to the server, unpkg (Leaflet pinned with SRI), and the OSM tile server. | Since [#21], CI `backend-unit` fails if any file in `backend/priv/static/` contains `innerHTML`, `outerHTML`, or `insertAdjacentHTML` (before, a convention checked by a grep in [#7]). The CI grep covers only those three sinks; `eval` and inline handlers are left to the CSP, whose `script-src` allows neither. **No automated browser test in CI**, and no CI step requests `/` or the static assets (`backend-e2e` exercises the API and WebSockets only). [#7]'s 82 headless Chromium checks (1440, 1280, and 390 px) and [#21]'s 22 headless browser assertions ran locally, not in CI. | Cross-browser behavior; accessibility; offline behavior (there is a manifest but no service worker); notifications with the tab closed (no Web Push). That sign-in, sign-out, session expiry, and the demo user switcher never show one owner's data to another in the browser: the API side is checked in CI, the UI side by no test. |
-| **Collar-backend protocol** | One contract, [protocol/README.md](protocol/README.md), with golden vectors in `protocol/vectors/*.json` (V2, [#16]). Nothing is generated from it: Rust `TelemetryFix` / `DeviceConfig`, the `sim7080g` JSON encoders and `"config"` parser, and the Gleam domain modules are still written by hand, in two languages, and tests hold both to the same vector files. | CI `firmware-host` (`cargo test`): the firmware encodes every single and batch request vector to the exact expected bytes; `ConfigExtractor` and `parse_device_config_json` read every upload-response and config vector; `DeviceConfig` bounds, defaults, validation and updates, battery thresholds and hysteresis, and the status classification are checked against the same files. CI `backend-unit` (`gleam test`): the backend decodes and validates the same request bytes to the same values, agrees on every response's `config` (byte for byte where canonical), and checks the same bounds, rules, thresholds, battery alerts, and the status codes it emits. Changing a protocol constant on one side only fails that side's job; this was shown by hand for the maximum `stationary_radius_m` on each side in V2. [#13] aligned the batch envelope (`{"device_id", "points"}`). It then verified, locally, that real firmware-encoded batch requests and the piggybacked `"config"` responses work end to end against the Dockerized backend through `host-sim e2e` (19 wakes, 16/16 fixes reconciled). **That run is not in CI.** CI `firmware-host` runs `host-sim e2e --mock`, against an in-process model of the backend written on the firmware side. | No CI job proves that a one-sided change fails (V3 automates the V2 demonstration). Safety of at-least-once upload plus deduplication under arbitrary loss and reordering: argued in prose, never model-checked (V5). Protocol versioning: none; deployed collars ignore unknown `config` keys, and nothing else is negotiated. |
+| **Collar-backend protocol** | One contract, [protocol/README.md](protocol/README.md), with golden vectors in `protocol/vectors/*.json` (V2, [#16]). Nothing is generated from it: Rust `TelemetryFix` / `DeviceConfig`, the `sim7080g` JSON encoders and `"config"` parser, and the Gleam domain modules are still written by hand, in two languages, and tests hold both to the same vector files. | CI `firmware-host` (`cargo test`): the firmware encodes every single and batch request vector to the exact expected bytes; `ConfigExtractor` and `parse_device_config_json` read every upload-response and config vector; `DeviceConfig` bounds, defaults, validation and updates, battery thresholds and hysteresis, and the status classification are checked against the same files. CI `backend-unit` (`gleam test`): the backend decodes and validates the same request bytes to the same values, agrees on every response's `config` (byte for byte where canonical), and checks the same bounds, rules, thresholds, battery alerts, and the status codes it emits. Changing a protocol constant on one side only fails that side's job; this was shown by hand for the maximum `stationary_radius_m` on each side in V2. [#13] aligned the batch envelope (`{"device_id", "points"}`). It then verified, locally, that real firmware-encoded batch requests and the piggybacked `"config"` responses work end to end against the Dockerized backend through `host-sim e2e` (19 wakes, 16/16 fixes reconciled). **That run is not in CI.** CI `firmware-host` runs `host-sim e2e --mock`, against an in-process model of the backend written on the firmware side. Since V4 ([#23]), CI `vopr-e2e` does run real firmware-encoded batches and the piggybacked `"config"` against the Compose backend, through seeded faults, and checks exactly-once storage, no fabricated rows, `config_version` monotonicity and bounded convergence, and one alert per real transition (green on `main` since [#26]). | No CI job proves that a one-sided change fails (V3 automates the V2 demonstration). Safety of at-least-once upload plus deduplication under arbitrary loss and reordering: tested on the seeds V4 runs ([#23]), never model-checked (V5). Protocol versioning: none; deployed collars ignore unknown `config` keys, and nothing else is negotiated. |
 | **RF, power, field** | n/a | Nothing. The M2 and M3 AT sequences, PMU register values, and `SimModem` timings have not been observed on hardware (the M3 hardware half confirms them). | Cellular attach and roaming in the target region, TLS on the modem, TTFF, current draw (including the M4 deep-sleep floor), battery life. All figures in [research/hardware-research.md](research/hardware-research.md) are datasheet-derived estimates, and [research/power-budget.md](research/power-budget.md) is a first-order model built from firmware constants, datasheets, vendor references, and engineering assumptions, with no hardware measurement behind it. |
 
 ### Current verification gaps
 
 1. **No physical hardware run.** Every firmware claim on `main` comes from host
    tests (including the host-to-backend `host-sim e2e` run) or a Docker
-   cross-compile. [#4], [#6], [#8], [#13], and [#18] each say this
+   cross-compile. [#4], [#6], [#8], [#13], [#18], and [#22] each say this
    explicitly: the board and SIM are not in hand yet. The on-target
-   self-tests from M1 through M4 have never executed, and neither has any
-   deep sleep or wake from it.
+   self-tests from M1 through M5 have never executed, and neither has any
+   deep sleep or wake from it, nor any provisioning over the USB console.
 2. **Closed by V2 ([#16]): the protocol contract was duplicated by hand.**
    (The number is kept so references to later gaps stay valid.)
    `tracker-core` and `sim7080g` (Rust) and `backend/src/pet_tracker/domain/`
@@ -110,34 +113,62 @@ executable check exercises it; the column says whether that check runs in CI.
    policy"). No CI job shows that the typestate, the DC1 write guard, PostGIS
    predicates, geofence ordering rules, hysteresis thresholds, or the collar
    token check are guarded by a test that would fail. Fixed by V3.
-6. **No seeded, fault-injecting end-to-end run against the real backend in
-   CI.**
-   - **What exists:** [#13] added `host-sim e2e --backend-url`. It drives the
-     real `tracker-core`, `storage`, and `sim7080g` code (over `SimModem`)
+6. **Closed by V4 ([#23]) on the host: there was no seeded, fault-injecting
+   end-to-end run against the real backend in CI.** (The number is kept so
+   references to later gaps stay valid.)
+   - **What existed:** [#13] added `host-sim e2e --backend-url`. It drives
+     the real `tracker-core`, `storage`, and `sim7080g` code (over `SimModem`)
      against the real Gleam backend and TimescaleDB, through a scripted
      sequence of faults. It ran locally against the Dockerized backend in
      [#13] (19 wakes, 16/16 fixes reconciled). `host-sim e2e --mock` runs in
-     CI, against an in-process model of the backend. Backend E2E in CI still
-     uses the Python simulator.
-   - **What is still open:** a deterministic, seeded, fault-injecting proxy
-     run in CI against the real backend (V4), and an end-to-end run on
-     physical hardware (the M3 hardware half).
+     CI, against an in-process model of the backend.
+   - **What V4 closed:** `host-sim vopr` runs the same firmware stack through
+     a seeded, deterministic workload and a fault-injecting TCP proxy in
+     front of the real backend. CI job `vopr-e2e` runs 5 fixed seeds (one per
+     fault profile) x 50 wakes on every PR, re-runs the first seed to compare
+     trace hashes, and checks the database with `psql`;
+     `.github/workflows/vopr-nightly.yml` runs 30 random seeds x 60 wakes.
+     A failure prints its seed and replay command.
+     [firmware/README.md](firmware/README.md) ("Deterministic fault
+     simulation") lists the faults and invariants. `vopr-e2e` is green on
+     `main` since [#26] (`178098a`). On `5f8f646` ([#23]) and `a73fef9`
+     ([#22]) it failed with `401` on `POST /api/v1/devices`, because [#20],
+     merged while [#23] was in review, put that route behind an owner
+     session; [#26] made `host-sim` sign in as an owner.
+   - **Still open:** an end-to-end run on physical hardware (gap 1, the M3
+     hardware half): VOPR still bridges the modem's HTTP to the host, and
+     uses `SimNorFlash` and byte images for flash and RTC memory. Inside the
+     hashed trace, config patches are interleaved with uploads in a fixed
+     order; only a separate 10-round smoke test races them concurrently.
+     Backend E2E in CI (`backend-e2e`) still uses the Python simulator.
+   - **Firmware finding from V4, not fixed in [#23] and still open at
+     `4aaaf5d`:** with
+     `max_batches_per_wake = 1`, or in the Critical tier (one request per
+     wake), a malformed fix in the oldest batch stalls the queue for as long
+     as the setting or the tier lasts. `tracker-core::cycle::flush_queue`
+     isolates a rejected batch one fix at a time only within a wake, so
+     every wake re-sends the same full batch and gets `400` again. VOPR's
+     generated patches keep `max_batches_per_wake` in 2 to 6 until this is
+     fixed.
 7. **No formal model of the upload protocol.** At-least-once delivery, `409`
    deduplication, config piggybacking, and alert non-duplication are tested on
    examples (the 10-wake `host-sim` scenario, the 19-wake `host-sim e2e`
-   flow, 15 stored points in `simulate_collar.py`), not model-checked. Fixed
-   by V5.
+   flow, 15 stored points in `simulate_collar.py`) and, since V4 ([#23]), on
+   seeded random runs, not model-checked. Fixed by V5.
 8. **Owner authentication and tenant isolation exist; the rest of B2's
    hardening does not.**
-   - **What [#20] and [#21] fixed:** before [#20], every dashboard REST route
-     and both WebSocket routes were open to anyone who could reach the
-     server. Now each of them requires an owner session (the HttpOnly
-     `pt_session` cookie or `Authorization: Bearer pts_...`) and returns `401`
-     without one. Every `/api/v1/devices/:id...` route answers another
-     owner's device exactly like a missing one (`404`), `GET /api/v1/devices`
-     lists only the caller's devices, and `/api/v1/ws` delivers only the
-     caller's device events plus other owners' community map events. [#21]
-     added the sign-in screen and the `401` handling in the web map.
+   - **What [#20], [#21], and [#25] fixed:** before [#20], every dashboard
+     REST route and both WebSocket routes were open to anyone who could
+     reach the server. Now each of them requires an owner session (the
+     HttpOnly `pt_session` cookie or `Authorization: Bearer pts_...`) and
+     returns `401` without one. Every `/api/v1/devices/:id...` route answers
+     another owner's device exactly like a missing one (`404`),
+     `GET /api/v1/devices` lists only the caller's devices, and `/api/v1/ws`
+     delivers only the caller's device events plus other owners' community
+     map events. [#21] added the sign-in screen and the `401` handling in the
+     web map. With `APP_ENV=production`, `config.check_production` refuses to
+     start the API with an insecure `SECRET_KEY_BASE` ([#20]) or with
+     `DEMO_MODE=true` ([#25]), and `config_test` covers both refusals.
    - **Still open:**
      - rate limiting: no endpoint returns `429` with `Retry-After`, so login
        and ingestion are not throttled;
@@ -150,13 +181,7 @@ executable check exercises it; the column says whether that check runs in CI.
        still upload telemetry without a collar token until it is rotated,
        and there is no documented cutoff. Devices created before `004` have
        no owner, so every owner route hides them (`404`), with no claim flow
-       other than SQL;
-     - demo mode in production: [#20] and
-       [backend/README.md](backend/README.md#configuration) say
-       `APP_ENV=production` refuses `DEMO_MODE=true`, but
-       `config.check_production` checks only `SECRET_KEY_BASE`. A production
-       instance started with `DEMO_MODE=true` therefore lists every
-       `@demo.local` account at `GET /api/v1/auth/demo-accounts`.
+       other than SQL.
 
    [backend/README.md](backend/README.md) states the current behavior. Fixed
    by B2.
@@ -297,7 +322,48 @@ Acceptance criteria:
   `backend/`. The job summary lists each mutant and the check that caught it,
   and records the job's runtime.
 
-#### V4: Deterministic end-to-end fault simulation. `Planned` (after V2)
+#### V4: Deterministic end-to-end fault simulation. `Done (#23)`
+
+Delivered by `host-sim vopr` (`firmware/tools/host-sim/src/vopr/`, described
+in [firmware/README.md](firmware/README.md), "Deterministic fault
+simulation"), its mock-backend tests in
+`firmware/tools/host-sim/tests/vopr_mock.rs` (CI `firmware-host`), CI job
+`vopr-e2e` in [.github/workflows/ci.yml](.github/workflows/ci.yml) (5 fixed
+seeds, one per fault profile, x 50 wakes against the Compose backend, a
+re-run of the first seed that must reproduce its trace hash, the concurrency
+smoke test, and a `psql` check of the exact row and device counts, duplicate
+`(device_id, recorded_at)` keys and future-dated rows), and
+[.github/workflows/vopr-nightly.yml](.github/workflows/vopr-nightly.yml) (30
+random seeds x 60 wakes daily at 04:00 UTC; a manual run can replay one
+seed). Test counts and the live measurements are in
+[CHANGELOG.md](CHANGELOG.md). Before [#23] merged, neither workflow had run
+on GitHub Actions: their steps were run locally against an isolated Compose
+project. On `main`, `vopr-e2e` first ran on the merge commit `5f8f646` and
+failed with `401` (gap 6) until [#26] (`178098a`) gave `host-sim` an owner
+session, so V4's criteria are backed by a green CI run from `178098a` on, not
+on `5f8f646`. `vopr-e2e` is green on `178098a` and `4aaaf5d`;
+`vopr-nightly.yml` had no run yet at `4aaaf5d`. Three criteria are met with a
+caveat:
+
+- `PATCH /api/v1/devices/:id/config` "running concurrently with uploads":
+  inside the deterministic run the proxy patches the configuration right
+  before forwarding an upload or between two batches of one wake, in an
+  order fixed by the seed. Truly concurrent `PATCH` and `POST` requests run
+  only in the separate 10-round smoke test (`--concurrency-check`), which
+  is not part of the trace hash.
+- The invariants are checked per device through the backend's
+  `GET /history`, `GET /alerts` and `GET /config`. CI also queries the
+  database directly, but only for totals: row and device counts,
+  duplicates, and future-dated rows.
+- "Reaches the backend's latest within a bounded number of wakes": the
+  bound is computed per run from the queue length, `max_batches_per_wake`
+  and the malformed fixes still queued (`6 + ceil(queued /
+  (4 x max_batches - 1)) + 8 x malformed`). It starts at the first
+  recovery wake that is not waiting out an upload backoff, with a hard cap
+  of 300 recovery wakes.
+
+V4 also found a firmware liveness gap (gap 6): with one upload request per
+wake, a malformed fix at the head of the queue is never isolated.
 
 Scope: a seeded, deterministic simulator in the style of TigerBeetle's VOPR.
 It drives the real `tracker-core::run_wake_cycle` and `storage` code over
@@ -385,6 +451,10 @@ Acceptance criteria:
   - *Landed in [#13]:* `host-sim e2e --backend-url` runs the flow against the
     Compose stack and reconciles every durably queued fix through `GET /history`.
     [#13] reports a local pass: 19 wakes, 16/16 fixes.
+  - *Since V4 ([#23]):* CI job `vopr-e2e` runs `host-sim vopr`, a seeded
+    multi-wake run of the same stack, against the Compose stack on every PR
+    and reconciles every durably queued fix through `GET /history` (green on
+    `main` since [#26]).
   - *Open:* running it from `make e2e` in CI (V1). The wire format it must
     use is now pinned by the V2 vectors ([#16]).
 - **Board bring-up:** a captured boot log from a physical LILYGO
@@ -469,19 +539,44 @@ Acceptance criteria:
 
 #### M5: Normal, Live, and Eco modes, remote config, and provisioning over cellular. `Planned`
 
+Status: the software half landed in [#22]: runtime provisioning (device id,
+collar token, backend URL, APN, and CA certificate in the `config`
+partition, written from a USB-Serial-JTAG console on the collar or flashed
+as an image built by `host-sim provision`, with the build-time variables as
+a fallback); a CA certificate sync to the modem only when it changed; and a
+config adopted during a wake sizing that wake's sleep. It is verified on the
+host and by a local Docker Xtensa build only. The item stays `Planned`
+because every criterion below needs a physical board and a cellular
+network. Each criterion notes what landed in [#22] and what remains.
+
 Acceptance criteria:
 
 - A `PATCH /api/v1/devices/:id/config` to `live` (endpoint from [#7]) reaches a
   collar over cellular through the upload response and takes effect at the
   next wake. The latency from the `PATCH` to the first Live-cadence fix is
   measured and recorded.
+  - *Landed in [#22]:* the wake that adopts a new config sleeps by it
+    (battery protection still applies), so Live starts within one old
+    interval instead of up to two; `tracker-core/tests/wake_cycle.rs` and
+    `host-sim e2e --mock` check it.
+  - *Open:* doing it over cellular and measuring the latency.
 - Accepted configuration is persisted through `ConfigStore` and survives a
   power cycle. Stale, invalid, or misaddressed updates are rejected on the
   hardware path, checked with the V2 vectors.
+  - *Landed:* the board persists an adopted config through `ConfigStore`
+    since [#13]. [#22] made that store hold several records, checked by a
+    power cut at each of its flash operations.
+  - *Open:* the power cycle and the rejections on the hardware path.
 - `device_id`, collar token, and CA certificate are provisioned without
   rebuilding the firmware image. The procedure is documented in
   [firmware/README.md](firmware/README.md), and a test that searches the
   captured logs shows the token never appears in them.
+  - *Landed in [#22]:* both procedures, in
+    [firmware/README.md](firmware/README.md#provisioning). Host tests check
+    that no console reply, tool output, error, or `Debug` output contains the
+    token (`host-sim`'s `tests/provisioning.rs` also checks every
+    16-character window of it).
+  - *Open:* provisioning a real collar and searching its captured logs.
 
 #### M6: Watchdog, brownout, dual-slot OTA with rollback, 72 h soak. `Planned`
 
@@ -517,11 +612,12 @@ Status: owner authentication, tenant isolation, the production startup
 guard, and the community pet map API (`GET /api/v1/community/pets`,
 `PATCH /api/v1/devices/:id/sharing`, which no criterion below asked for)
 landed in [#20]. [#21] added `GET /api/v1/auth/demo-accounts`, which returns
-`404` unless `DEMO_MODE=true`. The item stays `Next` because rate limiting,
-the CORS allowlist, the credential-storage decision record, and the cutoff
-for token-less legacy collars are still open, and the auth test does not yet
-read the route table. The production guard also misses `DEMO_MODE=true`
-(gap 8). Each criterion notes what landed in [#20] and what remains.
+`404` unless `DEMO_MODE=true`, and [#25] made the production guard also
+refuse `DEMO_MODE=true`. The item stays `Next` because rate limiting, the
+CORS allowlist, the credential-storage decision record, and the cutoff for
+token-less legacy collars are still open, and the auth test does not yet
+read the route table. Each criterion notes what landed in [#20] and
+[#25] and what remains.
 
 Acceptance criteria:
 
@@ -563,14 +659,14 @@ Acceptance criteria:
 - The credential storage scheme (for example argon2id) is recorded in a
   decision record. Startup fails in production mode if `SECRET_KEY_BASE` still
   has its insecure development default.
-  - *Landed in [#20]:* the startup guard. With `APP_ENV=production`, the API
-    refuses to start if `SECRET_KEY_BASE` is unset, shorter than 32
-    characters, or the development value; `config_test` covers it. The
-    scheme itself (PBKDF2-HMAC-SHA256, 600,000 iterations, 16-byte salt) is
-    described in [backend/README.md](backend/README.md#owner-accounts).
-  - *Open:* the decision record. Also, the guard does not refuse
-    `DEMO_MODE=true` in production, although [#20] and
-    [backend/README.md](backend/README.md#configuration) say it does (gap 8).
+  - *Landed in [#20] and [#25]:* the startup guard. With
+    `APP_ENV=production`, `config.check_production` refuses to start the API
+    if `SECRET_KEY_BASE` is unset, shorter than 32 characters, or the
+    development value ([#20]), or if `DEMO_MODE=true` ([#25]); `config_test`
+    covers both refusals. The scheme itself (PBKDF2-HMAC-SHA256, 600,000
+    iterations, 16-byte salt) is described in
+    [backend/README.md](backend/README.md#owner-accounts).
+  - *Open:* the decision record.
 
 #### B3: Polygon safe zones and external alert delivery. `Planned`
 
@@ -807,19 +903,21 @@ Sequencing, in order:
    Xtensa) remains, because the Xtensa build is still local only (gap 3); it
    is the immediate verification priority before hardware bring-up (the M3
    hardware half and H1).
-2. **The M3 host half exists; its CI gate does not.** `host-sim e2e` against
-   the Compose backend landed in [#13] and runs locally. Moving it into
-   `make e2e` in CI (V1), with the wire format pinned by the V2 vectors,
-   closes the host half. The bring-up half of M3, and H1, wait for the board
-   and SIM.
+2. **The M3 host half exists; its `make e2e` gate does not.** `host-sim e2e`
+   against the Compose backend landed in [#13] and runs locally; since V4
+   ([#23]), `host-sim vopr` runs the same stack against Compose in CI job
+   `vopr-e2e` (green on `main` since [#26]). Moving it into `make e2e` in CI
+   (V1), with the wire format pinned by the V2 vectors, closes the host half.
+   The bring-up half of M3, and H1, wait for the board and SIM.
 3. **H1 decides the radio.** Its LTE-M/NB-IoT versus Cat-1 bis decision gates
    H2. If Cat-1 bis wins, the firmware gains a second modem driver and M4's
    power numbers have to be measured again on the new radio.
 4. **B2 comes before any public deployment.** Owner auth and tenant
-   isolation are in place ([#20]), but no hosted instance should accept real
-   collars until the rest of B2 lands too: rate limiting, the CORS
-   allowlist, the cutoff for token-less legacy collars, and a production
-   guard that really refuses `DEMO_MODE=true` (gap 8).
+   isolation are in place ([#20]), and the production guard refuses both an
+   insecure `SECRET_KEY_BASE` ([#20]) and `DEMO_MODE=true` ([#25]), but no
+   hosted instance should accept real collars until the rest of B2 lands
+   too: rate limiting, the CORS allowlist, and the cutoff for token-less
+   legacy collars (gap 8).
 
 ## Keeping this file honest
 
@@ -845,3 +943,7 @@ Sequencing, in order:
 [#19]: https://github.com/lambdaclass/pet-tracker/pull/19
 [#20]: https://github.com/lambdaclass/pet-tracker/pull/20
 [#21]: https://github.com/lambdaclass/pet-tracker/pull/21
+[#22]: https://github.com/lambdaclass/pet-tracker/pull/22
+[#23]: https://github.com/lambdaclass/pet-tracker/pull/23
+[#25]: https://github.com/lambdaclass/pet-tracker/pull/25
+[#26]: https://github.com/lambdaclass/pet-tracker/pull/26

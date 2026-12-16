@@ -19,8 +19,9 @@
 //! the piggybacked `"config"` with the streaming `ConfigExtractor`. The
 //! bridge checks that the modem sent exactly the bytes the backend got.
 //!
-//! The flow ([`run`]) provisions a device and a 150 m "Home Yard" safe
-//! zone, then walks the collar through healthy uploads, a coverage outage
+//! The flow ([`run`]) registers a throwaway owner account (every device
+//! route needs an owner session), provisions a device and a 150 m "Home
+//! Yard" safe zone as that owner, then walks the collar through healthy uploads, a coverage outage
 //! with flash buffering, a power cut mid-write, a lost acknowledgement
 //! (`504`) answered by a real `409` on retry, a remote switch to Live mode,
 //! a geofence exit, low and critical battery, a token rotation (`403`, long
@@ -68,15 +69,15 @@ pub const HOME: (i32, i32) = (-34_603_700, -58_381_600);
 /// Radius of the Home Yard safe zone, metres.
 pub const SAFE_ZONE_RADIUS_M: f64 = 150.0;
 /// One metre of latitude, to within 0.1 %.
-const MICRODEG_PER_METRE: i32 = 9;
+pub(crate) const MICRODEG_PER_METRE: i32 = 9;
 /// APN of the simulated attach.
-const APN: &str = "iot.e2e";
+pub(crate) const APN: &str = "iot.e2e";
 /// The scenario starts this long before the wall clock, so every
 /// `recorded_at` is in the past (the backend rejects points more than
 /// 5 minutes in the future).
 const START_BEFORE_NOW_S: u64 = 8 * 3600;
 /// Reset-to-boot time after the brown-out.
-const REBOOT_S: u64 = 2;
+pub(crate) const REBOOT_S: u64 = 2;
 /// Wakes allowed for the auth backoff to expire after the token rotation.
 const MAX_BACKOFF_WAKES: usize = 16;
 /// Body of the simulated gateway timeout.
@@ -269,6 +270,16 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
     // --- Provisioning ----------------------------------------------------
     let health = api.health()?;
     writeln!(out, "[e2e] GET /health -> 200 {health}")?;
+    // One owner per run (registration costs a PBKDF2 derivation). Only the
+    // redacted form of its session token is ever printed.
+    let api = api.register_ephemeral_owner("e2e")?;
+    let session = api
+        .session_token()
+        .map_or_else(|| "<none>".to_owned(), ToString::to_string);
+    writeln!(
+        out,
+        "[e2e] POST /api/v1/auth/register -> 201 owner session {session}"
+    )?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
@@ -952,7 +963,7 @@ impl Device {
 
 /// `+CGNSINF` body of a good 3D fix `north_m` metres north of [`HOME`] at
 /// `utc` (4.5 km/h, HDOP 1.1, 9 satellites).
-fn cgnsinf(north_m: i32, utc: u32) -> String {
+pub(crate) fn cgnsinf(north_m: i32, utc: u32) -> String {
     let stamp = format_rfc3339_utc(UnixTime::from_secs(utc));
     let digits: String = String::from_utf8_lossy(&stamp)
         .chars()
@@ -966,7 +977,8 @@ fn cgnsinf(north_m: i32, utc: u32) -> String {
     format!("1,1,{digits}.000,{latitude},{longitude},25.500,4.500,90.0,1,,1.1,1.6,1.2,,12,9,,,38,,")
 }
 
-struct PlanBattery(BatterySnapshot);
+/// A battery reader that reports a fixed snapshot.
+pub(crate) struct PlanBattery(pub(crate) BatterySnapshot);
 
 impl BatteryReader for PlanBattery {
     type Error = std::convert::Infallible;
@@ -978,9 +990,19 @@ impl BatteryReader for PlanBattery {
 
 /// Wake clock on the simulated modem's virtual time (every AT command,
 /// registration poll and GNSS poll advances it).
-struct SimClock<'a> {
+pub(crate) struct SimClock<'a> {
     sim: &'a SimModem,
     last: Cell<u32>,
+}
+
+impl<'a> SimClock<'a> {
+    /// A clock reading `sim`'s virtual time from 0.
+    pub(crate) const fn new(sim: &'a SimModem) -> Self {
+        Self {
+            sim,
+            last: Cell::new(0),
+        }
+    }
 }
 
 impl WakeClock for SimClock<'_> {

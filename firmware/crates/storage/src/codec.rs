@@ -123,7 +123,7 @@ fn fix_flags_of(fix: &TelemetryFix) -> u8 {
 }
 
 /// Starts a record: checks the output size and writes the header.
-fn begin_record<'a>(
+pub(crate) fn begin_record<'a>(
     kind: RecordKind,
     payload_len: usize,
     out: &'a mut [u8],
@@ -142,7 +142,7 @@ fn begin_record<'a>(
 }
 
 /// Ends a record: confirms the writer produced exactly `total` bytes.
-fn end_record(writer: ByteWriter<'_>, total: usize) -> Result<usize, StorageError> {
+pub(crate) fn end_record(writer: ByteWriter<'_>, total: usize) -> Result<usize, StorageError> {
     match writer.finish() {
         Some(written) if written == total => Ok(written),
         Some(written) => Err(StorageError::LengthMismatch {
@@ -158,7 +158,7 @@ fn end_record(writer: ByteWriter<'_>, total: usize) -> Result<usize, StorageErro
 
 /// Splits a record into its validated header's payload, checking kind and
 /// exact length.
-fn open_record(bytes: &[u8], kind: RecordKind) -> Result<&[u8], StorageError> {
+pub(crate) fn open_record(bytes: &[u8], kind: RecordKind) -> Result<&[u8], StorageError> {
     let header = StoredRecordHeader::decode(bytes)?;
     if header.kind() != kind {
         return Err(StorageError::UnexpectedRecordKind {
@@ -176,6 +176,48 @@ fn open_record(bytes: &[u8], kind: RecordKind) -> Result<&[u8], StorageError> {
         });
     }
     Ok(payload)
+}
+
+/// A reader over a payload with variable-length fields (the fixed-layout
+/// records use [`ByteReader`]). Every read is bounds-checked.
+pub(crate) struct Cursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
+        Self { rest: bytes }
+    }
+
+    /// The next `len` bytes, or `None` if fewer remain.
+    pub(crate) fn bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.rest.split_at_checked(len)?;
+        self.rest = rest;
+        Some(head)
+    }
+
+    /// The next `N` bytes as an array.
+    pub(crate) fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.rest.split_first_chunk::<N>()?;
+        self.rest = rest;
+        Some(*head)
+    }
+
+    pub(crate) fn u8(&mut self) -> Option<u8> {
+        self.array::<1>().map(|[byte]| byte)
+    }
+
+    pub(crate) fn u16(&mut self) -> Option<u16> {
+        self.array::<2>().map(u16::from_le_bytes)
+    }
+
+    pub(crate) const fn remaining(&self) -> usize {
+        self.rest.len()
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
 }
 
 /// Encodes `fix` as a telemetry record into `out`. Returns the record length

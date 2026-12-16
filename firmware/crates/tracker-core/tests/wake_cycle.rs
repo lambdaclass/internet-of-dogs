@@ -782,6 +782,113 @@ fn echo_of_the_running_config_is_neither_update_nor_rejection() {
     assert_eq!(summary.config_updates_rejected, 0);
 }
 
+/// A rig in Normal mode whose next upload answer piggybacks `update`.
+fn rig_with_downlink(device: u8, update_mode: TrackingMode) -> (Rig<4>, DeviceConfig) {
+    let mut rig = Rig::<4>::new();
+    rig.config.device_id = [device; 16];
+    rig.config.config_version = 1;
+    rig.config.tracking_mode = TrackingMode::Normal;
+    let update = DeviceConfig {
+        config_version: 2,
+        tracking_mode: update_mode,
+        ..rig.config
+    };
+    rig.respond(move |_| {
+        Ok(UplinkResponse::new(UploadOutcome::Accepted).with_config_update(update))
+    });
+    (rig, update)
+}
+
+#[test]
+fn live_downlink_shortens_this_very_sleep() {
+    let (mut rig, update) = rig_with_downlink(0x51, TrackingMode::Live);
+    rig.next_fix(fix_at(0, 0, 1_000));
+    let summary = rig.wake();
+
+    assert_eq!(summary.config_update, Some(update));
+    assert_eq!(
+        summary.mode,
+        TrackingMode::Normal,
+        "this wake still ran under the boot configuration"
+    );
+    assert_eq!(
+        summary.next_sleep_s, update.live_interval_s,
+        "Live is adopted for this sleep, not one Normal interval later"
+    );
+    assert_eq!(summary.next_sleep_s, 30);
+    assert_eq!(rig.rtc.monotonic_secs, 25 + 30, "clock projected over 30 s");
+}
+
+#[test]
+fn live_downlink_on_a_low_battery_is_still_demoted_to_normal() {
+    let (mut rig, update) = rig_with_downlink(0x52, TrackingMode::Live);
+    rig.battery.reading = Ok(Some(snapshot(18, false)));
+    rig.next_fix(fix_at(0, 0, 1_000));
+    let summary = rig.wake();
+
+    assert_eq!(summary.tier, BatteryTier::Low);
+    assert_eq!(summary.config_update, Some(update), "still adopted");
+    assert_eq!(summary.next_sleep_s, 300, "Low demotes Live to Normal");
+}
+
+#[test]
+fn eco_downlink_lengthens_this_very_sleep() {
+    let (mut rig, update) = rig_with_downlink(0x53, TrackingMode::Eco);
+    rig.next_fix(fix_at(0, 0, 1_000));
+    let summary = rig.wake();
+
+    assert_eq!(summary.config_update, Some(update));
+    assert_eq!(summary.mode, TrackingMode::Normal);
+    assert_eq!(summary.next_sleep_s, 900);
+}
+
+#[test]
+fn downlinked_intervals_apply_and_critical_still_sleeps_an_hour() {
+    // New intervals (not only the mode) are honoured at once.
+    let (mut rig, _) = rig_with_downlink(0x54, TrackingMode::Normal);
+    let update = DeviceConfig {
+        config_version: 2,
+        normal_interval_s: 120,
+        ..rig.config
+    };
+    rig.respond(move |_| {
+        Ok(UplinkResponse::new(UploadOutcome::Accepted).with_config_update(update))
+    });
+    rig.next_fix(fix_at(0, 0, 1_000));
+    assert_eq!(rig.wake().next_sleep_s, 120);
+
+    // A critical battery ignores the requested mode entirely.
+    let (mut rig, update) = rig_with_downlink(0x55, TrackingMode::Live);
+    rig.battery.reading = Ok(Some(snapshot(5, false)));
+    rig.next_fix(fix_at(0, 0, 1_000));
+    let summary = rig.wake();
+    assert_eq!(summary.tier, BatteryTier::Critical);
+    assert_eq!(summary.config_update, Some(update));
+    assert_eq!(summary.next_sleep_s, CRITICAL_SLEEP_S);
+}
+
+#[test]
+fn rejected_downlinks_leave_the_sleep_on_the_boot_configuration() {
+    // A foreign device's Live config is rejected: the sleep stays Normal.
+    let mut rig = Rig::<4>::new();
+    rig.config.device_id = [0x56; 16];
+    rig.config.config_version = 1;
+    let foreign = DeviceConfig {
+        device_id: [0x57; 16],
+        config_version: 9,
+        tracking_mode: TrackingMode::Live,
+        ..rig.config
+    };
+    rig.respond(move |_| {
+        Ok(UplinkResponse::new(UploadOutcome::Accepted).with_config_update(foreign))
+    });
+    rig.next_fix(fix_at(0, 0, 1_000));
+    let summary = rig.wake();
+    assert_eq!(summary.config_update, None);
+    assert_eq!(summary.config_updates_rejected, 1);
+    assert_eq!(summary.next_sleep_s, 300);
+}
+
 #[test]
 fn partially_sent_batches_pop_only_what_was_sent() {
     // The uplink is offered up to 8 fixes but its byte budget only takes 3.

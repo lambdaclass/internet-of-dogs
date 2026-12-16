@@ -16,7 +16,7 @@ which.
 
 ## [Unreleased]
 
-Everything on `main` from `08fe8f9` to `9dcf0b4` (2026-12-11 to 2026-12-15).
+Everything on `main` from `08fe8f9` to `4aaaf5d` (2026-12-11 to 2026-12-16).
 
 ### Added
 
@@ -430,9 +430,9 @@ Everything on `main` from `08fe8f9` to `9dcf0b4` (2026-12-11 to 2026-12-15).
 - Configuration: `APP_ENV`, `DEMO_MODE`, and `COOKIE_SECURE`. With
   `APP_ENV=production`, the API refuses to start if `SECRET_KEY_BASE` is
   unset, shorter than 32 characters, or the development value. [#20] and
-  [backend/README.md](backend/README.md#configuration) say it also refuses
-  `DEMO_MODE=true`, but `config.check_production` does not check it
-  (ROADMAP gap 8).
+  [backend/README.md](backend/README.md#configuration) said it also refused
+  `DEMO_MODE=true`, but `config.check_production` did not check it until
+  [#25] added that check (see Fixed).
 - Tenant isolation: every dashboard REST route and both WebSocket routes
   require an owner session (`401` otherwise; collar `ptk_` tokens are not
   accepted). Another owner's device answers like a missing one (`404`),
@@ -486,6 +486,107 @@ Everything on `main` from `08fe8f9` to `9dcf0b4` (2026-12-11 to 2026-12-15).
 - Verified by 22 headless browser assertions (0 JavaScript, console, or CSP
   errors), run locally and reported in [#21]. They are not in CI (ROADMAP
   F2).
+
+**Verification, Milestone V4** ([#23]; details in [firmware/README.md](firmware/README.md#deterministic-fault-simulation-host-sim-vopr))
+
+- `host-sim vopr` (`firmware/tools/host-sim/src/vopr/`): a seeded,
+  deterministic end-to-end fault simulation in the style of TigerBeetle's
+  VOPR.
+  - It runs the real `run_wake_cycle`, `TelemetryQueue` and `ConfigStore`
+    over `SimNorFlash`, and `ModemSession` over `SimModem`, wake by wake,
+    against the real backend or the in-process mock.
+  - Every upload is a real HTTP request through a seeded fault-injecting
+    TCP reverse proxy. Its actions: drop; `504` after the backend
+    committed; injected `500`/`502`/`503`/`429` (`Retry-After: 30`); hold
+    and deliver after newer requests; a relay `201` with late delivery
+    (stale points for the geofence and battery tiers); late duplicates; and
+    a config `PATCH` before or between uploads.
+  - The schedule adds `5xx`/`429` storms, coverage outages, power cuts at
+    flash operations in all three tear modes, future-dated (malformed)
+    fixes, and eviction from a 2-sector queue pre-filled with a backlog.
+  - Five fault profiles (`mix`, `storm`, `flash-cuts`, `reorder-config`,
+    `eviction-malformed`; `--profile auto` picks `seed % 5`).
+  - A fault-free recovery tail must converge within a bound computed from
+    the queue length, `max_batches_per_wake` and the malformed fixes still
+    queued.
+  - An independent oracle checks the backend's history, alerts and
+    configuration:
+    - exactly-once storage of every durably queued fix that was not evicted
+      or dropped as malformed, with no fabricated rows and equal payloads;
+    - FIFO eviction, and the `RtcState` drop counters;
+    - no 0-to-1 flash bit writes and no queue reformat;
+    - a monotonic `config_version` that converges to the backend's;
+    - exactly one alert per real zone or battery tier transition.
+  - A SHA-256 trace hash with no ids, tokens or wall-clock time, so the same
+    seed gives the same hash against the mock and the real backend.
+    `--check-determinism` re-runs the first seed; `--concurrency-check`
+    races 10 `PATCH` + `POST` pairs.
+  - A failure prints the seed, profile, wake, invariant, details, trace
+    tail and replay command, and exits 1.
+  - xoshiro256** (seeded with SplitMix64) and SHA-256 (checked against the
+    NIST vectors) are written in the module: no new dependency, and neither
+    `Cargo.lock` changed.
+- `BackendApi::get_config` and a `GET /api/v1/devices/:id/config` route in
+  the in-process mock backend.
+- CI job `vopr-e2e` ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
+  - 5 curated seeds (`0x5eed0000` to `0x5eed0004`, one per profile) x 50
+    wakes against `backend/docker-compose.yml`;
+  - the determinism re-run and the concurrency smoke test;
+  - a `psql` check that the database holds exactly the rows and devices
+    the run reported, with no duplicate `(device_id, recorded_at)` and no
+    future-dated row;
+  - seeds and trace hashes in the job summary;
+  - on `main`, red with `401` on `5f8f646` and `a73fef9`, green since [#26]
+    gave `host-sim` an owner session (see Fixed).
+- [.github/workflows/vopr-nightly.yml](.github/workflows/vopr-nightly.yml):
+  30 random seeds x 60 wakes daily at 04:00 UTC with the same checks.
+  `workflow_dispatch` takes `seeds_count`, `wakes`, and `seed` with
+  `profile` to replay one seed.
+- Tests: 18 library unit tests in `src/vopr/` and 6 integration tests in
+  `tests/vopr_mock.rs` (all five profiles against the mock with every fault
+  class exercised, same seed same hash, different seeds different hashes,
+  the oracle rejecting injected violations, the concurrency smoke test, and
+  the replay command).
+- Finding, not fixed: with `max_batches_per_wake = 1`, or in the Critical
+  tier, a malformed fix in the oldest batch stalls the telemetry queue,
+  because the wake cycle isolates a rejected batch only within one wake
+  ([ROADMAP.md](ROADMAP.md) gap 6). VOPR keeps `max_batches_per_wake` in
+  2 to 6.
+
+**Firmware, Milestone M5 (software half; hardware validation pending)** ([#22]; details in [firmware/README.md](firmware/README.md#provisioning))
+
+- Runtime provisioning: `storage::provisioning::ProvisioningData` (device
+  id, `ptk_` token, backend URL, an APN of at most 63 characters, and the
+  CA certificate name) in the `config` partition. `Debug` and `Display`
+  print the token as `<redacted, 68 chars>`, and a token-like value is
+  refused in every other field.
+- `storage`: a `no_std` SHA-256 (checked against the NIST vectors); the CA
+  certificate stored in up to 8 chunks of 384 B (3,072 B) with a metadata
+  record committed last, and a sync marker for the copy in the modem;
+  `tests/config_power_loss.rs`, which cuts power at every flash operation of
+  a multi-record `config` workload (2 x 906 crash replays).
+- `storage::console::ProvisioningConsole`: a line-oriented `no_std` console
+  (`help`, `status`, `set-device`, `set-token`, `set-url`, `set-apn`,
+  `set-ca-name`, `begin-ca`, `discard`, `save`, `wipe confirm`, `reboot`)
+  that never echoes the token. The board serves it over USB-Serial-JTAG
+  (`src/console_io.rs`): always in unprovisioned bench mode, and on a
+  provisioned collar for 60 s after a button wake on USB power.
+- `sim7080g`: `ModemSession::provision_ca_cert` brings the modem to `Idle`
+  through the typestate, uploads and converts the CA certificate
+  (`AT+CFS*`, `AT+CSSLCFG`), and recovers the modem on failure. The board
+  (`src/ca_sync.rs`) runs it before the wake cycle only when the stored
+  certificate's name or SHA-256 differs from the last upload, and skips it
+  on a critical battery.
+- `host-sim provision` and `inspect-config`: a verified 64 KiB `config`
+  image for `espflash write-bin 0x610000`. `tests/provisioning.rs` (6 tests)
+  checks that no output contains the token or any 16-character window of
+  it.
+- Board crate: three M5 on-target self-tests (`config_provisioning`,
+  `console_flow`, `session_ca_provision`).
+- Verified on the host and by a Docker Xtensa cross-compile only. Not yet
+  run on physical ESP32-S3 hardware or a cellular network: console
+  provisioning over USB, the CA upload into a real SIM7080G, and mode
+  switching against a live backend are all unverified.
 
 ### Changed
 
@@ -563,6 +664,22 @@ Everything on `main` from `08fe8f9` to `9dcf0b4` (2026-12-11 to 2026-12-15).
 - Root [README.md](README.md): a new "Try the live simulation" section, and
   the status line and architecture table now list owner sign-in and the
   community pet map ([#21]).
+- [check-host.sh](firmware/scripts/check-host.sh), and so CI
+  `firmware-host`, also runs `host-sim vopr --mock` with the five curated
+  seeds, the determinism re-run and the concurrency smoke test ([#23]).
+- `host-sim` `e2e`: `PlanBattery`, `SimClock`, `cgnsinf` and a few
+  constants became `pub(crate)` so `vopr` reuses them. No behavior change
+  ([#23]).
+- `tracker-core::run_wake_cycle`: when a wake adopts a downlinked config,
+  `next_sleep_s` follows the new config (its intervals, and its tracking
+  mode after battery protection), so a switch to Live takes effect within
+  one old interval instead of up to two. `WakeSummary::mode` still reports
+  the mode the wake ran under ([#22]).
+- Board crate: provisioning is read from the `config` partition first; the
+  build-time `PET_TRACKER_*` variables became a fallback, used only when
+  flash holds no usable record. `storage::ConfigStore` now holds several
+  keyed records in that partition: the device config, provisioning, and
+  the CA certificate chunks, metadata, and sync marker ([#22]).
 
 ### Removed
 
@@ -579,6 +696,28 @@ Everything on `main` from `08fe8f9` to `9dcf0b4` (2026-12-11 to 2026-12-15).
   as `record_panic`. Before, a clock that restarted below the window start
   (for example after a power loss) counted as inside the window, so a stale
   panic count could keep the boot-loop breaker tripped ([#8]).
+- `host-sim vopr`: removed a `#[must_use]` on `vopr::cli::main`, which
+  already returns a `#[must_use]` `ExitCode`. Rust 1.100's
+  `clippy::double_must_use` rejected it, so CI `firmware-host` failed on
+  `5f8f646`. [#22]'s merge of `main` removed it, so `firmware-host` is green
+  from `a73fef9`, and [#26] made the same change ([#22], [#26]).
+- `host-sim` `e2e` and `vopr` sign in as an owner: each invocation registers
+  one throwaway owner and sends its `pts_` session on `/api/v1/devices/*`,
+  including the proxy's config `PATCH` and the concurrency smoke test, while
+  collar uploads still send only the `ptk_` token. Since [#20] the backend
+  answered `401` without a session, so CI `vopr-e2e` failed on `5f8f646` and
+  `a73fef9`. The in-process mock backend now enforces owner sessions the same
+  way (`401` without one or with a collar token, `404` across owners). The
+  session token is redacted from errors and logs and kept out of the trace
+  hash. 7 new tests ([#26]).
+- Backend: with `APP_ENV=production`, `config.check_production` now also
+  refuses `DEMO_MODE=true`
+  (`DEMO_MODE must not be enabled when APP_ENV=production`), as [#20] and
+  [backend/README.md](backend/README.md#configuration) already described.
+  Before, such an instance started and listed every `@demo.local` account at
+  `GET /api/v1/auth/demo-accounts`. `config_test` gains
+  `production_refuses_demo_mode_test` and
+  `other_environments_allow_demo_mode_test` ([#25]).
 
 ### Verification and size history
 
@@ -589,7 +728,8 @@ merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
 (`c3b55e1`) and [#19] (`301354a`) between `b18b977` and `7e6d565`, in that
 order. They change only documentation (and, in [#19], CAD files and an
 image), with no tests, image size, or CI jobs, so they have no rows. All
-three CI jobs are green on `c3b55e1` and `301354a`.
+three CI jobs are green on `c3b55e1` and `301354a`. From `5f8f646` ([#23])
+on, CI has four jobs; the last column gives the red ones by name.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -604,6 +744,10 @@ three CI jobs are green on `c3b55e1` and `301354a`.
 | `7e6d565` | [#18] M4 (software half) | 433 + 8 doctests | 55 (29 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`) | 2 x 6,702 | 498,272 B (15.84 %) | 229 | 3, green |
 | `47cf946` | [#20] owner auth + community API | unchanged | unchanged | unchanged | unchanged | 298 | 3, green |
 | `9dcf0b4` | [#21] community map UI + simulator | unchanged | unchanged | unchanged | unchanged | 301 | 3, green |
+| `5f8f646` | [#23] V4 VOPR | 457 + 8 doctests | 55 (none added) | 2 x 6,702 | unchanged | 301 | 4: `backend-unit` and `backend-e2e` green; `firmware-host` and `vopr-e2e` red |
+| `a73fef9` | [#22] M5 (software half) | 501 + 9 doctests | 55 (none added) | 2 x 6,702, plus 2 x 906 over the `config` partition | 681,648 B (21.67 %) | 301 | 4: 3 green; `vopr-e2e` red |
+| `178098a` | [#26] `host-sim` owner sessions | 508 + 9 doctests | 55 (none added) | unchanged | unchanged | 301 | 4, green |
+| `4aaaf5d` | [#25] `DEMO_MODE` production guard | unchanged | unchanged | unchanged | unchanged | 303 | 4, green |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
@@ -615,19 +759,130 @@ tests (the two `protocol_vectors.rs` suites) and 21 backend tests. From V2
 to M4 ([#18]), firmware gained 58 tests (36 in `tracker-core`, 12 in
 `axp2101`, 10 in `host-sim`), no doctests, and 10 property tests (all in
 `tracker-core`), and the image grew by 34,416 B (+1.09 percentage points of
-`app0`) over the M3 image, which V2 left unchanged. From the backend
-prototype to migrations, the backend gained 43 tests; B1 added 78 more, V2
-21, owner auth and the community API ([#20]) 69, and the community map UI
-and demo accounts ([#21]) 3. Percentage-point deltas are computed from the
-byte counts, not from the rounded percentages.
+`app0`) over the M3 image, which V2 left unchanged. V4 ([#23]) added 24
+firmware tests (18 `host-sim` library units in `src/vopr/`, 6 in
+`tests/vopr_mock.rs`) to the 433 + 8 doctests at its base, `7e6d565`, and
+left the image unchanged. From V4 to M5 ([#22]), firmware gained 44 tests
+(28 in `storage`, 5 in `tracker-core`, 5 in `sim7080g`, 6 in `host-sim`),
+1 doctest (in `storage`), and no property tests, and the image grew by
+183,376 B (+5.83 percentage points of `app0`) over the M4 image. [#26]
+added 7 `host-sim` tests. From the backend prototype to migrations, the
+backend gained 43 tests; B1 added 78 more, V2 21, owner auth and the
+community API ([#20]) 69, the community map UI and demo accounts ([#21]) 3,
+and the `DEMO_MODE` production guard ([#25]) 2. Percentage-point deltas are
+computed from the byte counts, not from the rounded percentages.
 
 Where each number comes from:
 
+- **Firmware tests at `4aaaf5d`, `178098a` ([#26]), `a73fef9` ([#22]), and
+  `5f8f646` ([#23]):** measured for this changelog by running
+  `cargo test --workspace --locked` on the host (rustc 1.99.1), at
+  `4aaaf5d` in this merge's working tree (its `firmware/` and `protocol/`
+  trees are identical to `4aaaf5d`) and at the other three in `git archive`
+  exports of the merge commits, each with its own target directory:
+  - `4aaaf5d` and `178098a`, whose `firmware/` and `protocol/` trees are
+    identical: 517 passed (508 tests plus 9 doctests), 0 failed, 0 ignored.
+    By crate: `tracker-core` 155, `sim7080g` 164, `storage` 69, `axp2101`
+    42, `host-sim` 78 (40 library units, 20 of them in `src/vopr/`, plus
+    integration tests: `deep_sleep` 10, `e2e_mock` 2, `provisioning` 6,
+    `scenario` 8, `smoke` 5, `vopr_mock` 7). The doctests are 7 in
+    `sim7080g` (4 of them `compile_fail`), 1 in `axp2101`, and 1 in
+    `storage`. [#26] reports 472 passed on its branch, which is based on
+    `5f8f646`: 465 + 7 = 472.
+  - `a73fef9`: 510 passed (501 tests plus 9 doctests), 0 failed, 0 ignored.
+    By crate: `tracker-core` 155, `sim7080g` 164, `storage` 69, `axp2101`
+    42, `host-sim` 71. [#22] reports "477 unit/integration tests + 9
+    doctests", taken on its branch before `main` was merged into it; the
+    same command at that commit (`e051fa4`) gives 486 passed (477 tests plus
+    9 doctests), and 477 + V4's 24 = 501.
+  - `5f8f646`: 465 passed (457 tests plus 8 doctests), 0 failed, 0 ignored,
+    with the same per-crate counts as the V4 branch below.
+- **Firmware tests on the V4 branch ([#23]):** measured by running
+  `./firmware/scripts/check-host.sh`: 465 passed (457 tests plus 8
+  doctests), 0 failed, 0 ignored. By crate: `tracker-core` 150, `sim7080g`
+  159, `storage` 41, `axp2101` 42, `host-sim` 65 (34 library units, 18 of
+  them in `src/vopr/`, plus 10 + 2 + 8 + 5 + 6 integration tests); the
+  doctests are 7 in `sim7080g` and 1 in `axp2101`. The VOPR suites are the
+  only new tests, so the base `7e6d565` has 433 + 8 (derived, not re-run
+  separately; it matches [firmware/README.md](firmware/README.md) at that
+  commit). The whole script took 21 s with a warm build cache, and
+  `tests/vopr_mock.rs` 0.39 s. The host toolchain was rustc 1.99.1.
+- **VOPR against the live Compose backend ([#23]):** measured locally (macOS,
+  Docker Compose v5.8.1, debug build) against an isolated Compose project
+  (`-p pet-tracker-v4`, API on port 18084):
+  - The CI command (5 curated seeds x 50 wakes, determinism re-run,
+    concurrency smoke test): all passed, in 1.3 s of suite time on the first
+    run and 1.4 s when the CI job's steps were replayed on a fresh stack.
+    The trace hashes were identical to the mock backend's:
+    - `0x5eed0000` (storm):
+      `aaad290bbf1f995befe65a05b16aeee46cf80231acfdb6548887ab49b29a6466`
+    - `0x5eed0001` (flash-cuts):
+      `6ab0c879c545b9efe233dffb954823ee4fcf3126336c7f199d70629c411d55fd`
+    - `0x5eed0002` (reorder-config):
+      `049fb7e2900c1e2ec40181f5cc0db31ce3d6c89af78c3cdf5783a604628620eb`
+    - `0x5eed0003` (eviction-malformed):
+      `671579ce3ce8ef5cd8fe2784445fd4bab2feef5e69a962eab7f00cbc841e7f99`
+    - `0x5eed0004` (mix):
+      `090c05d984f63d71897ade5c5d9d3542826e4fd2c111d635b215ff0309ef07c5`
+
+    `psql` then found 383 telemetry rows (383 reported), 7 devices, no
+    duplicate `(device_id, recorded_at)`, no future-dated row, and 97 alerts.
+  - The nightly job's steps on a fresh stack (30 random seeds x 60 wakes):
+    all passed in 8.1 s. `psql` found 2,096 rows (2,096 reported), 32
+    devices, no duplicates, no future-dated row, and 517 alerts. Across the
+    30 seeds:
+    - the proxy handled 1,428 requests: 950 forwarded, 60 dropped, 89
+      `504` after commit, 117 injected statuses, 50 held, 30 relayed, 67
+      late duplicates, and 65 patches before forwarding (8 of them between
+      batches), with 147 late releases;
+    - 123 queue and 54 config power cuts hit (tears Before/Midway/After
+      66/54/57), with 177 brown-outs;
+    - 408 fixes were evicted and 49 malformed fixes dropped;
+    - the backend saw 31 stale geofence points, 31 stale battery points,
+      and 360 duplicates.
+  - Also passing: 5 random seeds x 60 wakes (1.2 s), a 30-seed run
+    (7.5 s), and a replay of `0x5eed0003` x 60 wakes through the nightly
+    workflow's `seed` input (307 rows, as reported). After the first three
+    runs on one stack, the database held 2,991 rows: 2,969 from VOPR runs
+    and 22 from the two concurrency smoke tests, over 44 devices, with no
+    duplicates.
+- **VOPR mock sweeps ([#23]):** 400 random seeds x 60 wakes in a release
+  build, all passed (5.7 s of simulation; 3.5 min of wall time on macOS,
+  where every request's TCP connection left a socket in `TIME_WAIT`). After
+  the last code change, 100 random seeds x 60 wakes passed in 1.4 s, using
+  at most 70 % of any run's convergence bound.
+- **VOPR curated seeds on `main` ([#22], [#26]):** measured for this
+  changelog with
+  `host-sim vopr --mock --wakes 50 --check-determinism --concurrency-check`.
+  At `5f8f646` and at [#26]'s branch commit `3f82945`, the five seeds give
+  the V4 branch's trace hashes (listed under the live Compose run above), so
+  the owner sessions of [#26] leave the trace unchanged. [#22] changed the
+  firmware under test (the sleep after an adopted config, and the
+  multi-record `ConfigStore`) but not the VOPR harness, and from `a73fef9`
+  on the same seeds give new hashes. All five pass, and each determinism
+  re-run matches:
+  - `0x5eed0000` (storm):
+    `001de7994c469bcc0ba0314876627303cc60cf0fc135016ba5e8f2009000c501`
+  - `0x5eed0001` (flash-cuts):
+    `3a6ba156881ca752e7db7fa3001b8fdfbe5146aed11efcb6615108ed385196b9`
+  - `0x5eed0002` (reorder-config):
+    `2431b1ba3532edc155590fef4d1f6959c8d72d85d8c69dcce207c50e3872c07a`
+  - `0x5eed0003` (eviction-malformed):
+    `ad3420609fc5bb106fd4db5cb556118c33b29e4e781abacf097c8052f3a96448`
+  - `0x5eed0004` (mix):
+    `52d33b6f50ad46aff7e4b43f4e7f2d90a6db8bc3daf9eecaff6d984f638cd362`
+
+  The local mock run at `4aaaf5d` gives these hashes, and so do the CI
+  `vopr-e2e` runs against the Compose backend on `178098a` and `4aaaf5d`
+  (read from the job logs). In both CI runs `psql` found 383 telemetry rows,
+  383 distinct `(device_id, recorded_at)`, 7 devices, 97 alerts, and no
+  future-dated row.
 - **Firmware tests at `7e6d565` ([#18]):** measured for this changelog by
   running `cargo test --workspace --locked` on the host (rustc 1.99.1) at
   `9dcf0b4`, whose `firmware/` and `protocol/` trees are identical to
-  `7e6d565`: 441 passed (433 tests plus 8 doctests), 0 failed, 0 ignored. By
-  crate: `tracker-core` 150, `sim7080g` 159, `storage` 41, `axp2101` 42,
+  `7e6d565`, and again in a `git archive` export of `7e6d565`: 441 passed
+  (433 tests plus 8 doctests), 0 failed, 0 ignored. By crate:
+  `tracker-core` 150, `sim7080g` 159, `storage` 41, `axp2101` 42,
   `host-sim` 41; the doctests are 7 in `sim7080g` (4 of them
   `compile_fail`) and 1 in `axp2101`. [#18] reports "411 unit/integration
   tests + 8 doctests", also with the pinned Rust 1.95 image. That count was
@@ -672,35 +927,57 @@ Where each number comes from:
   `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`), and 55 at
   `7e6d565` (29 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`;
   matching the "55 `proptest` suites" reported in [#18]). V2 ([#16]) adds
-  none. They run as part of the measured totals above.
+  none, and neither do [#23], [#22], and [#26]: the count is 55, by crate
+  as at `7e6d565`, at `5f8f646`, `a73fef9`, and `178098a` (and `4aaaf5d`,
+  whose firmware tree is identical), matching the "55 `proptest` suites"
+  reported in [#22]. They run as part of the measured totals above.
 - **Power-loss replays:** `storage/tests/power_loss.rs` runs a 690-operation
   workload and cuts power at each of its 2,234 flash writes and erases, in
   three tear modes (6,702 replays). It does this once with 1-byte and once with
-  4-byte read granularity. None of [#8], [#13], [#16], and [#18] touches
-  `storage`, so the figure is unchanged at `dc4e893`, `9379c1d`, `b18b977`,
-  and `7e6d565`.
+  4-byte read granularity. None of [#8], [#13], [#16], [#18], [#23], and
+  [#26] touches `storage`, so the figure is unchanged at `dc4e893`,
+  `9379c1d`, `b18b977`, `7e6d565`, `5f8f646`, and `178098a`. [#22] does
+  change `storage`; run with `--nocapture` for this changelog, the test
+  prints the same 690 operations, 2,234 cut points, and 6,702 replays per
+  read granularity at `a73fef9` as at `7e6d565` (measured). [#22] also adds
+  `storage/tests/config_power_loss.rs`: a 76-operation workload over the
+  multi-record `config` partition (4 operations write nothing), with a power
+  cut at each of 302 flash operations in three tear modes (906 replays, 54
+  of them in the best-effort cleanup of stale CA chunks), again once with
+  1-byte and once with 4-byte reads. That is 2 x 906 (measured), matching
+  [#22].
 - **Backend tests:** the number of `gleeunit` test functions in the tree at
   each commit, matching the passing counts reported in [#2] (87), [#5]
   (130), and [#7] (208). Not re-run for this changelog. Neither [#8] nor
   [#13] touches `backend/`, so `dc4e893` and `9379c1d` have the same 208.
-  Neither does [#18], so `7e6d565` has the same 229 as `b18b977`.
-- **Backend tests at `9379c1d`, `b18b977` ([#16]), `47cf946` ([#20]), and
-  `9dcf0b4` ([#21]):** at `9379c1d`, `gleam test` in the pinned Gleam image
-  (source bind-mounted) reported 208 passed, no failures (measured). On the
-  V2 branch, `docker build -f backend/Dockerfile --target test .` reported
-  229 passed, no failures (measured; the merge into `b18b977` changed no
-  backend file). At `47cf946`, 298 is the number of test functions in the
-  tree, matching the "298 unit/protocol tests passed" reported in [#20]; not
-  re-run at that commit. At `9dcf0b4`, the same Docker `test` stage (built
-  with `--no-cache` for this changelog) reported 301 passed, no failures
-  (measured), which matches [#21]'s "301 passed".
-- **Production startup guard ([#20]):** checked for this changelog by
-  reading `config.check_production` at `9dcf0b4` and running one throwaway
-  `gleeunit` test against it in a scratch copy of the tree (not committed).
-  With `APP_ENV=production`, a 32-character `SECRET_KEY_BASE`, and
-  `DEMO_MODE=true`, the check returns `Ok(Nil)`, so the API starts. [#20],
-  [#21], and [backend/README.md](backend/README.md#configuration) say
-  production refuses `DEMO_MODE=true` (ROADMAP gap 8).
+  Neither does [#18], so `7e6d565` has the same 229 as `b18b977`. Nor do
+  [#23], [#22], and [#26], so `5f8f646`, `a73fef9`, and `178098a` have the
+  same 301 as `9dcf0b4`.
+- **Backend tests at `9379c1d`, `b18b977` ([#16]), `47cf946` ([#20]), `9dcf0b4`
+  ([#21]), and `4aaaf5d` ([#25]):** at `9379c1d`, `gleam test` in the pinned
+  Gleam image (source bind-mounted) reported 208 passed, no failures
+  (measured). On the V2 branch,
+  `docker build -f backend/Dockerfile --target test .` reported 229 passed, no
+  failures (measured; the merge into `b18b977` changed no backend file). At
+  `47cf946`, 298 is the number of test functions in the tree, matching the "298
+  unit/protocol tests passed" reported in [#20]; not re-run at that commit. At
+  `9dcf0b4`, the same Docker `test` stage (built with `--no-cache` for this
+  changelog) reported 301 passed, no failures (measured), which matches [#21]'s
+  "301 passed". At `4aaaf5d`, the same stage, built with `--no-cache` from a
+  `git archive` of that commit, reported 303 passed, no failures (measured),
+  which matches [#25]'s "303 passed". The 2 new tests are
+  `production_refuses_demo_mode_test` and
+  `other_environments_allow_demo_mode_test` in `config_test.gleam`.
+- **Production startup guard ([#20], [#25]):** at `9dcf0b4`, this sync read
+  `config.check_production` and ran one throwaway `gleeunit` test against
+  it in a scratch copy of the tree (not committed). With
+  `APP_ENV=production`, a 32-character `SECRET_KEY_BASE`, and
+  `DEMO_MODE=true`, the check returned `Ok(Nil)`, so the API started,
+  although [#20], [#21], and
+  [backend/README.md](backend/README.md#configuration) say production
+  refuses `DEMO_MODE=true`. [#25] fixed this. At `4aaaf5d` the check
+  returns an error for `DEMO_MODE=true` or `1` in production, checked by
+  `production_refuses_demo_mode_test`, which passes in the 303 above.
 - **V2 single-side drift check ([#16]):** done by hand, then reverted.
   Changing the maximum `stationary_radius_m` from 500 to 400 only in
   `tracker-core` failed 3 tests, all in the new `protocol_vectors.rs` suites
@@ -718,17 +995,34 @@ Where each number comes from:
     through `GET /alerts`.
 
   This run is not in CI. CI `firmware-host` runs `host-sim e2e --mock`
-  instead.
+  instead. [#26] reports the same local result with owner sessions (19
+  wakes, 16/16 fixes; quoted, not reproduced).
 - **CI jobs:** all three jobs (`backend-unit`, `backend-e2e`,
   `firmware-host`) are green on `b7b8069`, `ce4866b`, `1ea5c7f`, `dc4e893`,
-  and `9379c1d`. Of the docs-only merges, `2a0f9ec` ([#9]), `4756254` ([#11]),
-  and `476661b` ([#12]) are green. The run for `2f072d2` ([#10]) was
-  cancelled while still pending, superseded under the workflow's
-  `concurrency` group by the run for `1ea5c7f`, which is green and contains
-  the same files. All three jobs are also green on `b18b977` ([#16]),
-  `c3b55e1` ([#17]), `301354a` ([#19]), `7e6d565` ([#18]), `47cf946` ([#20]),
-  and `9dcf0b4` ([#21]), checked for this changelog through the GitHub
-  check-runs API.
+  and `9379c1d`. Before [#23] merged, the `run` steps of its `vopr-e2e` job
+  and `vopr-nightly.yml` were taken from the YAML and executed locally
+  against the isolated Compose project, with only the project name and port
+  rewritten. The nightly's input validation and its failure summary (on a
+  synthetic failing log) were checked the same way. Of the docs-only
+  merges, `2a0f9ec` ([#9]), `4756254` ([#11]), and `476661b` ([#12]) are
+  green. The run for `2f072d2` ([#10]) was cancelled while still pending,
+  superseded under the workflow's `concurrency` group by the run for
+  `1ea5c7f`, which is green and contains the same files. All three jobs are
+  also green on `b18b977` ([#16]), `c3b55e1` ([#17]), `301354a` ([#19]),
+  `7e6d565` ([#18]), `47cf946` ([#20]), and `9dcf0b4` ([#21]), checked for
+  this changelog through the GitHub check-runs API. The same API and the job
+  logs give the four-job results from `5f8f646` on:
+  - `5f8f646` ([#23]): `backend-unit` and `backend-e2e` green;
+    `firmware-host` red (rustc 1.100.1 `clippy::double_must_use` on
+    `vopr::cli::main`); `vopr-e2e` red
+    (`POST /api/v1/devices: unexpected HTTP 401`, because [#20] put that
+    route behind an owner session while [#23] was in review);
+  - `a73fef9` ([#22]): `firmware-host` green again; `vopr-e2e` still red
+    with the same `401`;
+  - `178098a` ([#26]) and `4aaaf5d` ([#25]): all four green. Since
+    `178098a`, CI therefore runs firmware-encoded requests against the real
+    backend and database, which before V4 had run only locally ([#13]).
+  - `vopr-nightly.yml` had no run on GitHub Actions at `4aaaf5d`.
 - **Xtensa image sizes:** quoted from [#4], [#6], [#8], [#13] (463,856 B,
   14.75 % of `app0`), and [#18] (498,272 B, 15.84 % of `app0`, with 80 B of
   `.rtc_slow.persistent`), which ran `espflash save-image` in local Docker
@@ -737,23 +1031,26 @@ Where each number comes from:
   V2's host tests and `tracker-core` dev-dependency and documentation, none
   of which is linked into the image. V2 ([#16]) itself adds only those, so
   its row says "unchanged" without a new measurement, and [#20] and [#21]
-  touch no firmware. CI does not build the Xtensa image yet (ROADMAP gap 3,
-  milestone V1).
+  touch no firmware. [#22] reports 681,648 B (21.67 % of `app0`) for the
+  generic image without build-time provisioning, quoted the same way. Its
+  merge of `main` (`485210c`) changed no file under `firmware/crates/` or
+  `firmware/boards/`, so the figure holds at `a73fef9`. [#23] and [#26]
+  change only `host-sim`, scripts, CI, and documentation, and [#25] only the
+  backend, so their rows say "unchanged". CI does not build the Xtensa image
+  yet (ROADMAP gap 3, milestone V1).
 - **Browser checks:** the 82 headless Chromium checks for F1 are quoted from
   [#7], and the 22 headless browser assertions for the sign-in and community
   map UI (0 JavaScript, console, or CSP errors) from [#21]. Both ran
   locally. Not reproduced for this changelog, and not in CI (ROADMAP
   milestone F2).
 - **Not verified at any commit:**
-  - physical ESP32-S3 hardware, including everything M4 needs from it
+  - physical ESP32-S3 hardware, including everything M4 and M5 need from it
     (RTC memory retention across deep sleep, the wake sources, the
-    boot-loop sleep after real panics, and sleep current);
+    boot-loop sleep after real panics, sleep current, console provisioning
+    over USB, and the CA upload into a real SIM7080G);
   - a live cellular network;
   - field power or TTFF measurements;
-  - firmware-encoded requests against the real backend and database in CI
-    (they ran only locally, in [#13], through `host-sim e2e --backend-url`;
-    V2's shared vectors check decoding and validation, not a running
-    backend);
+  - a scheduled `vopr-nightly.yml` run on GitHub Actions;
   - automated browser tests in CI;
   - rate limiting (no endpoint returns `429`), an explicit CORS allowlist,
     and a cutoff for token-less legacy collars, which still upload without
@@ -781,3 +1078,7 @@ Where each number comes from:
 [#19]: https://github.com/lambdaclass/pet-tracker/pull/19
 [#20]: https://github.com/lambdaclass/pet-tracker/pull/20
 [#21]: https://github.com/lambdaclass/pet-tracker/pull/21
+[#22]: https://github.com/lambdaclass/pet-tracker/pull/22
+[#23]: https://github.com/lambdaclass/pet-tracker/pull/23
+[#25]: https://github.com/lambdaclass/pet-tracker/pull/25
+[#26]: https://github.com/lambdaclass/pet-tracker/pull/26

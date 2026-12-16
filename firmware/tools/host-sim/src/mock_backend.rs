@@ -7,11 +7,23 @@
 //! idempotency and alert rules):
 //!
 //! - `GET /health`
+//! - `POST /api/v1/auth/register`: `email` (trimmed, lowercased,
+//!   `local@domain.tld`), `password` (8..=128 bytes) and `display_name`
+//!   (1..=60 characters after trimming), else `400`; `409` for a taken
+//!   email; `201` with `{"owner":{...},"session_token":"pts_..."}`. No
+//!   cookie, login or logout.
+//! - Every `/api/v1/devices/*` route requires `Authorization: Bearer
+//!   pts_...` of a registered owner: missing, malformed or unknown tokens,
+//!   and collar `ptk_` tokens, all get `401 {"error":"Authentication
+//!   required"}`. Devices belong to the owner who created them; another
+//!   owner's device answers `404`, like one that does not exist.
 //! - `POST /api/v1/devices` (one-time `ptk_` token, config version 1)
 //! - `POST /api/v1/devices/:id/safe-zones` (circles)
+//! - `GET /api/v1/devices/:id/config`
 //! - `PATCH /api/v1/devices/:id/config` (version + 1 on every PATCH)
 //! - `POST /api/v1/devices/:id/rotate-token` (the old token fails at once)
-//! - `POST /api/v1/telemetry/batch`: body validated before the device and
+//! - `POST /api/v1/telemetry/batch` (collar `ptk_` token, no owner
+//!   session): body validated before the device and
 //!   token (`400`), unknown device `404`, no token `401`, wrong token `403`;
 //!   points deduplicated on `(device_id, recorded_at)`, `409` only when
 //!   every point is a duplicate, both `201` and `409` carrying `"config"`;
@@ -34,12 +46,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
-use crate::backend_api::parse_rfc3339;
+use crate::backend_api::{SessionToken, parse_rfc3339};
 
 /// Largest request accepted.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// `recorded_at` may be at most this far in the future.
 const MAX_CLOCK_SKEW_S: u64 = 300;
+/// Longest accepted email, bytes (`owner.gleam`).
+const MAX_EMAIL_BYTES: usize = 254;
+/// Password length rules, bytes (`password.gleam`).
+const PASSWORD_BYTES: std::ops::RangeInclusive<usize> = 8..=128;
+/// Display name length rules, Unicode code points (`owner.gleam`).
+const DISPLAY_NAME_CHARS: std::ops::RangeInclusive<usize> = 1..=60;
 
 /// One request the mock answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,6 +270,44 @@ fn error_json(message: &str) -> String {
     format!(r#"{{"error":{}}}"#, quote(message))
 }
 
+/// `web.unauthorized()`: the answer to a device route without a valid
+/// owner session.
+fn unauthorized() -> Response {
+    (401, error_json("Authentication required"))
+}
+
+/// The token of `Authorization: Bearer <token>` (scheme matched
+/// case-insensitively, token trimmed), if any.
+fn bearer_token(request: &Request) -> Option<&str> {
+    request
+        .header("authorization")
+        .and_then(|value| {
+            value
+                .get(..7)
+                .filter(|scheme| scheme.eq_ignore_ascii_case("bearer "))
+                .and_then(|_| value.get(7..))
+        })
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+/// `owner.validate_email`: the normalised email, if it is
+/// `local@domain.tld` without whitespace and at most 254 bytes.
+fn normalize_email(raw: &str) -> Option<String> {
+    let email = raw.trim().to_lowercase();
+    let well_formed = email.len() <= MAX_EMAIL_BYTES
+        && !email.chars().any(char::is_whitespace)
+        && match email.split('@').collect::<Vec<_>>().as_slice() {
+            [local, domain] => {
+                !local.is_empty()
+                    && domain.split('.').count() >= 2
+                    && domain.split('.').all(|label| !label.is_empty())
+            }
+            _ => false,
+        };
+    well_formed.then_some(email)
+}
+
 fn quote(text: &str) -> String {
     Value::String(text.to_owned()).to_string()
 }
@@ -447,6 +503,8 @@ impl Alert {
 
 #[derive(Clone, Debug)]
 struct Device {
+    /// Id of the owner who created it.
+    owner_id: String,
     name: String,
     token: String,
     config: Config,
@@ -461,6 +519,10 @@ struct Device {
 
 #[derive(Debug, Default)]
 struct State {
+    /// Registered owners: normalised email -> owner id.
+    owners: BTreeMap<String, String>,
+    /// Live sessions: `pts_` token -> owner id.
+    sessions: HashMap<String, String>,
     devices: BTreeMap<String, Device>,
     hardware_ids: Vec<String>,
     counter: u64,
@@ -485,8 +547,9 @@ impl State {
         )
     }
 
-    fn next_token(&mut self) -> String {
-        let mut token = String::from("ptk_");
+    /// `prefix` followed by 64 lowercase hex digits.
+    fn next_secret(&mut self, prefix: &str) -> String {
+        let mut token = String::from(prefix);
         for _ in 0..4 {
             let id = self.next_id().replace('-', "");
             token.push_str(id.get(..16).unwrap_or("0000000000000000"));
@@ -496,17 +559,114 @@ impl State {
 
     fn handle(&mut self, request: &Request) -> Response {
         let segments: Vec<&str> = request.path.trim_matches('/').split('/').collect();
-        match (request.method.as_str(), segments.as_slice()) {
-            ("GET", ["health"]) => (200, r#"{"status":"ok","database":"connected"}"#.to_owned()),
-            ("POST", ["api", "v1", "devices"]) => self.create_device(request),
-            ("POST", ["api", "v1", "devices", id, "safe-zones"]) => self.create_zone(id, request),
-            ("PATCH", ["api", "v1", "devices", id, "config"]) => self.patch_config(id, request),
-            ("POST", ["api", "v1", "devices", id, "rotate-token"]) => self.rotate_token(id),
-            ("GET", ["api", "v1", "devices", id, "history"]) => self.history(id, request),
-            ("GET", ["api", "v1", "devices", id, "alerts"]) => self.alerts(id),
-            ("POST", ["api", "v1", "telemetry", "batch"]) => self.batch(request),
+        let method = request.method.as_str();
+        match (method, segments.as_slice()) {
+            ("GET", ["health"]) => {
+                return (200, r#"{"status":"ok","database":"connected"}"#.to_owned());
+            }
+            ("POST", ["api", "v1", "auth", "register"]) => return self.register(request),
+            ("POST", ["api", "v1", "telemetry", "batch"]) => return self.batch(request),
+            _ => {}
+        }
+        let ["api", "v1", "devices", route @ ..] = segments.as_slice() else {
+            return (404, error_json("Not found"));
+        };
+        // Like `web.require_owner`: the session is checked before anything
+        // else on every device route.
+        let owner = match self.authenticate(request) {
+            Ok(owner) => owner,
+            Err(response) => return response,
+        };
+        match (method, route) {
+            ("POST", []) => self.create_device(&owner, request),
+            ("POST", [id, "safe-zones"]) => self.create_zone(&owner, id, request),
+            ("GET", [id, "config"]) => self.show_config(&owner, id),
+            ("PATCH", [id, "config"]) => self.patch_config(&owner, id, request),
+            ("POST", [id, "rotate-token"]) => self.rotate_token(&owner, id),
+            ("GET", [id, "history"]) => self.history(&owner, id, request),
+            ("GET", [id, "alerts"]) => self.alerts(&owner, id),
             _ => (404, error_json("Not found")),
         }
+    }
+
+    /// The owner id of the request's `Authorization: Bearer pts_...`
+    /// session (`web.authenticate`). Only well-formed `pts_` tokens are
+    /// looked up, so a collar `ptk_` token never authenticates an owner.
+    fn authenticate(&self, request: &Request) -> Result<String, Response> {
+        bearer_token(request)
+            .filter(|token| SessionToken::new((*token).to_owned()).is_well_formed())
+            .and_then(|token| self.sessions.get(token))
+            .cloned()
+            .ok_or_else(unauthorized)
+    }
+
+    /// `id`, if it exists and belongs to `owner`.
+    fn owned(&self, owner: &str, id: &str) -> Option<&Device> {
+        self.devices
+            .get(id)
+            .filter(|device| device.owner_id == owner)
+    }
+
+    /// `id`, if it exists and belongs to `owner`, for writing.
+    fn owned_mut(&mut self, owner: &str, id: &str) -> Option<&mut Device> {
+        self.devices
+            .get_mut(id)
+            .filter(|device| device.owner_id == owner)
+    }
+
+    /// `POST /api/v1/auth/register` (`handlers/auth.gleam`): validated in
+    /// the backend's order (email, display name, password).
+    fn register(&mut self, request: &Request) -> Response {
+        let body = match Self::json_body(request) {
+            Ok(body) => body,
+            Err(response) => return response,
+        };
+        let mut fields = Vec::with_capacity(3);
+        for key in ["email", "password", "display_name"] {
+            match body.get(key) {
+                Some(Value::String(text)) => fields.push(text.as_str()),
+                Some(_) => {
+                    return (
+                        400,
+                        error_json(&format!("Invalid field {key}: expected String")),
+                    );
+                }
+                None => return (400, error_json(&format!("Missing required field: {key}"))),
+            }
+        }
+        let [email, password, display_name] = fields.as_slice() else {
+            return (400, error_json("Invalid request body"));
+        };
+        let Some(email) = normalize_email(email) else {
+            return (400, error_json("email must be a valid email address"));
+        };
+        let display_name = display_name.trim();
+        if !DISPLAY_NAME_CHARS.contains(&display_name.chars().count()) {
+            return (
+                400,
+                error_json("display_name must be between 1 and 60 characters long"),
+            );
+        }
+        if !PASSWORD_BYTES.contains(&password.len()) {
+            return (
+                400,
+                error_json("password must be between 8 and 128 bytes long"),
+            );
+        }
+        if self.owners.contains_key(&email) {
+            return (409, error_json("An account with this email already exists"));
+        }
+        let id = self.next_id();
+        let token = self.next_secret("pts_");
+        let body = format!(
+            r#"{{"owner":{{"id":"{id}","email":{},"display_name":{},"created_at":"{}"}},"session_token":"{token}"}}"#,
+            quote(&email),
+            quote(display_name),
+            rfc3339(now_s())
+        );
+        self.owners.insert(email, id.clone());
+        self.sessions.insert(token, id);
+        (201, body)
     }
 
     fn json_body(request: &Request) -> Result<Map<String, Value>, Response> {
@@ -521,7 +681,7 @@ impl State {
         }
     }
 
-    fn create_device(&mut self, request: &Request) -> Response {
+    fn create_device(&mut self, owner: &str, request: &Request) -> Response {
         let body = match Self::json_body(request) {
             Ok(body) => body,
             Err(response) => return response,
@@ -544,7 +704,7 @@ impl State {
         }
         self.hardware_ids.push(hardware_id.clone());
         let id = self.next_id();
-        let token = self.next_token();
+        let token = self.next_secret("ptk_");
         let config = Config::new();
         let body = format!(
             r#"{{"device_token":"{token}","id":"{id}","name":{},"hardware_id":{},"created_at":"{}","has_token":true,"battery_tier":"normal","config":{}}}"#,
@@ -556,6 +716,7 @@ impl State {
         self.devices.insert(
             id,
             Device {
+                owner_id: owner.to_owned(),
                 name,
                 token,
                 config,
@@ -570,7 +731,7 @@ impl State {
         (201, body)
     }
 
-    fn create_zone(&mut self, id: &str, request: &Request) -> Response {
+    fn create_zone(&mut self, owner: &str, id: &str, request: &Request) -> Response {
         let body = match Self::json_body(request) {
             Ok(body) => body,
             Err(response) => return response,
@@ -588,7 +749,7 @@ impl State {
             return (400, error_json("Invalid safe zone"));
         }
         let zone_id = self.next_id();
-        let Some(device) = self.devices.get_mut(id) else {
+        let Some(device) = self.owned_mut(owner, id) else {
             return (404, error_json("Device not found"));
         };
         let zone = Zone {
@@ -607,12 +768,19 @@ impl State {
         (201, body)
     }
 
-    fn patch_config(&mut self, id: &str, request: &Request) -> Response {
+    fn show_config(&self, owner: &str, id: &str) -> Response {
+        match self.owned(owner, id) {
+            Some(device) => (200, device.config.to_json(id)),
+            None => (404, error_json("Device not found")),
+        }
+    }
+
+    fn patch_config(&mut self, owner: &str, id: &str, request: &Request) -> Response {
         let body = match Self::json_body(request) {
             Ok(body) => body,
             Err(response) => return response,
         };
-        let Some(device) = self.devices.get_mut(id) else {
+        let Some(device) = self.owned_mut(owner, id) else {
             return (404, error_json("Device not found"));
         };
         let mut config = device.config.clone();
@@ -662,9 +830,9 @@ impl State {
         (200, device.config.to_json(id))
     }
 
-    fn rotate_token(&mut self, id: &str) -> Response {
-        let token = self.next_token();
-        let Some(device) = self.devices.get_mut(id) else {
+    fn rotate_token(&mut self, owner: &str, id: &str) -> Response {
+        let token = self.next_secret("ptk_");
+        let Some(device) = self.owned_mut(owner, id) else {
             return (404, error_json("Device not found"));
         };
         device.token.clone_from(&token);
@@ -674,8 +842,8 @@ impl State {
         )
     }
 
-    fn history(&self, id: &str, request: &Request) -> Response {
-        let Some(device) = self.devices.get(id) else {
+    fn history(&self, owner: &str, id: &str, request: &Request) -> Response {
+        let Some(device) = self.owned(owner, id) else {
             return (404, error_json("Device not found"));
         };
         let limit = request
@@ -698,8 +866,8 @@ impl State {
         )
     }
 
-    fn alerts(&self, id: &str) -> Response {
-        let Some(device) = self.devices.get(id) else {
+    fn alerts(&self, owner: &str, id: &str) -> Response {
+        let Some(device) = self.owned(owner, id) else {
             return (404, error_json("Device not found"));
         };
         let mut alerts: Vec<&Alert> = device.alerts.iter().collect();
@@ -741,17 +909,7 @@ impl State {
         let Some(device) = self.devices.get_mut(&device_id) else {
             return (404, error_json("Device not found"));
         };
-        let token = request
-            .header("authorization")
-            .and_then(|value| {
-                value
-                    .get(..7)
-                    .filter(|scheme| scheme.eq_ignore_ascii_case("bearer "))
-                    .and_then(|_| value.get(7..))
-            })
-            .map(str::trim)
-            .filter(|token| !token.is_empty());
-        match token {
+        match bearer_token(request) {
             None => return (401, error_json("Missing device token")),
             Some(token) if token != device.token => {
                 return (403, error_json("Invalid device token"));
@@ -963,8 +1121,225 @@ fn parse_point(point: &Value, now: u64) -> Result<Point, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
+
     use super::*;
-    use crate::backend_api::days_from_civil;
+    use crate::backend_api::{ApiError, BackendApi, days_from_civil};
+    use crate::http_client::HttpClient;
+
+    /// The status of a call that must fail with an HTTP status.
+    fn status_of<T: fmt::Debug>(result: Result<T, ApiError>) -> u16 {
+        match result {
+            Err(ApiError::Status { status, .. }) => status,
+            other => panic!("expected an HTTP error status, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn device_routes_require_an_owner_session() {
+        let mock = MockBackend::start().unwrap();
+        let client = HttpClient::new(&mock.base_url()).unwrap();
+        let post_device = |authorization: Option<&str>, hardware_id: &str| {
+            let headers: Vec<(&str, &str)> = authorization
+                .map(|value| vec![("Authorization", value)])
+                .unwrap_or_default();
+            let body = format!(r#"{{"name":"Rex","hardware_id":"{hardware_id}"}}"#);
+            client
+                .request("POST", "/api/v1/devices", &headers, Some(body.as_bytes()))
+                .unwrap()
+        };
+
+        // No session at all.
+        let response = post_device(None, "hw-1");
+        assert_eq!(response.status, 401);
+        assert_eq!(response.text(), r#"{"error":"Authentication required"}"#);
+        assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+        let anonymous = BackendApi::new(&mock.base_url()).unwrap();
+        assert_eq!(status_of(anonymous.create_device("Rex", "hw-1")), 401);
+
+        // A registered owner creates the device.
+        let alice = anonymous.register_ephemeral_owner("alice").unwrap();
+        let session = alice.session_token().unwrap().clone();
+        assert!(session.is_well_formed());
+        let created = alice.create_device("Rex", "hw-1").unwrap();
+        assert!(created.token.is_well_formed());
+
+        // Malformed, unknown and collar tokens are all 401, on every route.
+        let unknown = format!("Bearer pts_{}", "0".repeat(64));
+        let collar = format!("Bearer {}", created.token.expose());
+        let lowercase_scheme = format!("bearer {}", session.expose());
+        for (authorization, expected) in [
+            ("Bearer pts_abc", 401),
+            (unknown.as_str(), 401),
+            (collar.as_str(), 401),
+            ("Basic dXNlcjpwYXNz", 401),
+            (lowercase_scheme.as_str(), 201),
+        ] {
+            let hardware_id = format!("hw-{authorization}").replace(' ', "-");
+            assert_eq!(
+                post_device(Some(authorization), &hardware_id).status,
+                expected,
+                "{authorization}"
+            );
+        }
+        let device = |route: &str| format!("/api/v1/devices/{}/{route}", created.id);
+        let patch = br#"{"tracking_mode":"live"}"#;
+        for (method, path, body) in [
+            ("GET", device("config"), None),
+            ("PATCH", device("config"), Some(&patch[..])),
+            ("GET", device("history"), None),
+            ("GET", device("alerts"), None),
+            ("POST", device("rotate-token"), None),
+            (
+                "POST",
+                device("safe-zones"),
+                Some(&br#"{"name":"Home","center_lat":1.0,"center_lng":2.0,"radius_m":150}"#[..]),
+            ),
+        ] {
+            let response = client
+                .request(method, &path, &[("Authorization", &collar)], body)
+                .unwrap();
+            assert_eq!(
+                response.status, 401,
+                "{method} {path} with the collar token"
+            );
+            let response = client.request(method, &path, &[], body).unwrap();
+            assert_eq!(response.status, 401, "{method} {path} without a session");
+        }
+
+        // Another owner cannot see or touch it: 404, like a missing device.
+        let bob = anonymous.register_ephemeral_owner("bob").unwrap();
+        assert_ne!(bob.session_token(), alice.session_token());
+        assert_eq!(status_of(bob.get_config(&created.id)), 404);
+        assert_eq!(
+            status_of(bob.patch_config(&created.id, &serde_json::json!({"tracking_mode": "eco"}))),
+            404
+        );
+        assert_eq!(status_of(bob.history(&created.id)), 404);
+        assert_eq!(status_of(bob.alerts(&created.id)), 404);
+        assert_eq!(status_of(bob.rotate_token(&created.id)), 404);
+        assert_eq!(
+            status_of(bob.create_safe_zone(&created.id, "Home", (1.0, 2.0), 150.0)),
+            404
+        );
+        // Nothing bob tried changed alice's device.
+        let config = alice.get_config(&created.id).unwrap();
+        assert_eq!(config["config_version"], 1);
+        assert_eq!(config["tracking_mode"], "normal");
+
+        // The collar upload still uses the collar token, not a session.
+        let batch = format!(
+            r#"{{"device_id":"{}","points":[{{"recorded_at":"2026-04-01T00:00:00Z","latitude":1.0,"longitude":2.0}}]}}"#,
+            created.id
+        );
+        assert_eq!(
+            alice
+                .post_batch(&created.token, batch.as_bytes())
+                .unwrap()
+                .status,
+            201
+        );
+        let session_as_collar = crate::backend_api::DeviceToken::new(session.expose().to_owned());
+        assert_eq!(
+            alice
+                .post_batch(&session_as_collar, batch.as_bytes())
+                .unwrap()
+                .status,
+            403
+        );
+        assert_eq!(alice.history(&created.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn registration_validates_and_rejects_duplicate_emails() {
+        let mock = MockBackend::start().unwrap();
+        let api = BackendApi::new(&mock.base_url()).unwrap();
+        let client = HttpClient::new(&mock.base_url()).unwrap();
+
+        // The response shape and member order of `session_response`.
+        let response = client
+            .request(
+                "POST",
+                "/api/v1/auth/register",
+                &[],
+                Some(br#"{"email":" Ana@Example.TEST ","password":"password1","display_name":" Ana "}"#),
+            )
+            .unwrap();
+        assert_eq!(response.status, 201, "{}", response.text());
+        let text = response.text();
+        assert!(text.starts_with(r#"{"owner":{"id":""#), "{text}");
+        assert!(
+            text.contains(r#"","email":"ana@example.test","display_name":"Ana","created_at":""#),
+            "{text}"
+        );
+        assert!(text.contains(r#"Z"},"session_token":"pts_"#), "{text}");
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["owner"]["email"], "ana@example.test");
+        assert_eq!(body["owner"]["display_name"], "Ana");
+        let token = SessionToken::new(body["session_token"].as_str().unwrap().to_owned());
+        assert!(token.is_well_formed());
+
+        // The same email, normalised, is taken.
+        assert_eq!(
+            status_of(api.register_owner("ana@example.test", "password2", "Ana 2")),
+            409
+        );
+        // Length and shape rules.
+        let long_password = "p".repeat(129);
+        let long_name = "n".repeat(61);
+        for (email, password, display_name) in [
+            ("not-an-email", "password1", "X"),
+            ("x@localhost", "password1", "X"),
+            ("@example.test", "password1", "X"),
+            ("a b@example.test", "password1", "X"),
+            ("x@example.test", "short77", "X"),
+            ("x@example.test", long_password.as_str(), "X"),
+            ("x@example.test", "password1", "   "),
+            ("x@example.test", "password1", long_name.as_str()),
+        ] {
+            assert_eq!(
+                status_of(api.register_owner(email, password, display_name)),
+                400,
+                "{email:?} {password:?} {display_name:?}"
+            );
+        }
+        for body in [
+            &br#"{"email":"x@example.test","password":"password1"}"#[..],
+            br#"{"email":"x@example.test","password":12345678,"display_name":"X"}"#,
+        ] {
+            let response = client
+                .request("POST", "/api/v1/auth/register", &[], Some(body))
+                .unwrap();
+            assert_eq!(response.status, 400, "{}", response.text());
+        }
+        // The limits themselves pass; names count characters, not bytes.
+        let max_password = "p".repeat(128);
+        let max_name = "ñ".repeat(60);
+        assert!(
+            api.register_owner("min@example.test", "eight888", "M")
+                .unwrap()
+                .is_well_formed()
+        );
+        assert!(
+            api.register_owner("max@example.test", &max_password, &max_name)
+                .unwrap()
+                .is_well_formed()
+        );
+
+        // Back-to-back ephemeral owners never collide.
+        let first = api.register_ephemeral_owner("e2e").unwrap();
+        let second = api.register_ephemeral_owner("e2e").unwrap();
+        assert_ne!(first.session_token(), second.session_token());
+        // An existing session is reused, not replaced.
+        let reused = first.ensure_owner_session("e2e").unwrap();
+        assert_eq!(reused.session_token(), first.session_token());
+        let registers = mock
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/api/v1/auth/register" && request.status == 201)
+            .count();
+        assert_eq!(registers, 5);
+    }
 
     #[test]
     fn civil_round_trip() {

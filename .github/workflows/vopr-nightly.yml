@@ -1,0 +1,169 @@
+name: VOPR nightly
+
+# Random-seed sweep of the deterministic end-to-end fault simulation
+# (`host-sim vopr`) against the real Docker Compose backend. Every seed is
+# printed, so any failure replays locally with the command in the log:
+#   cargo run --manifest-path firmware/Cargo.toml -p host-sim -- vopr \
+#     --backend-url http://localhost:8080 --seed 0x<hex> --wakes <N> --profile <profile>
+# A manual run with `seed` set replays that one seed here instead.
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      seeds_count:
+        description: Number of random seeds (ignored when seed is set)
+        required: false
+        default: '30'
+      wakes:
+        description: Fault wakes per seed
+        required: false
+        default: '60'
+      seed:
+        description: Replay this seed only (hex 0x... or decimal); empty for random seeds
+        required: false
+        default: ''
+      profile:
+        description: Profile for a replayed seed (auto picks seed % 5, as random seeds do)
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - mix
+          - storm
+          - flash-cuts
+          - reorder-config
+          - eviction-malformed
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  vopr:
+    name: VOPR random seeds (Docker Compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Scheduled runs have no inputs; fall back to the defaults.
+      SEEDS_COUNT: ${{ inputs.seeds_count || '30' }}
+      WAKES: ${{ inputs.wakes || '60' }}
+      SEED: ${{ inputs.seed || '' }}
+      PROFILE: ${{ inputs.profile || 'auto' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware
+
+      - name: Validate inputs
+        run: |
+          [[ "$SEEDS_COUNT" =~ ^[0-9]+$ ]] && [ "$SEEDS_COUNT" -ge 1 ] && [ "$SEEDS_COUNT" -le 1000 ] \
+            || { echo "::error::seeds_count must be an integer in 1..=1000, got '$SEEDS_COUNT'"; exit 1; }
+          [[ "$WAKES" =~ ^[0-9]+$ ]] && [ "$WAKES" -ge 1 ] && [ "$WAKES" -le 1000 ] \
+            || { echo "::error::wakes must be an integer in 1..=1000, got '$WAKES'"; exit 1; }
+          [ -z "$SEED" ] || [[ "$SEED" =~ ^(0[xX][0-9a-fA-F_]+|[0-9_]+)$ ]] \
+            || { echo "::error::seed must be hex (0x...) or decimal, got '$SEED'"; exit 1; }
+
+      - name: Start the stack
+        run: docker compose -f backend/docker-compose.yml up --build -d --wait
+
+      - name: Run VOPR
+        run: |
+          if [ -n "$SEED" ]; then
+            seeds=(--seed "$SEED" --profile "$PROFILE")
+          else
+            seeds=(--random-seeds "$SEEDS_COUNT")
+          fi
+          cargo run --manifest-path firmware/Cargo.toml --locked -p host-sim -- vopr \
+            --backend-url http://localhost:8080 "${seeds[@]}" \
+            --wakes "$WAKES" --check-determinism --concurrency-check 2>&1 | tee vopr.log
+
+      # Written even when a seed fails, so the failing seed and its replay
+      # command are on the run page.
+      - name: Write seeds and trace hashes to the step summary
+        if: always()
+        run: |
+          [ -f vopr.log ] || exit 0
+          {
+            if [ -n "$SEED" ]; then
+              echo "### VOPR nightly: replay of seed $SEED ($PROFILE) x $WAKES wakes"
+            else
+              echo "### VOPR nightly: $SEEDS_COUNT random seeds x $WAKES wakes"
+            fi
+            echo
+            grep -E '^\[vopr\] random seeds:' vopr.log | sed -E 's/^\[vopr\] /- /' || true
+            echo
+            echo '| seed | profile | trace hash | elapsed |'
+            echo '| --- | --- | --- | --- |'
+            grep -E '^\[vopr\] PASS seed=' vopr.log \
+              | sed -E 's/^\[vopr\] PASS seed=([^ ]+) profile=([^ ]+) .* trace_hash=([0-9a-f]+) elapsed_ms=([0-9]+)$/| `\1` | \2 | `\3` | \4 ms |/' \
+              || true
+            echo
+            grep -E '^\[vopr\] (DETERMINISM|CONCURRENCY|BACKEND|ALL)' vopr.log | sed -E 's/^\[vopr\] /- /' || true
+            if grep -qE '^\[vopr\] ([0-9]+ failure|.*FAIL)' vopr.log; then
+              echo
+              echo '#### Failures (each block ends with its replay command)'
+              echo
+              echo '```'
+              # A failure block runs from "[vopr] FAIL" to its "  replay:" line.
+              awk '/^\[vopr\] FAIL /{on=1} on{print} /^  replay: /{on=0}' vopr.log | head -n 600 || true
+              grep -E '^\[vopr\] (CONCURRENCY FAIL|[0-9]+ failure)' vopr.log || true
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the database directly
+        run: |
+          q() { docker compose -f backend/docker-compose.yml exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          if ! backend_line="$(grep -E '^\[vopr\] BACKEND rows=[0-9]+ devices=[0-9]+' vopr.log)"; then
+            echo "::error::vopr.log has no '[vopr] BACKEND rows=N devices=M' line"
+            exit 1
+          fi
+          expected_rows="$(sed -E 's/.*rows=([0-9]+).*/\1/' <<< "$backend_line")"
+          expected_devices="$(sed -E 's/.*devices=([0-9]+).*/\1/' <<< "$backend_line")"
+          rows="$(q "SELECT count(*) FROM telemetry")"
+          distinct="$(q "SELECT count(DISTINCT (device_id, recorded_at)) FROM telemetry")"
+          devices="$(q "SELECT count(*) FROM devices")"
+          future="$(q "SELECT count(*) FROM telemetry WHERE recorded_at > now() + interval '5 minutes'")"
+          alerts="$(q "SELECT count(*) FROM alerts")"
+          {
+            echo
+            echo "Database: $rows telemetry rows (expected $expected_rows), $distinct distinct (device_id, recorded_at), $devices devices (expected $expected_devices), $alerts alerts, $future rows in the future."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "telemetry rows=$rows distinct=$distinct devices=$devices alerts=$alerts future=$future"
+          if [ "$rows" -le 0 ]; then
+            echo "::error::no telemetry rows were stored"
+            exit 1
+          fi
+          if [ "$rows" != "$distinct" ]; then
+            echo "::error::$((rows - distinct)) duplicate (device_id, recorded_at) row(s)"
+            exit 1
+          fi
+          if [ "$rows" != "$expected_rows" ] || [ "$devices" != "$expected_devices" ]; then
+            echo "::error::the database holds $rows rows on $devices devices; VOPR reported $expected_rows rows on $expected_devices devices"
+            exit 1
+          fi
+          if [ "$future" != 0 ]; then
+            echo "::error::$future malformed future-dated row(s) were stored"
+            exit 1
+          fi
+
+      - name: Dump Docker Compose logs
+        if: failure()
+        run: docker compose -f backend/docker-compose.yml logs --no-color
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f backend/docker-compose.yml down -v

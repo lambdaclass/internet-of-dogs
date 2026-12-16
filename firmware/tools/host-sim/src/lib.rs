@@ -25,6 +25,17 @@
 //!   early wake inside an upload backoff, a crash loop that trips the
 //!   breaker and recovers after the cooldown, an unannounced watchdog reset
 //!   and a power loss.
+//! - [`provision`]: milestone 5 runtime provisioning. `host-sim provision`
+//!   builds a verified image of the board's `config` partition (identity,
+//!   backend, APN, CA certificate, initial mode) through the real
+//!   `ConfigStore`; `host-sim inspect-config` reads one back (token always
+//!   redacted).
+//! - [`vopr`]: milestone V4, the deterministic end-to-end fault simulation.
+//!   A seed drives the real wake cycle, flash storage and modem session
+//!   through a seeded fault-injecting HTTP proxy in front of the real
+//!   backend, an independent oracle checks every invariant, and the logical
+//!   trace hashes identically on every replay (`host-sim vopr --backend-url
+//!   http://localhost:8080 --seed 0x5eed0000`).
 
 pub mod backend_api;
 pub mod deep_sleep;
@@ -33,5 +44,7 @@ pub mod e2e;
 pub mod http_client;
 pub mod mock_backend;
 pub mod partitions;
+pub mod provision;
 pub mod report;
 pub mod scenario;
+pub mod vopr;

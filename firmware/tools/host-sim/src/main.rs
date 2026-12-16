@@ -10,6 +10,17 @@
 //! end-to-end flow against a real backend; `host-sim e2e --mock` runs it
 //! against the in-process mock backend. Exits non-zero on any failed
 //! expectation.
+//!
+//! `host-sim provision ... --out config.bin` builds a verified image of the
+//! board's `config` partition holding the collar's runtime provisioning
+//! (milestone 5) and prints the `espflash write-bin` command that installs
+//! it; `host-sim inspect-config config.bin` shows what an image holds. The
+//! token is never printed.
+//!
+//! `host-sim vopr (--backend-url http://localhost:8080 | --mock) [--seed S]
+//! ...` runs the milestone V4 deterministic fault simulation (see
+//! `host_sim::vopr::cli`). Exits non-zero on any broken invariant, after
+//! printing the seed and the command that replays it.
 
 use std::process::ExitCode;
 
@@ -18,10 +29,14 @@ use host_sim::drivers;
 use host_sim::e2e;
 use host_sim::mock_backend::MockBackend;
 use host_sim::partitions::{self, BOARD_PARTITIONS_CSV, FLASH_SIZE};
+use host_sim::provision::{self, INSPECT_USAGE, PROVISION_USAGE, TOKEN_ENV};
 use host_sim::report::Summary;
 use host_sim::scenario;
+use host_sim::vopr;
 
-const USAGE: &str = "usage: host-sim [e2e (--backend-url http://host:port | --mock)]";
+const USAGE: &str = "usage: host-sim [e2e (--backend-url http://host:port | --mock) | vopr ...]
+       host-sim provision --help
+       host-sim inspect-config <path>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -33,6 +48,7 @@ fn main() -> ExitCode {
     {
         [] => summary(),
         ["e2e", "--backend-url", url] => run_e2e(url),
+        ["vopr", rest @ ..] => vopr::cli::main(rest),
         ["e2e", "--mock"] => match MockBackend::start() {
             Ok(mock) => run_e2e(&mock.base_url()),
             Err(error) => {
@@ -40,8 +56,34 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        ["provision", "--help" | "-h"] => {
+            println!("usage: {PROVISION_USAGE}");
+            ExitCode::SUCCESS
+        }
+        ["provision", rest @ ..] => {
+            match provision::provision(rest, std::env::var(TOKEN_ENV).ok()) {
+                Ok(report) => {
+                    print!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("[provision] {error}\nusage: {PROVISION_USAGE}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        ["inspect-config", path] => match provision::inspect(std::path::Path::new(path)) {
+            Ok(report) => {
+                print!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("[inspect-config] {error}\nusage: {INSPECT_USAGE}");
+                ExitCode::FAILURE
+            }
+        },
         _ => {
-            eprintln!("{USAGE}");
+            eprintln!("{USAGE}\n{}", vopr::cli::USAGE);
             ExitCode::from(2)
         }
     }

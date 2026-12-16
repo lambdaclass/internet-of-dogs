@@ -129,3 +129,29 @@ pub fn other_environments_skip_the_secret_check_test() {
     )
   assert config.check_production(config) == Ok(Nil)
 }
+
+pub fn production_refuses_demo_mode_test() {
+  let secret = #("SECRET_KEY_BASE", "0123456789abcdef0123456789abcdef")
+  let refused = Error("DEMO_MODE must not be enabled when APP_ENV=production")
+  assert config.check_production(production([secret, #("DEMO_MODE", "true")]))
+    == refused
+  assert config.check_production(production([secret, #("DEMO_MODE", "1")]))
+    == refused
+  assert config.check_production(production([secret, #("DEMO_MODE", "false")]))
+    == Ok(Nil)
+  // A bad secret is still reported first, with its usual message.
+  assert config.check_production(production([#("DEMO_MODE", "true")]))
+    == Error("SECRET_KEY_BASE must be set when APP_ENV=production")
+}
+
+pub fn other_environments_allow_demo_mode_test() {
+  let assert Ok(config) =
+    config.from_lookup(lookup_from([#("DEMO_MODE", "true")]))
+  assert config.app_env == "development"
+  assert config.check_production(config) == Ok(Nil)
+  let assert Ok(config) =
+    config.from_lookup(
+      lookup_from([#("APP_ENV", "staging"), #("DEMO_MODE", "true")]),
+    )
+  assert config.check_production(config) == Ok(Nil)
+}

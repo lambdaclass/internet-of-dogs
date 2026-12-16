@@ -11,7 +11,11 @@
 //!    `PATCH`es of the configuration;
 //! 2. provisions a fresh device and a 150 m safe zone on the backend
 //!    (`--backend-url`, e.g. `backend/docker-compose.yml`, or the
-//!    in-process [`crate::mock_backend`]);
+//!    in-process [`crate::mock_backend`]), as a throwaway owner: every
+//!    device route needs an owner session, so [`run`] registers one owner
+//!    per call, and [`run_with_api`] reuses the session of the client it
+//!    is given (`host-sim vopr` registers once and reuses it for every
+//!    seed, the determinism re-run and the concurrency smoke);
 //! 3. runs the real collar firmware ([`collar`]) wake by wake. Every upload
 //!    is a real HTTP request through a seeded fault-injecting reverse proxy
 //!    ([`proxy`]) that drops requests, loses answers after the backend
@@ -27,7 +31,9 @@
 //!    and hashes the logical trace ([`trace`]).
 //!
 //! Same seed, same trace hash: nothing in the trace depends on wall-clock
-//! time, thread scheduling, or ids the backend assigns.
+//! time, thread scheduling, ids the backend assigns, or the owner account
+//! (its session token never leaves [`BackendApi`] and the proxy's
+//! `Authorization` header).
 //!
 //! `max_batches_per_wake` is kept at `2..=6` in generated patches: with
 //! `1`, a malformed fix in the oldest batch stalls the queue, because the
@@ -337,17 +343,79 @@ impl From<CollarError> for Violation {
     }
 }
 
-/// Runs one seed against `backend_url` (`mock` tells the replay command to
-/// use `--mock`).
+/// Owner accounts the VOPR registers are labelled with this.
+const OWNER_LABEL: &str = "vopr";
+
+/// A client for `backend_url` that is up (`GET /health`) and acts as a
+/// freshly registered throwaway owner: one registration (one PBKDF2
+/// derivation on the backend), to share across every run of an invocation
+/// with [`run_with_api`] and [`oracle::run_concurrency_smoke`].
+///
+/// # Errors
+///
+/// The URL is invalid, the backend is down, or registration failed.
+pub fn owner_api(backend_url: &str) -> Result<BackendApi, Violation> {
+    let api = BackendApi::new(backend_url).map_err(harness)?;
+    api.health()?;
+    api.register_ephemeral_owner(OWNER_LABEL)
+        .map_err(|error| harness(format!("registering the VOPR owner: {error}")))
+}
+
+/// Runs one seed against `backend_url` as a newly registered owner (`mock`
+/// tells the replay command to use `--mock`). To run many seeds, register
+/// once with [`owner_api`] and call [`run_with_api`] instead.
 ///
 /// # Errors
 ///
 /// The first broken invariant, with the trace tail and a replay command.
 pub fn run(backend_url: &str, config: &RunConfig, mock: bool) -> Result<RunReport, Box<Failure>> {
+    let replay_url = (!mock).then(|| backend_url.to_owned());
+    match owner_api(backend_url) {
+        Ok(api) => run_as_owner(&api, config, replay_url),
+        Err(violation) => Err(Box::new(Failure {
+            config: config.clone(),
+            backend_url: replay_url,
+            violation,
+            wake: None,
+            trace_tail: Vec::new(),
+        })),
+    }
+}
+
+/// Runs one seed with `api`, reusing its owner session (one is registered
+/// first if it has none). `mock` tells the replay command to use `--mock`.
+///
+/// # Errors
+///
+/// The first broken invariant, with the trace tail and a replay command.
+pub fn run_with_api(
+    api: &BackendApi,
+    config: &RunConfig,
+    mock: bool,
+) -> Result<RunReport, Box<Failure>> {
+    let replay_url = (!mock).then(|| api.base_url());
+    match api.ensure_owner_session(OWNER_LABEL) {
+        Ok(api) => run_as_owner(&api, config, replay_url),
+        Err(error) => Err(Box::new(Failure {
+            config: config.clone(),
+            backend_url: replay_url,
+            violation: harness(format!("registering the VOPR owner: {error}")),
+            wake: None,
+            trace_tail: Vec::new(),
+        })),
+    }
+}
+
+/// [`run_with_api`] once `api` has an owner session.
+fn run_as_owner(
+    api: &BackendApi,
+    config: &RunConfig,
+    replay_url: Option<String>,
+) -> Result<RunReport, Box<Failure>> {
     let started = Instant::now();
     let mut trace = Trace::new();
     let mut wake = None;
-    match Runner::start(backend_url, config, &mut trace)
+    match Runner::start(api, config, &mut trace)
         .and_then(|mut runner| runner.run(&mut trace, &mut wake).map(|done| (runner, done)))
     {
         Ok((_runner, done)) => Ok(RunReport {
@@ -363,7 +431,7 @@ pub fn run(backend_url: &str, config: &RunConfig, mock: bool) -> Result<RunRepor
         }),
         Err(violation) => Err(Box::new(Failure {
             config: config.clone(),
-            backend_url: (!mock).then(|| backend_url.to_owned()),
+            backend_url: replay_url,
             violation,
             wake,
             trace_tail: trace.tail(FAILURE_TRACE_LINES).to_vec(),
@@ -410,8 +478,10 @@ fn harness(detail: impl fmt::Display) -> Violation {
 }
 
 impl<'c> Runner<'c> {
+    /// Provisions the run's device as `api`'s owner (`api` must carry an
+    /// owner session).
     fn start(
-        backend_url: &str,
+        api: &BackendApi,
         config: &'c RunConfig,
         trace: &mut Trace,
     ) -> Result<Self, Violation> {
@@ -421,7 +491,7 @@ impl<'c> Runner<'c> {
             || "--epoch-unix must be at least one day after 2026-01-01".to_owned(),
         )?;
         let schedule = workload::generate(config.seed, config.profile, config.wakes);
-        let api = BackendApi::new(backend_url).map_err(harness)?;
+        let api = api.clone();
         api.health()?;
 
         let stamp = SystemTime::now()
@@ -452,8 +522,10 @@ impl<'c> Runner<'c> {
             SAFE_ZONE_RADIUS_M,
         )?;
 
+        // The proxy's own configuration patches act as the same owner.
         let proxy = Proxy::start(
             &api.base_url(),
+            api.session_token().cloned(),
             config.seed,
             config.epoch_unix.saturating_add(RELAY_HORIZON_S),
         )

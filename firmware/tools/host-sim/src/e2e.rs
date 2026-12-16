@@ -19,8 +19,9 @@
 //! the piggybacked `"config"` with the streaming `ConfigExtractor`. The
 //! bridge checks that the modem sent exactly the bytes the backend got.
 //!
-//! The flow ([`run`]) provisions a device and a 150 m "Home Yard" safe
-//! zone, then walks the collar through healthy uploads, a coverage outage
+//! The flow ([`run`]) registers a throwaway owner account (every device
+//! route needs an owner session), provisions a device and a 150 m "Home
+//! Yard" safe zone as that owner, then walks the collar through healthy uploads, a coverage outage
 //! with flash buffering, a power cut mid-write, a lost acknowledgement
 //! (`504`) answered by a real `409` on retry, a remote switch to Live mode,
 //! a geofence exit, low and critical battery, a token rotation (`403`, long
@@ -269,6 +270,16 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
     // --- Provisioning ----------------------------------------------------
     let health = api.health()?;
     writeln!(out, "[e2e] GET /health -> 200 {health}")?;
+    // One owner per run (registration costs a PBKDF2 derivation). Only the
+    // redacted form of its session token is ever printed.
+    let api = api.register_ephemeral_owner("e2e")?;
+    let session = api
+        .session_token()
+        .map_or_else(|| "<none>".to_owned(), ToString::to_string);
+    writeln!(
+        out,
+        "[e2e] POST /api/v1/auth/register -> 201 owner session {session}"
+    )?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());

@@ -20,7 +20,9 @@ use host_sim::vopr::oracle::{
     check_alerts, check_config_monotonic, check_history, run_concurrency_smoke,
 };
 use host_sim::vopr::workload::Profile;
-use host_sim::vopr::{DEFAULT_EPOCH_UNIX, RunConfig, RunReport, Stats, run};
+use host_sim::vopr::{
+    DEFAULT_EPOCH_UNIX, RunConfig, RunReport, Stats, owner_api, run, run_with_api,
+};
 
 fn run_on_fresh_mock(config: &RunConfig) -> RunReport {
     let mock = MockBackend::start().unwrap();
@@ -154,13 +156,10 @@ fn vopr_different_seeds_produce_different_trace_hashes() {
         ..RunConfig::for_seed(2, 30)
     });
     assert_ne!(a.trace_hash, b.trace_hash);
-    // The trace never records ids the backend assigns.
-    assert!(
-        a.trace
-            .lines()
-            .iter()
-            .all(|line| !line.contains("ptk_") && !line.contains("device_id"))
-    );
+    // The trace never records ids or tokens the backend assigns.
+    assert!(a.trace.lines().iter().all(|line| !line.contains("ptk_")
+        && !line.contains("pts_")
+        && !line.contains("device_id")));
 }
 
 #[test]
@@ -239,6 +238,66 @@ fn vopr_oracle_catches_injected_violations() {
         "low_battery".to_owned()
     };
     assert!(check_alerts(&expectations.alerts, &retyped).is_err());
+}
+
+#[test]
+fn vopr_runs_share_one_owner_registration() {
+    let mock = MockBackend::start().unwrap();
+    let api = owner_api(&mock.base_url()).unwrap();
+    assert!(
+        api.session_token()
+            .is_some_and(|token| token.is_well_formed())
+    );
+    let config = RunConfig {
+        profile: Profile::ReorderConfig,
+        ..RunConfig::for_seed(3, 20)
+    };
+    let first = run_with_api(&api, &config, true).unwrap_or_else(|failure| panic!("{failure}"));
+    let second = run_with_api(&api, &config, true).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(first.trace_hash, second.trace_hash);
+    // The proxy's own PATCHes went through as the owner too.
+    assert!(
+        first.stats.proxy.patch_before > 0,
+        "{:?}",
+        first.stats.proxy
+    );
+    let report = run_concurrency_smoke(&api, 3, DEFAULT_EPOCH_UNIX).unwrap();
+    assert_eq!(report.points, 4);
+    // Two runs, three devices, one owner: one registration, no 401.
+    let requests = mock.requests();
+    let registrations = requests
+        .iter()
+        .filter(|request| request.path == "/api/v1/auth/register")
+        .count();
+    assert_eq!(registrations, 1);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/api/v1/devices")
+            .map(|request| request.status)
+            .collect::<Vec<_>>(),
+        [201, 201, 201]
+    );
+    assert!(requests.iter().all(|request| request.status != 401));
+    // The trace never carries the session token.
+    let secret = api.session_token().unwrap().expose().to_owned();
+    assert!(
+        first
+            .trace
+            .lines()
+            .iter()
+            .all(|line| !line.contains(&secret))
+    );
+    let unauthenticated = host_sim::backend_api::BackendApi::new(&mock.base_url()).unwrap();
+    // Without a session, run_with_api registers one owner itself.
+    run_with_api(&unauthenticated, &config, true).unwrap_or_else(|failure| panic!("{failure}"));
+    assert_eq!(
+        mock.requests()
+            .iter()
+            .filter(|request| request.path == "/api/v1/auth/register")
+            .count(),
+        2
+    );
 }
 
 #[test]

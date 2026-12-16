@@ -4,7 +4,8 @@
 //! happened. Records carry only logical values: timestamps are offsets
 //! from the run's fixed epoch (`t=<recorded_at - epoch>`), and nothing the
 //! backend assigns per run (device and zone ids, alert ids, the device
-//! token, `received_at`, `created_at`) is ever recorded. Two runs of the
+//! token, the owner account and its `pts_` session token, `received_at`,
+//! `created_at`) is ever recorded. Two runs of the
 //! same seed therefore produce the same lines and the same
 //! [`Trace::hash`], whichever backend instance they ran against and
 //! whenever they ran.

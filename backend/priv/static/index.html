@@ -336,33 +336,53 @@
               </div>
             </header>
             <form id="zone-form" class="zone-form" novalidate>
+              <div class="input-group">
+                <span id="zone-shape-label">Shape</span>
+                <div id="zone-shape" class="segmented segmented--shape" role="group" aria-labelledby="zone-shape-label">
+                  <button type="button" data-shape="circle" aria-pressed="true">Circle</button>
+                  <button type="button" data-shape="polygon" aria-pressed="false">Polygon</button>
+                </div>
+              </div>
               <label class="input-group">
                 <span>Zone name</span>
                 <input id="zone-name" type="text" maxlength="80" autocomplete="off" required />
               </label>
-              <div class="input-group">
-                <div class="input-group__row">
-                  <label for="zone-radius-range">Radius</label>
-                  <output id="zone-radius-value" for="zone-radius-range zone-radius" class="radius-value"></output>
+              <div id="zone-circle-fields">
+                <div class="input-group">
+                  <div class="input-group__row">
+                    <label for="zone-radius-range">Radius</label>
+                    <output id="zone-radius-value" for="zone-radius-range zone-radius" class="radius-value"></output>
+                  </div>
+                  <input id="zone-radius-range" class="range" type="range" min="25" max="2000" step="5" />
+                  <div class="range-scale" aria-hidden="true"><span>25 m</span><span>2 km</span></div>
+                  <label class="input-suffix input-suffix--block">
+                    <input
+                      id="zone-radius"
+                      type="number"
+                      min="1"
+                      max="100000"
+                      step="1"
+                      inputmode="decimal"
+                      aria-label="Radius in meters (up to 100000)"
+                    />
+                    <span>m</span>
+                  </label>
                 </div>
-                <input id="zone-radius-range" class="range" type="range" min="25" max="2000" step="5" />
-                <div class="range-scale" aria-hidden="true"><span>25 m</span><span>2 km</span></div>
-                <label class="input-suffix input-suffix--block">
-                  <input
-                    id="zone-radius"
-                    type="number"
-                    min="1"
-                    max="100000"
-                    step="1"
-                    inputmode="decimal"
-                    aria-label="Radius in meters (up to 100000)"
-                  />
-                  <span>m</span>
-                </label>
+                <div class="zone-form__coords">
+                  <span>Center</span>
+                  <code id="zone-coords">—</code>
+                </div>
               </div>
-              <div class="zone-form__coords">
-                <span>Center</span>
-                <code id="zone-coords">—</code>
+              <div id="zone-polygon-fields" hidden>
+                <div class="zone-form__coords">
+                  <span>Points</span>
+                  <output id="zone-vertex-count">None yet</output>
+                </div>
+                <div class="zone-tools" role="group" aria-label="Polygon points">
+                  <button id="zone-undo" class="btn btn--sm" type="button">Undo point</button>
+                  <button id="zone-clear" class="btn btn--sm" type="button">Clear points</button>
+                  <button id="zone-close-shape" class="btn btn--sm" type="button">Close shape</button>
+                </div>
               </div>
               <p id="zone-error" class="form-error" role="alert" hidden></p>
               <div class="map-card__footer">

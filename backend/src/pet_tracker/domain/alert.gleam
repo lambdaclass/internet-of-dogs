@@ -55,25 +55,40 @@ pub fn type_from_string(value: String) -> Result(AlertType, Nil) {
   }
 }
 
+/// How far the point that raised a safe zone alert was from the zone.
+pub type ZoneDistance {
+  /// Circles: the distance from the zone's center.
+  FromCenter(metres: Float)
+  /// Polygons: the distance from the polygon, which is 0 inside it.
+  FromBoundary(metres: Float)
+}
+
 /// Build the human readable message stored with a safe zone alert: "entered"
-/// for `EnteredSafeZone`, "left" otherwise. Battery alert messages are built
-/// by `battery.alert_message`.
+/// for `EnteredSafeZone`, "left" otherwise, followed by where the point was:
+/// its distance from a circle's center, its distance outside a polygon's
+/// boundary when it left, or "inside the boundary" when it entered a
+/// polygon. Battery alert messages are built by `battery.alert_message`.
 pub fn message(
   alert_type: AlertType,
   device_name device_name: String,
   zone_name zone_name: String,
-  distance_m distance_m: Float,
+  distance distance: ZoneDistance,
 ) -> String {
-  let action = case alert_type {
-    EnteredSafeZone -> " entered safe zone '"
-    _ -> " left safe zone '"
+  let #(action, entered) = case alert_type {
+    EnteredSafeZone -> #(" entered safe zone '", True)
+    _ -> #(" left safe zone '", False)
   }
-  device_name
-  <> action
-  <> zone_name
-  <> "' ("
-  <> float.to_string(float.to_precision(distance_m, 1))
-  <> " m from center)"
+  let position = case distance, entered {
+    FromCenter(metres), _ -> metres_text(metres) <> " from center"
+    FromBoundary(_), True -> "inside the boundary"
+    FromBoundary(metres), False ->
+      metres_text(metres) <> " outside the boundary"
+  }
+  device_name <> action <> zone_name <> "' (" <> position <> ")"
+}
+
+fn metres_text(metres: Float) -> String {
+  float.to_string(float.to_precision(metres, 1)) <> " m"
 }
 
 pub fn to_json(alert: Alert) -> Json {

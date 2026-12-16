@@ -157,6 +157,18 @@ stack, using only the Python standard library:
 8. Edits the safe zone (resize and rename, disable, enable) and acknowledges
    the low battery alert twice (idempotent).
 9. Rotates the token: the old token gets `403`, the new one `201`.
+10. Polygon safe zones, on a second (private) device it deletes at the end:
+    invalid rings get `400` (unclosed, fewer than 4 entries, more than 256, a
+    bowtie, collinear points, a repeated vertex, 180 degrees or wider, out of
+    range, larger than half the Earth according to PostGIS, `radius_m` with
+    `shape: "polygon"`, `vertices` on a circle). A concave L and a 0.2 degree
+    ring across the antimeridian near Fiji, each sent clockwise and
+    counter-clockwise, come back closed and counter-clockwise. For each, two
+    points inside, one outside (in the L's notch, ~137 m from the boundary;
+    at 179.5 degrees, ~42.6 km away) with `exited_safe_zone`, a late point
+    inside with no alert, then `entered_safe_zone`. Moving a polygon's
+    vertices resets its state (the next point is a baseline, not an exit), a
+    rename does not, and circle fields or a shape change get `400`.
 
 Around those steps it checks tenant isolation and the community map:
 
@@ -220,6 +232,12 @@ client built on the Python standard library. It:
    decoy it must have received one update and one removal, and none of Owner
    A's private events.
 
+In step 10 it also opens the polygon device's own socket and asserts that it
+received exactly that device's events, in order and identical to the REST
+responses: `device_updated`, every `safe_zone_created` / `safe_zone_updated`
+(carrying the `shape` and the closed `vertices` ring), `telemetry` and
+`safe_zone_deleted`.
+
 ## Live map
 
 Open <http://localhost:8080/>. Without a session the page shows a sign-in
@@ -246,18 +264,33 @@ internet access.
 - **Connection indicator:** shows `Live`, `Reconnecting...` (exponential
   backoff from 0.5 s up to 10 s), `Offline` (browser offline) or `Signed out`.
 - **Devices panel:** a card per device with a status badge (`Inside`,
-  `Outside`, or `No fix`), battery, distance to the nearest safe zone center,
-  and time of the last fix; `Private` and `Lost only` pets carry a chip. Click
+  `Outside`, or `No fix`), battery, distance to the nearest safe zone (from a
+  circle's center; for a polygon, `Inside` or the distance outside its
+  boundary), and time of the last fix; `Private` and `Lost only` pets carry a chip. Click
   a card to select the device and zoom to it. `Follow` (on by default) keeps
   the selected device centered as fixes arrive; dragging the map turns it off.
 - **Inspector** (selected device): tracking mode, intervals, **Community map
   sharing** (`Community`, `Lost only`, `Private`, plus **Approximate location
-  (~150 m)**, saved with `PATCH /api/v1/devices/:id/sharing`), safe zones,
-  token rotation, and deletion. Sharing changes made in another tab arrive as
+  (~150 m)**, saved with `PATCH /api/v1/devices/:id/sharing`), safe zones
+  (`150 m radius` or `Polygon · 5 vertices`), token rotation, and deletion. Sharing changes made in another tab arrive as
   `device_updated` and update the controls live.
 - **Map:** a colored marker per device with a details popup, the GPS trail,
-  an accuracy ring, and safe zone circles drawn at their real radius. A zone
-  is green while its device is inside it and red while it is outside.
+  an accuracy ring, and safe zones: circles at their real radius and polygons
+  along their vertices. A zone is green while its device is inside it and red
+  while it is outside.
+- **Safe zone editor** (**Safe Zone** in the inspector's zone list, or a
+  zone's pencil button): a **Circle | Polygon** shape switch, which is locked when editing an
+  existing zone. A circle is a center (click the map or drag the pin) and a
+  radius. A polygon is drawn point by point: click the map to add points
+  (**Add point at map center** works too), drag a point to move it, click
+  **+** on an edge to insert one, right-click a point to remove it, and click
+  the first point or **Close shape** to finish; **Undo point** and **Clear
+  points** start over. The outline and the vertex count update live, and a
+  ring that crosses itself, has too few points, repeats a point, has no area,
+  or spans 180 degrees or more turns red with the reason under the form and
+  cannot be saved. Errors the server returns (`400`) are shown in the same
+  place. Polygons may cross the antimeridian. Editing a polygon loads its
+  points and fits the map to them; saving sends only what changed.
 - **Community layer:** other owners' pets from `GET /api/v1/community/pets`,
   kept live by `community_pet_updated` / `community_pet_removed`. An
   approximate pet is a teal paw pin inside a dashed ~150 m circle (drawn below
@@ -626,8 +659,21 @@ immediately. Both responses carry `Cache-Control: no-store`.
 curl -X POST http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones \
   -H 'Content-Type: application/json' \
   -d '{"name": "Home Yard", "center_lat": -34.6037, "center_lng": -58.3816, "radius_m": 150}'
-# 201 {"id":"...","device_id":"...","name":"Home Yard","center_lat":-34.6037,
-#      "center_lng":-58.3816,"radius_m":150.0,"active":true,"created_at":"..."}
+# 201 {"id":"...","device_id":"...","name":"Home Yard","shape":"circle",
+#      "center_lat":-34.6037,"center_lng":-58.3816,"radius_m":150.0,
+#      "active":true,"created_at":"..."}
+
+# A polygon: a closed ring of {lat, lng} vertices (the last one repeats the first).
+curl -X POST http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones \
+  -H 'Content-Type: application/json' \
+  -d '{"name": "Park", "shape": "polygon", "vertices": [
+        {"lat": -34.610, "lng": -58.390}, {"lat": -34.610, "lng": -58.386},
+        {"lat": -34.6085, "lng": -58.386}, {"lat": -34.6085, "lng": -58.3885},
+        {"lat": -34.606, "lng": -58.3885}, {"lat": -34.606, "lng": -58.390},
+        {"lat": -34.610, "lng": -58.390}]}'
+# 201 {"id":"...","device_id":"...","name":"Park","shape":"polygon",
+#      "vertices":[{"lat":-34.61,"lng":-58.39}, ..., {"lat":-34.61,"lng":-58.39}],
+#      "active":true,"created_at":"..."}
 
 curl http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones   # {"safe_zones": [...]}
 
@@ -639,21 +685,51 @@ curl -X PATCH http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones/$ZONE_I
 curl -X DELETE http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones/$ZONE_ID
 ```
 
+A zone is a `circle` (the default when `shape` is omitted, so existing clients
+keep working unchanged) or a `polygon`. Responses always include `shape`, plus
+`center_lat`, `center_lng`, and `radius_m` for a circle or `vertices` for a
+polygon, never both. Sending the other shape's fields returns `400`
+(`vertices` without `shape: "polygon"`, or `center_lat`, `center_lng`,
+`radius_m` with it), as does any other `shape`.
+
 Validation rules:
 
 - `center_lat` must be in `[-90, 90]` and `center_lng` in `[-180, 180]`.
 - `radius_m` must be in `(0, 100000]` metres.
+- `vertices` must be an explicitly closed ring of 4 to 256 entries (3 to 255
+  distinct vertices plus the first one repeated at the end), with every
+  `lat` in `[-90, 90]` and `lng` in `[-180, 180]`. The ring may not repeat a
+  vertex (consecutively or anywhere else), touch or cross itself (including
+  T-junctions and edges doubling back over each other), or enclose (nearly)
+  zero area. It may cross the antimeridian (an edge whose longitudes differ by
+  more than 180 degrees goes the short way across it), but it must span less
+  than 180 degrees of longitude. PostGIS then checks the ring again
+  (`ST_IsValid`) and its area on the sphere, which must be greater than 0 and
+  less than half of the Earth's surface. A failed check is a `400` with the
+  reason, never a `500`.
+- Either orientation is accepted. Polygons are stored and returned
+  counter-clockwise (`ST_ForcePolygonCCW`), starting at the same vertex, with
+  longitudes in `[-180, 180]`.
 - Numbers may be sent as JSON integers or floats.
 
-`PATCH` accepts any non-empty subset of `name`, `center_lat`, `center_lng`,
-`radius_m`, and `active`, validated with the same rules. Unknown fields, wrong
-types, and `null` values return `400`; the read-only `id`, `device_id`, and
-`created_at` are ignored. The PostGIS `center` is recomputed from the merged
-coordinates. When the center, radius, or `active` flag changes, the zone's
-stored inside/outside state is cleared, so the next point for that zone sets a
-new baseline without an alert (a zone that moved or was re-enabled does not
-report a crossing the pet never made). A missing device or a zone of another
-device returns `404`.
+`PATCH` accepts any non-empty subset of `name`, `active`, and the current
+shape's geometry fields: `center_lat`, `center_lng`, and `radius_m` for a
+circle, `vertices` (a whole new ring) for a polygon, validated with the same
+rules. The other shape's fields return `400`. `shape` is read-only: echoing
+the current shape is allowed, changing it returns `400` (delete the zone and
+create a new one instead). Unknown fields, wrong types, and `null` values
+return `400`; the read-only `id`, `device_id`, and `created_at` are ignored.
+The PostGIS `center` (circles) or `boundary` (polygons) is recomputed from
+the merged fields. When the geometry or the `active` flag changes, the zone's
+stored inside/outside state is cleared in the same transaction, so the next
+point for that zone sets a new baseline without an alert (a zone that moved
+or was re-enabled does not report a crossing the pet never made). A missing
+device or a zone of another device returns `404`.
+
+Polygons are stored as `GEOGRAPHY(POLYGON, 4326)` in `safe_zones.boundary`
+(GIST-indexed), so their edges are great-circle arcs; over the distances of a
+safe zone they match the straight lines drawn on the map to well under a
+metre.
 
 Deleting a zone keeps its past alerts, with `safe_zone_id` set to `null`.
 
@@ -697,6 +773,12 @@ curl -X POST http://localhost:8080/api/v1/telemetry \
 }
 ```
 
+For a circle, `distance_m` is the distance to its center and the alert message
+says `(345.2 m from center)`. For a polygon, `distance_m` is `0` inside and the
+distance to the nearest edge outside, and the messages say
+`Luna left safe zone 'Park' (137.0 m outside the boundary)` and
+`Luna entered safe zone 'Park' (inside the boundary)`.
+
 `config` is the device's current configuration, piggybacked so the collar
 picks up changes on its next upload. A duplicate `(device_id, recorded_at)`
 returns:
@@ -729,8 +811,10 @@ Ingestion runs in a single transaction:
 3. Insert the point with `ON CONFLICT DO NOTHING`. A duplicate
    `(device_id, recorded_at)` returns `409`, and neither geofences nor the
    battery are evaluated again.
-4. Measure the stored point against every active safe zone with
-   `ST_DWithin` / `ST_Distance` on `geography` (metres, WGS 84).
+4. Measure the stored point against every active safe zone on `geography`
+   (metres, WGS 84): `ST_DWithin` / `ST_Distance` to the center of a circle,
+   `ST_Covers` / `ST_Distance` to the boundary of a polygon (a point on the
+   boundary is inside; `distance_m` is `0` inside a polygon).
 5. Compare the result with each zone's last known state in `safe_zone_states`:
 
    | Prior state | Observation | Effect |
@@ -1037,7 +1121,8 @@ INFO Applied migration 001_initial_schema
 INFO Applied migration 002_drop_redundant_telemetry_index
 INFO Applied migration 003_device_config_auth_and_battery_alerts
 INFO Applied migration 004_owners_sessions_and_community_map
-INFO Database schema is up to date: 4 migration(s) applied now, 0 already applied
+INFO Applied migration 005_polygon_safe_zones
+INFO Database schema is up to date: 5 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -1065,10 +1150,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/005_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/006_add_device_notes.sql`:
 
    ```sql
-   -- 005: free-form notes per device.
+   -- 006: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -1077,7 +1162,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 005_add_device_notes`.
+   reports `Applied migration 006_add_device_notes`.
 
 Rules for migration files:
 

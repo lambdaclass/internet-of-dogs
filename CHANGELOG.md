@@ -16,7 +16,7 @@ which.
 
 ## [Unreleased]
 
-Everything on `main` from `08fe8f9` to `4aaaf5d` (2026-12-11 to 2026-12-16).
+Everything on `main` from `08fe8f9` to `6edd88a` (2026-12-11 to 2026-12-16).
 
 ### Added
 
@@ -588,6 +588,104 @@ Everything on `main` from `08fe8f9` to `4aaaf5d` (2026-12-11 to 2026-12-16).
   provisioning over USB, the CA upload into a real SIM7080G, and mode
   switching against a live backend are all unverified.
 
+**Firmware, Milestone M6 (software half; hardware bring-up and 72 h soak pending)** ([#27]; details in [firmware/README.md](firmware/README.md#watchdogs-brown-out-and-ota-m6))
+
+- `storage::ota`: a dual-slot OTA engine in the ESP-IDF layout (`app0`,
+  `app1`, and the 8 KiB `otadata` partition), generic over any NOR flash.
+  - `OtaSlot`, `OtaImageState` (`New`, `PendingVerify`, `Valid`, `Invalid`,
+    `Aborted`, `Undefined`), and `OtaSelectEntry`, the 32 B
+    `esp_ota_select_entry_t`. `otadata_crc32` is ESP-IDF's CRC-32 of the
+    `ota_seq` bytes, with an initial value of 0 (so not the IEEE CRC-32),
+    checked against esp-bootloader-esp-idf 0.6.0's vectors. As in the
+    bootloader, the valid, bootable copy with the highest `ota_seq` is
+    active, and the second copy wins a tie.
+  - `OtaDataStore`: `inspect`; `check_update_allowed`, which refuses an
+    update while the running slot is still `New` or `PendingVerify`,
+    because the other slot then holds the image a rollback boots;
+    `select_next_slot`, which activates a slot by rewriting only the
+    inactive copy; `confirm_boot`, `mark_current_valid`, and
+    `mark_current_invalid_and_rollback`, which refuses a rollback that is
+    not certain to boot the other slot; and `simulate_bootloader_boot`, a
+    host model of the ESP-IDF v5 bootloader with rollback enabled, writes
+    included, which only the tests and `host-sim` call.
+  - `OtaWriter`: refuses to target the running slot before any flash
+    access, checks the `0xE9` image magic, erases each sector right before
+    its first write, and verifies the SHA-256 on the stream and again on a
+    full read-back from flash. Any failure leaves `otadata` untouched.
+  - `tests/ota_power_loss.rs`: a power cut at every flash write and erase
+    of seven `otadata` operations (two activations, a confirmation, two
+    forced rollbacks, and the bootloader's own `New` to `PendingVerify` and
+    `PendingVerify` to `Aborted` writes), in all three tear modes, once with
+    1-byte and once with 4-byte reads (2 x 42 crash replays). After every
+    cut, the simulated bootloader must boot a slot that holds a complete,
+    verified image. The file also cuts power during an image write.
+- `sim7080g`: HTTPS `GET` downloads.
+  - `Modem<T, C, CellularActive>::http_get_with` sends
+    `AT+SHREQ="<path>",1` (`HttpMethod::Get`, defined since M0 but unused
+    until now; `HttpMethod::as_str` is new) and streams the body in 512 B
+    `AT+SHREAD` blocks into a new `DownloadSink`, which may `.await`
+    between two blocks. A body above the caller's `max_bytes` is refused
+    from its announced length before any of it is read; there is no 16 KiB
+    scan cap; `AT+SHDISC` is sent before the request and before returning,
+    success or not. Every `BodySink` is also a `DownloadSink`.
+  - `ModemSession::http_get_stream` takes the modem from any state through
+    `Idle` to `CellularActive` and back to `Idle` whether the download
+    worked or not, keeping RF exclusivity, and recovers it if the detach
+    fails.
+  - `SimModem` serves `GET` with a configurable status and body (`SimBody`:
+    fixed bytes, or a generated ESP app image of any length) and can drop
+    the PDP context mid-download or corrupt one byte of the body.
+- Board crate (`boards/lilygo-t-sim7080g-s3`):
+  - `src/watchdog.rs`: a two-layer hardware watchdog, armed on every boot
+    before the boot is inspected. The phase watchdog (`TIMG0` MWDT, 45 s,
+    `ResetSystem`) is fed at every progress boundary. The wake ceiling (the
+    RTC watchdog, 300 s, `ResetCore`) is configured after `enable()`, which
+    would otherwise select a reset that loses RTC slow memory, and only
+    `AttendedWatchdogs`, lent to bench mode and the USB maintenance window,
+    can feed it, so a provisioned wake cannot. Both are disabled before deep
+    sleep and before an intentional software reset.
+  - `src/flash.rs`: the `otadata`, `app0`, and `app1` partitions, matched on
+    their raw type and subtype; the booted slot, from `booted_partition()`;
+    and a guard that refuses the app partitions while
+    `esp_storage::flash_encryption()` reports encryption on, because the OTA
+    writer only writes plaintext.
+  - `src/ota.rs`: `OtaBootGate`, which forces a full boot while the running
+    image is `PendingVerify` or `New`, then marks it `Valid` if every
+    self-test passed, the PMU came up, and the stores mounted, or `Invalid`
+    followed by `software_reset` into the previous slot; and
+    `apply_ota_from_modem`, which downloads into the inactive slot,
+    verifies the image, and activates it. No production path calls it yet.
+  - `src/stack.rs`: `StackMonitor`, a sampling stack high-water monitor
+    without `unsafe`, logged before every sleep.
+  - The `bench-wdt-test` and `bench-ota-rollback-test` features, and two
+    M6 on-target self-tests (`ota_lifecycle`, `session_http_get`).
+- `host-sim`: `tests/ota.rs` (7 tests). A cellular OTA download over
+  `SimModem` into the inactive slot, checked by the read-back SHA-256,
+  activated, and confirmed from `PendingVerify` to `Valid` by the boot
+  gate, with a second update refused while the first is unconfirmed; a
+  failed boot gate rolled back; an image that hangs before its gate rolled
+  back after the watchdog reset; six bad downloads (a byte corrupted in
+  transit, a wrong expected SHA-256, a body that is not an ESP image, one
+  larger than the slot, a PDP drop mid-download, and a `404`) that leave
+  `otadata` untouched; a bit flipped in flash caught by the read-back; and
+  `RtcState`, the queue, and the config surviving watchdog and brown-out
+  resets, including a brown-out torn into a queue write in every tear mode.
+  The `deep_sleep` model gains `SimChip::brownout` for it.
+- [firmware/README.md](firmware/README.md#watchdogs-brown-out-and-ota-m6):
+  the watchdogs, brown-out handling, OTA and its boot gate, the stack
+  monitor, and the streaming `GET`; a table of one wake's timeouts against
+  the 300 s ceiling; the two bench features; and a production flash
+  encryption guide with its eFuse warnings.
+- Verified on the host and by a Docker Xtensa cross-compile only. Not yet
+  run on physical ESP32-S3 hardware: a watchdog or brown-out reset, an OTA
+  update or rollback, and the stack high-water marks are all unverified.
+  Rolling back an image that hangs or panics before its boot gate needs a
+  bootloader built with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, which
+  ESP-IDF leaves off by default; whether the one espflash bundles has it is
+  unconfirmed. The backend has no firmware endpoint yet, and flash
+  encryption stays off until the OTA writer, `otadata`, and the `config`
+  store use encrypted `esp-storage` reads and writes.
+
 ### Changed
 
 - Backend schema management: the first-boot init script was replaced by
@@ -680,6 +778,20 @@ Everything on `main` from `08fe8f9` to `4aaaf5d` (2026-12-11 to 2026-12-16).
   flash holds no usable record. `storage::ConfigStore` now holds several
   keyed records in that partition: the device config, provisioning, and
   the CA certificate chunks, metadata, and sync marker ([#22]).
+- [ROADMAP.md](ROADMAP.md) and this changelog were synced through `4aaaf5d`
+  ([#16] through [#23], [#25], and [#26]) ([#24]).
+- `storage::console::ProvisioningConsole`: `with_firmware_info` adds a
+  firmware line to `status`, which the board fills with its version, the
+  running OTA slot, and the `otadata` state; the console only prints it
+  ([#27]).
+- Board crate: `PartitionFlash` feeds the phase watchdog after every ROM
+  flash operation, and `BoardModemControl` in every delay and every 5 s
+  while a modem command waits on its deadline. `run_self_tests` returns
+  whether every self-test passed, so `OtaBootGate` can fail closed into a
+  rollback. A panic handler that hangs before its reset is now reset by
+  the phase watchdog within 45 s; before, no watchdog ran ([#27]).
+- [firmware/README.md](firmware/README.md): the status, the test table, the
+  bench features, the image sizes, and the roadmap now cover M6 ([#27]).
 
 ### Removed
 
@@ -724,11 +836,12 @@ Everything on `main` from `08fe8f9` to `4aaaf5d` (2026-12-11 to 2026-12-16).
 Rows follow merge order on `main`: [#4] merged before [#2]. [#9] and [#10]
 merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
 `dc4e893`, [#12] (`476661b`) between `dc4e893` and `9379c1d`, [#14]
-(`33c9fb2`) and [#15] (`c08073b`) between `9379c1d` and `b18b977`, and [#17]
+(`33c9fb2`) and [#15] (`c08073b`) between `9379c1d` and `b18b977`, [#17]
 (`c3b55e1`) and [#19] (`301354a`) between `b18b977` and `7e6d565`, in that
-order. They change only documentation (and, in [#19], CAD files and an
-image), with no tests, image size, or CI jobs, so they have no rows. All
-three CI jobs are green on `c3b55e1` and `301354a`. From `5f8f646` ([#23])
+order, and [#24] (`cf0e034`) between `4aaaf5d` and `6edd88a`. They change
+only documentation (and, in [#19], CAD files and an image), with no tests,
+image size, or CI jobs, so they have no rows. All three CI jobs are green on
+`c3b55e1` and `301354a`, and all four on `cf0e034`. From `5f8f646` ([#23])
 on, CI has four jobs; the last column gives the red ones by name.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
@@ -748,6 +861,7 @@ on, CI has four jobs; the last column gives the red ones by name.
 | `a73fef9` | [#22] M5 (software half) | 501 + 9 doctests | 55 (none added) | 2 x 6,702, plus 2 x 906 over the `config` partition | 681,648 B (21.67 %) | 301 | 4: 3 green; `vopr-e2e` red |
 | `178098a` | [#26] `host-sim` owner sessions | 508 + 9 doctests | 55 (none added) | unchanged | unchanged | 301 | 4, green |
 | `4aaaf5d` | [#25] `DEMO_MODE` production guard | unchanged | unchanged | unchanged | unchanged | 303 | 4, green |
+| `6edd88a` | [#27] M6 (software half) | 559 + 10 doctests | 55 (none added) | 2 x 6,702, plus 2 x 906 over `config`, plus 2 x 42 over `otadata` | 706,144 B (22.45 %) | 303 | 4: `firmware-host` green; `backend-unit`, `backend-e2e`, and `vopr-e2e` red (Docker Hub pull failure) |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
@@ -766,7 +880,12 @@ left the image unchanged. From V4 to M5 ([#22]), firmware gained 44 tests
 (28 in `storage`, 5 in `tracker-core`, 5 in `sim7080g`, 6 in `host-sim`),
 1 doctest (in `storage`), and no property tests, and the image grew by
 183,376 B (+5.83 percentage points of `app0`) over the M4 image. [#26]
-added 7 `host-sim` tests. From the backend prototype to migrations, the
+added 7 `host-sim` tests. M6 ([#27]) added 51 firmware tests (27 in
+`storage`, 17 in `sim7080g`, 7 in `host-sim`), 1 doctest (in `storage`), and
+no property tests to the 508 + 9 doctests at `4aaaf5d`, and the image grew
+by 24,496 B (+0.78 percentage points of `app0`) over the M5 image
+(681,648 B), which [#26] and [#25] left unchanged. From the backend
+prototype to migrations, the
 backend gained 43 tests; B1 added 78 more, V2 21, owner auth and the
 community API ([#20]) 69, the community map UI and demo accounts ([#21]) 3,
 and the `DEMO_MODE` production guard ([#25]) 2. Percentage-point deltas are
@@ -774,6 +893,29 @@ computed from the byte counts, not from the rounded percentages.
 
 Where each number comes from:
 
+- **Firmware tests at `6edd88a` ([#27]):** measured for this changelog by
+  running `cargo test --workspace --locked` on the host (rustc 1.99.1) in
+  this sync's working tree, whose `firmware/` and `protocol/` trees are
+  identical to `6edd88a`: 569 passed (559 tests plus 10 doctests), 0 failed,
+  0 ignored. By crate: `tracker-core` 155 (82 unit, plus `properties` 29,
+  `protocol_vectors` 11, `wake_cycle` 33; unchanged), `sim7080g` 181 (170
+  unit, plus `protocol_vectors` 11), `storage` 96 (79 unit, plus
+  `config_power_loss` 2, `ota_power_loss` 6, `power_loss` 2, `properties`
+  7), `axp2101` 42 (unchanged), `host-sim` 85 (40 library units, plus
+  integration tests: `deep_sleep` 10, `e2e_mock` 2, `ota` 7, `provisioning`
+  6, `scenario` 8, `smoke` 5, `vopr_mock` 7). The doctests are 7 in
+  `sim7080g` (4 of them `compile_fail`), 1 in `axp2101`, and 2 in `storage`
+  (the new one is the `otadata_crc32` example). [#27] reports "552
+  unit/integration tests + 10 doctests" (562 passed), taken on its branch
+  (`e4d2221`), which is based on `a73fef9` and so lacks the 7 `host-sim`
+  tests of [#26]: 552 + 7 = 559, and 562 + 7 = 569.
+  [firmware/README.md](firmware/README.md) at `6edd88a` repeats the
+  branch's 552. Also quoted from [#27], not reproduced for this changelog:
+  `cargo +1.100.0 clippy --workspace --all-targets --locked -- -D warnings`
+  passed with 0 warnings; `cargo +esp test --workspace --locked` passed in
+  the pinned Rust 1.95 image (`espressif/idf-rust:esp32s3_1.95.0.0`); and no
+  `unsafe` in any of the 104 `.rs` files under `firmware/crates/`,
+  `firmware/boards/`, and `firmware/tools/`.
 - **Firmware tests at `4aaaf5d`, `178098a` ([#26]), `a73fef9` ([#22]), and
   `5f8f646` ([#23]):** measured for this changelog by running
   `cargo test --workspace --locked` on the host (rustc 1.99.1), at
@@ -851,7 +993,7 @@ Where each number comes from:
   where every request's TCP connection left a socket in `TIME_WAIT`). After
   the last code change, 100 random seeds x 60 wakes passed in 1.4 s, using
   at most 70 % of any run's convergence bound.
-- **VOPR curated seeds on `main` ([#22], [#26]):** measured for this
+- **VOPR curated seeds on `main` ([#22], [#26], [#27]):** measured for this
   changelog with
   `host-sim vopr --mock --wakes 50 --check-determinism --concurrency-check`.
   At `5f8f646` and at [#26]'s branch commit `3f82945`, the five seeds give
@@ -872,11 +1014,16 @@ Where each number comes from:
   - `0x5eed0004` (mix):
     `52d33b6f50ad46aff7e4b43f4e7f2d90a6db8bc3daf9eecaff6d984f638cd362`
 
-  The local mock run at `4aaaf5d` gives these hashes, and so do the CI
-  `vopr-e2e` runs against the Compose backend on `178098a` and `4aaaf5d`
-  (read from the job logs). In both CI runs `psql` found 383 telemetry rows,
-  383 distinct `(device_id, recorded_at)`, 7 devices, 97 alerts, and no
-  future-dated row.
+  The local mock runs at `4aaaf5d` and `6edd88a` give these hashes, and so
+  do the CI `vopr-e2e` runs against the Compose backend on `178098a`,
+  `4aaaf5d`, and `cf0e034` (read from the job logs). In all three CI runs
+  `psql` found 383 telemetry rows, 383 distinct `(device_id, recorded_at)`,
+  7 devices, 97 alerts, and no future-dated row. [#27] changes no
+  `tracker-core` code, and it refactors the `sim7080g` `POST` steps (the
+  session set-up and the request are now shared with the new `GET`); the
+  five traces are unchanged by it. CI `vopr-e2e` on `6edd88a` stopped
+  before the simulation (see CI jobs below), so no CI run has checked these
+  hashes against the Compose backend at `6edd88a`.
 - **Firmware tests at `7e6d565` ([#18]):** measured for this changelog by
   running `cargo test --workspace --locked` on the host (rustc 1.99.1) at
   `9dcf0b4`, whose `firmware/` and `protocol/` trees are identical to
@@ -927,10 +1074,11 @@ Where each number comes from:
   `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`), and 55 at
   `7e6d565` (29 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`;
   matching the "55 `proptest` suites" reported in [#18]). V2 ([#16]) adds
-  none, and neither do [#23], [#22], and [#26]: the count is 55, by crate
-  as at `7e6d565`, at `5f8f646`, `a73fef9`, and `178098a` (and `4aaaf5d`,
-  whose firmware tree is identical), matching the "55 `proptest` suites"
-  reported in [#22]. They run as part of the measured totals above.
+  none, and neither do [#23], [#22], [#26], and [#27]: the count is 55, by
+  crate as at `7e6d565`, at `5f8f646`, `a73fef9`, `178098a` (and `4aaaf5d`,
+  whose firmware tree is identical), and `6edd88a`, matching the "55
+  `proptest` suites" reported in [#22] and [#27]. They run as part of the
+  measured totals above.
 - **Power-loss replays:** `storage/tests/power_loss.rs` runs a 690-operation
   workload and cuts power at each of its 2,234 flash writes and erases, in
   three tear modes (6,702 replays). It does this once with 1-byte and once with
@@ -945,14 +1093,29 @@ Where each number comes from:
   cut at each of 302 flash operations in three tear modes (906 replays, 54
   of them in the best-effort cleanup of stale CA chunks), again once with
   1-byte and once with 4-byte reads. That is 2 x 906 (measured), matching
-  [#22].
+  [#22]. [#27] changes `storage` again (the new `ota` module and the
+  console's firmware line); run with `--nocapture` at `6edd88a`, both tests
+  print the same figures as at `a73fef9` (measured). [#27] also adds
+  `storage/tests/ota_power_loss.rs`: seven `otadata` operations
+  (activating `app1` next to the bootloader's `ota_seq` 1 and next to two
+  populated copies, confirming a pending `app1`, rolling back a pending
+  `app0` to `app1` and a pending `app1` with no copy behind it to the
+  bootloader's `app0` fallback, and the bootloader's own `New` to
+  `PendingVerify` and `PendingVerify` to `Aborted` writes). Each rewrites
+  one copy, an erase and a write, so it has 2 cut points, each replayed in
+  three tear modes: 7 x 2 x 3 = 42 replays, once with 1-byte and once with
+  4-byte reads, so 2 x 42 = 84. The test asserts that total and passes in
+  the 569 above (measured).
 - **Backend tests:** the number of `gleeunit` test functions in the tree at
   each commit, matching the passing counts reported in [#2] (87), [#5]
   (130), and [#7] (208). Not re-run for this changelog. Neither [#8] nor
   [#13] touches `backend/`, so `dc4e893` and `9379c1d` have the same 208.
   Neither does [#18], so `7e6d565` has the same 229 as `b18b977`. Nor do
   [#23], [#22], and [#26], so `5f8f646`, `a73fef9`, and `178098a` have the
-  same 301 as `9dcf0b4`.
+  same 301 as `9dcf0b4`. Nor do [#24] and [#27]: the `backend/` and
+  `protocol/` trees of `6edd88a` are identical to those of `4aaaf5d`, so it
+  has the same 303 (not re-run; CI `backend-unit` did not get to its tests
+  on `6edd88a`, see CI jobs).
 - **Backend tests at `9379c1d`, `b18b977` ([#16]), `47cf946` ([#20]), `9dcf0b4`
   ([#21]), and `4aaaf5d` ([#25]):** at `9379c1d`, `gleam test` in the pinned
   Gleam image (source bind-mounted) reported 208 passed, no failures
@@ -1022,7 +1185,17 @@ Where each number comes from:
   - `178098a` ([#26]) and `4aaaf5d` ([#25]): all four green. Since
     `178098a`, CI therefore runs firmware-encoded requests against the real
     backend and database, which before V4 had run only locally ([#13]).
-  - `vopr-nightly.yml` had no run on GitHub Actions at `4aaaf5d`.
+  - `cf0e034` ([#24]): all four green.
+  - `6edd88a` ([#27], run `49904251295`, first attempt): `firmware-host`
+    green. `backend-unit`, `backend-e2e`, and `vopr-e2e` red before any
+    test ran, on Docker Hub image pulls, with their test steps skipped:
+    `backend-unit` in `docker/setup-buildx-action` while pulling
+    `moby/buildkit:buildx-stable-1` (`authentication required - incorrect
+    username or password`), `backend-e2e` while pulling
+    `timescale/timescaledb-ha:pg17-all` (`429 Too Many Requests` from
+    `auth.docker.io`), and `vopr-e2e` while pulling the same image
+    (`authentication required`). [#27] changes no file under `backend/`.
+  - `vopr-nightly.yml` had no run on GitHub Actions at `6edd88a`.
 - **Xtensa image sizes:** quoted from [#4], [#6], [#8], [#13] (463,856 B,
   14.75 % of `app0`), and [#18] (498,272 B, 15.84 % of `app0`, with 80 B of
   `.rtc_slow.persistent`), which ran `espflash save-image` in local Docker
@@ -1036,18 +1209,29 @@ Where each number comes from:
   merge of `main` (`485210c`) changed no file under `firmware/crates/` or
   `firmware/boards/`, so the figure holds at `a73fef9`. [#23] and [#26]
   change only `host-sim`, scripts, CI, and documentation, and [#25] only the
-  backend, so their rows say "unchanged". CI does not build the Xtensa image
-  yet (ROADMAP gap 3, milestone V1).
+  backend, so their rows say "unchanged". [#27] reports 706,144 B (22.45 %
+  of `app0`) for the default generic image (runtime provisioning), quoted
+  the same way, and four more builds: the build-time `PET_TRACKER_*`
+  fallback, 706,752 B (22.47 %); `--features bench-wdt-test`, 706,752 B
+  (22.47 %); `--features bench-ota-rollback-test`, 706,256 B (22.45 %); and
+  `--features bench-deep-sleep,bench-panic-test`, 706,672 B (22.46 %). Its
+  branch is based on `a73fef9`, and its merge brought in no change under
+  `firmware/crates/` or `firmware/boards/` (only [#26]'s `host-sim`
+  changes), so the figure holds at `6edd88a`. CI does not build the Xtensa
+  image yet (ROADMAP gap 3, milestone V1).
 - **Browser checks:** the 82 headless Chromium checks for F1 are quoted from
   [#7], and the 22 headless browser assertions for the sign-in and community
   map UI (0 JavaScript, console, or CSP errors) from [#21]. Both ran
   locally. Not reproduced for this changelog, and not in CI (ROADMAP
   milestone F2).
 - **Not verified at any commit:**
-  - physical ESP32-S3 hardware, including everything M4 and M5 need from it
-    (RTC memory retention across deep sleep, the wake sources, the
+  - physical ESP32-S3 hardware, including everything M4, M5, and M6 need
+    from it (RTC memory retention across deep sleep, the wake sources, the
     boot-loop sleep after real panics, sleep current, console provisioning
-    over USB, and the CA upload into a real SIM7080G);
+    over USB, the CA upload into a real SIM7080G, hardware watchdog resets,
+    brown-out resets under a bench supply sag, a dual-slot OTA update and a
+    bootloader rollback on silicon, production flash encryption, the 72 h
+    soak, and real stack high-water marks);
   - a live cellular network;
   - field power or TTFF measurements;
   - a scheduled `vopr-nightly.yml` run on GitHub Actions;
@@ -1080,5 +1264,7 @@ Where each number comes from:
 [#21]: https://github.com/lambdaclass/pet-tracker/pull/21
 [#22]: https://github.com/lambdaclass/pet-tracker/pull/22
 [#23]: https://github.com/lambdaclass/pet-tracker/pull/23
+[#24]: https://github.com/lambdaclass/pet-tracker/pull/24
 [#25]: https://github.com/lambdaclass/pet-tracker/pull/25
 [#26]: https://github.com/lambdaclass/pet-tracker/pull/26
+[#27]: https://github.com/lambdaclass/pet-tracker/pull/27

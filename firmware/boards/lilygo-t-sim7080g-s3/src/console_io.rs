@@ -12,7 +12,13 @@
 //!
 //! Both end in [`esp_hal::system::software_reset`] on `reboot`, or once the
 //! window closes after a successful `save`/`wipe`, so the new provisioning is
-//! resolved from scratch (a software reset is not counted as a crash).
+//! resolved from scratch (a software reset is not counted as a crash). Both
+//! run for as long as someone is typing, so they feed both watchdog layers
+//! on every poll ([`AttendedWatchdogs`]), and [`reboot`] disables them
+//! before the reset.
+//!
+//! `status` also shows the firmware line (version, OTA slot and `otadata`
+//! state) the board hands the console; the console only prints it.
 //!
 //! # Never blocks the collar
 //!
@@ -36,6 +42,8 @@ use esp_hal::usb::usb_serial_jtag::{UsbSerialJtag, UsbSerialJtagRx, UsbSerialJta
 use log::{info, warn};
 use storage::ConfigStore;
 use storage::console::{ConsoleAction, ProvisioningConsole};
+
+use crate::watchdog::AttendedWatchdogs;
 
 /// How often bench mode and the maintenance window drain the RX FIFO.
 pub const POLL_PERIOD: Duration = Duration::from_millis(20);
@@ -156,20 +164,24 @@ pub enum WindowOutcome {
 
 /// The provisioned collar's maintenance window: serves the console until
 /// [`MAINTENANCE_IDLE_TIMEOUT`] passes without input or `reboot` is
-/// entered. `pem` is the console's certificate capture buffer.
+/// entered. `pem` is the console's certificate capture buffer; `firmware`
+/// its `status` firmware line.
 pub async fn maintenance_window<F: MultiwriteNorFlash>(
     io: &mut ConsoleIo<'_>,
     store: &mut ConfigStore<F>,
     pem: &mut [u8; storage::MAX_STORED_CA_PEM_BYTES],
+    watchdogs: &mut AttendedWatchdogs<'_>,
+    firmware: &str,
 ) -> WindowOutcome {
     info!(
         "maintenance window: provisioning console on USB for {} s of inactivity",
         MAINTENANCE_IDLE_TIMEOUT.as_secs()
     );
-    let mut console = ProvisioningConsole::new(pem);
+    let mut console = ProvisioningConsole::new(pem).with_firmware_info(firmware);
     io.greet(&console);
     let mut last_input = Instant::now();
     loop {
+        watchdogs.feed();
         match io.poll(&mut console, store).await {
             Some(ConsoleAction::Reboot) => return WindowOutcome::Reboot,
             Some(ConsoleAction::Continue) => last_input = Instant::now(),
@@ -190,9 +202,10 @@ pub async fn maintenance_window<F: MultiwriteNorFlash>(
 }
 
 /// Resets the chip after giving the last reply and log line a moment to
-/// reach the host.
-pub async fn reboot() -> ! {
+/// reach the host, with both watchdogs disabled first.
+pub async fn reboot(watchdogs: &mut AttendedWatchdogs<'_>) -> ! {
     info!("console: rebooting");
     Timer::after(Duration::from_millis(100)).await;
+    watchdogs.disable_before_reset();
     esp_hal::system::software_reset()
 }

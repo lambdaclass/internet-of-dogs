@@ -338,3 +338,19 @@ fn the_token_never_comes_back_out() {
         TOKEN
     );
 }
+
+#[test]
+fn status_prints_the_firmware_line_only_when_given() {
+    let mut rig = Rig::new();
+    let (out, _, _) = session(&mut rig, &[&lines("status\n")]);
+    assert!(!out.contains("firmware:"), "{out}");
+
+    let mut console = ProvisioningConsole::new(&mut rig.pem)
+        .with_firmware_info("v0.1.0 on app1 (seq 2 -> app1, Valid)");
+    let mut out = String::new();
+    block_on(console.feed(&lines("status\n"), &mut rig.store, &mut out));
+    assert!(
+        out.contains("OK: status\r\n  firmware: v0.1.0 on app1 (seq 2 -> app1, Valid)\r\n"),
+        "{out}"
+    );
+}

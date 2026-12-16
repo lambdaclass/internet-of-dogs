@@ -29,6 +29,11 @@
 //! the board serves on USB-Serial-JTAG (and the host tests drive directly);
 //! [`sha256`] identifies the stored CA certificate.
 //!
+//! [`ota`] is the dual-slot OTA engine over the `app0`/`app1` slots and the
+//! ESP-IDF `otadata` partition: a streaming image writer with SHA-256
+//! stream and flash read-back verification, and the bootloader's slot
+//! selection, confirmation and rollback records.
+//!
 //! The crate is `#![no_std]`, allocation-free and free of `unsafe`.
 
 #![no_std]
@@ -41,6 +46,7 @@ pub mod ca_cert;
 pub mod codec;
 mod config_store;
 pub mod console;
+pub mod ota;
 pub mod provisioning;
 mod queue;
 pub mod sha256;

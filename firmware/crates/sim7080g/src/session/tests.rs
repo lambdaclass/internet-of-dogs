@@ -14,10 +14,10 @@ use tracker_core::{
 };
 
 use super::*;
-use crate::http::{MAX_HTTP_BODY_BYTES, TlsConfig};
+use crate::http::{MAX_HTTP_BODY_BYTES, SHREAD_CHUNK_BYTES, TlsConfig};
 use crate::sim::{
-    Hang, NO_FIX_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimConfig, SimControl, SimModem, SimReply,
-    SimUart,
+    Hang, NO_FIX_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimBody, SimConfig, SimControl, SimModem,
+    SimReply, SimUart, sim_image_byte,
 };
 
 type Slot<'a> = RefCell<ModemSlot<SimUart<'a>, SimControl<'a>>>;
@@ -654,4 +654,203 @@ fn run_wake_cycle_drives_the_modem_end_to_end() {
     assert_eq!(fix.battery().map(BatteryPercent::get), Some(64));
     assert!(block_on(session.power_off()).unwrap().rails_off);
     assert_eq!(session.stats().attaches, 1, "one attach for both requests");
+}
+
+// ---------------------------------------------------------------------------
+// Downloads (`http_get_stream`).
+// ---------------------------------------------------------------------------
+
+/// Keeps the body; optionally hangs the simulated modem after a block.
+#[derive(Default)]
+struct Download<'s> {
+    bytes: Vec<u8>,
+    hang_after_block: Option<(&'s SimModem, usize, Hang)>,
+}
+
+impl DownloadSink for Download<'_> {
+    fn begin(&mut self, status: u16, content_length: usize) -> usize {
+        if status == 200 { content_length } else { 0 }
+    }
+
+    async fn write_block(&mut self, block: &[u8]) -> bool {
+        self.bytes.extend_from_slice(block);
+        if let Some((sim, after, hang)) = self.hang_after_block
+            && self.bytes.len() >= after * SHREAD_CHUNK_BYTES
+        {
+            sim.set_hang(hang);
+        }
+        true
+    }
+}
+
+fn image_sim(len: u32, seed: u32) -> SimModem {
+    SimModem::new(SimConfig {
+        http_get_body: SimBody::Image { len, seed },
+        ..SimConfig::DEFAULT
+    })
+}
+
+fn image(len: u32, seed: u32) -> Vec<u8> {
+    (0..len as usize)
+        .map(|index| sim_image_byte(seed, index))
+        .collect()
+}
+
+const FIRMWARE_PATH: &str = "/api/v1/firmware/collar.bin";
+
+#[test]
+fn a_download_attaches_streams_and_leaves_the_modem_idle_and_detached() {
+    let sim = image_sim(6_000, 11);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let mut sink = Download::default();
+    let response = block_on(session.http_get_stream(FIRMWARE_PATH, 1 << 20, &mut sink)).unwrap();
+    assert_eq!((response.status, response.body_len), (200, 6_000));
+    assert!(sink.bytes == image(6_000, 11));
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    let snapshot = sim.snapshot();
+    assert!(!snapshot.pdp_active && !snapshot.http_connected && !snapshot.antenna);
+    let stats = session.stats();
+    assert_eq!((stats.power_ons, stats.attaches, stats.requests), (1, 1, 1));
+    assert_eq!(stats.last_status, Some(200));
+    assert_eq!(
+        usize::from(stats.last_reads),
+        6_000_usize.div_ceil(SHREAD_CHUNK_BYTES)
+    );
+    let log = transcript(&sim);
+    assert!(
+        log.contains("AT+SHREQ=\"/api/v1/firmware/collar.bin\",1"),
+        "{log}"
+    );
+    assert!(log.contains("AT+CNACT=0,0"), "detached:\n{log}");
+}
+
+#[test]
+fn a_download_from_gnss_stops_the_engine_first() {
+    let sim = image_sim(700, 1);
+    let idle = block_on(Modem::new(sim.uart(), sim.control()).power_on()).unwrap();
+    let gnss = block_on(idle.start_gnss()).unwrap();
+    let slot: Slot<'_> = RefCell::new(ModemSlot::Gnss(gnss));
+    let session = ModemSession::new(&slot, settings());
+    let mut sink = Download::default();
+    let response = block_on(session.http_get_stream(FIRMWARE_PATH, 700, &mut sink)).unwrap();
+    assert_eq!(response.body_len, 700);
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    let log = transcript(&sim);
+    let stop = log.find("AT+CGNSPWR=0").expect("GNSS stopped");
+    let attach = log.find("AT+CNACT=0,1").expect("attached");
+    assert!(stop < attach, "{log}");
+}
+
+#[test]
+fn a_non_200_download_is_an_answer_not_an_error() {
+    let sim = SimModem::new(SimConfig {
+        http_get_status: 404,
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let mut sink = Download::default();
+    let response = block_on(session.http_get_stream(FIRMWARE_PATH, 1 << 20, &mut sink)).unwrap();
+    assert_eq!(
+        (response.status, response.body_len, response.reads),
+        (404, 0, 0)
+    );
+    assert!(sink.bytes.is_empty());
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert_eq!(session.stats().last_status, Some(404));
+}
+
+#[test]
+fn an_oversized_download_is_refused_and_the_modem_left_idle() {
+    let sim = image_sim(50_000, 1);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let mut sink = Download::default();
+    assert_eq!(
+        block_on(session.http_get_stream(FIRMWARE_PATH, 49_999, &mut sink)),
+        Err(SessionError::Modem(ModemError::BodyTooLarge {
+            len: 50_000,
+            max: 49_999
+        }))
+    );
+    assert!(sink.bytes.is_empty());
+    assert_eq!(sim.stats().http_reads, 0);
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert!(!sim.snapshot().pdp_active);
+}
+
+#[test]
+fn a_pdp_drop_mid_download_is_recovered_by_the_next_attempt() {
+    let sim = SimModem::new(SimConfig {
+        http_get_body: SimBody::Image {
+            len: 9_000,
+            seed: 4,
+        },
+        get_drop_pdp_at: Some(4_100),
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let mut sink = Download::default();
+    assert_eq!(
+        block_on(session.http_get_stream(FIRMWARE_PATH, 1 << 20, &mut sink)),
+        Err(SessionError::Modem(ModemError::PdpDeactivated))
+    );
+    assert_eq!(sink.bytes.len(), 8 * SHREAD_CHUNK_BYTES, "partial");
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert_eq!(session.stats().last_error, Some(ModemError::PdpDeactivated));
+    assert_eq!(session.stats().hard_resets, 0);
+
+    // The caller starts over; the session re-attaches.
+    let mut sink = Download::default();
+    let response = block_on(session.http_get_stream(FIRMWARE_PATH, 1 << 20, &mut sink)).unwrap();
+    assert_eq!(response.body_len, 9_000);
+    assert!(sink.bytes == image(9_000, 4));
+    assert_eq!(session.stats().attaches, 2);
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+}
+
+#[test]
+fn a_modem_hung_mid_download_is_power_cycled_back_to_idle() {
+    let sim = image_sim(5_000, 8);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let mut sink = Download {
+        hang_after_block: Some((&sim, 3, Hang::UntilPowerCycle)),
+        ..Download::default()
+    };
+    assert_eq!(
+        block_on(session.http_get_stream(FIRMWARE_PATH, 1 << 20, &mut sink)),
+        Err(SessionError::Modem(ModemError::Timeout))
+    );
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert_eq!(session.stats().hard_resets, 1);
+
+    // A modem that dies for good mid-download is parked with its rails
+    // cut.
+    let mut sink = Download {
+        hang_after_block: Some((&sim, 1, Hang::Forever)),
+        ..Download::default()
+    };
+    assert!(block_on(session.http_get_stream(FIRMWARE_PATH, 1 << 20, &mut sink)).is_err());
+    assert_eq!(state(&slot), Some(StateKind::PoweredOff));
+    assert!(!sim.snapshot().dc3, "rails cut");
+}
+
+#[test]
+fn a_bad_download_path_is_refused_without_any_at_traffic() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let mut sink = Download::default();
+    for path in ["firmware.bin", "/a b", "/a\"b", "/a\r\nX: 1"] {
+        assert_eq!(
+            block_on(session.http_get_stream(path, 1, &mut sink)),
+            Err(SessionError::Modem(ModemError::InvalidArgument("path"))),
+            "{path:?}"
+        );
+    }
+    assert_eq!(sim.stats().commands, 0);
+    assert_eq!(state(&slot), Some(StateKind::PoweredOff));
 }

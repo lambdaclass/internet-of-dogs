@@ -28,7 +28,9 @@ pub type Config {
     /// `APP_ENV`, `"development"` by default. `"production"` enables the
     /// startup checks of `check_production` and secure cookies.
     app_env: String,
-    /// `DEMO_MODE`: advertised to the dashboard by `GET /api/v1/auth/me`.
+    /// `DEMO_MODE`: advertised to the dashboard by `GET /api/v1/auth/me`;
+    /// enables `GET /api/v1/auth/demo-accounts` and the demo user switcher.
+    /// Refused in production (see `check_production`).
     demo_mode: Bool,
     /// `COOKIE_SECURE`: whether the session cookie gets the `Secure`
     /// attribute. Defaults to `True` in production, `False` otherwise.
@@ -94,10 +96,20 @@ pub fn from_lookup(
 }
 
 /// Refuse to run in production with a missing, short, or development
-/// `SECRET_KEY_BASE`. The key seeds the community map's location fuzzing,
-/// so a guessable key would let anyone undo it. Other environments always
-/// pass.
+/// `SECRET_KEY_BASE`, or with `DEMO_MODE=true`. The key seeds the community
+/// map's location fuzzing, so a guessable key would let anyone undo it. Demo
+/// mode lists the demo accounts at `GET /api/v1/auth/demo-accounts` and turns
+/// on the dashboard's user switcher. Other environments always pass.
 pub fn check_production(config: Config) -> Result(Nil, String) {
+  use _ <- result.try(check_production_secret(config))
+  case config.app_env, config.demo_mode {
+    "production", True ->
+      Error("DEMO_MODE must not be enabled when APP_ENV=production")
+    _, _ -> Ok(Nil)
+  }
+}
+
+fn check_production_secret(config: Config) -> Result(Nil, String) {
   case config.app_env, config.secret_key_base {
     "production", None ->
       Error("SECRET_KEY_BASE must be set when APP_ENV=production")

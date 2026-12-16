@@ -6,9 +6,10 @@
 //!   transitions, power sequencing and escalating recovery.
 //! - [`gnss`]: the `+CGNSINF` parser, fix quality gates and acquisition.
 //! - [`cellular`]: LTE-M / NB-IoT attach, signal quality, PDP context.
-//! - [`http`]: HTTPS (TLS 1.2) POST through the modem's `AT+SH*` client,
-//!   with the response streamed in `AT+SHREAD=<offset>,<len>` chunks into a
-//!   [`http::BodySink`].
+//! - [`http`]: HTTPS (TLS 1.2) POST and GET through the modem's `AT+SH*`
+//!   client, with the response streamed in `AT+SHREAD=<offset>,<len>`
+//!   chunks into a [`http::BodySink`] (or, for downloads of any size such as
+//!   a firmware image, a [`http::DownloadSink`]).
 //! - [`json`]: the backend telemetry JSON encoders (single fix and the
 //!   `POST /api/v1/telemetry/batch` envelope).
 //! - [`config_json`]: the streaming extractor and strict parser of the
@@ -120,9 +121,9 @@ pub use config_json::{ConfigExtractor, ConfigParseError, parse_device_config_jso
 pub use error::ModemError;
 pub use gnss::{FixRejection, GnssCriteria, GnssParseError, GnssSample, parse_cgnsinf};
 pub use http::{
-    BodySink, HttpEndpoint, HttpMethod, HttpResponse, MAX_HTTP_BODY_BYTES, MAX_RESPONSE_SCAN_BYTES,
-    SAFE_BATCH_BODY_BYTES, SHREAD_CHUNK_BYTES, SliceSink, TELEMETRY_BATCH_PATH, TELEMETRY_PATH,
-    TlsConfig,
+    BodySink, DownloadSink, HttpEndpoint, HttpMethod, HttpResponse, MAX_HTTP_BODY_BYTES,
+    MAX_RESPONSE_SCAN_BYTES, SAFE_BATCH_BODY_BYTES, SHREAD_CHUNK_BYTES, SliceSink,
+    TELEMETRY_BATCH_PATH, TELEMETRY_PATH, TlsConfig,
 };
 pub use json::{encode_telemetry_batch_json, encode_telemetry_json, format_rfc3339_utc};
 pub use modem::{

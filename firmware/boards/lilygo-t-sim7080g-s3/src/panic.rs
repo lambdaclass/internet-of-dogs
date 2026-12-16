@@ -25,9 +25,11 @@
 //! It replaces `esp-backtrace`'s handler (feature `panic-handler` off), and
 //! uses that crate only to capture the backtrace.
 //!
-//! No watchdog runs (esp-hal disables them at init), so a handler that
-//! hangs in step 4 hangs the collar; the record of step 3 is safe either
-//! way.
+//! A handler that hangs in step 4 (a console that never drains, say) is
+//! still reset: the phase watchdog ([`crate::watchdog`], armed at boot) is
+//! not fed in here and resets the chip within 45 s. The record of step 3 is
+//! safe either way, and the next boot counts the panic once (the watchdog
+//! reset that follows a recorded panic is not counted again).
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};

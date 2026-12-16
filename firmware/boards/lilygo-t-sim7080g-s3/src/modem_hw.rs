@@ -14,7 +14,11 @@
 //!   - the AXP2101 rails: `DC3` (modem supply) and `BLDO2` (active GNSS
 //!     antenna), through the shared PMU, every transaction bounded by
 //!     [`PMU_TIMEOUT`];
-//!   - `embassy_time` for delays and deadlines.
+//!   - `embassy_time` for delays and deadlines, feeding the phase watchdog
+//!     ([`crate::watchdog`]) in every delay and every
+//!     [`crate::watchdog::FEED_PERIOD`] while a command waits on its
+//!     deadline (an HTTP request may legitimately wait 60 s, longer than
+//!     the 45 s phase timeout, as long as the executor keeps running).
 //!
 //! Once the drivers are dropped (the modem powered off),
 //! [`ModemPins::isolate`] takes the four pins back and leaves them
@@ -25,6 +29,10 @@
 //!
 //! Attaching touches only the GPIOs and the UART. Power reaches the modem
 //! only when the driver's `Modem::power_on` switches `DC3` on.
+
+use core::future::poll_fn;
+use core::pin::{Pin as FuturePin, pin};
+use core::task::Poll;
 
 use axp2101::{Axp2101, ControllableRail};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
@@ -38,6 +46,7 @@ use esp_hal::uart::{Config as UartConfig, ConfigError, Uart};
 use sim7080g::{AsyncTimeout, ModemControl, TimedOut};
 
 use crate::board;
+use crate::watchdog::{FEED_PERIOD, Watchdogs};
 
 /// The AXP2101 on I2C0.
 pub type Pmu = Axp2101<I2c<'static, Async>>;
@@ -87,7 +96,8 @@ impl ModemPins {
 
     /// Lends the pins to the drivers: configures `UART1` on GPIO4/5 and
     /// drives PWRKEY released (low) and DTR low (UART awake). The pins come
-    /// back when both values are dropped.
+    /// back when both values are dropped. The control end feeds
+    /// `watchdogs`' phase watchdog.
     ///
     /// # Errors
     ///
@@ -95,6 +105,7 @@ impl ModemPins {
     pub fn attach<'a>(
         &'a mut self,
         pmu: &'a SharedPmu,
+        watchdogs: &'a Watchdogs,
     ) -> Result<(ModemUart<'a>, BoardModemControl<'a>), ConfigError> {
         let config = UartConfig::default().with_baudrate(board::modem::UART_BAUD);
         let uart = Uart::new(self.uart.reborrow(), config)?
@@ -105,6 +116,7 @@ impl ModemPins {
             pwrkey: Output::new(self.pwrkey.reborrow(), Level::Low, OutputConfig::default()),
             _dtr: Output::new(self.dtr.reborrow(), Level::Low, OutputConfig::default()),
             pmu,
+            watchdogs,
         };
         Ok((uart, control))
     }
@@ -167,6 +179,7 @@ pub struct BoardModemControl<'a> {
     /// Held low for the whole session; kept so the pin stays driven.
     _dtr: Output<'a>,
     pmu: &'a SharedPmu,
+    watchdogs: &'a Watchdogs,
 }
 
 impl BoardModemControl<'_> {
@@ -195,14 +208,33 @@ impl BoardModemControl<'_> {
 }
 
 impl AsyncTimeout for BoardModemControl<'_> {
+    /// `future` with a deadline, feeding the phase watchdog every
+    /// [`FEED_PERIOD`] while it is pending.
     async fn with_timeout<F: Future>(
         &mut self,
         timeout_ms: u32,
         future: F,
     ) -> Result<F::Output, TimedOut> {
-        with_timeout(Duration::from_millis(u64::from(timeout_ms)), future)
+        let watchdogs = self.watchdogs;
+        watchdogs.feed();
+        let mut future = pin!(future);
+        let mut tick = Timer::after(FEED_PERIOD);
+        let fed = poll_fn(move |cx| {
+            if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                return Poll::Ready(output);
+            }
+            // Re-armed until pending, so the waker stays registered.
+            while FuturePin::new(&mut tick).poll(cx).is_ready() {
+                watchdogs.feed();
+                tick = Timer::after(FEED_PERIOD);
+            }
+            Poll::Pending
+        });
+        let result = with_timeout(Duration::from_millis(u64::from(timeout_ms)), fed)
             .await
-            .map_err(|_| TimedOut)
+            .map_err(|_| TimedOut);
+        watchdogs.feed();
+        result
     }
 }
 
@@ -225,6 +257,8 @@ impl ModemControl for BoardModemControl<'_> {
     }
 
     async fn delay_ms(&mut self, ms: u32) {
+        self.watchdogs.feed();
         Timer::after(Duration::from_millis(u64::from(ms))).await;
+        self.watchdogs.feed();
     }
 }

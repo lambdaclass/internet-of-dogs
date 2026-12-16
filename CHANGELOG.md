@@ -21,8 +21,8 @@ plus the V2 protocol entries from [#16] (merged since, as `b18b977`). [#17]
 (power budget), [#19] (prototype enclosure, listed below as not yet merged)
 and [#18] (M4 firmware) merged after that and are not fully synced here yet.
 The V4 verification entries from [#23] land on `main` when that pull request
-merges, and so do the V5 entries from [#TBD] (the TLA+ protocol model);
-`#TBD` is replaced with that pull request's number once it is opened.
+merges, and the V5 entries from [#28] (the TLA+ protocol model) land when
+[#28] merges.
 
 ### Added
 
@@ -418,7 +418,7 @@ merges, and so do the V5 entries from [#TBD] (the TLA+ protocol model);
   ([ROADMAP.md](ROADMAP.md) gap 6). VOPR keeps `max_batches_per_wake` in
   2 to 6.
 
-**Verification, Milestone V5** ([#TBD], not yet merged; details in [formal/README.md](formal/README.md))
+**Verification, Milestone V5** ([#28], not yet merged; details in [formal/README.md](formal/README.md))
 
 - [formal/PetTrackerProtocol.tla](formal/PetTrackerProtocol.tla): a TLA+
   model of the collar-backend upload protocol.
@@ -526,7 +526,7 @@ merges, and so do the V5 entries from [#TBD] (the TLA+ protocol model);
 - [ROADMAP.md](ROADMAP.md): V5 is `Done`, gap 7 is closed, and gap 6 and
   the collar-backend protocol row of the trust model cite the TLA+ model.
   [README.md](README.md) links [formal/](formal/README.md) from the status
-  and "Device protocol" paragraphs ([#TBD]).
+  and "Device protocol" paragraphs ([#28]).
 
 ### Removed
 
@@ -553,7 +553,7 @@ merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
 only (no tests, image size, or CI jobs), so they have no rows. [#16] (V2)
 has since merged as `b18b977`; rows for that merge and for [#17], [#18] and
 [#19] are not added yet. The last row is [#23] (V4), not yet merged.
-The V5 row ([#TBD]) is not merged either. V5 changes no firmware or backend
+The V5 row ([#28]) is not merged either. V5 changes no firmware or backend
 code, so its test and image cells were not re-counted; its TLC counts are
 listed below the table.
 
@@ -568,7 +568,7 @@ listed below the table.
 | `9379c1d` | [#13] M3 (code + host E2E) | 353 + 8 doctests | 45 (19 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`) | 2 x 6,702 | 463,856 B (14.75 %) | 208 | 3, green |
 | `feat/protocol-v2` (not merged) | [#16] V2 protocol | 375 + 8 doctests | 45 (unchanged) | 2 x 6,702 | unchanged | 229 | 3, green on `ba1ec46` (before the `c08073b` merge) |
 | `feat/vopr-v4` (not merged) | [#23] V4 VOPR | 457 + 8 doctests | 55 (none added) | 2 x 6,702 | unchanged | 229 | 4 plus the nightly workflow; not yet run on GitHub Actions |
-| `feat/formal-tla-v5` (not merged) | [#TBD] V5 TLA+ model | not re-counted (no firmware change) | not re-counted | not re-counted | not re-counted | not re-counted (no backend change) | 5 plus the nightly workflow (`formal-tla` added); `formal-tla` not yet run on GitHub Actions |
+| `feat/formal-tla-v5` (not merged) | [#28] V5 TLA+ model | not re-counted (no firmware change) | not re-counted | not re-counted | not re-counted | not re-counted (no backend change) | 5 plus the nightly workflow (`formal-tla` added); `formal-tla` not yet run on GitHub Actions |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
@@ -580,12 +580,12 @@ migrations, the backend gained 43 tests; B1 added 78 more. V2 ([#16]) adds 22
 firmware tests (the two `protocol_vectors.rs` suites) and 21 backend tests.
 V4 ([#23]) adds 24 firmware tests (18 `host-sim` library units in
 `src/vopr/`, 6 in `tests/vopr_mock.rs`) to the 433 + 8 doctests at its base,
-`7e6d565`. V5 ([#TBD]) adds no firmware or backend test; it adds the CI job
+`7e6d565`. V5 ([#28]) adds no firmware or backend test; it adds the CI job
 `formal-tla`.
 
 Where each number comes from:
 
-- **TLC model checking on the V5 branch ([#TBD]):** measured by running
+- **TLC model checking on the V5 branch ([#28]):** measured by running
   `docker build -t pet-tracker-formal formal && docker run --rm
   pet-tracker-formal` locally, with `tla2tools.jar` v1.7.4
   (`TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)`) on the Eclipse
@@ -750,7 +750,7 @@ Where each number comes from:
   from the YAML and executed locally against the isolated Compose project,
   with only the project name and port rewritten. The nightly's input
   validation and its failure summary (on a synthetic failing log) were
-  checked the same way. The `formal-tla` job from [#TBD] has not run on
+  checked the same way. The `formal-tla` job from [#28] has not run on
   GitHub Actions either: its image was built and run locally with
   `docker build` and `docker run`, not through the workflow. Of the
   docs-only merges, `2a0f9ec` ([#9]), `4756254` ([#11]),
@@ -803,3 +803,4 @@ Where each number comes from:
 [#18]: https://github.com/lambdaclass/pet-tracker/pull/18
 [#19]: https://github.com/lambdaclass/pet-tracker/pull/19
 [#23]: https://github.com/lambdaclass/pet-tracker/pull/23
+[#28]: https://github.com/lambdaclass/pet-tracker/pull/28

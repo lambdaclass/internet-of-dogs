@@ -39,6 +39,16 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # The web map renders every API string with textContent or as DOM nodes.
+      # Keep HTML string sinks out of the static frontend entirely.
+      - name: Static frontend has no HTML string sinks
+        run: |
+          if grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML' backend/priv/static/; then
+            echo "::error::backend/priv/static must not use innerHTML, outerHTML or insertAdjacentHTML"
+            exit 1
+          fi
+          echo "ok: no HTML string sinks in backend/priv/static"
+
   backend-e2e:
     name: Backend end-to-end (Docker Compose)
     runs-on: ubuntu-latest
@@ -47,6 +57,11 @@ jobs:
       run:
         shell: bash
         working-directory: backend
+    env:
+      # Throwaway credentials for the simulator's owner account (Owner A),
+      # reused after the restart to read the devices back.
+      SIM_OWNER_EMAIL: ci-owner@example.com
+      SIM_OWNER_PASSWORD: ci-only-password-not-a-secret
     steps:
       - uses: actions/checkout@v4
 
@@ -69,7 +84,8 @@ jobs:
             | awk '{ sub(/\.sql$/, "", $2); print $2 " " $1 }' | LC_ALL=C sort)"
           actual="$(q "SELECT version || ' ' || checksum FROM schema_migrations ORDER BY version COLLATE \"C\"")"
           expect "schema_migrations matches priv/migrations" "$actual" "$expected"
-          for version in 001_initial_schema 002_drop_redundant_telemetry_index; do
+          for version in 001_initial_schema 002_drop_redundant_telemetry_index \
+            003_device_config_auth_and_battery_alerts 004_owners_sessions_and_community_map; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -81,9 +97,39 @@ jobs:
             "postgis,timescaledb"
           expect "idx_telemetry_device_recorded_desc was dropped" \
             "$(q "SELECT count(*) FROM pg_indexes WHERE indexname = 'idx_telemetry_device_recorded_desc'")" 0
+          expect "owners and owner_sessions exist" \
+            "$(q "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('owners', 'owner_sessions')")" \
+            "owner_sessions,owners"
+          expect "devices has the owner and community map columns" \
+            "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'devices' AND column_name IN ('owner_id', 'map_visibility', 'approximate_location', 'last_lat', 'last_lng', 'last_location', 'last_recorded_at')")" 7
+
+      - name: Dashboard endpoints require an owner session
+        run: |
+          for path in /api/v1/devices /api/v1/community/pets /api/v1/auth/me; do
+            status="$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8080$path")"
+            if [ "$status" != 401 ]; then
+              echo "::error::unauthenticated GET $path returned $status, expected 401"
+              exit 1
+            fi
+            echo "ok: unauthenticated GET $path -> 401"
+          done
+          # The demo account list only exists with DEMO_MODE=true (unset here).
+          status="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/v1/auth/demo-accounts)"
+          if [ "$status" != 404 ]; then
+            echo "::error::GET /api/v1/auth/demo-accounts returned $status without DEMO_MODE, expected 404"
+            exit 1
+          fi
+          echo "ok: GET /api/v1/auth/demo-accounts -> 404 without DEMO_MODE"
 
       - name: Run the collar simulator
-        run: python3 scripts/simulate_collar.py --interval 0 --verify-ws
+        run: |
+          python3 scripts/simulate_collar.py --interval 0 --verify-ws \
+            --owner-email "$SIM_OWNER_EMAIL" --owner-password "$SIM_OWNER_PASSWORD"
+
+      # Five demo owners and ten pets: tenant isolation, community visibility
+      # rules, ~150 m approximation and the Lost Pet transition.
+      - name: Run the multi-user community simulator
+        run: python3 scripts/simulate_community.py --interval 0 --verify
 
       - name: Restart the API and verify migrations are idempotent
         run: |
@@ -93,6 +139,8 @@ jobs:
           count_before="$(q "SELECT count(*) FROM schema_migrations")"
           snapshot_before="$(snapshot)"
           devices_before="$(q "SELECT count(*) FROM devices")"
+          owners_before="$(q "SELECT count(*) FROM owners")"
+          owned_before="$(q "SELECT count(*) FROM devices d JOIN owners o ON o.id = d.owner_id WHERE o.email = '$SIM_OWNER_EMAIL'")"
 
           docker compose restart api
           for attempt in $(seq 1 60); do
@@ -122,13 +170,31 @@ jobs:
           fi
           echo "the restarted API applied no migrations"
 
-          devices_api="$(curl -fsS http://localhost:8080/api/v1/devices \
-            | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["devices"]))')"
-          if [ "$devices_api" != "$devices_before" ] || [ "$devices_api" -lt 1 ]; then
-            echo "::error::expected $devices_before device(s) from GET /api/v1/devices, got $devices_api"
+          status="$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/v1/devices)"
+          if [ "$status" != 401 ]; then
+            echo "::error::unauthenticated GET /api/v1/devices returned $status after the restart, expected 401"
             exit 1
           fi
-          echo "data created before the restart is still served: $devices_api device(s)"
+          echo "unauthenticated GET /api/v1/devices -> 401 after the restart"
+
+          if [ "$(q "SELECT count(*) FROM devices")" != "$devices_before" ] \
+            || [ "$(q "SELECT count(*) FROM owners")" != "$owners_before" ]; then
+            echo "::error::the restart changed the devices or owners tables"
+            exit 1
+          fi
+
+          # Sessions live in the database, so logging in again after the
+          # restart reads back the devices the simulator registered.
+          token="$(python3 -c 'import json, os; print(json.dumps({"email": os.environ["SIM_OWNER_EMAIL"], "password": os.environ["SIM_OWNER_PASSWORD"]}))' \
+            | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://localhost:8080/api/v1/auth/login \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["session_token"])')"
+          devices_api="$(curl -fsS -H "Authorization: Bearer $token" http://localhost:8080/api/v1/devices \
+            | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["devices"]))')"
+          if [ "$devices_api" != "$owned_before" ] || [ "$devices_api" -lt 1 ]; then
+            echo "::error::expected $owned_before device(s) from GET /api/v1/devices, got $devices_api"
+            exit 1
+          fi
+          echo "data created before the restart is still served: $devices_api device(s), $owners_before owner(s)"
 
       - name: Dump Docker Compose logs
         if: failure()
@@ -155,3 +221,89 @@ jobs:
 
       - name: Run host checks
         run: ./firmware/scripts/check-host.sh
+
+  vopr-e2e:
+    name: VOPR fault simulation (Docker Compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware
+
+      - name: Start the stack
+        run: docker compose -f backend/docker-compose.yml up --build -d --wait
+
+      # Five curated seeds, one per profile (seed % 5), 50 wakes each, against
+      # the real Gleam backend through the fault-injecting proxy. The first
+      # seed runs twice and must reproduce the same trace hash; the
+      # concurrency smoke races PATCH config against POST telemetry.
+      - name: Run VOPR (5 curated seeds x 50 wakes)
+        run: |
+          cargo run --manifest-path firmware/Cargo.toml --locked -p host-sim -- vopr \
+            --backend-url http://localhost:8080 \
+            --seeds 0x5eed0000,0x5eed0001,0x5eed0002,0x5eed0003,0x5eed0004 \
+            --wakes 50 --check-determinism --concurrency-check 2>&1 | tee vopr.log
+
+      # The harness already compares every device's history with its model;
+      # this re-checks the database directly: the exact row and device counts
+      # the run reported, no (device_id, recorded_at) duplicates, and no
+      # malformed far-future fix stored.
+      - name: Check the database directly
+        run: |
+          q() { docker compose -f backend/docker-compose.yml exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          if ! backend_line="$(grep -E '^\[vopr\] BACKEND rows=[0-9]+ devices=[0-9]+' vopr.log)"; then
+            echo "::error::vopr.log has no '[vopr] BACKEND rows=N devices=M' line"
+            exit 1
+          fi
+          expected_rows="$(sed -E 's/.*rows=([0-9]+).*/\1/' <<< "$backend_line")"
+          expected_devices="$(sed -E 's/.*devices=([0-9]+).*/\1/' <<< "$backend_line")"
+          rows="$(q "SELECT count(*) FROM telemetry")"
+          distinct="$(q "SELECT count(DISTINCT (device_id, recorded_at)) FROM telemetry")"
+          devices="$(q "SELECT count(*) FROM devices")"
+          future="$(q "SELECT count(*) FROM telemetry WHERE recorded_at > now() + interval '5 minutes'")"
+          alerts="$(q "SELECT count(*) FROM alerts")"
+          {
+            echo '### VOPR (5 curated seeds x 50 wakes)'
+            echo
+            echo '| seed | profile | trace hash | elapsed |'
+            echo '| --- | --- | --- | --- |'
+            grep -E '^\[vopr\] PASS seed=' vopr.log \
+              | sed -E 's/^\[vopr\] PASS seed=([^ ]+) profile=([^ ]+) .* trace_hash=([0-9a-f]+) elapsed_ms=([0-9]+)$/| `\1` | \2 | `\3` | \4 ms |/'
+            echo
+            grep -E '^\[vopr\] (DETERMINISM|CONCURRENCY|ALL) PASS' vopr.log | sed -E 's/^\[vopr\] /- /'
+            echo
+            echo "Database: $rows telemetry rows (expected $expected_rows), $distinct distinct (device_id, recorded_at), $devices devices (expected $expected_devices), $alerts alerts, $future rows in the future."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "telemetry rows=$rows distinct=$distinct devices=$devices alerts=$alerts future=$future"
+          if [ "$rows" -le 0 ]; then
+            echo "::error::no telemetry rows were stored"
+            exit 1
+          fi
+          if [ "$rows" != "$distinct" ]; then
+            echo "::error::$((rows - distinct)) duplicate (device_id, recorded_at) row(s)"
+            exit 1
+          fi
+          if [ "$rows" != "$expected_rows" ] || [ "$devices" != "$expected_devices" ]; then
+            echo "::error::the database holds $rows rows on $devices devices; VOPR reported $expected_rows rows on $expected_devices devices"
+            exit 1
+          fi
+          if [ "$future" != 0 ]; then
+            echo "::error::$future malformed future-dated row(s) were stored"
+            exit 1
+          fi
+
+      - name: Dump Docker Compose logs
+        if: failure()
+        run: docker compose -f backend/docker-compose.yml logs --no-color
+
+      - name: Tear down
+        if: always()
+        run: docker compose -f backend/docker-compose.yml down -v

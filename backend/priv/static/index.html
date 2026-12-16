@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <!--
-      Defense in depth on top of the DOM-only rendering in app.js: scripts and
+      Defense in depth on top of the DOM-only rendering in the app modules: scripts and
       styles only from this server and the pinned Leaflet build (with SRI),
       images only from OpenStreetMap tiles, Leaflet and inline data: SVGs, and
       the web app manifest only from this server. WebSocket schemes are listed
@@ -66,6 +66,24 @@
           </div>
         </header>
 
+        <div id="account-bar" class="account-bar" aria-label="Account" role="region" hidden>
+          <div class="account-bar__main">
+            <span id="account-avatar" class="account-bar__avatar" aria-hidden="true"></span>
+            <div class="account-bar__who">
+              <span class="account-bar__label">Signed in as</span>
+              <span id="account-name" class="account-bar__name"></span>
+            </div>
+            <button id="sign-out" class="btn btn--ghost btn--sm" type="button" data-icon="logout">Sign out</button>
+          </div>
+          <label id="account-switch-wrap" class="account-switch" hidden>
+            <span class="account-switch__label">Switch user</span>
+            <span class="account-switch__control">
+              <span class="account-switch__icon" data-icon="users" aria-hidden="true"></span>
+              <select id="account-switch"></select>
+            </span>
+          </label>
+        </div>
+
         <div id="sidebar-body" class="sidebar__body">
           <!-- Devices ------------------------------------------------------ -->
           <section class="panel" aria-labelledby="devices-title">
@@ -86,10 +104,11 @@
             <div id="empty-state" class="empty" hidden>
               <p class="empty__title">No devices yet</p>
               <p>
-                Click <strong>Add device</strong> to register a collar and get its one-time token, or
-                start the collar simulator from the <code>backend/</code> directory:
+                Click <strong>Add device</strong> to register a collar: its token dialog shows the
+                <code>simulate_collar.py</code> command to drive it. For a live multi-user demo, run from
+                <code>backend/</code>:
               </p>
-              <pre><code>python3 scripts/simulate_collar.py --interval 1</code></pre>
+              <pre><code>python3 scripts/simulate_community.py</code></pre>
             </div>
           </section>
 
@@ -160,6 +179,27 @@
               </form>
             </details>
 
+            <div class="field sharing">
+              <div id="sharing-label" class="field__label">Community map sharing</div>
+              <div
+                id="sharing-control"
+                class="segmented segmented--sharing"
+                role="group"
+                aria-labelledby="sharing-label"
+                aria-describedby="sharing-help"
+              >
+                <button type="button" data-visibility="community" aria-pressed="false" data-icon="users">Community</button>
+                <button type="button" data-visibility="lost_only" aria-pressed="false" data-icon="siren">Lost only</button>
+                <button type="button" data-visibility="private" aria-pressed="false" data-icon="lock">Private</button>
+              </div>
+              <label class="switch switch--row">
+                <input id="approximate-toggle" type="checkbox" checked aria-describedby="sharing-help" />
+                <span class="switch__track" aria-hidden="true"></span>
+                <span>Approximate location (~150 m)</span>
+              </label>
+              <p id="sharing-help" class="sharing__help" aria-live="polite"></p>
+            </div>
+
             <div class="subsection__header">
               <h3>Safe zones <span id="zone-count" class="count"></span></h3>
               <button id="add-zone" class="btn btn--soft btn--sm" type="button" data-icon="plus">Safe Zone</button>
@@ -176,6 +216,19 @@
               </button>
             </div>
           </section>
+
+          <!-- Community pets (read-only) ----------------------------------- -->
+          <details id="community-panel" class="panel community-panel" open>
+            <summary class="panel__header community-panel__summary">
+              <h2 id="community-title">
+                Community pets <span id="community-panel-count" class="count"></span
+                ><span id="community-panel-lost" class="count count--alert" hidden></span>
+              </h2>
+              <span class="community-panel__chevron" aria-hidden="true"></span>
+            </summary>
+            <ol id="community-list" class="community-list" aria-labelledby="community-title"></ol>
+            <p id="community-empty" class="muted" hidden></p>
+          </details>
 
           <!-- Alerts ------------------------------------------------------- -->
           <section class="panel panel--alerts" aria-labelledby="alerts-title">
@@ -205,6 +258,14 @@
               <span class="view-switch__dot" aria-hidden="true"></span>Live
             </button>
             <button id="view-history" type="button" aria-pressed="false" data-icon="history" disabled>History</button>
+          </div>
+          <div id="community-filters" class="map-filters" role="group" aria-label="Community map">
+            <button id="community-toggle" class="map-chip" type="button" aria-pressed="true" data-icon="users">
+              Community <span id="community-count" class="map-chip__count">0</span>
+            </button>
+            <button id="lost-filter" class="map-chip map-chip--lost" type="button" aria-pressed="false" data-icon="siren">
+              Lost only <span id="lost-count" class="map-chip__count map-chip__count--alert" hidden>0</span>
+            </button>
           </div>
           <button id="live-chip" class="live-chip" type="button" hidden>
             <span class="live-chip__pulse" aria-hidden="true"></span>
@@ -353,6 +414,106 @@
       </main>
     </div>
 
+    <!-- Sign in / create account --------------------------------------- -->
+    <div id="auth-screen" class="auth-screen" hidden>
+      <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title" aria-describedby="auth-lead">
+        <header class="auth-card__header">
+          <h1 id="auth-title" class="brand"><span class="brand__mark" aria-hidden="true"></span>pet-tracker</h1>
+          <p id="auth-lead" class="auth-card__lead">
+            Sign in to follow your pets live, and to see pets that other owners share nearby.
+          </p>
+        </header>
+
+        <div class="auth-tabs" role="tablist" aria-label="Account">
+          <button id="auth-tab-login" role="tab" type="button" aria-selected="true" aria-controls="auth-login">
+            Sign in
+          </button>
+          <button
+            id="auth-tab-register"
+            role="tab"
+            type="button"
+            aria-selected="false"
+            aria-controls="auth-register"
+            tabindex="-1"
+          >
+            Create account
+          </button>
+        </div>
+
+        <p id="auth-error" class="form-error auth-error" role="alert" hidden></p>
+
+        <form id="auth-login" class="auth-form" role="tabpanel" aria-labelledby="auth-tab-login" novalidate>
+          <label class="input-group">
+            <span>Email</span>
+            <input id="login-email" type="email" autocomplete="username" spellcheck="false" required />
+          </label>
+          <label class="input-group">
+            <span>Password</span>
+            <input id="login-password" type="password" autocomplete="current-password" required />
+          </label>
+          <button id="login-submit" class="btn btn--primary btn--block" type="submit">Sign in</button>
+        </form>
+
+        <form
+          id="auth-register"
+          class="auth-form"
+          role="tabpanel"
+          aria-labelledby="auth-tab-register"
+          novalidate
+          hidden
+        >
+          <label class="input-group">
+            <span>Display name</span>
+            <input
+              id="register-name"
+              type="text"
+              maxlength="60"
+              autocomplete="nickname"
+              aria-describedby="register-name-hint"
+              required
+            />
+            <small id="register-name-hint" class="input-hint">Other owners see this name on the community map.</small>
+          </label>
+          <label class="input-group">
+            <span>Email</span>
+            <input id="register-email" type="email" autocomplete="email" spellcheck="false" required />
+          </label>
+          <label class="input-group">
+            <span>Password</span>
+            <input
+              id="register-password"
+              type="password"
+              minlength="8"
+              maxlength="128"
+              autocomplete="new-password"
+              aria-describedby="register-password-hint"
+              required
+            />
+            <small id="register-password-hint" class="input-hint">At least 8 characters.</small>
+          </label>
+          <button id="register-submit" class="btn btn--primary btn--block" type="submit">Create account</button>
+        </form>
+
+        <section id="auth-demo" class="auth-demo" aria-labelledby="auth-demo-title" hidden>
+          <div class="auth-demo__header">
+            <h2 id="auth-demo-title">Demo accounts</h2>
+            <span class="auth-demo__pill">DEMO_MODE</span>
+          </div>
+          <p class="auth-demo__lead">
+            One click signs in with a real login (local demo password <code>demo-pet-tracker</code>).
+          </p>
+          <div id="auth-demo-list" class="auth-demo__list"></div>
+          <div id="auth-demo-empty" class="auth-demo__empty" hidden>
+            <p>No demo accounts yet. Seed and animate them from <code>backend/</code>:</p>
+            <div class="command command--compact">
+              <pre id="auth-demo-command" class="command__text">python3 scripts/simulate_community.py</pre>
+              <button id="auth-demo-copy" class="btn btn--on-dark btn--sm" type="button" data-icon="copy">Copy</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
     <!-- Add device ------------------------------------------------------- -->
     <dialog id="device-dialog" class="dialog" aria-labelledby="device-dialog-title">
       <form id="device-form" class="dialog__body" novalidate>
@@ -412,6 +573,7 @@
           <pre id="token-command" class="command__text"></pre>
           <button id="token-command-copy" class="btn btn--on-dark btn--sm" type="button">Copy command</button>
         </div>
+        <p id="token-command-note" class="dialog__note" hidden></p>
         <footer class="dialog__footer">
           <button class="btn btn--primary" type="button" data-close>I have saved the token</button>
         </footer>

@@ -1,9 +1,11 @@
 import gleam/json
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/time/timestamp
 import pet_tracker/db
 import pet_tracker/db/telemetry as telemetry_db
 import pet_tracker/domain/alert
+import pet_tracker/domain/community
 import pet_tracker/domain/device_config
 import pet_tracker/domain/device_token
 import pet_tracker/domain/geofence
@@ -33,7 +35,7 @@ pub fn create(request: Request, context: Context) -> Response {
   case outcome.accepted {
     [ingested, ..] -> {
       // The transaction has committed, so the point is safe to broadcast.
-      pubsub.publish(context.pubsub, pubsub.TelemetryIngested(ingested))
+      publish(context, outcome)
       json.object(list.append(ingest.to_json_fields(ingested), [config]))
       |> web.json_response(201)
     }
@@ -80,10 +82,7 @@ pub fn create_batch(request: Request, context: Context) -> Response {
       ])
       |> web.json_response(409)
     Ok(newest) -> {
-      // Oldest first, so live clients draw the trail and alerts in order.
-      list.each(outcome.accepted, fn(ingested) {
-        pubsub.publish(context.pubsub, pubsub.TelemetryIngested(ingested))
-      })
+      publish(context, outcome)
       json.object(
         list.flatten([
           counts,
@@ -116,6 +115,38 @@ pub fn create_batch(request: Request, context: Context) -> Response {
   }
 }
 
+/// Broadcast a committed upload: one private `telemetry` event per stored
+/// point (oldest first, so live clients draw the trail and alerts in order)
+/// to the device's owner, then, if the device's last location moved and
+/// other owners may see it, one `community_pet_updated` with its sanitized,
+/// possibly approximate, position. Devices without an owner publish nothing.
+fn publish(context: Context, outcome: Outcome) -> Nil {
+  case outcome.owner_id {
+    None -> Nil
+    Some(owner_id) -> {
+      list.each(outcome.accepted, fn(ingested) {
+        pubsub.publish(
+          context.pubsub,
+          pubsub.TelemetryIngested(owner_id, ingested),
+        )
+      })
+      let pet = case outcome.community {
+        Some(snapshot) ->
+          community.from_device_snapshot(snapshot, context.secret_key_base)
+        None -> None
+      }
+      case pet {
+        Some(pet) ->
+          pubsub.publish(
+            context.pubsub,
+            pubsub.CommunityPetUpdated(owner_id:, pet:),
+          )
+        None -> Nil
+      }
+    }
+  }
+}
+
 fn require_ingested(
   result: Result(Outcome, ingest.IngestError),
   next: fn(Outcome) -> Response,
@@ -142,9 +173,10 @@ pub fn ingest_error_response(error: ingest.IngestError) -> Response {
 }
 
 /// `GET /api/v1/devices/:id/latest`
-pub fn latest(context: Context, raw_id: String) -> Response {
+pub fn latest(request: Request, context: Context, raw_id: String) -> Response {
+  use owner <- web.require_owner(request, context)
   use device_id <- web.require_uuid(raw_id, "Device id")
-  use _device <- web.require_device(context, device_id)
+  use _device <- web.require_owned_device(context, owner, device_id)
   case telemetry_db.latest(context.db, device_id) {
     Ok(point) ->
       json.object([#("telemetry", telemetry.to_json(point))])
@@ -156,11 +188,12 @@ pub fn latest(context: Context, raw_id: String) -> Response {
 
 /// `GET /api/v1/devices/:id/history?from=&to=&limit=`
 pub fn history(request: Request, context: Context, raw_id: String) -> Response {
+  use owner <- web.require_owner(request, context)
   use device_id <- web.require_uuid(raw_id, "Device id")
   use query <- web.require_valid(
     query_params.parse_history(wisp.get_query(request)),
   )
-  use _device <- web.require_device(context, device_id)
+  use _device <- web.require_owned_device(context, owner, device_id)
   case telemetry_db.history(context.db, device_id, query) {
     Ok(points) ->
       json.object([

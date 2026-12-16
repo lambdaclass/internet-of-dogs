@@ -336,6 +336,7 @@ pub fn load_bundled_migrations_test() {
       "001_initial_schema",
       "002_drop_redundant_telemetry_index",
       "003_device_config_auth_and_battery_alerts",
+      "004_owners_sessions_and_community_map",
     ]
 
   list.each(loaded, fn(migration) {
@@ -350,7 +351,7 @@ pub fn load_bundled_migrations_test() {
     })
   })
 
-  let assert [initial, drop_index, collar_protocol] = loaded
+  let assert [initial, drop_index, collar_protocol, owners] = loaded
   // 3 extensions, 5 tables, the hypertable and 5 indexes.
   assert list.length(initial.statements) == 14
   assert list.first(initial.statements)
@@ -412,6 +413,53 @@ pub fn load_bundled_migrations_test() {
     collar_protocol.statements,
     "ALTER TABLE devices ADD CONSTRAINT devices_intervals_order\n    CHECK (live_interval_s <= normal_interval_s AND normal_interval_s <= eco_interval_s)",
   )
+
+  // Two tables, two session indexes, one ALTER TABLE adding every devices
+  // column, two devices indexes and the last-location backfill.
+  assert list.length(owners.statements) == 8
+  let assert [
+    create_owners,
+    create_sessions,
+    sessions_owner_index,
+    sessions_expiry_index,
+    add_columns,
+    devices_owner_index,
+    community_index,
+    backfill,
+  ] = owners.statements
+  assert string.starts_with(
+    create_owners,
+    "CREATE TABLE IF NOT EXISTS owners (",
+  )
+  assert string.contains(create_owners, "email         TEXT NOT NULL UNIQUE")
+  assert string.starts_with(
+    create_sessions,
+    "CREATE TABLE IF NOT EXISTS owner_sessions (",
+  )
+  assert string.contains(create_sessions, "token_hash ~ '^[0-9a-f]{64}$'")
+  assert sessions_owner_index
+    == "CREATE INDEX IF NOT EXISTS idx_owner_sessions_owner_id ON owner_sessions (owner_id)"
+  assert sessions_expiry_index
+    == "CREATE INDEX IF NOT EXISTS idx_owner_sessions_expires_at ON owner_sessions (expires_at)"
+  [
+    "owner_id UUID REFERENCES owners (id) ON DELETE CASCADE",
+    "map_visibility TEXT NOT NULL DEFAULT 'community'",
+    "CHECK (map_visibility IN ('community', 'private', 'lost_only'))",
+    "approximate_location BOOLEAN NOT NULL DEFAULT TRUE",
+    "last_lat DOUBLE PRECISION", "last_lng DOUBLE PRECISION",
+    "last_location GEOGRAPHY(POINT, 4326)", "last_recorded_at TIMESTAMPTZ",
+  ]
+  |> list.each(fn(fragment) {
+    assert string.contains(add_columns, fragment)
+  })
+  assert devices_owner_index
+    == "CREATE INDEX IF NOT EXISTS idx_devices_owner_id ON devices (owner_id)"
+  assert string.contains(
+    community_index,
+    "WHERE map_visibility <> 'private' AND last_location IS NOT NULL",
+  )
+  assert string.starts_with(backfill, "UPDATE devices d")
+  assert string.contains(backfill, "WHERE d.last_recorded_at IS NULL")
 }
 
 pub fn load_missing_directory_test() {

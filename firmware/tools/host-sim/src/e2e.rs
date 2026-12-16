@@ -68,15 +68,15 @@ pub const HOME: (i32, i32) = (-34_603_700, -58_381_600);
 /// Radius of the Home Yard safe zone, metres.
 pub const SAFE_ZONE_RADIUS_M: f64 = 150.0;
 /// One metre of latitude, to within 0.1 %.
-const MICRODEG_PER_METRE: i32 = 9;
+pub(crate) const MICRODEG_PER_METRE: i32 = 9;
 /// APN of the simulated attach.
-const APN: &str = "iot.e2e";
+pub(crate) const APN: &str = "iot.e2e";
 /// The scenario starts this long before the wall clock, so every
 /// `recorded_at` is in the past (the backend rejects points more than
 /// 5 minutes in the future).
 const START_BEFORE_NOW_S: u64 = 8 * 3600;
 /// Reset-to-boot time after the brown-out.
-const REBOOT_S: u64 = 2;
+pub(crate) const REBOOT_S: u64 = 2;
 /// Wakes allowed for the auth backoff to expire after the token rotation.
 const MAX_BACKOFF_WAKES: usize = 16;
 /// Body of the simulated gateway timeout.
@@ -952,7 +952,7 @@ impl Device {
 
 /// `+CGNSINF` body of a good 3D fix `north_m` metres north of [`HOME`] at
 /// `utc` (4.5 km/h, HDOP 1.1, 9 satellites).
-fn cgnsinf(north_m: i32, utc: u32) -> String {
+pub(crate) fn cgnsinf(north_m: i32, utc: u32) -> String {
     let stamp = format_rfc3339_utc(UnixTime::from_secs(utc));
     let digits: String = String::from_utf8_lossy(&stamp)
         .chars()
@@ -966,7 +966,8 @@ fn cgnsinf(north_m: i32, utc: u32) -> String {
     format!("1,1,{digits}.000,{latitude},{longitude},25.500,4.500,90.0,1,,1.1,1.6,1.2,,12,9,,,38,,")
 }
 
-struct PlanBattery(BatterySnapshot);
+/// A battery reader that reports a fixed snapshot.
+pub(crate) struct PlanBattery(pub(crate) BatterySnapshot);
 
 impl BatteryReader for PlanBattery {
     type Error = std::convert::Infallible;
@@ -978,9 +979,19 @@ impl BatteryReader for PlanBattery {
 
 /// Wake clock on the simulated modem's virtual time (every AT command,
 /// registration poll and GNSS poll advances it).
-struct SimClock<'a> {
+pub(crate) struct SimClock<'a> {
     sim: &'a SimModem,
     last: Cell<u32>,
+}
+
+impl<'a> SimClock<'a> {
+    /// A clock reading `sim`'s virtual time from 0.
+    pub(crate) const fn new(sim: &'a SimModem) -> Self {
+        Self {
+            sim,
+            last: Cell::new(0),
+        }
+    }
 }
 
 impl WakeClock for SimClock<'_> {

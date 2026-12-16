@@ -6,9 +6,12 @@ TimescaleDB hypertable, evaluates circular safe zones with PostGIS, raises
 alerts when a pet leaves or re-enters a zone or the battery runs low, and
 serves latest position, history, and alerts over a JSON API. Each collar
 authenticates with its own device token and receives its remote configuration
-(tracking mode and intervals) in every upload response. Changes are pushed live
-over WebSockets, and a built-in OpenStreetMap web map shows every collar in
-real time.
+(tracking mode and intervals) in every upload response. Pet owners have
+accounts: every dashboard endpoint requires an owner session and only ever
+shows that owner's devices. Owners can also share their pets on a community
+map, at an approximate position (about 150 m) or, while a pet is lost, at its
+exact position. Changes are pushed live over WebSockets, and a built-in
+OpenStreetMap web map shows the collars in real time.
 
 The collar-backend wire contract (request and response formats, the
 piggybacked `config`, `DeviceConfig` bounds and rules, battery tiers, and the
@@ -68,10 +71,18 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `DB_EXTERNAL_PORT` | `5432` | Host port for PostgreSQL |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `pet_tracker` / `pet_tracker_dev` / `pet_tracker` | Database credentials, shared by `db` and `api` |
 | `DB_POOL_SIZE` | `10` | Connection pool size |
-| `SECRET_KEY_BASE` | insecure development value | Wisp signing key. Set a long random value outside local development |
+| `SECRET_KEY_BASE` | insecure development value | Wisp signing key and the key of the community map's location fuzzing. Set a long random value outside local development |
+| `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, and makes `COOKIE_SECURE` default to `true` |
+| `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported by `GET /api/v1/auth/me`; enables `GET /api/v1/auth/demo-accounts` (one-click demo logins and the user switcher in the web map). Refused with `APP_ENV=production` |
+| `COOKIE_SECURE` | `true` when `APP_ENV=production`, else `false` | `true`/`1` or `false`/`0`. Adds `Secure` to the session cookie (needed behind HTTPS) |
 
 The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
-`DB_PASSWORD`, `DB_POOL_SIZE`, and `SECRET_KEY_BASE`.
+`DB_PASSWORD`, `DB_POOL_SIZE`, `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`, and
+`COOKIE_SECURE`. Empty values count as unset. An invalid value (for example
+`DEMO_MODE=yes`) or a failed production check stops the API with exit status 1
+and an `Invalid configuration: ...` message. Outside production an unset
+`SECRET_KEY_BASE` is replaced by a random key at every start, which also
+changes every approximate community position.
 
 ## Unit tests
 
@@ -96,17 +107,35 @@ docker run --rm -v "$PWD":/repo -w /repo/backend ghcr.io/gleam-lang/gleam:v1.15.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs this build on every pull
 request and push to `main`. It also runs an end-to-end job that starts the
-Compose stack, checks the migrated schema, runs the collar simulator with
-`--verify-ws`, and restarts the API to confirm that migrations are idempotent.
+Compose stack, checks the migrated schema, checks that unauthenticated
+dashboard requests get `401`, runs the collar simulator with `--verify-ws` as a
+fixed owner account, runs the multi-user community simulator with `--verify`
+(see [Community map demo](#community-map-demo)), and restarts the API. After
+the restart it confirms that migrations are idempotent and unauthenticated
+requests still get `401`, then logs in as that owner and reads back the
+devices the simulator registered. It also checks that
+`/api/v1/auth/demo-accounts` answers `404` without `DEMO_MODE`, and the unit
+job fails if any file in `priv/static/` mentions an HTML string sink
+(`innerHTML`, `outerHTML`, `insertAdjacentHTML`).
 
 ## Collar simulator
 
 `scripts/simulate_collar.py` drives the whole collar protocol against a running
 stack, using only the Python standard library:
 
-1. Checks health and registers a device (with a unique generated
+0. Owner accounts: unauthenticated or unknown-session requests to the
+   dashboard endpoints (REST and WebSocket) get `401`. It registers Owner A
+   (a unique generated email unless `--owner-email` is given) and checks
+   `/auth/me` with the bearer token and with the `pt_session` cookie, a
+   duplicate email (`409`, case-insensitive), invalid registrations (`400`),
+   the same `401` for a wrong password and an unknown email, a second login, a
+   cross-origin cookie logout (`403`), and logout (`204`, only that session
+   ends). It also registers Owner B, another tenant, and checks that the
+   collar's `ptk_` token is not accepted as an owner session.
+1. Checks health and registers a device as Owner A (with a unique generated
    `hardware_id`, so repeated runs work), keeping the `device_token` that the
-   API returns only once.
+   API returns only once. A new device is shared with the community at an
+   approximate position.
 2. Token authentication: no token → `401`, a wrong token → `403` (single and
    batch uploads), an unknown device → `404`.
 3. Creates a 150 m safe zone and sends 8 GPS points (3 inside, 3 outside, 2
@@ -129,6 +158,20 @@ stack, using only the Python standard library:
    the low battery alert twice (idempotent).
 9. Rotates the token: the old token gets `403`, the new one `201`.
 
+Around those steps it checks tenant isolation and the community map:
+
+- After the walk, Owner B sees the pet in `GET /api/v1/community/pets` with
+  only the public fields, `status: "community"`, at a position within 150 m
+  of the real fix but not on it. Owner A does not see their own pet there.
+  Box and circle filters match the reported position, never the real one, and
+  invalid filters get `400`.
+- In live mode Owner B sees the exact position with `is_lost: true`.
+- Owner B gets `404` on every endpoint of Owner A's device (REST and the
+  device WebSocket), exactly as for an unknown device, never sees it in
+  `GET /api/v1/devices`, and changes nothing.
+- Sharing: invalid `PATCH /sharing` bodies get `400`. `lost_only` keeps the
+  lost pet visible, and `private` removes it from Owner B's map.
+
 It exits `0` when every check passes and `1` on the first failure.
 
 ```sh
@@ -138,19 +181,25 @@ python3 scripts/simulate_collar.py --interval 1     # slow enough to watch on th
 python3 scripts/simulate_collar.py --interval 0 --verify-ws   # also verify WebSocket events
 python3 scripts/simulate_collar.py --base-url http://localhost:8080 \
   --device-name Luna --hardware-id collar-001
-# Drive a device created elsewhere (e.g. in the dashboard):
-python3 scripts/simulate_collar.py --device-id $DEVICE_ID --device-token ptk_...
+# Use a fixed owner account (registered on the first run, logged in afterwards):
+python3 scripts/simulate_collar.py --owner-email me@example.com --owner-password 'correct horse'
+# Drive a device created elsewhere (e.g. in the dashboard), as its owner:
+python3 scripts/simulate_collar.py --device-id $DEVICE_ID --device-token ptk_... \
+  --session-token pts_...
 ```
 
 With `--device-id`, the simulator skips registration and token rotation, sends
-its points after the device's latest one, and only checks what it created.
-Pass `--device-token` if the device has a token (`has_token: true`).
+its points after the device's latest one, and only checks what it created. The
+device belongs to an owner, so pass that owner's `--session-token` (or
+`--owner-email` and `--owner-password`). Pass `--device-token` if the device
+has a token (`has_token: true`). The community checks that assume default
+sharing settings only run for a device the simulator registered itself.
 
 `--verify-ws` adds WebSocket checks. The simulator uses a small RFC 6455
 client built on the Python standard library. It:
 
-1. Opens `/api/v1/ws` before registering the device, and
-   `/api/v1/devices/:id/ws` right after.
+1. Opens `/api/v1/ws` as Owner A and as Owner B before registering the
+   device, and `/api/v1/devices/:id/ws` (as Owner A) right after.
 2. Runs the scenario above.
 3. Creates a short-lived decoy device, adds a zone and a point to it, then
    deletes both.
@@ -164,55 +213,148 @@ client built on the Python standard library. It:
 5. Asserts that the device-scoped socket received this device's events and none
    of the decoy's. A final `ping` → `pong` round trip marks the end of its
    stream.
+6. Asserts that Owner B's `/api/v1/ws` received only `community_pet_updated`
+   and `community_pet_removed` frames with public fields: one update per
+   upload and configuration or sharing change, approximate in normal mode
+   and exact while lost, then a removal when the pet became private. For the
+   decoy it must have received one update and one removal, and none of Owner
+   A's private events.
 
 ## Live map
 
-Open <http://localhost:8080/> in a browser, then run the simulator slowly
-enough to watch:
+Open <http://localhost:8080/>. Without a session the page shows a sign-in
+screen (**Sign in** or **Create account**: display name, email, and a password
+of at least 8 characters) and opens no WebSocket. Signing in is a normal
+`POST /api/v1/auth/login`, which sets the HttpOnly `pt_session` cookie; the
+page never sees the session token. Then run the collar simulator as the same
+owner to watch a pet move:
 
 ```sh
-python3 scripts/simulate_collar.py --interval 1
+python3 scripts/simulate_collar.py --interval 1 \
+  --owner-email me@example.com --owner-password 'correct horse'
 ```
 
 The page is served by the Gleam application itself from `priv/static/`
-(`index.html`, `styles.css`, `app.js`). It loads Leaflet 1.9.4 from unpkg
-(pinned with SRI hashes) and standard OpenStreetMap raster tiles, so the
-browser needs internet access.
+(`index.html`, `styles.css`, and the ES modules `app.js`, `auth.js`,
+`community.js`, `api.js`, ...). It loads Leaflet 1.9.4 from unpkg (pinned with
+SRI hashes) and standard OpenStreetMap raster tiles, so the browser needs
+internet access.
 
-- **Connection indicator:** shows `Connected`, `Reconnecting...` (exponential
-  backoff from 0.5 s up to 10 s) or `Disconnected` (browser offline).
+- **Account bar:** the signed-in owner's display name and **Sign out**. With
+  `DEMO_MODE=true` it also has a **Switch user** picker listing the
+  `@demo.local` accounts.
+- **Connection indicator:** shows `Live`, `Reconnecting...` (exponential
+  backoff from 0.5 s up to 10 s), `Offline` (browser offline) or `Signed out`.
 - **Devices panel:** a card per device with a status badge (`Inside`,
   `Outside`, or `No fix`), battery, distance to the nearest safe zone center,
-  and time of the last fix. Click a card to select the device and zoom to it.
-  `Follow` (on by default) keeps the selected device centered as fixes arrive;
-  dragging the map turns it off.
+  and time of the last fix; `Private` and `Lost only` pets carry a chip. Click
+  a card to select the device and zoom to it. `Follow` (on by default) keeps
+  the selected device centered as fixes arrive; dragging the map turns it off.
+- **Inspector** (selected device): tracking mode, intervals, **Community map
+  sharing** (`Community`, `Lost only`, `Private`, plus **Approximate location
+  (~150 m)**, saved with `PATCH /api/v1/devices/:id/sharing`), safe zones,
+  token rotation, and deletion. Sharing changes made in another tab arrive as
+  `device_updated` and update the controls live.
 - **Map:** a colored marker per device with a details popup, the GPS trail,
   an accuracy ring, and safe zone circles drawn at their real radius. A zone
   is green while its device is inside it and red while it is outside.
+- **Community layer:** other owners' pets from `GET /api/v1/community/pets`,
+  kept live by `community_pet_updated` / `community_pet_removed`. An
+  approximate pet is a teal paw pin inside a dashed ~150 m circle (drawn below
+  the safe zones so it never looks like one); an exact pet is a solid teal
+  pin; a lost pet is a pulsing red pin at its exact position, above your own
+  markers, and its arrival raises a "Lost pet alert" toast (and a desktop
+  notification when alerts are on). Popups are read-only: name, owner,
+  status, and "Updated ... ago", with a **Center** button. The map toolbar
+  has **Community** (show or hide the layer, with a count) and **Lost only**
+  (with a count of lost pets) toggles, and the sidebar lists the same pets,
+  lost first; clicking one turns `Follow` off and opens its popup. History
+  mode hides the layer.
 - **Live alerts:** newest first. `exited_safe_zone` alerts are red and
   `entered_safe_zone` alerts are green.
 
-If the page is opened before any device exists, it shows the simulator command
-and centers on the first safe zone or fix that arrives.
+The first view fits your own pets and the community pets within about 5 km
+of them, or the community pets when you have no fixes yet. If the page is
+opened before anything has a position, it centers on the first safe zone,
+fix or community pet that arrives.
+
+Signing out (or switching demo user) closes the WebSocket, cancels any
+reconnect, and clears every device, trail, zone, alert, inspector and history
+state and community pet before the next owner's data loads. A `401` from any
+request, or a WebSocket that cannot open while `/auth/me` answers `401`, means
+the session ended: the page returns to the sign-in screen instead of
+reconnecting forever.
 
 On every (re)connect the page loads a full snapshot over REST: devices, safe
-zones, the last 6 hours of history (at most 5000 points), and recent alerts.
-After that, WebSocket events keep it current. Events that arrive while the
-snapshot loads are buffered and replayed. Every API string is rendered with
-`textContent` or passed to Leaflet as a DOM node, never as HTML. A Content
-Security Policy restricts scripts, styles, and images to this server, unpkg,
-and the OpenStreetMap tile server.
+zones, the last 6 hours of history (at most 5000 points), recent alerts, and
+up to 200 community pets. After that, WebSocket events keep it current. Events
+that arrive while the snapshot loads are buffered and replayed. Every API
+string is rendered with `textContent` or passed to Leaflet as a DOM node,
+never as HTML. A Content Security Policy restricts scripts, styles, and images
+to this server, unpkg, and the OpenStreetMap tile server.
+
+### Community map demo
+
+`scripts/simulate_community.py` seeds five demo owners in Buenos Aires, two
+pets each, and keeps every collar reporting (standard library only):
+
+```sh
+DEMO_MODE=true docker compose up --build -d --wait
+python3 scripts/simulate_community.py            # one tick every 2 s until Ctrl+C
+```
+
+| Login | Name | Pets |
+| --- | --- | --- |
+| `sofia@demo.local` | Sofía | Luna (community, ~150 m), Milo (private) |
+| `mateo@demo.local` | Mateo | Rocky (community, exact), Nina (community, ~150 m) |
+| `valentina@demo.local` | Valentina | Coco (community, ~150 m; gets lost), Lola (lost only) |
+| `lucas@demo.local` | Lucas | Max (community, exact), Toby (community, ~150 m) |
+| `camila@demo.local` | Camila | Kira (community, ~150 m), Simón (private) |
+
+Every demo account uses the **local demo password `demo-pet-tracker`**. Open
+<http://localhost:8080/>: with `DEMO_MODE=true` the sign-in screen lists the
+demo accounts (one click performs a real login with that password) and the
+account bar can switch between them. Without `DEMO_MODE`, sign in with the
+email and password above.
+
+Setup is idempotent: owners are registered or logged in, existing `demo-*`
+collars are reused with a freshly rotated token, and sharing settings, one
+safe zone per pet, and `normal` tracking mode are enforced. Coco switches to
+`live` (Lost Pet) mode at tick 5 (`--lost-at`), wanders out of its safe zone,
+and is found at tick 15 (`--found-at`); the story repeats every 30 ticks
+(`--cycle`), and Lola (lost only) also goes missing at ticks 20 to 25 of each
+cycle, appearing on other owners' maps only then. Pets left in `live` mode are
+reset to `normal` on exit.
+
+`--verify` runs 8 ticks without delay and checks, as every owner: each sees
+exactly their own two devices; the community list holds other owners'
+`community` pets (and `lost_only` pets only while lost) but never their own or
+`private` ones; approximate pets are within 160 m of the real fix with
+`approximate_radius_m: 150` and exact pets at the real fix; once Coco is lost
+it is exact with `is_lost: true` and `?lost_only=true` lists only Coco among
+the demo pets; and no community pet carries a private field. It also checks
+`/api/v1/auth/demo-accounts` (listed with 2 pets each in demo mode, `404`
+otherwise). It exits 0 on success and 1 on the first failure:
+
+```sh
+python3 scripts/simulate_community.py --interval 0 --verify
+```
 
 ## WebSockets
 
 | Endpoint | Receives |
 | --- | --- |
-| `ws://localhost:8080/api/v1/ws` | Every event |
-| `ws://localhost:8080/api/v1/devices/:id/ws` | Only events about device `:id` |
+| `ws://localhost:8080/api/v1/ws` | Every event about the owner's devices, plus community events about other owners' pets |
+| `ws://localhost:8080/api/v1/devices/:id/ws` | Only events about device `:id`, which must belong to the owner |
+
+Both endpoints require an owner session, checked before the upgrade, exactly
+like the REST endpoints: `Authorization: Bearer pts_...` or the `pt_session`
+cookie (browsers send it automatically). See
+[Owner accounts](#owner-accounts).
 
 ```sh
 # Any WebSocket client works, for example websocat:
-websocat ws://localhost:8080/api/v1/ws
+websocat -H "Authorization: Bearer $SESSION_TOKEN" ws://localhost:8080/api/v1/ws
 ```
 
 The first frame is always `{"type": "connected"}`. The subscription is active
@@ -231,9 +373,16 @@ database write has committed:
 | `config_updated` | `PATCH /api/v1/devices/:id/config` | `{"type": "config_updated", "config": <device config>}` |
 | `telemetry` | Each point stored by `POST /api/v1/telemetry` or `POST /api/v1/telemetry/batch` | `{"type": "telemetry", "telemetry": {...}, "geofence_status": [...], "alerts_triggered": [...]}` |
 | `alert_acknowledged` | `POST /api/v1/devices/:id/alerts/:alert_id/ack` | `{"type": "alert_acknowledged", "device_id": "<uuid>", "alert": <alert>}` |
+| `device_updated` | `PATCH /api/v1/devices/:id/sharing` | `{"type": "device_updated", "device": <device>}` |
+| `community_pet_updated` | Another owner's pet is on the community map and moved, or its tracking mode or sharing changed (`/api/v1/ws` only) | `{"type": "community_pet_updated", "pet": <community pet>}` |
+| `community_pet_removed` | Another owner's pet left the community map: made private, `lost_only` and no longer lost, or deleted (`/api/v1/ws` only) | `{"type": "community_pet_removed", "pet_id": "<uuid>"}` |
 
-`<device>`, `<safe zone>`, `<device config>`, and `<alert>` have the same shape
-as the REST responses. `device_created` never carries the device token, and
+`<device>`, `<safe zone>`, `<device config>`, `<alert>`, and
+`<community pet>` have the same shape as the REST responses. Only the owner
+receives the events about their devices. Other owners receive only the two
+`community_pet_*` events, and only while the pet is visible to them (or
+leaving the map); an owner never receives community events about their own
+pets. `device_created` never carries the device token, and
 token rotation is not broadcast at all.
 
 A `telemetry` event has the same `telemetry`, `geofence_status`, and
@@ -259,7 +408,8 @@ Handshake errors are returned as JSON before the upgrade:
 | Status | When |
 | --- | --- |
 | `400` | `:id` is not a valid UUID |
-| `404` | The device does not exist |
+| `401` | No valid owner session (`WWW-Authenticate: Bearer`) |
+| `404` | The device does not exist or belongs to another owner |
 | `405` | The method is not `GET` (`allow: GET`) |
 | `403` | The request has an `Origin` header that does not match its `Host` |
 | `426` | A plain HTTP request without `Upgrade: websocket` |
@@ -270,8 +420,12 @@ scripts and CLI tools, are allowed. A device-scoped socket stays open after its
 device is deleted; it just receives no further events.
 
 **How it works:** `pubsub.gleam` is an OTP actor registered under a name and
-started by the application supervisor before the HTTP server. Each WebSocket
-process subscribes itself with a filter: all devices, or one device. The actor
+started by the application supervisor before the HTTP server. Every event
+carries the id of the owner whose device it is about. Each WebSocket process
+subscribes itself with a filter: `OwnerFeed(owner_id, include_community)`
+(the owner's devices, plus other owners' community events) or
+`OwnerDeviceOnly(owner_id, device_id)`. The owner id is never part of the
+JSON frames. The actor
 monitors every subscriber. A connection's `on_close` unsubscribes it, and the
 monitor removes subscribers whose process exits for any other reason (even
 `kill`), so dead subscribers never accumulate. Each WebSocket also monitors the
@@ -291,6 +445,12 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/` | 200 (live map HTML) | |
 | `GET` | `/static/*` | 200 | 404 |
 | `GET` | `/health` | 200 | 503 if the database is unreachable |
+| `POST` | `/api/v1/auth/register` | 201 (`owner`, `session_token`, cookie) | 400, 409 (email taken), 415 |
+| `POST` | `/api/v1/auth/login` | 200 (`owner`, `session_token`, cookie) | 400, 401 (wrong email or password), 415 |
+| `POST` | `/api/v1/auth/logout` | 204 (clears the cookie) | 401, 403 (cross-origin cookie request) |
+| `GET` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 401 |
+| `GET` | `/api/v1/auth/demo-accounts` | 200 (`demo_mode`, `accounts`), only with `DEMO_MODE=true` | 404 (demo mode off) |
+| `GET` | `/api/v1/community/pets` | 200 | 400 (invalid filter), 401 |
 | `POST` | `/api/v1/devices` | 201 (includes `device_token`) | 400, 409 (duplicate `hardware_id`), 415 |
 | `GET` | `/api/v1/devices` | 200 | |
 | `GET` | `/api/v1/devices/:id` | 200 | 400 (malformed UUID), 404 |
@@ -298,6 +458,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/devices/:id/rotate-token` | 200 | 400, 404 |
 | `GET` | `/api/v1/devices/:id/config` | 200 | 400, 404 |
 | `PATCH` | `/api/v1/devices/:id/config` | 200 | 400 (invalid field or rule), 404, 415 |
+| `PATCH` | `/api/v1/devices/:id/sharing` | 200 (the device) | 400, 404, 415 |
 | `POST` | `/api/v1/devices/:id/safe-zones` | 201 | 400, 404 |
 | `GET` | `/api/v1/devices/:id/safe-zones` | 200 | 400, 404 |
 | `PATCH` | `/api/v1/devices/:id/safe-zones/:zone_id` | 200 | 400, 404, 415 |
@@ -308,15 +469,100 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/api/v1/devices/:id/history` | 200 | 400, 404 |
 | `GET` | `/api/v1/devices/:id/alerts` | 200 | 400, 404 |
 | `POST` | `/api/v1/devices/:id/alerts/:alert_id/ack` | 200 | 400, 404 |
-| `GET` | `/api/v1/ws` | 101 (WebSocket) | 403, 405, 426 |
-| `GET` | `/api/v1/devices/:id/ws` | 101 (WebSocket) | 400, 403, 404, 405, 426 |
+| `GET` | `/api/v1/ws` | 101 (WebSocket) | 401, 403, 405, 426 |
+| `GET` | `/api/v1/devices/:id/ws` | 101 (WebSocket) | 400, 401, 403, 404, 405, 426 |
 
 A known path called with the wrong method returns `405` with an `allow` header
 (for example `allow: GET, PATCH` on `/config`). Unknown paths return `404`.
-Request bodies must be sent with `Content-Type: application/json`. The two
-telemetry endpoints are the only ones that require a device token (see
-[Collar authentication](#collar-authentication)); the dashboard endpoints have
-no authentication yet.
+Request bodies must be sent with `Content-Type: application/json`.
+
+Authentication:
+
+- `/`, `/static/*`, `/health`, `register`, `login`, and `demo-accounts` are
+  public.
+- The two telemetry endpoints require the collar's device token (see
+  [Collar authentication](#collar-authentication)).
+- Every other endpoint (`/api/v1/devices*`, `/api/v1/community/pets`,
+  `logout`, `me`, and both WebSockets) requires an owner session. Without one
+  it returns `401 {"error": "Authentication required"}` with
+  `WWW-Authenticate: Bearer`. These endpoints never accept a `ptk_` collar
+  token.
+- Every `/api/v1/devices/:id...` endpoint answers a device of another owner
+  exactly like a device that does not exist (`404 {"error": "Device not
+  found"}`), so device ids cannot be probed. `GET /api/v1/devices` lists only
+  the caller's devices.
+
+### Owner accounts
+
+```sh
+curl -X POST http://localhost:8080/api/v1/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"email": "me@example.com", "password": "correct horse", "display_name": "Ana"}'
+# 201 {"owner": {"id": "...", "email": "me@example.com", "display_name": "Ana",
+#      "created_at": "..."}, "session_token": "pts_3f9a..."}
+
+curl -X POST http://localhost:8080/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email": "me@example.com", "password": "correct horse"}'
+# 200, same shape as register
+
+curl -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api/v1/auth/me
+# 200 {"owner": {...}, "demo_mode": false}
+
+curl -X POST -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api/v1/auth/logout
+# 204
+```
+
+- `email` is trimmed and lowercased, must look like `local@domain.tld`, and is
+  at most 254 bytes. It is unique: registering it again (in any case) returns
+  `409 {"error": "An account with this email already exists"}`.
+- `password` must be 8 to 128 bytes (UTF-8). It is stored as PBKDF2-HMAC-SHA256
+  with 600 000 iterations and a 16-byte random salt, in the PHC string format
+  `$pbkdf2-sha256$i=600000$<salt>$<hash>`, using OTP's `crypto` module (no
+  extra native code).
+- `display_name` is trimmed and must be 1 to 60 characters. Other owners see it
+  on the community map.
+- Login answers a wrong password, an unknown email, and a password of invalid
+  length with the same `401 {"error": "Invalid email or password"}`. An
+  unknown email still costs one full PBKDF2 derivation, so timing does not
+  reveal which emails have accounts.
+
+Register and login return a new session, both in the body (`session_token`, for
+API clients and scripts) and as a cookie (for browsers):
+
+```text
+Set-Cookie: pt_session=pts_...; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800[; Secure]
+```
+
+`Secure` is added when `COOKIE_SECURE` is true. Auth responses carry
+`Cache-Control: no-store`. Session tokens are `pts_` followed by 64 lowercase
+hex characters (32 random bytes). Only their SHA-256 is stored, and a session
+expires 7 days after it was created; logging in prunes the owner's expired
+sessions. Logout ends only the session it was called with and clears the
+cookie (`Max-Age=0`).
+
+#### Demo accounts (`DEMO_MODE=true` only)
+
+```sh
+curl http://localhost:8080/api/v1/auth/demo-accounts
+# 200 {"demo_mode": true, "accounts": [
+#   {"email": "camila@demo.local", "display_name": "Camila", "pet_count": 2}, ...]}
+```
+
+Lists the owners whose email ends in `@demo.local` (seeded by
+`scripts/simulate_community.py`), ordered by display name, with how many
+devices each owns. It never returns passwords: the web map signs in to a demo
+account with a normal `POST /api/v1/auth/login` and the documented local demo
+password. Without `DEMO_MODE=true` (the default, and always in production) it
+answers `404 {"error": "Not found"}` without touching the database. Other
+methods get `405` with `allow: GET`.
+
+Requests present the session as `Authorization: Bearer pts_...` (checked
+first) or as the `pt_session` cookie. A cookie-authenticated request with a
+method other than `GET` or `HEAD` and an `Origin` header that does not match
+its `Host` is refused with `403 {"error": "Cross-origin request rejected"}`
+(cross-site request forgery protection on top of `SameSite=Lax`). Bearer
+requests and requests without `Origin` (scripts, CLI tools) are not affected.
 
 ### Devices
 
@@ -330,6 +576,9 @@ curl http://localhost:8080/api/v1/devices/$DEVICE_ID
 curl -X DELETE http://localhost:8080/api/v1/devices/$DEVICE_ID
 ```
 
+(Every dashboard example in this README omits the session for brevity: add
+`-H "Authorization: Bearer $SESSION_TOKEN"`.)
+
 A device:
 
 ```json
@@ -338,9 +587,13 @@ A device:
   "created_at": "2026-12-11T21:58:00.123456Z",
   "has_token": true,
   "battery_tier": "normal",
-  "config": {"device_id": "6af7...", "config_version": 1, "tracking_mode": "normal", "...": "..."}
+  "config": {"device_id": "6af7...", "config_version": 1, "tracking_mode": "normal", "...": "..."},
+  "map_visibility": "community",
+  "approximate_location": true
 }
 ```
+
+A new device belongs to the owner who registered it.
 
 `POST /api/v1/devices` returns `201` with the device plus a top-level
 `device_token`. This is the only time the token is returned: store it on the
@@ -361,6 +614,9 @@ immediately. Both responses carry `Cache-Control: no-store`.
   [Battery alerts](#battery-alerts)).
 - `config` is the device configuration (see
   [Device configuration](#device-configuration)).
+- `map_visibility` and `approximate_location` are the community map sharing
+  settings (see [Sharing and the community map](#sharing-and-the-community-map)).
+  `POST` accepts both as optional fields (defaults `"community"` and `true`).
 - Deleting a device also deletes its telemetry, safe zones, zone state, and
   alerts.
 
@@ -677,6 +933,85 @@ An alert that does not exist or belongs to another device returns `404`.
 In query strings, either use the `Z` suffix or percent-encode `+` as `%2B` in
 UTC offsets. An unencoded `+` is decoded as a space.
 
+### Sharing and the community map
+
+Each device has two sharing settings, changed with a partial update:
+
+```sh
+curl -X PATCH http://localhost:8080/api/v1/devices/$DEVICE_ID/sharing \
+  -H 'Content-Type: application/json' \
+  -d '{"map_visibility": "lost_only", "approximate_location": true}'
+# 200 <device>
+```
+
+| `map_visibility` | Other owners see the pet |
+| --- | --- |
+| `community` (default) | Always |
+| `private` | Never |
+| `lost_only` | Only while it is lost (`tracking_mode: "live"`) |
+
+The body accepts any non-empty subset of the two fields. Unknown fields, wrong
+types, `null`, and an unknown `map_visibility` return `400`. A successful
+patch publishes `device_updated` to the owner and `community_pet_updated` or
+`community_pet_removed` to other owners.
+
+`GET /api/v1/community/pets` lists the pets of other owners that are visible
+to the caller and have a known position, newest fix first. The caller's own
+pets are never listed:
+
+```json
+{"pets": [
+  {"pet_id": "6af7...", "name": "Luna", "owner_display_name": "Ana",
+   "status": "community", "is_lost": false,
+   "latitude": -34.603512, "longitude": -58.381977,
+   "is_approximate": true, "approximate_radius_m": 150,
+   "recorded_at": "2026-12-11T22:00:25Z"}
+]}
+```
+
+These ten fields are all a community pet has: no hardware id, battery, token,
+safe zones, configuration, owner id, or email. `pet_id` is the device id.
+
+- **Lost** (`tracking_mode: "live"`): `status: "lost"`, `is_lost: true`, the
+  exact last position, `is_approximate: false`, `approximate_radius_m: null`.
+  A lost pet is always shown exactly, whatever `approximate_location` says,
+  so people nearby can help find it.
+- **Not lost** with `approximate_location: true` (the default):
+  `status: "community"` and a position within about 150 m of the real one
+  (`is_approximate: true`, `approximate_radius_m: 150`).
+- **Not lost** with `approximate_location: false`: the exact position,
+  `is_approximate: false`.
+
+The approximate position is deterministic. The real position is snapped to a
+grid of 150 m cells, and the reported point is the center of its cell plus an
+offset of at most 40 m derived from
+`HMAC-SHA256(SECRET_KEY_BASE, device id, 15-minute time bucket, cell)`. So it
+stays the same while the pet stays in a cell and does not change on every
+request (averaging many responses reveals nothing more than the cell). It
+moves when the pet changes cell or every 15 minutes, and it is never more
+than about 146 m from the real position.
+
+Query parameters (all optional):
+
+- `lost_only=true|false`: only lost pets.
+- `limit`: `1..500` (default `200`).
+- A bounding box, `min_lat`, `max_lat`, `min_lng`, `max_lng` (all four, with
+  `min <= max`; split a box that crosses the antimeridian into two requests),
+  **or** a circle, `lat`, `lng`, `radius_m` (`0 < radius_m <= 100000`), not
+  both.
+
+Spatial filters are applied to the reported positions, never to the real
+ones, so narrowing a filter cannot reveal more than the map already shows.
+The database first selects candidates around the real positions with a margin
+larger than any offset, then the API keeps those whose reported position is
+inside the area. `limit` applies to the candidates, so a filtered response
+can hold fewer than `limit` pets even when more match.
+
+The pet's last position (`devices.last_lat`, `last_lng`, `last_location`,
+`last_recorded_at`) is updated inside the ingestion transaction whenever a
+stored point is newer than it. Then the API publishes `community_pet_updated`
+to other owners.
+
 ## Database migrations
 
 The schema is managed by versioned SQL files in `priv/migrations/`, applied by
@@ -701,7 +1036,8 @@ The log shows what happened:
 INFO Applied migration 001_initial_schema
 INFO Applied migration 002_drop_redundant_telemetry_index
 INFO Applied migration 003_device_config_auth_and_battery_alerts
-INFO Database schema is up to date: 3 migration(s) applied now, 0 already applied
+INFO Applied migration 004_owners_sessions_and_community_map
+INFO Database schema is up to date: 4 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -729,10 +1065,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/004_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/005_add_device_notes.sql`:
 
    ```sql
-   -- 004: free-form notes per device.
+   -- 005: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -741,7 +1077,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 004_add_device_notes`.
+   reports `Applied migration 005_add_device_notes`.
 
 Rules for migration files:
 
@@ -774,12 +1110,21 @@ Earlier versions created the schema with a first-boot script,
 created, and `docker-compose.yml` no longer mounts it. Its statements are now
 `001_initial_schema.sql`, unchanged and still idempotent, so no manual step is
 needed. On first startup against such a database, the API re-applies `001` as
-a no-op, applies `002` and `003`, and records them. Existing data is
+a no-op, applies `002` to `004`, and records them. Existing data is
 untouched.
 
 Migration `003` gives existing devices the default configuration, battery tier
 `normal`, and no token (`token_hash` is `NULL`), so their collars keep
 uploading without a token until one is issued with `rotate-token`.
+
+Migration `004` adds owner accounts and sessions. Existing devices get
+`owner_id = NULL`, `map_visibility = 'community'`, and
+`approximate_location = true`, and their last position is backfilled from
+their newest telemetry point. A device without an owner keeps ingesting
+telemetry, but no owner can see it (it is not listed, its endpoints return
+`404`, and it is not on the community map). There is no claim flow yet:
+assign it in SQL if needed, for example
+`UPDATE devices SET owner_id = (SELECT id FROM owners WHERE email = 'me@example.com') WHERE hardware_id = 'collar-001';`.
 
 ## Schema notes
 
@@ -791,6 +1136,17 @@ Tables:
   bound and cross-field rule (`devices_intervals_order`,
   `devices_stationary_max_ge_normal`, `devices_gnss_timeouts_order`),
   `config_version`, and `battery_tier` / `battery_tier_updated_at`.
+  Migration `004` added `owner_id` (references `owners`, `ON DELETE
+  CASCADE`; `NULL` only for devices created before `004`), `map_visibility` (`community`, `private`, or `lost_only`),
+  `approximate_location`, and the last position used by the community map
+  (`last_lat`, `last_lng`, a `GEOGRAPHY(POINT, 4326)` `last_location`, and
+  `last_recorded_at`), with an index on `owner_id` and a partial GiST index
+  on `last_location` for devices that are not private.
+- **`owners`**: owner accounts. `email` is unique and stored lowercased;
+  `password_hash` is the PBKDF2 PHC string.
+- **`owner_sessions`**: the SHA-256 of each session token (primary key), its
+  owner (`ON DELETE CASCADE`), `created_at`, and `expires_at`, with indexes on
+  `owner_id` and `expires_at`.
 - **`telemetry`**: a TimescaleDB hypertable partitioned by `recorded_at`, with
   primary key `(device_id, recorded_at)`. Each row stores raw `latitude` and
   `longitude` for cheap reads, plus a `GEOGRAPHY(POINT, 4326)` `location` with
@@ -827,24 +1183,31 @@ backend/
 │                              # build context: the repository root
 ├── Dockerfile.dockerignore    # context allowlist: backend sources + ../protocol/vectors
 ├── docker-compose.yml         # db (TimescaleDB + PostGIS) and api services
-├── scripts/simulate_collar.py # end-to-end simulator (+ --verify-ws WebSocket checks)
+├── scripts/simulate_collar.py # end-to-end simulator: owners, tenant isolation, community map
+│                              # (+ --verify-ws WebSocket checks)
+├── scripts/simulate_community.py # five demo owners and ten live pets for the community map
+│                              # (+ --verify multi-user checks)
 ├── priv/
 │   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
-│   └── static/                # live map: index.html, styles.css, app.js (Leaflet + OSM)
+│   └── static/                # live map: index.html, styles.css, app.js, auth.js (sign-in),
+│                              # community.js (community layer), api.js, ... (Leaflet + OSM)
 ├── src/
 │   ├── pet_tracker.gleam      # entrypoint: config, pog pool, migrations, then PubSub and mist
+│   ├── pet_tracker_crypto_ffi.erl  # PBKDF2-HMAC-SHA256 through OTP's crypto module
 │   └── pet_tracker/
 │       ├── config.gleam       # environment variables
 │       ├── domain/            # pure types, validation, JSON encoding, geofence and battery
-│       │                          # state machines, device config and token rules
+│       │                          # state machines, device config and token rules, owners,
+│       │                          # passwords, sessions, sharing, community map fuzzing
 │       ├── db.gleam, db/      # parameterised SQL queries per table
 │       │   └── migrations.gleam  # migration runner: discovery, statement splitter, checksums, lock
 │       ├── ingest.gleam       # transactional telemetry pipeline: auth, geofences, battery tier
 │       ├── pubsub.gleam       # supervised PubSub actor: events, filters, subscriber monitors
 │       ├── ws.gleam           # WebSocket routes in front of wisp (mist.websocket)
-│       ├── web.gleam          # context, middleware, JSON helpers
+│       ├── web.gleam          # context, middleware (owner authentication, origin checks), JSON helpers
 │       ├── router.gleam       # path/method dispatch, live map and static files
-│       └── handlers/          # one module per resource; publish events after writes
+│       └── handlers/          # one module per resource (auth, devices, community, ...);
+│                                  # publish events after writes
 └── test/                      # gleeunit unit tests, including protocol_vectors_test.gleam
                                # (the shared ../protocol/vectors/*.json)
 ```

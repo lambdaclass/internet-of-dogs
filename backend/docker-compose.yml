@@ -47,6 +47,12 @@ services:
       # Development default only. Set a long random value in any shared or
       # production environment.
       SECRET_KEY_BASE: ${SECRET_KEY_BASE:-dev-only-insecure-secret-key-base-0123456789abcdef0123456789abcdef}
+      # Empty means "use the API default": APP_ENV=development, DEMO_MODE=false,
+      # COOKIE_SECURE=true only when APP_ENV=production. APP_ENV=production
+      # refuses to start with the development SECRET_KEY_BASE above.
+      APP_ENV: ${APP_ENV:-}
+      DEMO_MODE: ${DEMO_MODE:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
     ports:
       - "${API_PORT:-8080}:8080"
     healthcheck:

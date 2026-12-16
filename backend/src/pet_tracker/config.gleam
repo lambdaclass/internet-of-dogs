@@ -2,8 +2,16 @@
 
 import envoy
 import gleam/int
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
+
+/// The `SECRET_KEY_BASE` shipped in `docker-compose.yml` for local
+/// development. Production refuses to start with it.
+pub const insecure_development_secret = "dev-only-insecure-secret-key-base-0123456789abcdef0123456789abcdef"
+
+/// Shortest `SECRET_KEY_BASE` accepted in production.
+pub const min_production_secret_length = 32
 
 pub type Config {
   Config(
@@ -14,8 +22,17 @@ pub type Config {
     db_user: String,
     db_password: Option(String),
     db_pool_size: Int,
-    /// `None` when `SECRET_KEY_BASE` is unset; a random key is used instead.
+    /// `None` when `SECRET_KEY_BASE` is unset; a random key is used instead
+    /// (never in production, see `check_production`).
     secret_key_base: Option(String),
+    /// `APP_ENV`, `"development"` by default. `"production"` enables the
+    /// startup checks of `check_production` and secure cookies.
+    app_env: String,
+    /// `DEMO_MODE`: advertised to the dashboard by `GET /api/v1/auth/me`.
+    demo_mode: Bool,
+    /// `COOKIE_SECURE`: whether the session cookie gets the `Secure`
+    /// attribute. Defaults to `True` in production, `False` otherwise.
+    cookie_secure: Bool,
   )
 }
 
@@ -54,6 +71,13 @@ pub fn from_lookup(
     min: 1,
     max: 1000,
   ))
+  let app_env = string("APP_ENV", "development")
+  use demo_mode <- result.try(bool_var(lookup, "DEMO_MODE", False))
+  use cookie_secure <- result.try(bool_var(
+    lookup,
+    "COOKIE_SECURE",
+    app_env == "production",
+  ))
   Ok(Config(
     port:,
     db_host: string("DB_HOST", "localhost"),
@@ -63,7 +87,53 @@ pub fn from_lookup(
     db_password: optional("DB_PASSWORD"),
     db_pool_size:,
     secret_key_base: optional("SECRET_KEY_BASE"),
+    app_env:,
+    demo_mode:,
+    cookie_secure:,
   ))
+}
+
+/// Refuse to run in production with a missing, short, or development
+/// `SECRET_KEY_BASE`. The key seeds the community map's location fuzzing,
+/// so a guessable key would let anyone undo it. Other environments always
+/// pass.
+pub fn check_production(config: Config) -> Result(Nil, String) {
+  case config.app_env, config.secret_key_base {
+    "production", None ->
+      Error("SECRET_KEY_BASE must be set when APP_ENV=production")
+    "production", Some(key) if key == insecure_development_secret ->
+      Error(
+        "SECRET_KEY_BASE is the insecure development default; set a long random value when APP_ENV=production",
+      )
+    "production", Some(key) ->
+      case string.length(key) < min_production_secret_length {
+        True ->
+          Error(
+            "SECRET_KEY_BASE must be at least "
+            <> int.to_string(min_production_secret_length)
+            <> " characters long when APP_ENV=production",
+          )
+        False -> Ok(Nil)
+      }
+    _, _ -> Ok(Nil)
+  }
+}
+
+/// `true`/`1` and `false`/`0` (case-insensitive); anything else is an error.
+fn bool_var(
+  lookup: fn(String) -> Result(String, Nil),
+  name: String,
+  default: Bool,
+) -> Result(Bool, String) {
+  case lookup(name) {
+    Error(Nil) -> Ok(default)
+    Ok(raw) ->
+      case string.lowercase(string.trim(raw)) {
+        "true" | "1" -> Ok(True)
+        "false" | "0" -> Ok(False)
+        _ -> Error(name <> " must be true, false, 1 or 0, got: " <> raw)
+      }
+  }
 }
 
 fn int_var(

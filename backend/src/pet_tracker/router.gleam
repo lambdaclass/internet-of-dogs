@@ -1,6 +1,16 @@
+//// Path and method dispatch.
+////
+//// Public routes: `/`, `/static/*`, `/health`, `/api/v1/auth/register`,
+//// `/api/v1/auth/login`, `/api/v1/auth/demo-accounts` (`404` unless
+//// `DEMO_MODE` is on), and the collar telemetry endpoints (authenticated by
+//// the collar's own `ptk_` token). Every other `/api/v1` route requires an
+//// owner session; the handlers check it with `web.require_owner`.
+
 import gleam/http.{Delete, Get, Patch, Post}
 import gleam/http/request
 import pet_tracker/handlers/alerts
+import pet_tracker/handlers/auth
+import pet_tracker/handlers/community
 import pet_tracker/handlers/devices
 import pet_tracker/handlers/health
 import pet_tracker/handlers/safe_zones
@@ -28,16 +38,34 @@ pub fn handle_request(request: Request, context: Context) -> Response {
     ["health"], Get -> health.show(context)
     ["health"], _ -> web.method_not_allowed([Get])
 
-    ["api", "v1", "devices"], Get -> devices.list(context)
+    ["api", "v1", "auth", "register"], Post -> auth.register(request, context)
+    ["api", "v1", "auth", "register"], _ -> web.method_not_allowed([Post])
+
+    ["api", "v1", "auth", "login"], Post -> auth.login(request, context)
+    ["api", "v1", "auth", "login"], _ -> web.method_not_allowed([Post])
+
+    ["api", "v1", "auth", "logout"], Post -> auth.logout(request, context)
+    ["api", "v1", "auth", "logout"], _ -> web.method_not_allowed([Post])
+
+    ["api", "v1", "auth", "me"], Get -> auth.me(request, context)
+    ["api", "v1", "auth", "me"], _ -> web.method_not_allowed([Get])
+
+    ["api", "v1", "auth", "demo-accounts"], Get -> auth.demo_accounts(context)
+    ["api", "v1", "auth", "demo-accounts"], _ -> web.method_not_allowed([Get])
+
+    ["api", "v1", "community", "pets"], Get -> community.list(request, context)
+    ["api", "v1", "community", "pets"], _ -> web.method_not_allowed([Get])
+
+    ["api", "v1", "devices"], Get -> devices.list(request, context)
     ["api", "v1", "devices"], Post -> devices.create(request, context)
     ["api", "v1", "devices"], _ -> web.method_not_allowed([Get, Post])
 
-    ["api", "v1", "devices", id], Get -> devices.show(context, id)
-    ["api", "v1", "devices", id], Delete -> devices.delete(context, id)
+    ["api", "v1", "devices", id], Get -> devices.show(request, context, id)
+    ["api", "v1", "devices", id], Delete -> devices.delete(request, context, id)
     ["api", "v1", "devices", _], _ -> web.method_not_allowed([Get, Delete])
 
     ["api", "v1", "devices", id, "safe-zones"], Get ->
-      safe_zones.list(context, id)
+      safe_zones.list(request, context, id)
     ["api", "v1", "devices", id, "safe-zones"], Post ->
       safe_zones.create(request, context, id)
     ["api", "v1", "devices", _, "safe-zones"], _ ->
@@ -46,23 +74,28 @@ pub fn handle_request(request: Request, context: Context) -> Response {
     ["api", "v1", "devices", id, "safe-zones", zone_id], Patch ->
       safe_zones.update(request, context, id, zone_id)
     ["api", "v1", "devices", id, "safe-zones", zone_id], Delete ->
-      safe_zones.delete(context, id, zone_id)
+      safe_zones.delete(request, context, id, zone_id)
     ["api", "v1", "devices", _, "safe-zones", _], _ ->
       web.method_not_allowed([Patch, Delete])
 
     ["api", "v1", "devices", id, "config"], Get ->
-      devices.show_config(context, id)
+      devices.show_config(request, context, id)
     ["api", "v1", "devices", id, "config"], Patch ->
       devices.update_config(request, context, id)
     ["api", "v1", "devices", _, "config"], _ ->
       web.method_not_allowed([Get, Patch])
 
+    ["api", "v1", "devices", id, "sharing"], Patch ->
+      devices.update_sharing(request, context, id)
+    ["api", "v1", "devices", _, "sharing"], _ -> web.method_not_allowed([Patch])
+
     ["api", "v1", "devices", id, "rotate-token"], Post ->
-      devices.rotate_token(context, id)
+      devices.rotate_token(request, context, id)
     ["api", "v1", "devices", _, "rotate-token"], _ ->
       web.method_not_allowed([Post])
 
-    ["api", "v1", "devices", id, "latest"], Get -> telemetry.latest(context, id)
+    ["api", "v1", "devices", id, "latest"], Get ->
+      telemetry.latest(request, context, id)
     ["api", "v1", "devices", _, "latest"], _ -> web.method_not_allowed([Get])
 
     ["api", "v1", "devices", id, "history"], Get ->
@@ -74,7 +107,7 @@ pub fn handle_request(request: Request, context: Context) -> Response {
     ["api", "v1", "devices", _, "alerts"], _ -> web.method_not_allowed([Get])
 
     ["api", "v1", "devices", id, "alerts", alert_id, "ack"], Post ->
-      alerts.acknowledge(context, id, alert_id)
+      alerts.acknowledge(request, context, id, alert_id)
     ["api", "v1", "devices", _, "alerts", _, "ack"], _ ->
       web.method_not_allowed([Post])
 

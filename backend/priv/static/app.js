@@ -1,15 +1,20 @@
-// pet-tracker web app: live map, device and safe zone management, tracking
-// mode control, history playback and alerts.
+// pet-tracker web app: sign-in, live map, device and safe zone management,
+// tracking mode and sharing controls, the community pet map, history playback
+// and alerts.
 //
 // Plain browser ES modules with no build step, served by the backend at `/`
-// and `/static/*`. Data comes from the REST API on every (re)connect and is
-// then kept up to date by the `/api/v1/ws` WebSocket.
+// and `/static/*`. The page starts with `GET /api/v1/auth/me`: without a
+// session it shows the sign-in screen and opens no WebSocket. Once signed in,
+// data comes from the REST API on every (re)connect and is then kept up to
+// date by the `/api/v1/ws` WebSocket.
 //
 // Security: strings from the API are only ever rendered with `textContent`
 // (via the `h` helper) or handed to Leaflet as DOM nodes. Nothing from the
-// API is ever assigned to `innerHTML` or passed to Leaflet as an HTML string.
+// API is ever parsed as markup or passed to Leaflet as an HTML string.
 
-import { api } from "./api.js";
+import { api, onUnauthorized } from "./api.js";
+import { createAuth, DEMO_PASSWORD, isDemoEmail } from "./auth.js";
+import { createCommunity } from "./community.js";
 import { copyText, h, hydrateIcons, icon, randomHex } from "./dom.js";
 import * as fmt from "./format.js";
 import { createHistory } from "./history.js";
@@ -37,6 +42,11 @@ const STALE_SOCKET_MS = 60_000;
 const SNAPSHOT_RETRY_MS = 3_000;
 const ACK_CONCURRENCY = 6;
 const DEFAULT_SIMULATOR_ORIGIN = "http://localhost:8080";
+const SESSION_RETRY_MS = 3_000;
+const COMMUNITY_LIMIT = 200;
+/** Community pets this close to your own pets are included in the first view. */
+const NEARBY_COMMUNITY_M = 5_000;
+const OVERVIEW_ZOOM = 15;
 
 // Device colors avoid green and red, which are reserved for zone status.
 const DEVICE_COLORS = ["#2563eb", "#9333ea", "#db2777", "#ea580c", "#0891b2", "#4f46e5", "#ca8a04", "#0d9488"];
@@ -63,6 +73,11 @@ const INTERVAL_FIELDS = [
   { key: "eco_interval_s", label: "Eco", min: 300, max: 7200 },
 ];
 const ZONE_NAME_SUGGESTIONS = ["Home Yard", "Park", "Daycare", "Grandma's House", "Beach"];
+const SHARING_LABELS = {
+  community: "Community",
+  lost_only: "Lost only",
+  private: "Private",
+};
 
 // DOM ------------------------------------------------------------------------------
 
@@ -79,6 +94,7 @@ const ui = {
   connection: $("connection"),
   connectionLabel: $("connection-label"),
   notifyToggle: $("notify-toggle"),
+  accountBar: $("account-bar"),
 
   devices: $("devices"),
   deviceCount: $("device-count"),
@@ -96,6 +112,10 @@ const ui = {
   modeControl: $("mode-control"),
   modeButtons: [...document.querySelectorAll("#mode-control [data-mode]")],
   modeStatus: $("mode-status"),
+  sharingControl: $("sharing-control"),
+  sharingButtons: [...document.querySelectorAll("#sharing-control [data-visibility]")],
+  approximateToggle: $("approximate-toggle"),
+  sharingHelp: $("sharing-help"),
   intervalsForm: $("intervals-form"),
   intervalInputs: {
     live_interval_s: $("interval-live"),
@@ -139,6 +159,7 @@ const ui = {
   tokenCopy: $("token-copy"),
   tokenCommand: $("token-command"),
   tokenCommandCopy: $("token-command-copy"),
+  tokenCommandNote: $("token-command-note"),
 
   confirmDialog: $("confirm-dialog"),
   confirmTitle: $("confirm-title"),
@@ -157,13 +178,18 @@ const isCompact = () => mobileQuery.matches;
 const map = L.map("map", { worldCopyJump: true }).setView([20, 0], 2);
 L.tileLayer(OSM_TILES, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(map);
 
-// Zones sit below trails; history, the zone editor preview, live fixes and the
-// playback marker stack above them in that order.
+// Community ~150 m areas sit below the safe zones, community pins below the
+// owner's own fixes, and lost community pets above them. History, the zone
+// editor preview, live fixes and the playback marker stack above the zones in
+// that order.
 for (const [name, zIndex] of [
+  ["community-halos", 340],
   ["zones", 350],
   ["history", 420],
   ["editor", 430],
+  ["community-pins", 440],
   ["fixes", 450],
+  ["community-lost", 455],
   ["playback", 460],
 ]) {
   map.createPane(name).style.zIndex = String(zIndex);
@@ -171,10 +197,20 @@ for (const [name, zIndex] of [
 
 /** Live trails, markers and accuracy rings; hidden while exploring history. */
 const liveLayer = L.layerGroup().addTo(map);
+/** Other owners' pets (managed by community.js); hidden while exploring history. */
+const communityLayer = L.layerGroup().addTo(map);
 
 // Application state ------------------------------------------------------------------
 
 const state = {
+  /** The signed-in owner ({ id, email, display_name, created_at }), or null. */
+  owner: null,
+  /** Reported by `GET /api/v1/auth/me`: enables the demo user switcher. */
+  demoMode: false,
+  /** Bumped on every sign-in and sign-out; stale async results compare it. */
+  sessionGeneration: 0,
+  /** A sign-out or demo user switch is running. */
+  switching: false,
   /** device id -> DeviceView */
   views: new Map(),
   selectedId: null,
@@ -197,6 +233,8 @@ const state = {
   snapshotGeneration: 0,
   /** Tracking mode change in flight: { deviceId, mode } */
   pendingMode: null,
+  /** Sharing change in flight: { deviceId, patch } */
+  pendingSharing: null,
   intervalsDirty: false,
   intervalsSaving: false,
   intervalsServerError: null,
@@ -278,6 +316,61 @@ const historyExplorer = createHistory({
   },
 });
 
+const community = createCommunity({
+  map,
+  layer: communityLayer,
+  elements: {
+    toggle: $("community-toggle"),
+    toggleCount: $("community-count"),
+    lostFilter: $("lost-filter"),
+    lostCount: $("lost-count"),
+    list: $("community-list"),
+    empty: $("community-empty"),
+    panelCount: $("community-panel-count"),
+    panelLost: $("community-panel-lost"),
+  },
+  onBeforeFocus: () => {
+    // Looking at someone else's pet: do not snap back to the selected device.
+    if (state.mode === "history") setMode("live", { focus: false });
+    setFollow(false);
+    collapseSheet();
+  },
+});
+
+const auth = createAuth({
+  api,
+  elements: {
+    screen: $("auth-screen"),
+    tabLogin: $("auth-tab-login"),
+    tabRegister: $("auth-tab-register"),
+    error: $("auth-error"),
+    loginForm: $("auth-login"),
+    loginEmail: $("login-email"),
+    loginPassword: $("login-password"),
+    loginSubmit: $("login-submit"),
+    registerForm: $("auth-register"),
+    registerName: $("register-name"),
+    registerEmail: $("register-email"),
+    registerPassword: $("register-password"),
+    registerSubmit: $("register-submit"),
+    demo: $("auth-demo"),
+    demoList: $("auth-demo-list"),
+    demoEmpty: $("auth-demo-empty"),
+    demoCommand: $("auth-demo-command"),
+    demoCopy: $("auth-demo-copy"),
+    accountBar: $("account-bar"),
+    accountAvatar: $("account-avatar"),
+    accountName: $("account-name"),
+    switchWrap: $("account-switch-wrap"),
+    switchSelect: $("account-switch"),
+    signOut: $("sign-out"),
+  },
+  onAuthenticated: () => startSession(),
+  onSwitchUser: (email) => switchUser(email),
+  onSignOut: () => signOut(),
+  showToast: (text, options) => showToast(text, options),
+});
+
 // Device views --------------------------------------------------------------------------
 
 function createView(device) {
@@ -309,6 +402,7 @@ function createCard(view) {
   const refs = {
     name: h("span", { className: "device__name" }, view.device.name),
     mode: h("span", { className: "mode-chip", hidden: true }),
+    sharing: h("span", { className: "sharing-chip", hidden: true }),
     badge: h("span", { className: "badge" }),
     hardware: h("div", { className: "device__hardware" }, view.device.hardware_id),
     battery: h("dd"),
@@ -332,7 +426,7 @@ function createCard(view) {
       },
     },
     h("span", { className: "device__color", style: { background: view.color } }),
-    h("div", { className: "device__title" }, refs.name, refs.mode),
+    h("div", { className: "device__title" }, refs.name, refs.mode, refs.sharing),
     refs.badge,
     refs.hardware,
     h(
@@ -385,6 +479,7 @@ function renderCard(view) {
   if (mode === "live") refs.mode.replaceChildren(h("span", { className: "mode-chip__dot" }), "LIVE");
   else refs.mode.replaceChildren(icon("leaf", { size: 11 }), "ECO");
   root.classList.toggle("device--live", mode === "live");
+  renderSharingChip(view);
 
   refs.battery.textContent = fmt.formatBattery(view.latest);
   refs.batteryMetric.classList.toggle("metric--low", batteryIsLow(view));
@@ -403,6 +498,21 @@ function renderCard(view) {
 
   renderLastFix(view);
   root.classList.toggle("device--selected", view.device.id === state.selectedId);
+}
+
+/** Card chip for pets that are not always on the community map. */
+function renderSharingChip(view) {
+  const chip = view.card.refs.sharing;
+  const visibility = view.device.map_visibility;
+  const shown = visibility === "private" || visibility === "lost_only";
+  chip.hidden = !shown;
+  if (!shown) return;
+  chip.className = `sharing-chip sharing-chip--${visibility}`;
+  chip.title =
+    visibility === "private"
+      ? "Private: never shown on the community map"
+      : "Lost only: shown on the community map only in Live (Lost Pet) mode";
+  chip.replaceChildren(icon(visibility === "private" ? "lock" : "siren", { size: 11 }), SHARING_LABELS[visibility]);
 }
 
 function renderLastFix(view) {
@@ -773,12 +883,14 @@ function setMode(mode, { focus = true } = {}) {
     zoneEditor.close();
     state.mode = "history";
     liveLayer.remove();
+    community.setSuspended(true);
     historyExplorer.enter(view);
     collapseSheet();
   } else {
     state.mode = "live";
     historyExplorer.exit();
     liveLayer.addTo(map);
+    community.setSuspended(false);
     for (const view of state.views.values()) styleSelection(view);
     setFollow(true);
     if (focus) focusView(selectedView());
@@ -836,6 +948,7 @@ function renderInspector() {
   ui.inspectorHardware.textContent = view.device.hardware_id;
   renderInspectorMeta(view);
   renderModeControl(view);
+  renderSharing(view);
   renderIntervals(view);
   renderZoneRows(view);
 }
@@ -891,6 +1004,7 @@ function applyConfig(config) {
   if (view.marker?.isPopupOpen()) view.marker.getPopup().update();
   if (view.device.id === state.selectedId) {
     renderModeControl(view);
+    renderSharing(view);
     renderIntervals(view);
   }
   if (previousMode && previousMode !== config.tracking_mode) announceMode(view, config);
@@ -966,6 +1080,98 @@ async function setTrackingMode(mode) {
 ui.modeControl.addEventListener("click", (event) => {
   const button = event.target.closest("[data-mode]");
   if (button) setTrackingMode(button.dataset.mode);
+});
+
+// Community map sharing -------------------------------------------------------------------
+
+function sharingHelp(view, visibility, approximate) {
+  const name = view.device.name;
+  const live = trackingMode(view) === "live";
+  switch (visibility) {
+    case "private":
+      return `Only you can see ${name}. It never appears on the community map, not even in Live (Lost Pet) mode.`;
+    case "lost_only":
+      return live
+        ? `${name} is in Live (Lost Pet) mode, so other users see its exact location right now. It is hidden again when you leave Live mode.`
+        : `Hidden from other users until you switch ${name} to Live (Lost Pet) mode; then it is shared at its exact location.`;
+    default:
+      if (live) return `${name} is in Live (Lost Pet) mode, so other users see its exact location right now.`;
+      return approximate
+        ? "Blurs position to a ~150 m area for other users. Exact coordinates are always shared in Live (Lost Pet) mode."
+        : `Other users see ${name}'s exact location. Exact coordinates are always shared in Live (Lost Pet) mode.`;
+  }
+}
+
+function renderSharing(view) {
+  if (!view) return;
+  const device = view.device;
+  const pending = state.pendingSharing?.deviceId === device.id ? state.pendingSharing.patch : null;
+  const visibility = pending?.map_visibility ?? device.map_visibility ?? "community";
+  const approximate = pending?.approximate_location ?? device.approximate_location ?? true;
+  for (const button of ui.sharingButtons) {
+    const value = button.dataset.visibility;
+    button.setAttribute("aria-pressed", String(value === visibility));
+    button.classList.toggle("is-pending", pending?.map_visibility === value);
+  }
+  ui.sharingControl.dataset.visibility = visibility;
+  ui.sharingControl.setAttribute("aria-busy", String(Boolean(pending)));
+  ui.approximateToggle.checked = approximate;
+  // Only `community` pets that are not lost are ever shown approximately.
+  ui.approximateToggle.disabled = Boolean(pending) || visibility !== "community";
+  ui.sharingHelp.textContent = sharingHelp(view, visibility, approximate);
+}
+
+function sharingConfirmation(device) {
+  const name = device.name;
+  switch (device.map_visibility) {
+    case "private":
+      return `${name} is now private: hidden from the community map.`;
+    case "lost_only":
+      return `${name} is now shown to other users only in Live (Lost Pet) mode.`;
+    default:
+      return device.approximate_location
+        ? `${name} is shared with the community at a ~150 m area.`
+        : `${name} is shared with the community at its exact location.`;
+  }
+}
+
+async function setSharing(patch) {
+  const view = selectedView();
+  if (!view || state.pendingSharing) return;
+  const changed = Object.entries(patch).some(([key, value]) => view.device[key] !== value);
+  if (!changed) return;
+  const deviceId = view.device.id;
+  const name = view.device.name;
+  const generation = state.sessionGeneration;
+  state.pendingSharing = { deviceId, patch };
+  renderSharing(view);
+  try {
+    const updated = await api.patchSharing(deviceId, patch);
+    if (generation !== state.sessionGeneration) return;
+    onDeviceUpdated(updated);
+    showToast(sharingConfirmation(state.views.get(deviceId)?.device ?? updated), { tone: "success" });
+  } catch (error) {
+    if (generation !== state.sessionGeneration) return;
+    showToast(`Could not update sharing for ${name}: ${error.message}`, { tone: "danger" });
+  } finally {
+    if (generation === state.sessionGeneration) {
+      state.pendingSharing = null;
+      const current = state.views.get(deviceId);
+      if (current && deviceId === state.selectedId) renderSharing(current);
+    }
+  }
+}
+
+ui.sharingControl.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-visibility]");
+  if (button && SHARING_LABELS[button.dataset.visibility]) setSharing({ map_visibility: button.dataset.visibility });
+});
+ui.approximateToggle.addEventListener("change", () => {
+  const view = selectedView();
+  const desired = ui.approximateToggle.checked;
+  // Show the stored value until the server confirms the change.
+  if (view) ui.approximateToggle.checked = view.device.approximate_location !== false;
+  setSharing({ approximate_location: desired });
 });
 
 // Advanced intervals ------------------------------------------------------------------------
@@ -1382,15 +1588,28 @@ function shellArg(value) {
   return /^[A-Za-z0-9._:/=@+-]+$/.test(text) ? text : `'${text.replace(/'/g, "'\\''")}'`;
 }
 
+/** The simulator drives an existing device as its owner, so it signs in too. */
 function simulatorCommand(deviceId, token) {
   const parts = [
     "python3 scripts/simulate_collar.py",
     `--device-id ${shellArg(deviceId)}`,
     `--device-token ${shellArg(token)}`,
-    "--interval 1",
   ];
+  const email = state.owner?.email;
+  if (email) {
+    parts.push(`--owner-email ${shellArg(email)}`);
+    // Never echo a real password: the shell expands the variable.
+    parts.push(`--owner-password ${isDemoEmail(email) ? DEMO_PASSWORD : '"$PET_TRACKER_PASSWORD"'}`);
+  }
+  parts.push("--interval 1");
   if (location.origin !== DEFAULT_SIMULATOR_ORIGIN) parts.push(`--base-url ${shellArg(location.origin)}`);
   return parts.join(" ");
+}
+
+function simulatorNote() {
+  const email = state.owner?.email;
+  if (!email || isDemoEmail(email)) return null;
+  return "Set PET_TRACKER_PASSWORD to your account password first (e.g. read -s PET_TRACKER_PASSWORD; export PET_TRACKER_PASSWORD).";
 }
 
 function resetCopyButton(button, label) {
@@ -1404,6 +1623,9 @@ function showTokenDialog({ title, lead, deviceId, token }) {
   const hasToken = typeof token === "string" && token.length > 0;
   ui.tokenValue.value = hasToken ? token : "The server did not return a token.";
   ui.tokenCommand.textContent = hasToken ? simulatorCommand(deviceId, token) : "";
+  const note = hasToken ? simulatorNote() : null;
+  ui.tokenCommandNote.textContent = note ?? "";
+  ui.tokenCommandNote.hidden = !note;
   ui.tokenCopy.disabled = !hasToken;
   ui.tokenCommandCopy.disabled = !hasToken;
   resetCopyButton(ui.tokenCopy, "Copy token");
@@ -1807,11 +2029,21 @@ async function loadDeviceDetails(device) {
  * idempotent, so events already reflected in the snapshot are harmless.
  */
 async function loadSnapshot() {
+  if (!state.owner) return;
   const generation = ++state.snapshotGeneration;
   state.loading = true;
   state.buffered = [];
   try {
-    const devices = (await api.listDevices())?.devices ?? [];
+    const [deviceList, communityPets] = await Promise.all([
+      api.listDevices(),
+      // The community map is optional: the owner's own data still loads if it fails.
+      api.listCommunityPets({ limit: COMMUNITY_LIMIT }).catch((error) => {
+        if (error.status === 401) throw error;
+        showToast(`Could not load community pets: ${error.message}`, { tone: "warning" });
+        return null;
+      }),
+    ]);
+    const devices = deviceList?.devices ?? [];
     const loaded = await Promise.all(devices.map(loadDeviceDetails));
     if (generation !== state.snapshotGeneration) return;
 
@@ -1838,6 +2070,7 @@ async function loadSnapshot() {
       for (const alert of entry.alerts) insertAlert(alert, { fresh: false });
       renderCard(view);
     }
+    if (communityPets) community.replaceAll(communityPets.pets ?? []);
 
     const buffered = state.buffered;
     state.buffered = [];
@@ -1850,9 +2083,11 @@ async function loadSnapshot() {
     renderAlerts();
     ensureSelection();
     renderLiveChip();
-    if (!state.viewInitialized && state.mode === "live") focusView(selectedView());
+    if (!state.viewInitialized && state.mode === "live") fitInitialView();
   } catch (error) {
     if (generation !== state.snapshotGeneration) return;
+    // An expired session is handled by the 401 hook (back to the sign-in screen).
+    if (error.status === 401) return;
     showToast(`Could not load devices (${error.message}). Retrying...`, { tone: "danger" });
     setTimeout(() => {
       if (generation === state.snapshotGeneration && socket.current?.readyState === WebSocket.OPEN) {
@@ -1860,6 +2095,30 @@ async function loadSnapshot() {
       }
     }, SNAPSHOT_RETRY_MS);
   }
+}
+
+/**
+ * First view after sign-in: your own pets (and the community pets near them)
+ * when they have fixes, else the community pets, else your safe zones.
+ */
+function fitInitialView() {
+  const own = [...state.views.values()]
+    .filter((view) => view.latest)
+    .map((view) => L.latLng(view.latest.latitude, view.latest.longitude));
+  const others = community.latLngs();
+  if (own.length === 0 && others.length === 0) {
+    focusView(selectedView());
+    return;
+  }
+  const bounds = L.latLngBounds(own.length > 0 ? own : others);
+  if (own.length > 0) {
+    const center = bounds.getCenter();
+    for (const latlng of others) if (center.distanceTo(latlng) <= NEARBY_COMMUNITY_M) bounds.extend(latlng);
+  }
+  const single = bounds.getNorthEast().equals(bounds.getSouthWest());
+  if (single) map.setView(bounds.getCenter(), own.length > 0 ? FIX_ZOOM : OVERVIEW_ZOOM);
+  else map.fitBounds(bounds, { padding: [56, 56], maxZoom: FIX_ZOOM });
+  state.viewInitialized = true;
 }
 
 /** Close overlays that refer to devices or zones that no longer exist. */
@@ -1894,9 +2153,57 @@ function applyEvent(message) {
       return onTelemetry(message);
     case "alert_acknowledged":
       return onAlertAcknowledged(message.alert);
+    case "device_updated":
+      return onDeviceUpdated(message.device);
+    case "community_pet_updated":
+      return onCommunityPetUpdated(message.pet);
+    case "community_pet_removed":
+      return community.remove(message.pet_id);
     default:
       return undefined;
   }
+}
+
+/** Sharing settings changed (here or in another tab): `device_updated`. */
+function onDeviceUpdated(device) {
+  if (!device || typeof device.id !== "string") return;
+  const view = state.views.get(device.id);
+  if (!view) return;
+  const { config, ...rest } = sanitizeDevice(device);
+  view.device = { ...view.device, ...rest };
+  renderCard(view);
+  // Configuration changes are versioned; never roll back to an older one.
+  if (config) applyConfig(withDeviceId(config, device.id));
+  if (view.device.id === state.selectedId) {
+    ui.inspectorName.textContent = view.device.name;
+    renderSharing(view);
+  }
+  if (view.marker?.isPopupOpen()) view.marker.getPopup().update();
+}
+
+function onCommunityPetUpdated(pet) {
+  const result = community.upsert(pet);
+  if (!result) return;
+  if (pet.is_lost === true && result.previous?.is_lost !== true) announceLostPet(pet);
+  // Opened before any pet had a fix: show the first community pet that moves.
+  if (state.snapshotLoaded && !state.viewInitialized && state.mode === "live") {
+    map.setView([pet.latitude, pet.longitude], OVERVIEW_ZOOM);
+    state.viewInitialized = true;
+  }
+}
+
+function announceLostPet(pet) {
+  const show = () => community.focus(pet.pet_id);
+  showToast(`Lost pet alert: ${pet.name} (${pet.owner_display_name})`, {
+    tone: "live",
+    action: { label: "Show", onClick: show },
+  });
+  notifications.alert({
+    title: `Lost pet nearby: ${pet.name}`,
+    body: `Owned by ${pet.owner_display_name}. Its exact location is on the map.`,
+    tag: `lost-${pet.pet_id}`,
+    onClick: show,
+  });
 }
 
 function onDeviceCreated(device) {
@@ -2019,7 +2326,7 @@ function setConnection(key, label, title = "") {
 
 function connect() {
   clearTimeout(socket.timer);
-  if (socket.current) return;
+  if (socket.current || !state.owner) return;
   if (!navigator.onLine) {
     setConnection("disconnected", "Offline", "The browser is offline");
     return;
@@ -2028,14 +2335,20 @@ function connect() {
   const ws = new WebSocket(`${scheme}//${location.host}/api/v1/ws`);
   socket.current = ws;
   if (socket.everConnected) setConnection("reconnecting", "Reconnecting...");
+  let opened = false;
 
   ws.addEventListener("open", () => {
+    if (socket.current !== ws) return;
+    opened = true;
     socket.delay = RECONNECT_MIN_MS;
     socket.lastMessageAt = Date.now();
     socket.everConnected = true;
     setConnection("connected", "Live");
   });
   ws.addEventListener("message", (event) => {
+    // Frames of a socket that was replaced or closed (sign-out, user switch)
+    // belong to a previous session.
+    if (socket.current !== ws) return;
     socket.lastMessageAt = Date.now();
     handleFrame(event.data);
   });
@@ -2043,11 +2356,16 @@ function connect() {
     if (socket.current !== ws) return;
     socket.current = null;
     scheduleReconnect();
+    // Browsers hide the handshake status. A socket that never opened may have
+    // been refused with 401, so check the session instead of retrying forever;
+    // the 401 hook returns to the sign-in screen and cancels the retry.
+    if (!opened && state.owner) verifySession();
   });
 }
 
 function scheduleReconnect() {
   clearTimeout(socket.timer);
+  if (!state.owner) return;
   if (!navigator.onLine) {
     setConnection("disconnected", "Offline", "The browser is offline");
     return;
@@ -2106,8 +2424,19 @@ window.addEventListener("offline", () => {
 });
 window.addEventListener("online", () => {
   socket.delay = RECONNECT_MIN_MS;
-  connect();
+  if (state.owner) connect();
+  else if (!auth.isShown()) boot();
 });
+
+/** Close the socket for good and cancel any pending reconnect. */
+function closeSocket() {
+  clearTimeout(socket.timer);
+  socket.timer = null;
+  dropSocket();
+  socket.delay = RECONNECT_MIN_MS;
+  socket.everConnected = false;
+  socket.lastMessageAt = 0;
+}
 
 // Mobile bottom sheet ------------------------------------------------------------------------------------------
 
@@ -2119,6 +2448,7 @@ function setSheet(open) {
   ui.sheetToggle.querySelector(".icon")?.replaceWith(icon(open ? "map" : "menu", { size: 18 }));
   // Off-screen sheet content should not be reachable with Tab on mobile.
   ui.sidebarBody.inert = isCompact() && !open;
+  ui.accountBar.inert = isCompact() && !open;
 }
 
 function collapseSheet() {
@@ -2136,7 +2466,7 @@ mobileQuery.addEventListener("change", () => setSheet(ui.app.dataset.sheet === "
 // Keyboard --------------------------------------------------------------------------------------------------------
 
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+  if (event.key !== "Escape" || document.querySelector("dialog[open]") || auth.isShown()) return;
   if (zoneEditor.isActive()) {
     event.preventDefault();
     zoneEditor.close();
@@ -2186,11 +2516,178 @@ function showToast(text, { tone = "info", action = null } = {}) {
   toastTimer = setTimeout(() => (ui.toast.hidden = true), tone === "info" ? 4500 : 7000);
 }
 
+// Session ------------------------------------------------------------------------------------------------------------
+
+/** Show the sign-in screen; the app behind it is inert. */
+function showSignIn(message = null) {
+  ui.app.inert = true;
+  setConnection("disconnected", "Signed out");
+  auth.show({ message });
+}
+
+/**
+ * Start a session for the owner of the current cookie: `GET /auth/me`, then
+ * the WebSocket, whose `connected` frame loads the snapshot. Rejects with the
+ * ApiError when there is no valid session.
+ */
+async function startSession() {
+  const me = await api.me();
+  if (!me?.owner || typeof me.owner.id !== "string") throw new Error("Unexpected /auth/me response");
+  state.sessionGeneration++;
+  state.owner = me.owner;
+  state.demoMode = me.demo_mode === true;
+  auth.hide();
+  ui.app.inert = false;
+  auth.renderAccount(state.owner, { demoMode: state.demoMode });
+  if (state.demoMode) auth.loadDemoAccounts();
+  setConnection("connecting", "Connecting...");
+  connect();
+}
+
+/**
+ * Forget everything about the current owner: close the socket (and cancel
+ * reconnects), then clear own devices, trails, zones, alerts, the inspector,
+ * history, open dialogs and every community pet.
+ */
+function endSession() {
+  state.owner = null;
+  state.demoMode = false;
+  state.sessionGeneration++;
+  closeSocket();
+  clearTimeout(resyncTimer);
+
+  zoneEditor.close();
+  if (state.mode === "history") setMode("live", { focus: false });
+  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  map.closePopup();
+
+  state.snapshotGeneration++;
+  state.loading = false;
+  state.buffered = [];
+  state.snapshotLoaded = false;
+  state.viewInitialized = false;
+  for (const view of [...state.views.values()]) removeView(view);
+  state.selectedId = null;
+  state.alerts = [];
+  state.alertIds.clear();
+  state.freshAlertIds.clear();
+  state.ackPending.clear();
+  state.nextColor = 0;
+  state.pendingMode = null;
+  state.pendingSharing = null;
+  state.intervalsDirty = false;
+  state.intervalsSaving = false;
+  state.intervalsServerError = null;
+  state.zoneBusy.clear();
+  state.zoneRows.clear();
+  state.zoneRowsDeviceId = null;
+  community.clear();
+
+  renderDeviceList();
+  renderAlerts();
+  renderInspector();
+  renderLiveChip();
+  setConnection("disconnected", "Signed out");
+}
+
+async function signOut() {
+  if (!state.owner || state.switching) return;
+  state.switching = true;
+  auth.setAccountBusy(true);
+  try {
+    await api.logout();
+  } catch (error) {
+    // 401: the session had already ended. Anything else keeps the session.
+    if (error.status !== 401) {
+      showToast(`Could not sign out: ${error.message}`, { tone: "danger" });
+      return;
+    }
+  } finally {
+    state.switching = false;
+    auth.setAccountBusy(false);
+  }
+  endSession();
+  auth.renderAccount(null, { demoMode: false });
+  showSignIn();
+}
+
+/** Demo mode: sign out and sign in as another `@demo.local` account. */
+async function switchUser(email) {
+  if (!state.owner || state.switching) return;
+  state.switching = true;
+  auth.setAccountBusy(true);
+  const name = auth.displayNameFor(email);
+  endSession();
+  setConnection("connecting", `Switching to ${name}...`);
+  try {
+    await api.logout().catch(() => {});
+    await api.login(email, DEMO_PASSWORD);
+    await startSession();
+    showToast(`Signed in as ${state.owner.display_name}.`, { tone: "success" });
+  } catch (error) {
+    auth.renderAccount(null, { demoMode: false });
+    showSignIn(
+      error.status === 401
+        ? `Could not sign in as ${name} with the demo password.`
+        : `Could not switch to ${name}: ${error.message}`,
+    );
+  } finally {
+    state.switching = false;
+    auth.setAccountBusy(false);
+  }
+}
+
+let sessionCheck = null;
+
+/**
+ * Confirm with `GET /auth/me` that the current session is still valid, and
+ * go back to the sign-in screen if it is not. A single stray 401 (say, a
+ * request of the previous session answered after a user switch) must not
+ * end the new session, hence the check.
+ */
+async function verifySession() {
+  if (!state.owner || state.switching || sessionCheck) return;
+  const generation = state.sessionGeneration;
+  sessionCheck = api.me().then(
+    () => false,
+    (error) => error.status === 401,
+  );
+  const expired = await sessionCheck;
+  sessionCheck = null;
+  if (!expired || generation !== state.sessionGeneration || !state.owner || state.switching) return;
+  endSession();
+  auth.renderAccount(null, { demoMode: false });
+  showSignIn("Your session has ended. Please sign in again.");
+}
+
+// A 401 while signed in usually means the session expired or was revoked.
+onUnauthorized(() => verifySession());
+
+let bootTimer = null;
+
+/** Resume the session of the current cookie, or show the sign-in screen. */
+async function boot() {
+  clearTimeout(bootTimer);
+  if (state.owner) return;
+  try {
+    await startSession();
+  } catch (error) {
+    if (state.owner) return;
+    if (error.status === 401) {
+      showSignIn();
+    } else {
+      showSignIn(`Cannot reach the server (${error.message}). Retrying...`);
+      bootTimer = setTimeout(boot, SESSION_RETRY_MS);
+    }
+  }
+}
+
 // Start ----------------------------------------------------------------------------------------------------------------
 
 // Keep "x s ago" labels fresh.
 setInterval(() => {
   for (const view of state.views.values()) renderLastFix(view);
+  community.refreshTimes();
 }, 5000);
 
 setSheet(false);
@@ -2198,4 +2695,4 @@ renderNotifyToggle();
 renderDeviceList();
 renderAlerts();
 renderInspector();
-connect();
+boot();

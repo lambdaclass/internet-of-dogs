@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end collar simulator for the pet-tracker backend.
 
-Registers a collar (keeping the device token that the API returns only once),
-creates a 150 m safe zone, and walks through the whole collar protocol:
+Registers an owner account, registers a collar (keeping the device token that
+the API returns only once), creates a 150 m safe zone, and walks through the
+whole collar protocol:
 
 1. Token authentication: uploads without a token get 401, with a wrong
    token 403, and both `Authorization: Bearer` and `X-Device-Token` work.
@@ -21,24 +22,41 @@ creates a 150 m safe zone, and walks through the whole collar protocol:
    acknowledgement.
 8. Token rotation: the old token stops working and the new one works.
 
+Around the collar protocol it checks owner accounts and tenant isolation:
+
+- Unauthenticated dashboard requests (REST and WebSocket) get 401, and a
+  collar ptk_ token is not an owner session.
+- Register, login (wrong password and unknown email get the same 401),
+  /auth/me with the bearer token and with the pt_session cookie, logout.
+- A second owner (Owner B) gets 404 on every endpoint of Owner A's device,
+  including its WebSocket, and never sees it in GET /api/v1/devices.
+- The community map: Owner B sees Owner A's pet with only the public fields,
+  at an approximate position (within 150 m) in normal mode and at the exact
+  position with is_lost=true in live mode. Spatial filters match the reported
+  position, never the real one. Switching the pet to "private" removes it.
+
 With --verify-ws it also listens on the live WebSocket endpoints (using a
 minimal RFC 6455 client built on the standard library) and asserts that every
 change is broadcast in order and identical to its REST response, including
 config_updated, safe_zone_updated, alert_acknowledged, and the low_battery and
 critical_battery alerts inside telemetry events. /api/v1/ws must also carry a
 short-lived decoy device's events, and /api/v1/devices/:id/ws must not.
+Owner B's /api/v1/ws must receive community_pet_updated / community_pet_removed
+for Owner A's pets and none of Owner A's private events.
 
 To drive a device created elsewhere (for example in the web dashboard), pass
 --device-id and, if the device has a token, --device-token. The simulator then
 skips registration and token rotation, appends its points after the device's
-latest one, and only checks what this run created.
+latest one, and only checks what this run created. Such a device belongs to an
+owner, so pass that owner's session with --session-token (pts_...).
 
 Uses only the Python 3 standard library. Exits 0 when every check passes and
 1 on the first failure.
 
     python3 scripts/simulate_collar.py --base-url http://localhost:8080 --interval 0
     python3 scripts/simulate_collar.py --interval 0 --verify-ws
-    python3 scripts/simulate_collar.py --device-id <uuid> --device-token ptk_...
+    python3 scripts/simulate_collar.py --device-id <uuid> --device-token ptk_... \
+        --session-token pts_...
 """
 
 import argparse
@@ -115,6 +133,24 @@ DEFAULT_CONFIG = {
 }
 BATTERY_ALERTS = ("low_battery", "critical_battery")
 WRONG_TOKEN = "ptk_" + "0" * 64
+# Every field of a community pet; anything else would be a private leak.
+COMMUNITY_PET_KEYS = {
+    "pet_id",
+    "name",
+    "owner_display_name",
+    "status",
+    "is_lost",
+    "latitude",
+    "longitude",
+    "is_approximate",
+    "approximate_radius_m",
+    "recorded_at",
+}
+PRIVATE_FIELDS = ("hardware_id", "battery_pct", "safe_zone", "config", "device_token", "owner_id", "email")
+APPROXIMATE_RADIUS_M = 150
+# Coordinates are rounded to 6 decimals (about 0.1 m).
+DISTANCE_TOLERANCE_M = 1.0
+COMMUNITY_EVENTS = ("community_pet_updated", "community_pet_removed")
 
 
 class CheckFailed(Exception):
@@ -155,10 +191,18 @@ def bearer(token):
 
 
 class Api:
-    def __init__(self, base_url):
+    """JSON client. With a session token, every dashboard request carries
+    `Authorization: Bearer pts_...`; the collar endpoints never get it (collars
+    authenticate with their own ptk_ token)."""
+
+    def __init__(self, base_url, session_token=None):
         self.base_url = base_url.rstrip("/")
+        self.session_token = session_token
         # Lowercase response headers of the most recent request.
         self.last_headers = {}
+
+    def as_owner(self, session_token):
+        return Api(self.base_url, session_token)
 
     def request(self, method, path, body=None, query=None, headers=None):
         url = self.base_url + path
@@ -166,6 +210,8 @@ class Api:
             url += "?" + urllib.parse.urlencode(query)
         data = None
         all_headers = {"Accept": "application/json"}
+        if self.session_token and not path.startswith("/api/v1/telemetry"):
+            all_headers["Authorization"] = f"Bearer {self.session_token}"
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             all_headers["Content-Type"] = "application/json"
@@ -189,9 +235,9 @@ class Api:
         )
         return payload
 
-    def expect_error(self, status, method, path, contains, body=None, headers=None):
+    def expect_error(self, status, method, path, contains, body=None, headers=None, query=None):
         """Expect an error status whose JSON message contains `contains`."""
-        payload = self.expect(status, method, path, body=body, headers=headers)
+        payload = self.expect(status, method, path, body=body, headers=headers, query=query)
         message = payload.get("error", "") if isinstance(payload, dict) else ""
         check(
             contains in message,
@@ -211,6 +257,11 @@ OP_CLOSE, OP_PING, OP_PONG = 0x8, 0x9, 0xA
 class WebSocketError(Exception):
     """Raised when the WebSocket handshake or framing fails."""
 
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        # The HTTP status of a rejected handshake.
+        self.status = status
+
 
 class WebSocketClient:
     """A minimal RFC 6455 client: text/binary messages, ping/pong and close.
@@ -218,7 +269,7 @@ class WebSocketClient:
     Only plain ws:// is supported, which is all the simulator needs.
     """
 
-    def __init__(self, url, timeout=WS_TIMEOUT):
+    def __init__(self, url, timeout=WS_TIMEOUT, headers=None):
         parts = urllib.parse.urlsplit(url)
         if parts.scheme != "ws":
             raise WebSocketError(f"unsupported WebSocket URL {url!r} (only ws://)")
@@ -231,6 +282,7 @@ class WebSocketClient:
 
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         host_header = host if parts.port is None else f"{host}:{port}"
+        extra = "".join(f"{name}: {value}\r\n" for name, value in (headers or {}).items())
         self.sock.sendall(
             (
                 f"GET {path} HTTP/1.1\r\n"
@@ -238,13 +290,15 @@ class WebSocketClient:
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {key}\r\n"
-                "Sec-WebSocket-Version: 13\r\n\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                f"{extra}\r\n"
             ).encode("ascii")
         )
         status, headers = self._read_handshake()
         if status != 101:
             body = self._buffer.decode("utf-8", errors="replace").strip()
-            raise WebSocketError(f"handshake for {path} failed: HTTP {status} {body}")
+            self.sock.close()
+            raise WebSocketError(f"handshake for {path} failed: HTTP {status} {body}", status)
         accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest())
         if headers.get("sec-websocket-accept") != accept.decode("ascii"):
             raise WebSocketError("handshake failed: wrong Sec-WebSocket-Accept")
@@ -352,8 +406,9 @@ class WebSocketClient:
 class WebSocketListener:
     """Connects on a background thread and queues every JSON message received."""
 
-    def __init__(self, url):
+    def __init__(self, url, headers=None):
         self.url = url
+        self.headers = headers
         self.client = None
         self._inbox = queue.Queue()
         self._thread = threading.Thread(target=self._run, name=f"ws {url}", daemon=True)
@@ -361,7 +416,7 @@ class WebSocketListener:
 
     def _run(self):
         try:
-            self.client = WebSocketClient(self.url)
+            self.client = WebSocketClient(self.url, headers=self.headers)
             while True:
                 self._inbox.put(json.loads(self.client.recv_message()))
         except Exception as error:  # Reported to the main thread by next().
@@ -405,16 +460,27 @@ def ws_url(base_url, path):
     return urllib.parse.urlunsplit(("ws", parts.netloc, path, "", ""))
 
 
-def open_listener(base_url, path):
-    listener = WebSocketListener(ws_url(base_url, path))
+def open_listener(base_url, path, session_token):
+    listener = WebSocketListener(ws_url(base_url, path), headers=bearer(session_token))
     first = listener.next()
     check(first == {"type": "connected"}, f"{path}: expected a connected frame first, got {first}")
     return listener
 
 
+def expect_handshake_rejected(base_url, path, status, headers=None):
+    """Open a WebSocket that the server must refuse with HTTP `status`."""
+    try:
+        client = WebSocketClient(ws_url(base_url, path), headers=headers)
+    except WebSocketError as error:
+        check(error.status == status, f"{path}: expected handshake HTTP {status}, got {error}")
+        return
+    client.close()
+    raise CheckFailed(f"{path}: the WebSocket handshake must be refused with HTTP {status}")
+
+
 def event_device_id(message):
     kind = message.get("type")
-    if kind == "device_created":
+    if kind in ("device_created", "device_updated"):
         return message["device"]["id"]
     if kind in ("safe_zone_created", "safe_zone_updated"):
         return message["safe_zone"]["device_id"]
@@ -482,9 +548,16 @@ def check_event_stream(label, messages, expected):
 class Run:
     """State shared by the steps of one simulator run."""
 
-    def __init__(self, api, args):
-        self.api = api
+    def __init__(self, api, args, owner, owner_b):
+        self.api = api  # Owner A's session: owns the simulated device
         self.args = args
+        self.owner = owner  # Owner A's account JSON
+        self.owner_b = owner_b  # Owner B's session: another tenant
+        self.community_listener = None  # Owner B's /api/v1/ws, with --verify-ws
+        # Community events Owner B must receive about the device, in order:
+        # ("community_pet_updated", point, is_exact) or
+        # ("community_pet_removed", None, None).
+        self.community = []
         self.device = None  # public Device JSON (never carries the token)
         self.token = None
         self.created = False  # registered by this run (vs. --device-id)
@@ -504,6 +577,14 @@ class Run:
 
     def expect_event(self, kind, description, payload=None, verify=None):
         self.events.append(ExpectedEvent(kind, description, payload, verify))
+
+    def expect_community_update(self):
+        """Owner B's feed now shows the pet at its newest fix (exact while it
+        is lost). Only tracked for a device created with the default
+        sharing settings."""
+        if self.created:
+            live = self.config["tracking_mode"] == "live"
+            self.community.append(("community_pet_updated", self.sent[-1], live))
 
     def fix(self, slot, offset, battery):
         lat = round(ZONE_CENTER[0] + offset[0], 6)
@@ -541,6 +622,7 @@ class Run:
         self.sent.append(
             {key: body[key] for key in ("recorded_at", "latitude", "longitude")}
         )
+        self.expect_community_update()
         for alert in self.relevant_alerts(result):
             self.alerts[alert["id"]] = alert
         # The telemetry event is the REST response without `config`.
@@ -573,24 +655,30 @@ class Run:
 
 
 def run(args):
-    api = Api(args.base_url)
-    state = Run(api, args)
+    anon = Api(args.base_url)
 
     step("Health check")
-    health = api.expect(200, "GET", "/health")
+    health = anon.expect(200, "GET", "/health")
     check(health.get("status") == "ok", f"unexpected health payload: {health}")
     ok(f"status={health['status']} database={health['database']}")
+
+    check_unauthenticated(anon)
+    api, owner = owner_a_session(anon, args)
+    owner_b, _ = register_owner(anon, "Owner B", f"sim-b-{uuid.uuid4().hex[:12]}@example.com", random_password(), "Sim Owner B")
+    state = Run(api, args, owner, owner_b)
 
     listeners = []
     try:
         if args.verify_ws:
-            step("Open WebSocket /api/v1/ws (all devices)")
-            listeners.append(open_listener(args.base_url, "/api/v1/ws"))
+            step("Open WebSocket /api/v1/ws as Owner A (own devices) and Owner B (community)")
+            listeners.append(open_listener(args.base_url, "/api/v1/ws", api.session_token))
+            state.community_listener = open_listener(args.base_url, "/api/v1/ws", owner_b.session_token)
             ok("connected")
         scenario(state, listeners)
     finally:
-        for listener in listeners:
-            listener.close()
+        for listener in listeners + [state.community_listener]:
+            if listener is not None:
+                listener.close()
 
 
 def scenario(state, listeners):
@@ -599,31 +687,182 @@ def scenario(state, listeners):
         use_existing_device(state)
     else:
         register_device(state)
+    check_collar_token_is_not_a_session(state)
 
     if args.verify_ws:
         path = f"/api/v1/devices/{state.device_id}/ws"
         step(f"Open WebSocket {path} (this device only)")
-        listeners.append(open_listener(args.base_url, path))
+        listeners.append(open_listener(args.base_url, path, state.api.session_token))
         ok("connected")
 
     plan_slots(state)
     check_authentication(state)
     create_zone(state)
     walk(state)
+    check_community_approximate(state)
     switch_to_live_mode(state)
+    check_community_lost(state)
     drain_battery(state)
     upload_batches(state)
     check_history(state)
     check_alert_list(state)
+    check_tenant_isolation(state)
     edit_zone(state)
     acknowledge_alert(state)
     rotate_token(state)
+    change_sharing(state)
 
     if args.verify_ws:
         all_devices, this_device = listeners
-        verify_websockets(state, all_devices, this_device)
+        decoy_id = verify_websockets(state, all_devices, this_device)
+        verify_community_stream(state, decoy_id)
 
     print(f"\nPASS: all checks succeeded for device {state.device_id}")
+
+
+# Owner accounts ------------------------------------------------------------------
+
+
+def random_password():
+    return "sim-" + uuid.uuid4().hex
+
+
+def check_session_cookie(api, token):
+    cookie = api.last_headers.get("set-cookie", "")
+    parts = [part.strip() for part in cookie.split(";")]
+    check(
+        parts[0] == f"pt_session={token}"
+        and {"HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=604800"} <= set(parts),
+        f"unexpected session cookie: {cookie!r}",
+    )
+    check(api.last_headers.get("cache-control") == "no-store", f"session responses must not be cached: {api.last_headers}")
+
+
+def check_session_payload(api, payload, email, display_name):
+    token = payload.get("session_token", "")
+    check(token.startswith("pts_") and len(token) == 68, f"expected a pts_ session token: {payload}")
+    owner = payload.get("owner", {})
+    check(
+        set(owner) == {"id", "email", "display_name", "created_at"}
+        and owner["email"] == email
+        and owner["display_name"] == display_name,
+        f"unexpected owner: {owner}",
+    )
+    check("password" not in json.dumps(payload), "an auth response leaked the password (hash)")
+    check_session_cookie(api, token)
+    return token, owner
+
+
+def register_owner(anon, label, email, password, display_name, allow_existing=False):
+    """Register an owner (or, with allow_existing, log in if the email is
+    taken) and return (owner Api, owner JSON)."""
+    step(f"Register {label} ({email})")
+    status, payload = anon.request(
+        "POST",
+        "/api/v1/auth/register",
+        body={"email": email, "password": password, "display_name": display_name},
+    )
+    if status == 409 and allow_existing:
+        payload = anon.expect(200, "POST", "/api/v1/auth/login", body={"email": email, "password": password})
+        token, owner = check_session_payload(anon, payload, email, payload["owner"]["display_name"])
+        ok(f"{email} already exists: logged in as owner {owner['id']}")
+        return anon.as_owner(token), owner
+    check(status == 201, f"POST /api/v1/auth/register: expected HTTP 201, got {status}: {payload}")
+    token, owner = check_session_payload(anon, payload, email, display_name)
+    ok(f"owner {owner['id']}, session {token[:8]}...")
+    return anon.as_owner(token), owner
+
+
+def owner_a_session(anon, args):
+    """Owner A: an existing session (--session-token), or a registered
+    account whose login, cookie and logout flows are checked."""
+    if args.session_token:
+        api = anon.as_owner(args.session_token)
+        step("Use the existing owner session")
+        owner = api.expect(200, "GET", "/api/v1/auth/me")["owner"]
+        ok(f"{owner['display_name']} <{owner['email']}>")
+        return api, owner
+
+    email = args.owner_email or f"sim-a-{uuid.uuid4().hex[:12]}@example.com"
+    password = args.owner_password or random_password()
+    api, owner = register_owner(anon, "Owner A", email, password, "Sim Owner A", allow_existing=bool(args.owner_email))
+    check_owner_sessions(anon, api, owner, password)
+    return api, owner
+
+
+def check_owner_sessions(anon, api, owner, password):
+    email = owner["email"]
+    step("Owner sessions: /auth/me, login, logout")
+    me = api.expect(200, "GET", "/api/v1/auth/me")
+    check(me.get("owner") == owner and isinstance(me.get("demo_mode"), bool), f"unexpected /auth/me: {me}")
+    cookie = {"Cookie": f"pt_session={api.session_token}"}
+    check(anon.expect(200, "GET", "/api/v1/auth/me", headers=cookie)["owner"] == owner, "cookie session differs")
+    ok(f"GET /auth/me works with the bearer token and with the pt_session cookie (demo_mode={me['demo_mode']})")
+
+    anon.expect_error(
+        409,
+        "POST",
+        "/api/v1/auth/register",
+        "already exists",
+        body={"email": f"  {email.upper()} ", "password": password, "display_name": "Copycat"},
+    )
+    anon.expect_error(
+        400, "POST", "/api/v1/auth/register", "password must be between 8 and 128 bytes",
+        body={"email": f"x-{email}", "password": "short", "display_name": "X"},
+    )
+    anon.expect_error(
+        400, "POST", "/api/v1/auth/register", "email must be a valid email address",
+        body={"email": "not-an-email", "password": password, "display_name": "X"},
+    )
+    for body in (
+        {"email": email, "password": password + "x"},
+        {"email": f"nobody-{uuid.uuid4().hex[:8]}@example.com", "password": password},
+    ):
+        anon.expect_error(401, "POST", "/api/v1/auth/login", "Invalid email or password", body=body)
+    ok("duplicate email (any case) -> 409; bad registration -> 400; wrong password and unknown email -> the same 401")
+
+    second = anon.expect(200, "POST", "/api/v1/auth/login", body={"email": email.upper(), "password": password})
+    token, logged_in = check_session_payload(anon, second, email, owner["display_name"])
+    check(logged_in == owner and token != api.session_token, f"login returned {second}")
+    other = anon.as_owner(token)
+    # A cookie-authenticated write from another origin is refused.
+    anon.expect_error(
+        403,
+        "POST",
+        "/api/v1/auth/logout",
+        "Cross-origin request rejected",
+        headers={"Cookie": f"pt_session={token}", "Origin": "https://evil.example"},
+    )
+    other.expect(204, "POST", "/api/v1/auth/logout")
+    cleared = other.last_headers.get("set-cookie", "")
+    check(cleared.startswith("pt_session=;") and "Max-Age=0" in cleared, f"logout must clear the cookie: {cleared!r}")
+    other.expect_error(401, "GET", "/api/v1/auth/me", "Authentication required")
+    api.expect(200, "GET", "/api/v1/auth/me")
+    ok("login -> new session; cross-origin cookie logout -> 403; logout -> 204 ends only that session")
+
+
+def check_unauthenticated(anon):
+    step("Dashboard endpoints require an owner session")
+    unknown_session = bearer("pts_" + "0" * 64)
+    for path in ("/api/v1/devices", "/api/v1/community/pets", "/api/v1/auth/me", "/api/v1/ws"):
+        for headers in (None, unknown_session):
+            anon.expect_error(401, "GET", path, "Authentication required", headers=headers)
+            check(
+                anon.last_headers.get("www-authenticate") == "Bearer",
+                f"GET {path}: 401 must carry WWW-Authenticate: Bearer: {anon.last_headers}",
+            )
+    expect_handshake_rejected(anon.base_url, "/api/v1/ws", 401)
+    ok("no session or an unknown session -> 401 (devices, community, me, ws), WebSocket handshake -> 401")
+
+
+def check_collar_token_is_not_a_session(state):
+    if not state.token:
+        return
+    step("A collar token is not an owner session")
+    anon = Api(state.api.base_url)
+    for headers in (bearer(state.token), {"Cookie": f"pt_session={state.token}"}):
+        anon.expect_error(401, "GET", "/api/v1/devices", "Authentication required", headers=headers)
+    ok("GET /api/v1/devices with the ptk_ token (bearer or cookie) -> 401")
 
 
 def register_device(state):
@@ -653,6 +892,10 @@ def register_device(state):
         device["config"] == {"device_id": device["id"], **DEFAULT_CONFIG},
         f"a new device must start with the default config: {device['config']}",
     )
+    check(
+        device["map_visibility"] == "community" and device["approximate_location"] is True,
+        f"a new device is shared with the community at an approximate position: {device}",
+    )
     state.device, state.token, state.created = device, token, True
     state.config = device["config"]
     ok(f"device id {device['id']}, token {token[:8]}..., config v{state.config['config_version']}")
@@ -661,6 +904,9 @@ def register_device(state):
     check(fetched == device, f"GET differs from the registration response: {fetched}")
     check("device_token" not in json.dumps(fetched), "GET must never return the token")
     ok("GET /api/v1/devices/:id matches and carries no token")
+    listed = api.expect(200, "GET", "/api/v1/devices")["devices"]
+    check(device in listed, f"the new device is not in Owner A's list: {listed}")
+    ok("GET /api/v1/devices lists it for its owner")
 
 
 def use_existing_device(state):
@@ -856,6 +1102,8 @@ def switch_to_live_mode(state):
     state.expect_event(
         "config_updated", "config_updated", payload={"type": "config_updated", "config": updated}
     )
+    # Lost: other owners now see the exact position.
+    state.expect_community_update()
     ok(f"PATCH tracking_mode=live -> v{updated['config_version']}")
 
 
@@ -917,6 +1165,9 @@ def upload_batches(state):
     check(statuses and statuses[0]["inside"], f"newest point should be inside: {result['geofence_status']}")
     for index, point in enumerate(result["telemetry"]):
         state.sent.append({key: point[key] for key in ("recorded_at", "latitude", "longitude")})
+    # One community update per upload, for its newest point.
+    state.expect_community_update()
+    for index, point in enumerate(result["telemetry"]):
 
         def verify(message, index=index, last=index == len(result["telemetry"]) - 1):
             check(
@@ -1124,6 +1375,205 @@ def rotate_token(state):
     ok(f"device battery_tier={device['battery_tier']}, tracking_mode={device['config']['tracking_mode']}")
 
 
+# Community map and tenant isolation ---------------------------------------------
+
+
+def check_public_fields(pet, where):
+    check(set(pet) == COMMUNITY_PET_KEYS, f"{where}: a community pet must carry only {sorted(COMMUNITY_PET_KEYS)}: {pet}")
+    encoded = json.dumps(pet)
+    leaked = [field for field in PRIVATE_FIELDS if f'"{field}' in encoded]
+    check(not leaked, f"{where}: a community pet leaked {leaked}: {pet}")
+
+
+def check_projection(pet, point, exact, where):
+    """A community pet shows `point` exactly (lost) or within 150 m."""
+    real = (point["latitude"], point["longitude"])
+    reported = (pet["latitude"], pet["longitude"])
+    check(pet["recorded_at"] == point["recorded_at"], f"{where}: recorded_at {pet['recorded_at']} != {point['recorded_at']}")
+    if exact:
+        check(
+            reported == real
+            and pet["is_lost"] is True
+            and pet["status"] == "lost"
+            and pet["is_approximate"] is False
+            and pet["approximate_radius_m"] is None,
+            f"{where}: a lost pet must be exact: {pet} (real {real})",
+        )
+    else:
+        distance = haversine_m(real, reported)
+        check(
+            pet["is_lost"] is False
+            and pet["status"] == "community"
+            and pet["is_approximate"] is True
+            and pet["approximate_radius_m"] == APPROXIMATE_RADIUS_M,
+            f"{where}: expected an approximate community pet: {pet}",
+        )
+        check(
+            reported != real and distance <= APPROXIMATE_RADIUS_M + DISTANCE_TOLERANCE_M,
+            f"{where}: approximate position {reported} is {distance:.1f} m from the real fix {real}",
+        )
+    return reported
+
+
+def community_pet(api, device_id, query=None):
+    """The device as `api`'s owner sees it on the community map, or None."""
+    pets = api.expect(200, "GET", "/api/v1/community/pets", query=query)["pets"]
+    found = [pet for pet in pets if pet["pet_id"] == device_id]
+    check(len(found) <= 1, f"the pet is listed twice: {found}")
+    for pet in pets:
+        check_public_fields(pet, "GET /api/v1/community/pets")
+    return found[0] if found else None
+
+
+def check_community_approximate(state):
+    if not state.created:
+        return
+    b, device_id = state.owner_b, state.device_id
+    step("Owner B sees the pet on the community map, approximately")
+    pet = community_pet(b, device_id)
+    check(pet is not None, "Owner B does not see Owner A's community pet")
+    check(
+        pet["name"] == state.device["name"] and pet["owner_display_name"] == state.owner["display_name"],
+        f"unexpected community pet: {pet}",
+    )
+    real_point = state.sent[-1]
+    reported = check_projection(pet, real_point, exact=False, where="normal mode")
+    real = (real_point["latitude"], real_point["longitude"])
+    ok(f"only public fields; {haversine_m(real, reported):.0f} m from the real fix, approximate_radius_m=150")
+    check(community_pet(state.api, device_id) is None, "an owner must not see their own pets on the community map")
+    ok("Owner A does not see their own pet there")
+
+    def listed(query):
+        return community_pet(b, device_id, query=query) is not None
+
+    def box(center, half):
+        return {
+            "min_lat": center[0] - half,
+            "max_lat": center[0] + half,
+            "min_lng": center[1] - half,
+            "max_lng": center[1] + half,
+        }
+
+    check(listed(box(reported, 0.0005)), "a box around the reported position must find the pet")
+    check(not listed(box((reported[0] + 1, reported[1]), 0.0005)), "a box 1 degree away must not find the pet")
+    check(listed({"lat": reported[0], "lng": reported[1], "radius_m": 30}), "a 30 m circle around the reported position must find the pet")
+    check(not listed({"lost_only": "true"}), "lost_only=true must skip a pet that is not lost")
+    # Filters see only the reported position: probing around the real fix
+    # answers exactly as the reported position dictates.
+    tiny = box(real, 0.00001)
+    inside = tiny["min_lat"] <= reported[0] <= tiny["max_lat"] and tiny["min_lng"] <= reported[1] <= tiny["max_lng"]
+    check(listed(tiny) == inside, "a box around the real fix must answer by the reported position")
+    near = haversine_m(real, reported) <= 1.0
+    check(listed({"lat": real[0], "lng": real[1], "radius_m": 1}) == near, "a 1 m circle around the real fix must answer by the reported position")
+    ok("box and circle filters match the reported position (never the real fix); lost_only=true skips it")
+
+    for query, message in (
+        ({"limit": 0}, "limit must be an integer between 1 and 500"),
+        ({"lost_only": "maybe"}, "lost_only must be true or false"),
+        ({"min_lat": 1}, "max_lat is required together with"),
+        ({"lat": 1, "lng": 2, "radius_m": 0}, "radius_m must be greater than 0"),
+        ({"lat": 1, "lng": 2, "radius_m": 10, "min_lat": 0}, "not both"),
+    ):
+        b.expect_error(400, "GET", "/api/v1/community/pets", message, query=query)
+    ok("invalid limit, lost_only, box and circle parameters -> 400")
+
+
+def check_community_lost(state):
+    if not state.created:
+        return
+    step("In live mode Owner B sees the exact position, marked lost")
+    pet = community_pet(state.owner_b, state.device_id)
+    check(pet is not None, "the lost pet disappeared from the community map")
+    check_projection(pet, state.sent[-1], exact=True, where="live mode")
+    check(
+        community_pet(state.owner_b, state.device_id, query={"lost_only": "true"}) == pet,
+        "lost_only=true must list a lost pet",
+    )
+    ok(f"is_lost=true, status=lost, exact ({pet['latitude']}, {pet['longitude']}); lost_only=true lists it")
+
+
+def check_tenant_isolation(state):
+    api, b, device_id = state.api, state.owner_b, state.device_id
+    base = f"/api/v1/devices/{device_id}"
+    step("Owner B cannot see or touch Owner A's device")
+    listed = b.expect(200, "GET", "/api/v1/devices")["devices"]
+    check(all(device["id"] != device_id for device in listed), f"Owner B lists Owner A's device: {listed}")
+
+    def snapshot():
+        return (
+            api.expect(200, "GET", base),
+            api.expect(200, "GET", base + "/safe-zones"),
+            api.expect(200, "GET", base + "/alerts"),
+            api.expect(200, "GET", base + "/latest"),
+        )
+
+    before = snapshot()
+    zone_path = f"{base}/safe-zones/{state.zone['id']}"
+    alert_id = next(iter(state.alerts))
+    zone = {"name": "Intruder", "center_lat": 0, "center_lng": 0, "radius_m": 10}
+    attempts = [
+        ("GET", base, None, "Device not found"),
+        ("DELETE", base, None, "Device not found"),
+        ("POST", base + "/rotate-token", None, "Device not found"),
+        ("GET", base + "/config", None, "Device not found"),
+        ("PATCH", base + "/config", {"tracking_mode": "eco"}, "Device not found"),
+        ("PATCH", base + "/sharing", {"map_visibility": "private"}, "Device not found"),
+        ("GET", base + "/safe-zones", None, "Device not found"),
+        ("POST", base + "/safe-zones", zone, "Device not found"),
+        ("PATCH", zone_path, {"active": False}, "Device not found"),
+        ("DELETE", zone_path, None, "Device not found"),
+        ("GET", base + "/latest", None, "Device not found"),
+        ("GET", base + "/history", None, "Device not found"),
+        ("GET", base + "/alerts", None, "Device not found"),
+        ("POST", f"{base}/alerts/{alert_id}/ack", None, "Alert not found"),
+    ]
+    for method, path, body, message in attempts:
+        b.expect_error(404, method, path, message, body=body)
+    expect_handshake_rejected(state.args.base_url, base + "/ws", 404, headers=bearer(b.session_token))
+    check(snapshot() == before, "Owner B's attempts changed Owner A's device")
+    ok(f"{len(attempts)} REST calls and the device WebSocket -> 404 (same as an unknown device); nothing changed")
+
+
+def change_sharing(state):
+    if not state.created:
+        return
+    api, b, device_id = state.api, state.owner_b, state.device_id
+    path = f"/api/v1/devices/{device_id}/sharing"
+    step("Sharing settings")
+    rejected = [
+        ({}, "at least one of: map_visibility, approximate_location"),
+        ({"map_visibility": "public"}, "map_visibility must be one of: community, private, lost_only"),
+        ({"map_visibility": None}, "expected string, got null"),
+        ({"approximate_location": "no"}, "expected boolean, got string"),
+        ({"map_visibility": "private", "colour": "red"}, "Unknown field: colour"),
+    ]
+    for body, message in rejected:
+        api.expect_error(400, "PATCH", path, message, body=body)
+    api.expect(405, "PUT", path, body={"map_visibility": "private"})
+    check(api.last_headers.get("allow") == "PATCH", f"405 allow header: {api.last_headers}")
+    ok(f"{len(rejected)} invalid patches -> 400; PUT -> 405 (allow: PATCH)")
+
+    device = api.expect(200, "GET", f"/api/v1/devices/{device_id}")
+    before = community_pet(b, device_id)
+    lost_only = api.expect(200, "PATCH", path, body={"map_visibility": "lost_only"})
+    check(lost_only == {**device, "map_visibility": "lost_only"}, f"PATCH sharing returned {lost_only}")
+    state.expect_event("device_updated", "device_updated lost_only", payload={"type": "device_updated", "device": lost_only})
+    state.expect_community_update()
+    check(community_pet(b, device_id) == before, "a lost pet stays visible with map_visibility=lost_only")
+    ok("map_visibility=lost_only: still visible to Owner B while the pet is lost")
+
+    hidden = api.expect(200, "PATCH", path, body={"map_visibility": "private", "approximate_location": False})
+    check(
+        hidden == {**device, "map_visibility": "private", "approximate_location": False},
+        f"PATCH sharing returned {hidden}",
+    )
+    state.expect_event("device_updated", "device_updated private", payload={"type": "device_updated", "device": hidden})
+    state.community.append(("community_pet_removed", None, None))
+    check(community_pet(b, device_id) is None, "a private pet must leave the community map")
+    check(api.expect(200, "GET", f"/api/v1/devices/{device_id}") == hidden, "GET must show the new sharing settings")
+    ok("map_visibility=private: gone from Owner B's community map")
+
+
 # WebSocket verification ----------------------------------------------------------
 
 
@@ -1211,6 +1661,44 @@ def verify_websockets(state, all_devices, this_device):
         "events differ between the two sockets",
     )
     ok(f"{len(scoped)} events for this device, 0 of the decoy's {len(decoy_kinds)}; ping answered with pong")
+    return decoy_id
+
+
+def verify_community_stream(state, decoy_id):
+    """Owner B's /api/v1/ws must carry community events about Owner A's pets
+    and nothing else."""
+    listener = state.community_listener
+    step("WebSocket /api/v1/ws of Owner B received only community events")
+    events = listener.collect_until(
+        lambda m: m.get("type") == "community_pet_removed" and m.get("pet_id") == decoy_id
+    )
+    kinds = [m.get("type") for m in events]
+    check(all(kind in COMMUNITY_EVENTS for kind in kinds), f"Owner B received private events: {kinds}")
+    for message in events:
+        if message["type"] == "community_pet_updated":
+            check(set(message) == {"type", "pet"}, f"unexpected frame: {message}")
+            check_public_fields(message["pet"], "community_pet_updated")
+        else:
+            check(set(message) == {"type", "pet_id"}, f"unexpected frame: {message}")
+
+    def pet_id(message):
+        return message["pet"]["pet_id"] if message["type"] == "community_pet_updated" else message["pet_id"]
+
+    decoy_kinds = [m["type"] for m in events if pet_id(m) == decoy_id]
+    check(decoy_kinds == list(COMMUNITY_EVENTS), f"decoy community events: {decoy_kinds}")
+    mine = [m for m in events if pet_id(m) == state.device_id]
+    if state.created:
+        expected = [entry[0] for entry in state.community]
+        check([m["type"] for m in mine] == expected, f"community events for the pet:\n  expected {expected}\n  got      {[m['type'] for m in mine]}")
+        for index, (message, (kind, point, exact)) in enumerate(zip(mine, state.community)):
+            if kind == "community_pet_updated":
+                check_projection(message["pet"], point, exact, f"community event {index}")
+        approximate = sum(1 for kind, _, exact in state.community if kind == "community_pet_updated" and not exact)
+        ok(
+            f"{len(mine)} events for the pet ({approximate} approximate, "
+            f"{len(mine) - approximate - 1} exact while lost, then removed); decoy: {', '.join(decoy_kinds)}"
+        )
+    ok(f"{len(events)} frames, all community events with only public fields; 0 private events")
 
 
 def summarize(messages):
@@ -1261,9 +1749,27 @@ def main():
         action="store_true",
         help="also verify the live WebSocket events (adds a short-lived decoy device)",
     )
+    parser.add_argument(
+        "--session-token",
+        help="act as an existing owner (pts_...) instead of registering Owner A",
+    )
+    parser.add_argument(
+        "--owner-email",
+        help="register Owner A with this email, or log in if it already exists (default: a unique generated email)",
+    )
+    parser.add_argument(
+        "--owner-password",
+        help="Owner A's password, used with --owner-email (default: a random password)",
+    )
     args = parser.parse_args()
     if args.device_token and not args.device_id:
         parser.error("--device-token requires --device-id")
+    if args.device_id and not (args.session_token or args.owner_email):
+        parser.error("--device-id requires the device owner's --session-token (or --owner-email and --owner-password)")
+    if args.owner_email and not args.owner_password:
+        parser.error("--owner-email requires --owner-password")
+    if args.session_token and args.owner_email:
+        parser.error("use either --session-token or --owner-email, not both")
     # Keep progress output ordered with the FAIL line on stderr when piped.
     sys.stdout.reconfigure(line_buffering=True)
     try:

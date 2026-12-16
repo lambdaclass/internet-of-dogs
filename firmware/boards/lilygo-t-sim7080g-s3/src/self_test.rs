@@ -65,6 +65,21 @@
 //!   record must be stored and no reply may contain the token.
 //! - [`ca_sync`]: [`sync_ca_cert_to_modem`] over the simulated SIM7080G
 //!   uploads the stored certificate once, then skips it with no AT traffic.
+//!
+//! Milestone 6 (dual-slot OTA, RAM flash and the simulated modem; the real
+//! `otadata` and app slots are not touched):
+//!
+//! - [`ota_lifecycle`]: the [`OtaWriter`] and the `otadata` store through a
+//!   whole update cycle on RAM flash: the running slot refused before any
+//!   flash access, a foreign image refused at its first byte, an image
+//!   written and verified, activated, booted by the simulated bootloader
+//!   (`PendingVerify`), rejected (rolled back), activated again and
+//!   confirmed `Valid`.
+//! - [`session_http_get`]: [`crate::ota::apply_ota_from_modem`] over the
+//!   simulated SIM7080G: a multi-block binary image downloaded with
+//!   `ModemSession::http_get_stream` (`GET`, chunked `AT+SHREAD`), streamed
+//!   into the inactive slot, verified on the stream and on a read-back,
+//!   activated, and booted pending verification; the modem left `Idle`.
 
 use core::cell::RefCell;
 use core::convert::Infallible;
@@ -75,7 +90,7 @@ use axp2101::register::DC1_VOLTAGE_ADDR;
 use axp2101::sim::SimPmu;
 use axp2101::{Axp2101, ControllableRail, IrqMask, RailError};
 use embassy_time::Instant;
-use sim7080g::sim::{SimConfig, SimModem};
+use sim7080g::sim::{SimBody, SimConfig, SimModem, sim_image_byte};
 use sim7080g::{
     CellularConfig, ConfigExtractor, GnssCriteria, HttpEndpoint, Modem, ModemSession, ModemSlot,
     SAFE_BATCH_BODY_BYTES, SHREAD_CHUNK_BYTES, SessionSettings, TELEMETRY_PATH, TlsConfig,
@@ -83,6 +98,10 @@ use sim7080g::{
 };
 use storage::codec::{CONFIG_RECORD_LEN, FIX_RECORD_MAX_LEN};
 use storage::console::{ConsoleAction, ProvisioningConsole};
+use storage::ota::{
+    BootVerdict, OTADATA_LEN, OtaDataStore, OtaError, OtaImageState, OtaSlot, OtaWriter,
+};
+use storage::sha256::{DIGEST_LEN, Sha256};
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash};
 use storage::{
     CaSyncState, CaSyncStatus, ConfigStore, MAX_STORED_CA_PEM_BYTES, ProvisioningData,
@@ -99,7 +118,9 @@ use tracker_core::{
 };
 
 use crate::ca_sync::{CaSync, sync_ca_cert_to_modem};
+use crate::ota::{OtaInstalled, OtaTarget, apply_ota_from_modem};
 use crate::provisioning::{ProvisioningSource, RuntimeCredentials};
+use crate::watchdog::Watchdogs;
 
 /// RAM stand-in for the flash partitions: two 4 KiB sectors for the queue,
 /// two for the configuration.
@@ -1085,4 +1106,276 @@ pub async fn ca_sync() -> Result<usize, &'static str> {
         return Err("modem not powered down");
     }
     Ok(sim.stats().cert_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 6
+// ---------------------------------------------------------------------------
+
+/// RAM stand-in for the two app slots: two 4 KiB sectors each.
+type RamApps = SimNorFlash<{ 4 * SECTOR_SIZE }>;
+/// RAM stand-in for `otadata`.
+type RamOtadata = SimNorFlash<{ 2 * SECTOR_SIZE }>;
+/// Each simulated slot.
+const RAM_SLOT_LEN: u32 = (2 * SECTOR_SIZE) as u32;
+/// The self-test image: 12 `AT+SHREAD` blocks, the last one partial.
+const SELF_TEST_IMAGE_LEN: u32 = 5_800;
+/// Generator seed of the self-test image.
+const SELF_TEST_IMAGE_SEED: u32 = 0x0060_7A00;
+
+fn ram_slot(slot: OtaSlot) -> Range<u32> {
+    let start = u32::from(slot.index()) * RAM_SLOT_LEN;
+    start..start + RAM_SLOT_LEN
+}
+
+/// SHA-256 of the generated image `sim_image_byte(seed, ..len)`.
+fn generated_image_sha(len: u32, seed: u32) -> [u8; DIGEST_LEN] {
+    let mut hasher = Sha256::new();
+    let mut block = [0_u8; 64];
+    let mut done = 0_usize;
+    let len = usize::try_from(len).unwrap_or(0);
+    while done < len {
+        let take = (len - done).min(block.len());
+        for (index, byte) in block.iter_mut().take(take).enumerate() {
+            *byte = sim_image_byte(seed, done + index);
+        }
+        hasher.update(block.get(..take).unwrap_or(&[]));
+        done += take;
+    }
+    hasher.finalize()
+}
+
+/// Streams the generated image into `writer` in 256-byte pieces.
+async fn write_generated_image<F: embedded_storage_async::nor_flash::NorFlash>(
+    writer: &mut OtaWriter<F>,
+    len: u32,
+    seed: u32,
+) -> Result<(), OtaError> {
+    let mut piece = [0_u8; 256];
+    let mut done = 0_usize;
+    let len = usize::try_from(len).unwrap_or(0);
+    while done < len {
+        let take = (len - done).min(piece.len());
+        for (index, byte) in piece.iter_mut().take(take).enumerate() {
+            *byte = sim_image_byte(seed, done + index);
+        }
+        writer.write_chunk(piece.get(..take).unwrap_or(&[])).await?;
+        done += take;
+    }
+    Ok(())
+}
+
+/// Outcome of [`ota_lifecycle`].
+pub struct OtaLifecycleRun {
+    /// `ota_seq` of the confirmed update.
+    pub confirmed_seq: u32,
+    /// Flash writes and erases on `otadata` over the whole cycle.
+    pub otadata_ops: u32,
+}
+
+/// The whole update cycle on RAM flash (see the module docs).
+///
+/// # Errors
+///
+/// The violated expectation.
+pub async fn ota_lifecycle() -> Result<OtaLifecycleRun, &'static str> {
+    let mut apps = RamApps::new();
+    let mut otadata = RamOtadata::new();
+    let sha = generated_image_sha(SELF_TEST_IMAGE_LEN, SELF_TEST_IMAGE_SEED);
+
+    // The running slot is refused before any flash access.
+    if !matches!(
+        OtaWriter::new(
+            &mut apps,
+            ram_slot(OtaSlot::App0),
+            OtaSlot::App0,
+            OtaSlot::App0
+        ),
+        Err(OtaError::TargetIsRunning(OtaSlot::App0))
+    ) || apps.mutating_ops() != 0
+        || apps.stats().reads != 0
+    {
+        return Err("the running slot was not refused up front");
+    }
+    // A foreign image is refused at its first byte.
+    let mut writer = OtaWriter::new(
+        &mut apps,
+        ram_slot(OtaSlot::App1),
+        OtaSlot::App0,
+        OtaSlot::App1,
+    )
+    .map_err(|_| "writer construction failed")?;
+    if writer.write_chunk(b"\x7fELF").await != Err(OtaError::BadImageMagic(0x7F)) {
+        return Err("a foreign image was accepted");
+    }
+
+    let mut store = OtaDataStore::new(&mut otadata, 0..OTADATA_LEN)
+        .map_err(|_| "otadata construction failed")?;
+    // A fresh flash: the bootloader boots app0 and records seq 1.
+    let boot = store
+        .simulate_bootloader_boot()
+        .await
+        .map_err(|_| "first boot failed")?;
+    if boot.slot != OtaSlot::App0 {
+        return Err("a fresh flash did not boot app0");
+    }
+
+    for attempt in 0..2 {
+        let mut writer = OtaWriter::new(
+            &mut apps,
+            ram_slot(OtaSlot::App1),
+            OtaSlot::App0,
+            OtaSlot::App1,
+        )
+        .map_err(|_| "writer construction failed")?;
+        write_generated_image(&mut writer, SELF_TEST_IMAGE_LEN, SELF_TEST_IMAGE_SEED)
+            .await
+            .map_err(|_| "image write failed")?;
+        writer
+            .finish_and_verify(&sha)
+            .await
+            .map_err(|_| "image verification failed")?;
+        let seq = store
+            .select_next_slot(OtaSlot::App1)
+            .await
+            .map_err(|_| "activation failed")?;
+        let boot = store
+            .simulate_bootloader_boot()
+            .await
+            .map_err(|_| "update boot failed")?;
+        let pending = boot.entry.and_then(|entry| entry.state());
+        if boot.slot != OtaSlot::App1 || pending != Some(OtaImageState::PendingVerify) {
+            return Err("the update did not boot pending verification");
+        }
+        if attempt == 0 {
+            // The health gates fail: rolled back to app0.
+            if store.confirm_boot(OtaSlot::App1, false).await
+                != Ok(BootVerdict::RolledBack(OtaSlot::App0))
+            {
+                return Err("a failed gate did not roll back");
+            }
+            let boot = store
+                .simulate_bootloader_boot()
+                .await
+                .map_err(|_| "rollback boot failed")?;
+            if boot.slot != OtaSlot::App0 {
+                return Err("the rollback did not boot app0");
+            }
+        } else {
+            if store.confirm_boot(OtaSlot::App1, true).await != Ok(BootVerdict::MarkedValid) {
+                return Err("a passed gate did not confirm the image");
+            }
+            let boot = store
+                .simulate_bootloader_boot()
+                .await
+                .map_err(|_| "confirmed boot failed")?;
+            let state = boot.entry.and_then(|entry| entry.state());
+            if boot.slot != OtaSlot::App1 || state != Some(OtaImageState::Valid) {
+                return Err("the confirmed image did not stay");
+            }
+            return Ok(OtaLifecycleRun {
+                confirmed_seq: seq,
+                otadata_ops: store.flash_mut().mutating_ops(),
+            });
+        }
+    }
+    Err("lifecycle incomplete")
+}
+
+/// Outcome of [`session_http_get`].
+pub struct HttpGetRun {
+    /// The installed image.
+    pub installed: OtaInstalled,
+    /// `AT+SHREAD` commands that read it.
+    pub reads: u16,
+    /// Virtual time the session took, milliseconds.
+    pub virtual_ms: u64,
+}
+
+/// [`apply_ota_from_modem`] over the simulated SIM7080G and RAM flash (see
+/// the module docs).
+///
+/// # Errors
+///
+/// The violated expectation.
+pub async fn session_http_get(watchdogs: &Watchdogs) -> Result<HttpGetRun, &'static str> {
+    let sim = SimModem::new(SimConfig {
+        http_get_body: SimBody::Image {
+            len: SELF_TEST_IMAGE_LEN,
+            seed: SELF_TEST_IMAGE_SEED,
+        },
+        ..SimConfig::DEFAULT
+    });
+    let slot = RefCell::new(ModemSlot::Off(Modem::new(sim.uart(), sim.control())));
+    let session = ModemSession::new(
+        &slot,
+        SessionSettings::new(
+            SELF_TEST_DEVICE_ID,
+            SELF_TEST_ENDPOINT,
+            CellularConfig::new("iot.example"),
+        ),
+    );
+    let mut apps = RamApps::new();
+    let mut otadata = RamOtadata::new();
+    let first = OtaDataStore::new(&mut otadata, 0..OTADATA_LEN)
+        .map_err(|_| "otadata construction failed")?
+        .simulate_bootloader_boot()
+        .await
+        .map_err(|_| "first boot failed")?;
+    if first.slot != OtaSlot::App0 {
+        return Err("a fresh flash did not boot app0");
+    }
+
+    let target = OtaTarget {
+        app_flash: &mut apps,
+        app_range: ram_slot(OtaSlot::App1),
+        otadata: OtaDataStore::new(&mut otadata, 0..OTADATA_LEN)
+            .map_err(|_| "otadata construction failed")?,
+        running: OtaSlot::App0,
+    };
+    let sha = generated_image_sha(SELF_TEST_IMAGE_LEN, SELF_TEST_IMAGE_SEED);
+    let installed = apply_ota_from_modem(
+        &session,
+        "/api/v1/firmware/self-test.bin",
+        &sha,
+        target,
+        watchdogs,
+    )
+    .await
+    .map_err(|_| "download, verification or activation failed")?;
+    if installed.slot != OtaSlot::App1 || installed.len != SELF_TEST_IMAGE_LEN {
+        return Err("wrong image installed");
+    }
+    let stats = session.stats();
+    let expected_reads = usize::try_from(SELF_TEST_IMAGE_LEN)
+        .unwrap_or(0)
+        .div_ceil(SHREAD_CHUNK_BYTES);
+    if usize::from(stats.last_reads) != expected_reads || stats.last_status != Some(200) {
+        return Err("image not read in AT+SHREAD blocks");
+    }
+    if slot.try_borrow().ok().and_then(|slot| slot.state())
+        != Some(sim7080g::state::StateKind::Idle)
+        || sim.snapshot().pdp_active
+    {
+        return Err("modem not left idle and detached");
+    }
+    let boot = OtaDataStore::new(&mut otadata, 0..OTADATA_LEN)
+        .map_err(|_| "otadata construction failed")?
+        .simulate_bootloader_boot()
+        .await
+        .map_err(|_| "update boot failed")?;
+    let pending = boot.entry.and_then(|entry| entry.state());
+    if boot.slot != OtaSlot::App1 || pending != Some(OtaImageState::PendingVerify) {
+        return Err("the update did not boot pending verification");
+    }
+
+    let shutdown = session.power_off().await.map_err(|_| "power_off failed")?;
+    if !shutdown.rails_off || sim.snapshot().dc3 {
+        return Err("modem not powered down");
+    }
+    Ok(HttpGetRun {
+        installed,
+        reads: stats.last_reads,
+        virtual_ms: sim.snapshot().now_ms,
+    })
 }

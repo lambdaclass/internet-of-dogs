@@ -8,9 +8,15 @@ use tracker_core::UploadOutcome;
 
 use crate::cellular::{CellularConfig, NetworkMode};
 use crate::error::ModemError;
-use crate::http::{HttpEndpoint, MAX_HTTP_BODY_BYTES, TlsConfig};
+use crate::http::{
+    DownloadSink, HttpEndpoint, MAX_HTTP_BODY_BYTES, MAX_RESPONSE_SCAN_BYTES, SHREAD_CHUNK_BYTES,
+    SliceSink, TlsConfig,
+};
 use crate::modem::{Modem, RecoveryLevel};
-use crate::sim::{Hang, SimConfig, SimControl, SimModem, SimReply, SimUart};
+use crate::sim::{
+    Hang, SIM_IMAGE_MAGIC, SimBody, SimConfig, SimControl, SimModem, SimReply, SimUart,
+    sim_image_byte,
+};
 use crate::state::{CellularActive, Idle, PoweredOff, StateKind};
 use crate::urc::RegistrationStatus;
 
@@ -727,4 +733,256 @@ fn typestate_markers_are_zero_sized() {
         size_of::<SimHandle<'static, CellularActive>>()
     );
     assert_eq!(size_of::<crate::state::GnssActive>(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// HTTPS GET downloads.
+// ---------------------------------------------------------------------------
+
+/// A download sink that keeps everything (and checks the block contract).
+#[derive(Default)]
+struct Collect {
+    status: Option<u16>,
+    announced: Option<usize>,
+    bytes: std::vec::Vec<u8>,
+    blocks: usize,
+    /// Stop after this many blocks.
+    stop_after: Option<usize>,
+}
+
+impl DownloadSink for Collect {
+    fn begin(&mut self, status: u16, content_length: usize) -> usize {
+        self.status = Some(status);
+        self.announced = Some(content_length);
+        if status == 200 { content_length } else { 0 }
+    }
+
+    async fn write_block(&mut self, block: &[u8]) -> bool {
+        assert!(!block.is_empty() && block.len() <= SHREAD_CHUNK_BYTES);
+        self.bytes.extend_from_slice(block);
+        self.blocks += 1;
+        self.stop_after.is_none_or(|stop| self.blocks < stop)
+    }
+}
+
+fn image_config(len: u32, seed: u32) -> SimConfig {
+    SimConfig {
+        http_get_body: SimBody::Image { len, seed },
+        ..SimConfig::DEFAULT
+    }
+}
+
+fn expected_image(len: u32, seed: u32) -> std::vec::Vec<u8> {
+    (0..len as usize)
+        .map(|index| sim_image_byte(seed, index))
+        .collect()
+}
+
+#[test]
+fn https_get_streams_a_multi_chunk_binary_body_past_the_scan_cap() {
+    // Longer than the POST scan cap, not a multiple of the chunk size, and
+    // full of AT framing bytes.
+    let len = (MAX_RESPONSE_SCAN_BYTES + 3 * SHREAD_CHUNK_BYTES + 77) as u32;
+    let sim = SimModem::new(image_config(len, 7));
+    let mut modem = cellular(&sim);
+    sim.clear_transcript();
+    let mut sink = Collect::default();
+    let reply =
+        block_on(modem.http_get_with(&TLS, "/api/v1/firmware/1.2.3.bin", len as usize, &mut sink))
+            .unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.content_length, len);
+    assert_eq!(reply.body_len, len as usize);
+    let chunks = (len as usize).div_ceil(SHREAD_CHUNK_BYTES);
+    assert_eq!(usize::from(reply.reads), chunks);
+    assert_eq!(sink.blocks, chunks);
+    assert_eq!(sink.bytes[0], SIM_IMAGE_MAGIC);
+    assert!(sink.bytes.windows(4).any(|window| window == b"\r\nOK"));
+    assert!(sink.bytes == expected_image(len, 7), "body differs");
+
+    let log = transcript(&sim);
+    let expected = [
+        "AT+SHCONF=\"URL\",\"https://api.pet-tracker.test\"",
+        "AT+SHSSL=1,\"ca.pem\"",
+        "AT+SHCONN",
+        "AT+SHCHEAD",
+        "AT+SHAHEAD=\"Authorization\",\"Bearer dev_token_123\"",
+        "AT+SHREQ=\"/api/v1/firmware/1.2.3.bin\",1",
+        "AT+SHREAD=0,512",
+        "AT+SHREAD=512,512",
+    ];
+    let mut position = 0;
+    for command in expected {
+        let found = log[position..]
+            .find(command)
+            .unwrap_or_else(|| panic!("{command} missing (or out of order) in\n{log}"));
+        position += found + command.len();
+    }
+    assert!(!log.contains("Content-Type"), "{log}");
+    assert!(!log.contains("AT+SHBOD"), "{log}");
+    assert!(log.trim_end().ends_with("AT+SHDISC"), "{log}");
+    assert!(!sim.snapshot().http_connected);
+    let stats = sim.stats();
+    assert_eq!(
+        (stats.http_get_requests, stats.http_get_bytes),
+        (1, len as usize)
+    );
+}
+
+#[test]
+fn https_get_survives_byte_reads_urcs_and_data_before_ok() {
+    let len = 2 * SHREAD_CHUNK_BYTES as u32 + 9;
+    let sim = SimModem::new(SimConfig {
+        max_read_chunk: 1,
+        interleave_urc: Some("+CEREG: 1"),
+        shread_before_ok: true,
+        ..image_config(len, 99)
+    });
+    let mut modem = cellular(&sim);
+    let mut sink = Collect::default();
+    let reply = block_on(modem.http_get_with(&TLS, "/fw", 1 << 20, &mut sink)).unwrap();
+    assert_eq!(reply.body_len, len as usize);
+    assert!(sink.bytes == expected_image(len, 99));
+}
+
+#[test]
+fn get_with_a_slice_sink_and_a_static_body() {
+    let sim = SimModem::new(SimConfig {
+        http_get_body: SimBody::Static(b"{\"version\":\"1.2.3\"}"),
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    let mut buf = [0_u8; 64];
+    let mut sink = SliceSink::new(&mut buf);
+    let reply = block_on(modem.http_get_with(&TLS, "/api/v1/firmware", 64, &mut sink)).unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(&buf[..reply.body_len], b"{\"version\":\"1.2.3\"}");
+}
+
+#[test]
+fn a_non_200_get_reports_the_status_and_skips_the_body() {
+    let sim = SimModem::new(SimConfig {
+        http_get_status: 404,
+        ..image_config(3_000, 1)
+    });
+    let mut modem = cellular(&sim);
+    let mut sink = Collect::default();
+    let reply = block_on(modem.http_get_with(&TLS, "/fw", 1 << 20, &mut sink)).unwrap();
+    assert_eq!(reply.status, 404);
+    assert_eq!(reply.outcome, UploadOutcome::AuthOrDeviceRejected);
+    assert_eq!((reply.reads, reply.body_len), (0, 0));
+    assert_eq!(sink.status, Some(404));
+    assert!(sink.bytes.is_empty());
+    assert_eq!(sim.stats().http_reads, 0);
+    assert!(!sim.snapshot().http_connected);
+}
+
+#[test]
+fn an_oversized_get_is_refused_before_reading_the_body() {
+    let sim = SimModem::new(image_config(10_000, 1));
+    let mut modem = cellular(&sim);
+    let mut sink = Collect::default();
+    assert_eq!(
+        block_on(modem.http_get_with(&TLS, "/fw", 9_999, &mut sink)),
+        Err(ModemError::BodyTooLarge {
+            len: 10_000,
+            max: 9_999
+        })
+    );
+    assert_eq!(sink.status, None, "the sink never saw it");
+    assert_eq!(sim.stats().http_reads, 0);
+    assert!(!sim.snapshot().http_connected, "session closed");
+    // Exactly at the limit is fine.
+    let reply = block_on(modem.http_get_with(&TLS, "/fw", 10_000, &mut sink)).unwrap();
+    assert_eq!(reply.body_len, 10_000);
+}
+
+#[test]
+fn a_sink_that_stops_early_ends_the_download() {
+    let sim = SimModem::new(image_config(5_000, 3));
+    let mut modem = cellular(&sim);
+    let mut sink = Collect {
+        stop_after: Some(2),
+        ..Collect::default()
+    };
+    let reply = block_on(modem.http_get_with(&TLS, "/fw", 1 << 20, &mut sink)).unwrap();
+    assert_eq!(reply.reads, 2);
+    assert_eq!(reply.body_len, 2 * SHREAD_CHUNK_BYTES);
+    assert!(reply.body_len < reply.content_length as usize);
+    assert_eq!(sim.stats().http_reads, 2);
+    assert!(!sim.snapshot().http_connected);
+}
+
+#[test]
+fn a_pdp_drop_mid_download_is_reported_as_such() {
+    let sim = SimModem::new(SimConfig {
+        get_drop_pdp_at: Some(3_000),
+        ..image_config(8_000, 5)
+    });
+    let mut modem = cellular(&sim);
+    let mut sink = Collect::default();
+    assert_eq!(
+        block_on(modem.http_get_with(&TLS, "/fw", 1 << 20, &mut sink)),
+        Err(ModemError::PdpDeactivated)
+    );
+    // Five full blocks arrived before the one holding byte 3000.
+    assert_eq!(sink.bytes.len(), 5 * SHREAD_CHUNK_BYTES);
+    assert!(modem.pdp_dropped());
+    assert!(!sim.snapshot().pdp_active);
+    // Refused at once until the context is re-established.
+    assert_eq!(
+        block_on(modem.http_get_with(&TLS, "/fw", 1 << 20, &mut sink)),
+        Err(ModemError::PdpDeactivated)
+    );
+}
+
+#[test]
+fn a_failed_read_mid_download_fails_the_request_and_disconnects() {
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+SHREAD=1024,", SimReply::Error)],
+        ..image_config(4_000, 5)
+    });
+    let mut modem = cellular(&sim);
+    let mut sink = Collect::default();
+    assert_eq!(
+        block_on(modem.http_get_with(&TLS, "/fw", 1 << 20, &mut sink)),
+        Err(ModemError::CommandFailed)
+    );
+    assert_eq!(sink.bytes.len(), 2 * SHREAD_CHUNK_BYTES);
+    assert!(!sim.snapshot().http_connected);
+    assert!(transcript(&sim).trim_end().ends_with("AT+SHDISC"));
+}
+
+#[test]
+fn a_corrupted_byte_reaches_the_sink_as_corrupted() {
+    let sim = SimModem::new(SimConfig {
+        get_corrupt_at: Some(700),
+        ..image_config(1_000, 2)
+    });
+    let mut modem = cellular(&sim);
+    let mut sink = Collect::default();
+    block_on(modem.http_get_with(&TLS, "/fw", 1 << 20, &mut sink)).unwrap();
+    let expected = expected_image(1_000, 2);
+    let differing: std::vec::Vec<usize> = (0..1_000)
+        .filter(|&index| sink.bytes[index] != expected[index])
+        .collect();
+    assert_eq!(differing, [700]);
+}
+
+#[test]
+fn invalid_gets_are_rejected_before_any_io() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut modem = cellular(&sim);
+    let commands = sim.stats().commands;
+    let mut sink = Collect::default();
+    assert_eq!(
+        block_on(modem.http_get_with(&TLS, "/fw\r\nX-Evil: 1", 1, &mut sink)),
+        Err(ModemError::InvalidArgument("path"))
+    );
+    let evil = HttpEndpoint {
+        bearer_token: Some("a\"b"),
+        ..TLS
+    };
+    assert!(block_on(modem.http_get_with(&evil, "/fw", 1, &mut sink)).is_err());
+    assert_eq!(sim.stats().commands, commands, "nothing was sent");
 }

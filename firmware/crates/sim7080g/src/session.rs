@@ -17,7 +17,10 @@
 //!   the number of fixes sent and the piggybacked `"config"`.
 //!
 //! [`ModemSession::provision_ca_cert`] uses the same slot to install the
-//! backend's CA certificate in the modem before the wake cycle runs.
+//! backend's CA certificate in the modem before the wake cycle runs, and
+//! [`ModemSession::http_get_stream`] downloads a file of any size (a
+//! firmware image) from the backend into a [`DownloadSink`], leaving the
+//! modem detached and [`Idle`] afterwards.
 //!
 //! Every transition goes through the typestate API, so the adapters can only
 //! use the RF front end the way the type system allows: there is no path
@@ -96,7 +99,8 @@ use crate::config_json::{ConfigExtractor, ConfigParseError};
 use crate::error::ModemError;
 use crate::gnss::GnssCriteria;
 use crate::http::{
-    HttpEndpoint, MAX_CA_CERT_BYTES, SAFE_BATCH_BODY_BYTES, TELEMETRY_BATCH_PATH, check_file_name,
+    DownloadSink, HttpEndpoint, HttpResponse, MAX_CA_CERT_BYTES, SAFE_BATCH_BODY_BYTES,
+    TELEMETRY_BATCH_PATH, check_file_name, check_path,
 };
 use crate::json::encode_telemetry_batch_json;
 use crate::modem::{Modem, ShutdownReport};
@@ -362,6 +366,51 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             .await
     }
 
+    /// Downloads `path` from the session's endpoint (`GET`, see
+    /// [`Modem::http_get_with`]) into `sink`, refusing a body longer than
+    /// `max_bytes` before reading any of it.
+    ///
+    /// The modem goes from whatever state it is in to [`Idle`] (powered on,
+    /// GNSS stopped), attaches ([`CellularActive`]), downloads, and is
+    /// detached back to [`Idle`] whether the download worked or not: a
+    /// download is a one-off, the radio is not left attached. If the
+    /// detach fails, [`Modem::recover_to_idle`] brings it back (a power
+    /// cycle counts in [`SessionStats::hard_resets`]) or, as a last resort,
+    /// parks it powered off. A PDP context the network dropped mid-download
+    /// is reported as [`ModemError::PdpDeactivated`] and re-established by
+    /// the next call. A bad endpoint or `path` is refused before any AT
+    /// traffic.
+    ///
+    /// On success the response says how much of the body the sink took
+    /// ([`HttpResponse::body_len`]); comparing it with
+    /// [`HttpResponse::content_length`] tells a complete download from one
+    /// the sink stopped.
+    ///
+    /// # Errors
+    ///
+    /// - [`SessionError::Unavailable`] if the slot cannot be taken;
+    /// - [`SessionError::Modem`] with [`ModemError::InvalidArgument`]
+    ///   without touching the modem, [`ModemError::BodyTooLarge`] for a
+    ///   body above `max_bytes`, or the failing transition or AT command.
+    pub async fn http_get_stream<D: DownloadSink + ?Sized>(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        sink: &mut D,
+    ) -> Result<HttpResponse, SessionError> {
+        if let Err(error) = self
+            .settings
+            .endpoint
+            .validate()
+            .and_then(|()| check_path(path))
+        {
+            self.note_error(error);
+            return Err(SessionError::Modem(error));
+        }
+        self.with_modem(async |slot| self.get(slot, path, max_bytes, sink).await)
+            .await
+    }
+
     fn update(&self, change: impl FnOnce(&mut SessionStats)) {
         let mut stats = self.stats.get();
         change(&mut stats);
@@ -534,6 +583,38 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
                 (slot, Err(error))
             }
         }
+    }
+
+    async fn get<D: DownloadSink + ?Sized>(
+        &self,
+        slot: ModemSlot<T, C>,
+        path: &str,
+        max_bytes: usize,
+        sink: &mut D,
+    ) -> Outcome<T, C, HttpResponse> {
+        let mut cellular = match self.to_cellular(slot).await {
+            Ok(cellular) => cellular,
+            Err((slot, error)) => return (slot, Err(error)),
+        };
+        let result = cellular
+            .http_get_with(&self.settings.endpoint, path, max_bytes, sink)
+            .await;
+        if let Ok(response) = &result {
+            self.update(|stats| {
+                stats.requests = stats.requests.saturating_add(1);
+                stats.last_status = Some(response.status);
+                stats.last_reads = response.reads;
+            });
+        }
+        // Detaching tolerates a context the network already dropped.
+        let slot = match cellular.detach_cellular().await {
+            Ok(idle) => ModemSlot::Idle(idle),
+            Err(failed) => match self.recover(failed.modem).await {
+                Ok(idle) => ModemSlot::Idle(idle),
+                Err((slot, _)) => slot,
+            },
+        };
+        (slot, result)
     }
 
     async fn post(&self, slot: ModemSlot<T, C>, body: &[u8]) -> Outcome<T, C, Posted> {

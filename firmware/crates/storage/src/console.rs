@@ -16,6 +16,7 @@
 //! | ---------------------- | -------------------------------------------------------------- |
 //! | `help`                 | Command summary.                                               |
 //! | `status`               | Stored and staged values (token always redacted).              |
+//! |                        | Also the caller's firmware line, if it set one.                |
 //! | `set-device <uuid>`    | Stage the device UUID.                                         |
 //! | `set-token <ptk_...>`  | Stage the bearer token (never echoed).                         |
 //! | `set-url <url>`        | Stage `https://host[:port]` or `http://host[:port]`.           |
@@ -209,6 +210,8 @@ pub struct ProvisioningConsole<'b> {
     pem: &'b mut [u8; MAX_STORED_CA_PEM_BYTES],
     pem_state: Pem,
     changed: bool,
+    /// Caller-provided firmware line for `status` (empty: none).
+    firmware: &'b str,
 }
 
 impl fmt::Debug for ProvisioningConsole<'_> {
@@ -241,7 +244,18 @@ impl<'b> ProvisioningConsole<'b> {
             pem,
             pem_state: Pem::Empty,
             changed: false,
+            firmware: "",
         }
+    }
+
+    /// Adds a firmware line to `status` (e.g. the board's OTA slot and
+    /// `otadata` state). The console never interprets it: it only prints
+    /// it, so it knows nothing about how the firmware is updated. Must not
+    /// contain secrets; an empty line prints nothing.
+    #[must_use]
+    pub const fn with_firmware_info(mut self, firmware: &'b str) -> Self {
+        self.firmware = firmware;
+        self
     }
 
     /// `true` once `save` or `wipe confirm` changed the flash: the caller
@@ -592,6 +606,9 @@ impl<'b> ProvisioningConsole<'b> {
         W: fmt::Write,
     {
         line(out, format_args!("OK: status"));
+        if !self.firmware.is_empty() {
+            line(out, format_args!("  firmware: {}", self.firmware));
+        }
         let stored = match store.load_provisioning().await {
             Ok(Some(data)) => {
                 line(out, format_args!("  stored:  {data}"));

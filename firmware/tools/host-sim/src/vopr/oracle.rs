@@ -858,6 +858,10 @@ fn answer_version(body: &[u8]) -> Option<u32> {
 /// one after that round's patch, never a `5xx`. A final upload must carry
 /// the latest version, and the history must hold every point exactly once.
 ///
+/// The device belongs to `api`'s owner; if `api` has no owner session, a
+/// throwaway owner is registered first. The uploads use the device's own
+/// collar token.
+///
 /// # Errors
 ///
 /// The first violation.
@@ -867,6 +871,7 @@ pub fn run_concurrency_smoke(
     epoch: u32,
 ) -> Result<ConcurrencyReport, Violation> {
     const INVARIANT: &str = "concurrency-smoke";
+    let api = &api.ensure_owner_session("vopr-concurrency")?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());

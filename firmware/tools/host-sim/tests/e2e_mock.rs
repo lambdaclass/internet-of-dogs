@@ -16,6 +16,13 @@ use host_sim::e2e::{self, Network};
 use host_sim::mock_backend::MockBackend;
 use tracker_core::TrackingMode;
 
+/// `log` mentions `prefix` tokens, and every mention is redacted.
+fn tokens_redacted(log: &str, prefix: &str) -> bool {
+    let mut mentions = log.match_indices(prefix).peekable();
+    mentions.peek().is_some()
+        && mentions.all(|(at, _)| log[at + prefix.len()..].starts_with("<redacted"))
+}
+
 #[test]
 fn e2e_flow_passes_against_the_mock_backend() {
     let mock = MockBackend::start().unwrap();
@@ -67,13 +74,28 @@ fn e2e_flow_passes_against_the_mock_backend() {
     assert_eq!(last.stored_config.config_version, 3);
     assert_eq!(last.queued_after, 0);
 
-    // Tokens never appear in the output.
+    // Tokens never appear in the output: neither the collar's nor the
+    // owner session's.
     assert!(
         !log.contains("ptk_0") && log.contains("ptk_<redacted"),
         "{log}"
     );
-    // Every request reached the mock over TCP.
+    assert!(tokens_redacted(&log, "ptk_"), "{log}");
+    assert!(tokens_redacted(&log, "pts_"), "{log}");
+    // Every request reached the mock over TCP, as one owner registered once.
     let requests = mock.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.path == "/api/v1/auth/register")
+            .map(|r| r.status)
+            .collect::<Vec<_>>(),
+        [201]
+    );
+    assert!(
+        requests.iter().all(|r| r.status != 401),
+        "every owner call carried the session"
+    );
     assert!(
         requests
             .iter()

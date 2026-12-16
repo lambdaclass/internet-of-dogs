@@ -16,6 +16,12 @@
 //! profile). Any failure prints the seed, the profile, the broken
 //! invariant, the trace tail and the command that replays it, and the
 //! process exits non-zero.
+//!
+//! Every device route of the backend needs an owner session, and each
+//! registration costs a PBKDF2 derivation on the backend, so one invocation
+//! registers exactly one throwaway owner ([`super::owner_api`]) and runs
+//! every seed, the determinism re-run and the concurrency smoke as that
+//! owner.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -24,8 +30,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use super::oracle::{Violation, run_concurrency_smoke};
 use super::prng::{Rng, mix64};
 use super::workload::Profile;
-use super::{DEFAULT_EPOCH_UNIX, DEFAULT_WAKES, Failure, RunConfig, run};
-use crate::backend_api::BackendApi;
+use super::{DEFAULT_EPOCH_UNIX, DEFAULT_WAKES, Failure, RunConfig, owner_api, run_with_api};
 use crate::mock_backend::MockBackend;
 
 /// The seeds `host-sim vopr` runs when none is given (and CI runs on every
@@ -211,6 +216,18 @@ pub fn main(args: &[&str]) -> ExitCode {
             }
         },
     };
+    // One owner for the whole invocation (see the module docs).
+    let api = match owner_api(&url) {
+        Ok(api) => api,
+        Err(violation) => {
+            eprintln!("[vopr] FAIL: cannot prepare the backend at {url}: {violation}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let session = api
+        .session_token()
+        .map_or_else(|| "<none>".to_owned(), ToString::to_string);
+    println!("[vopr] owner registered once for this invocation (session {session})");
     let mut seeds = options.seeds.clone();
     let drawn = random_seeds(options.random_seeds);
     if !drawn.is_empty() {
@@ -233,7 +250,7 @@ pub fn main(args: &[&str]) -> ExitCode {
             wakes: options.wakes,
             epoch_unix: options.epoch_unix,
         };
-        let report = match run(&url, &config, is_mock) {
+        let report = match run_with_api(&api, &config, is_mock) {
             Ok(report) => report,
             Err(failure) => {
                 report_failure(&failure);
@@ -260,7 +277,7 @@ pub fn main(args: &[&str]) -> ExitCode {
         }
         let _ = stdout.flush();
         if index == 0 && options.check_determinism {
-            match run(&url, &config, is_mock) {
+            match run_with_api(&api, &config, is_mock) {
                 Ok(again) if again.trace_hash == report.trace_hash => {
                     rows += again.history.len();
                     devices += 1;
@@ -316,10 +333,7 @@ pub fn main(args: &[&str]) -> ExitCode {
     }
 
     if options.concurrency_check {
-        let outcome = BackendApi::new(&url)
-            .map_err(|error| Violation::new("harness", error.to_string()))
-            .and_then(|api| run_concurrency_smoke(&api, CONCURRENCY_ROUNDS, options.epoch_unix));
-        match outcome {
+        match run_concurrency_smoke(&api, CONCURRENCY_ROUNDS, options.epoch_unix) {
             Ok(report) => {
                 rows += report.points;
                 devices += 1;

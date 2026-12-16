@@ -13,6 +13,12 @@
 //! proxy between requests, so there is no race and no `sleep`: the same
 //! seed yields the same actions in the same order.
 //!
+//! Collar requests keep their own `Authorization` (the collar's `ptk_`
+//! token). The configuration `PATCH`es the proxy runs itself
+//! ([`ProxyAction::PatchBeforeForward`]) carry the owner session given to
+//! [`Proxy::start`] (`Authorization: Bearer pts_...`), which is never
+//! logged, traced or forwarded on collar requests.
+//!
 //! The proxy keeps the commit log the oracle needs: every request that
 //! reached the upstream (inline, or released later from
 //! [`ProxyController::flush_due`]), its points, and the upstream's real
@@ -30,7 +36,7 @@ use serde_json::Value;
 
 use super::prng::Rng;
 use super::workload::{ConfigPatch, PatchEvent, UplinkFaults, random_patch, stream};
-use crate::backend_api::parse_rfc3339;
+use crate::backend_api::{SessionToken, parse_rfc3339, redact_tokens};
 use crate::http_client::{HttpClient, HttpError, HttpResponse};
 
 /// The batch upload path.
@@ -289,6 +295,8 @@ struct Held {
 struct ProxyState {
     seed: u64,
     upstream: HttpClient,
+    /// Presented on the proxy's own `PATCH .../config` calls.
+    owner_session: Option<SessionToken>,
     relay_horizon: u32,
     device_id: Option<String>,
     regime: WakeRegime,
@@ -536,12 +544,19 @@ pub struct Proxy {
 impl Proxy {
     /// Binds `127.0.0.1:0` and proxies to `upstream_url`. Batches holding a
     /// point recorded after `relay_horizon` are never relayed (a relay
-    /// validates what it acknowledges).
+    /// validates what it acknowledges). [`ProxyAction::PatchBeforeForward`]
+    /// patches as the owner of `owner_session` (without one, the backend
+    /// answers `401` and the patch is a harness error).
     ///
     /// # Errors
     ///
     /// The URL is invalid, or the socket could not be bound.
-    pub fn start(upstream_url: &str, seed: u64, relay_horizon: u32) -> io::Result<Self> {
+    pub fn start(
+        upstream_url: &str,
+        owner_session: Option<SessionToken>,
+        seed: u64,
+        relay_horizon: u32,
+    ) -> io::Result<Self> {
         let upstream = HttpClient::new(upstream_url)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -550,6 +565,7 @@ impl Proxy {
         let state = Arc::new(Mutex::new(ProxyState {
             seed,
             upstream,
+            owner_session,
             relay_horizon,
             device_id: None,
             regime: WakeRegime {
@@ -763,7 +779,7 @@ fn passthrough(mut stream: TcpStream, request: &Request, state: &Mutex<ProxyStat
 
 fn handle_batch(mut stream: TcpStream, request: &Request, state: &Mutex<ProxyState>) {
     let points = parse_batch_points(&request.body).unwrap_or_default();
-    let (seq, wake, batch_in_wake, action, upstream, device_id) = {
+    let (seq, wake, batch_in_wake, action, upstream, device_id, owner_session) = {
         let mut state = lock(state);
         state.seq += 1;
         state.batch_in_wake += 1;
@@ -780,6 +796,7 @@ fn handle_batch(mut stream: TcpStream, request: &Request, state: &Mutex<ProxySta
             action,
             state.upstream.clone(),
             state.device_id.clone(),
+            state.owner_session.clone(),
         )
     };
     let authorization = request.authorization.as_deref();
@@ -797,7 +814,12 @@ fn handle_batch(mut stream: TcpStream, request: &Request, state: &Mutex<ProxySta
             | ProxyAction::StoreAndForward { .. }
     );
     if let ProxyAction::PatchBeforeForward { patch } = &action {
-        match run_patch(&upstream, device_id.as_deref(), patch) {
+        match run_patch(
+            &upstream,
+            owner_session.as_ref(),
+            device_id.as_deref(),
+            patch,
+        ) {
             Ok(version) => {
                 patch_event = Some(PatchEvent {
                     wake,
@@ -899,20 +921,26 @@ fn handle_batch(mut stream: TcpStream, request: &Request, state: &Mutex<ProxySta
 
 fn run_patch(
     upstream: &HttpClient,
+    owner_session: Option<&SessionToken>,
     device_id: Option<&str>,
     patch: &ConfigPatch,
 ) -> Result<u32, String> {
     let device_id = device_id.ok_or("PATCH before forward: no device set")?;
     let path = format!("/api/v1/devices/{device_id}/config");
     let body = patch.to_json().to_string();
+    let authorization = owner_session.map(|token| format!("Bearer {}", token.expose()));
+    let headers: Vec<(&str, &str)> = authorization
+        .as_deref()
+        .map(|value| vec![("Authorization", value)])
+        .unwrap_or_default();
     let response = upstream
-        .request("PATCH", &path, &[], Some(body.as_bytes()))
+        .request("PATCH", &path, &headers, Some(body.as_bytes()))
         .map_err(|error| format!("PATCH /api/v1/devices/:id/config: {error}"))?;
     if response.status != 200 {
         return Err(format!(
             "PATCH /api/v1/devices/:id/config {patch}: HTTP {} {}",
             response.status,
-            response.text()
+            redact_tokens(&response.text())
         ));
     }
     serde_json::from_slice::<Value>(&response.body)
@@ -925,7 +953,81 @@ fn run_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend_api::BackendApi;
     use crate::mock_backend::MockBackend;
+
+    /// One collar batch through a proxy whose every request is
+    /// [`ProxyAction::PatchBeforeForward`]: the controller, the status the
+    /// collar saw (`0`: none) and the device's `config_version` afterwards.
+    fn patch_before_forward(owner_session: bool) -> (ProxyController, u16, String) {
+        let mock = MockBackend::start().unwrap();
+        let owner = BackendApi::new(&mock.base_url())
+            .unwrap()
+            .register_ephemeral_owner("proxy-test")
+            .unwrap();
+        let device = owner.create_device("Rex", "hw-proxy").unwrap();
+        let session = owner_session.then(|| owner.session_token().unwrap().clone());
+        let proxy = Proxy::start(&mock.base_url(), session, 7, u32::MAX).unwrap();
+        let controller = proxy.controller();
+        controller.set_device(&device.id);
+        controller.begin_wake(WakeRegime {
+            wake: 1,
+            storm: None,
+            faults: UplinkFaults {
+                patch_pct: 100,
+                ..UplinkFaults::NONE
+            },
+        });
+        let body = format!(
+            r#"{{"device_id":"{}","points":[{{"recorded_at":"2026-04-01T00:00:00Z","latitude":1.0,"longitude":2.0}}]}}"#,
+            device.id
+        );
+        let collar = format!("Bearer {}", device.token.expose());
+        let status = HttpClient::new(&proxy.base_url())
+            .unwrap()
+            .request(
+                "POST",
+                BATCH_PATH,
+                &[("Authorization", &collar)],
+                Some(body.as_bytes()),
+            )
+            .map_or(0, |response| response.status);
+        let version = owner.get_config(&device.id).unwrap()["config_version"].to_string();
+        // Keep the mock alive until the checks above ran.
+        drop(proxy);
+        drop(mock);
+        (controller, status, version)
+    }
+
+    #[test]
+    fn patch_before_forward_acts_as_the_owner() {
+        let (controller, status, version) = patch_before_forward(true);
+        assert!(controller.take_errors().is_empty());
+        let patches = controller.take_patches();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].version, 2);
+        assert_eq!(version, "2");
+        // The batch was forwarded with the collar token after the patch.
+        assert_eq!(status, 201);
+        let commits = controller.take_commits();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].status, 201);
+        assert_eq!(controller.counts().patch_before, 1);
+    }
+
+    #[test]
+    fn patch_before_forward_without_a_session_is_a_harness_error() {
+        let (controller, status, version) = patch_before_forward(false);
+        let errors = controller.take_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("HTTP 401"), "{errors:?}");
+        assert!(!errors[0].contains("pts_"), "{errors:?}");
+        assert!(controller.take_patches().is_empty());
+        assert_eq!(version, "1");
+        // The collar saw a transport failure, and nothing was committed.
+        assert_eq!(status, 0);
+        assert!(controller.take_commits().is_empty());
+    }
 
     #[test]
     fn batch_points_parse() {
@@ -942,7 +1044,7 @@ mod tests {
     #[test]
     fn proxy_forwards_drops_and_injects() {
         let mock = MockBackend::start().unwrap();
-        let proxy = Proxy::start(&mock.base_url(), 1, u32::MAX).unwrap();
+        let proxy = Proxy::start(&mock.base_url(), None, 1, u32::MAX).unwrap();
         let client = HttpClient::new(&proxy.base_url()).unwrap();
         // Passthrough.
         let health = client.request("GET", "/health", &[], None).unwrap();

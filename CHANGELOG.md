@@ -16,9 +16,7 @@ which.
 
 ## [Unreleased]
 
-Everything on `main` from `08fe8f9` to `c08073b` (2026-12-11 to 2026-12-15),
-plus the V2 protocol entries from [#16], which land on `main` when that pull
-request merges.
+Everything on `main` from `08fe8f9` to `9dcf0b4` (2026-12-11 to 2026-12-15).
 
 ### Added
 
@@ -63,6 +61,15 @@ request merges.
   subsection of the README's "Research" section and linked from
   [ROADMAP.md](ROADMAP.md) and [firmware/README.md](firmware/README.md)
   ([#15]).
+- [research/power-budget.md](research/power-budget.md): a first-order energy
+  model that follows `run_wake_cycle` phase by phase and compares the dev kit
+  with three candidate boards; battery sizing; the peak-current, voltage-sag,
+  and brownout budget; sensitivity analysis and monthly cellular data volume;
+  and a bridge table (section 7) that maps each estimate to the M4 or H1
+  bench measurement that replaces it. It contains no hardware measurement.
+  Linked from [README.md](README.md),
+  [research/hardware-research.md](research/hardware-research.md), and
+  [ROADMAP.md](ROADMAP.md) ([#17]).
 
 **Firmware, Milestone M0** ([#4]; details in [firmware/README.md](firmware/README.md))
 
@@ -184,8 +191,9 @@ request merges.
   or `X-Device-Token` (`401` when missing, `403` when wrong), and
   `POST /api/v1/devices/:id/rotate-token` replaces it. Devices without a
   stored token are accepted without one until rotated. Only the two telemetry
-  endpoints check tokens; dashboard REST and WebSocket endpoints have no
-  authentication (ROADMAP gap 8, milestone B2).
+  endpoints check tokens; dashboard REST and WebSocket endpoints had no
+  authentication until owner sessions arrived in [#20] (ROADMAP gap 8,
+  milestone B2).
 - Battery alerts with the `tracker-core` hysteresis: `low_battery` (entered
   at <= 20 %, left at >= 25 %) and `critical_battery` (entered at <= 10 %,
   left at >= 15 %).
@@ -216,7 +224,8 @@ request merges.
   layout.
 - The strict CSP and DOM-only rendering are kept: [#7] reports no
   `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `eval`, or inline handlers
-  in `priv/static/`, checked by a grep, not by CI.
+  in `priv/static/`, checked by a grep, not by CI. (CI has rejected the
+  three HTML sinks since [#21].)
 - Verified by 82 headless Chromium checks at 1440, 1280, and 390 px, run
   locally and reported in [#7]. They are not in CI (ROADMAP F2). There is no
   service worker, so no offline mode and no Web Push.
@@ -303,8 +312,8 @@ request merges.
     unprovisioned bench mode.
 - Verified on the host, locally against the Dockerized backend
   (`host-sim e2e --backend-url`), and by a Docker Xtensa cross-compile only.
-  Not yet run on physical ESP32-S3 hardware or a cellular network. There is
-  no deep sleep and no RTC memory persistence yet (M4).
+  Not yet run on physical ESP32-S3 hardware or a cellular network. Deep
+  sleep and RTC memory persistence came later, in M4 ([#18]).
 
 **Protocol, Milestone V2** ([#16]; details in [protocol/README.md](protocol/README.md))
 
@@ -336,7 +345,7 @@ request merges.
   battery thresholds and alerts, and the status codes it emits against the
   same files.
 
-**Hardware, dev-kit prototype enclosure** (not yet merged; details in [hardware/enclosure/prototype/README.md](hardware/enclosure/prototype/README.md))
+**Hardware, dev-kit prototype enclosure** ([#19]; details in [hardware/enclosure/prototype/README.md](hardware/enclosure/prototype/README.md))
 
 - `hardware/enclosure/prototype/`: a parametric OpenSCAD draft
   (`pet-tracker-case.scad`), a two-part shell for the LILYGO T-SIM7080G-S3
@@ -349,6 +358,134 @@ request merges.
   comes before H2's custom PCB and IP67 enclosure, not the production
   design. Linked from the new "Prototype enclosure" subsection of
   [README.md](README.md#prototype-enclosure).
+
+**Firmware, Milestone M4 (software half; hardware validation pending)** ([#18]; details in [firmware/README.md](firmware/README.md#deep-sleep-panics-and-wake-sources-m4))
+
+- `tracker-core`:
+  - `boot.rs`: `SleepMeta` (18 B, magic `PTSM`, CRC32: the planned sleep,
+    the RTC timer at sleep entry, and the `panic_recorded` and
+    `deep_sleep_entered` flags) and `RtcState::apply_boot`. It decodes both
+    RTC images and falls back to the defaults on a torn or missing one. After
+    a deep-sleep wake it reconciles the monotonic clock with the RTC timer:
+    an early wake subtracts the difference, a late wake adds it, both
+    saturating. It counts a watchdog or brown-out reset that no panic
+    announced, but not one that follows an announced panic.
+  - `RtcState::record_panic_at_uptime` and `panic_location_code`, an FNV-1a
+    hash of file and line (codes below `0x0100` are reserved).
+- `axp2101`: `irq.rs`, with `IrqMask::SLEEP_WAKE_DEFAULTS` (`VBUS_INSERT`,
+  `VBUS_REMOVE`, `PKEY_SHORT`), `set_irq_enable` through the guarded
+  read-modify-write path, and a write-1-to-clear `clear_irq_status` that
+  writes back only the pending bits. `SimPmu` models the interrupt
+  registers.
+- Board crate (`boards/lilygo-t-sim7080g-s3`):
+  - `src/main.rs`: one `run_wake_cycle` per boot, then deep sleep for
+    `next_sleep_s`. The boot-loop breaker runs before the PMU, the flash, or
+    the modem is touched.
+  - `src/rtc_mem.rs`: `RtcState` (59 B) and `SleepMeta` (18 B) in 80 B of
+    `.rtc_slow.persistent`, as `[AtomicU8; N]` statics, with no `unsafe`.
+  - `src/sleep.rs`: `inspect_boot`; `enter_boot_loop_sleep` (900 s, timer
+    only); `enter_deep_sleep`, which arms the timer plus GPIO0 (button),
+    GPIO6 (AXP2101 IRQ), and GPIO3 (modem RI), each GPIO only if it reads
+    high (the anti-wake-storm guard), after clearing the PMU interrupts and
+    isolating the modem pins.
+  - `src/panic.rs`: a custom panic handler that replaces `esp-backtrace`'s.
+    It records the location code in RTC memory before any output, then
+    resets; three panics within 120 s trip the 900 s boot-loop sleep.
+  - M4 on-target self-tests in `src/self_test.rs`, and the
+    `bench-deep-sleep` and `bench-panic-test` features for unprovisioned
+    builds.
+- `host-sim`: a 14-boot deep-sleep timeline over simulated RTC memory
+  (`deep_sleep`). It covers an early button wake during an upload backoff, a
+  crash loop that trips the breaker and recovers after the 900 s cooldown,
+  an unannounced watchdog reset, and a power loss. The binary prints it and
+  `tests/deep_sleep.rs` (10 tests) asserts it, so CI `firmware-host` runs
+  both.
+- Verified on the host and by a Docker Xtensa cross-compile only. Not yet
+  run on physical ESP32-S3 hardware: RTC memory retention across deep sleep,
+  the wake sources, the boot-loop sleep after real panics, and sleep current
+  are all unverified.
+
+**Backend, owner authentication, tenant isolation, and community pet map API** ([#20], [#21]; details in [backend/README.md](backend/README.md))
+
+- Migration `004_owners_sessions_and_community_map.sql`: `owners` (unique,
+  trimmed, lowercased email), `owner_sessions` (the SHA-256 of each session
+  token), `devices.owner_id`, the `map_visibility` (`community`, `private`,
+  `lost_only`) and `approximate_location` sharing settings, and the device's
+  last fix (`last_lat`, `last_lng`, `last_location`, `last_recorded_at`),
+  kept by ingestion and backfilled from telemetry. Devices created before
+  `004` have no owner: their collars still upload, but no owner can list or
+  reach them, and there is no claim flow other than SQL.
+- Owner accounts: `POST /api/v1/auth/register`, `login`, and `logout`, and
+  `GET /api/v1/auth/me`. Passwords are stored as PBKDF2-HMAC-SHA256 with
+  600,000 iterations and a 16-byte salt, in PHC format, through OTP
+  `crypto:pbkdf2_hmac/5` (`pet_tracker_crypto_ffi.erl`, no third-party
+  NIFs). A login with an unknown email still costs a full derivation, so
+  timing does not reveal which emails have accounts.
+- Sessions: a `pts_` token (32 random bytes; only its SHA-256 is stored;
+  7-day expiry), returned in the body and as an HttpOnly, `SameSite=Lax`
+  `pt_session` cookie (`Secure` with `COOKIE_SECURE`). Requests send
+  `Authorization: Bearer pts_...` or the cookie. A cookie-authenticated
+  write whose `Origin` does not match its `Host` gets `403`, and so does a
+  WebSocket upgrade with a mismatched `Origin`.
+- Configuration: `APP_ENV`, `DEMO_MODE`, and `COOKIE_SECURE`. With
+  `APP_ENV=production`, the API refuses to start if `SECRET_KEY_BASE` is
+  unset, shorter than 32 characters, or the development value. [#20] and
+  [backend/README.md](backend/README.md#configuration) say it also refuses
+  `DEMO_MODE=true`, but `config.check_production` does not check it
+  (ROADMAP gap 8).
+- Tenant isolation: every dashboard REST route and both WebSocket routes
+  require an owner session (`401` otherwise; collar `ptk_` tokens are not
+  accepted). Another owner's device answers like a missing one (`404`),
+  `GET /api/v1/devices` lists only the caller's devices, and `pubsub.gleam`
+  filters WebSocket subscribers by owner.
+- `GET /api/v1/community/pets`: other owners' visible pets, with ten public
+  fields only. A pet that is not lost and has `approximate_location` is
+  reported at a deterministic position within about 150 m: the center of
+  its 150 m grid cell plus an offset of at most 40 m derived from
+  `HMAC-SHA256(SECRET_KEY_BASE, ...)`, stable for 15 minutes. A lost pet
+  (`tracking_mode: "live"`) is reported at its exact position with
+  `is_lost: true`. Bounding-box and radius filters apply to the reported
+  positions, never the real ones. The `community_pet_updated` and
+  `community_pet_removed` WebSocket events keep other owners' maps current.
+- `PATCH /api/v1/devices/:id/sharing` changes `map_visibility` and
+  `approximate_location` and publishes `device_updated` to the owner.
+- `GET /api/v1/auth/demo-accounts` ([#21]): with `DEMO_MODE=true`, the
+  `@demo.local` owners and their pet counts, never passwords; otherwise
+  `404` without touching the database.
+- [scripts/simulate_community.py](backend/scripts/simulate_community.py)
+  ([#21]): seeds 5 demo owners with 10 pets in Buenos Aires and keeps them
+  reporting, with a recurring Lost Pet story. `--verify` runs 8 ticks and
+  checks, as every owner: only their own devices, the visibility rules, the
+  ~150 m approximation, the Lost Pet transition, no private fields, and
+  `demo-accounts`.
+
+**Web app, sign-in and community pet map** ([#21]; details in [backend/README.md](backend/README.md#live-map))
+
+- New modules `auth.js` (the sign-in and register screen, the session check
+  with `GET /api/v1/auth/me` before any WebSocket opens, and logout) and
+  `community.js` (the community layer).
+- An account bar with the owner's display name and **Sign out**. With
+  `DEMO_MODE=true`, the sign-in screen offers one-click demo logins and the
+  bar adds a **Switch user** picker. A `401` from any request returns the
+  page to sign-in, and signing out or switching user closes the WebSocket
+  and clears every device, zone, alert, and community pet before the next
+  owner's data loads.
+- Community layer: an approximate pet is a teal pin inside a dashed ~150 m
+  halo, drawn below the safe zones; an exact pet is a solid teal pin; a lost
+  pet is a pulsing red pin at its exact position and raises a "Lost pet
+  alert" toast. The map has **Community** and **Lost only** toggles with
+  counts, the sidebar lists the same pets with lost ones first, and popups
+  are read-only.
+- Inspector: **Community map sharing** controls (`Community`, `Lost only`,
+  `Private`, and **Approximate location (~150 m)**), saved with
+  `PATCH /api/v1/devices/:id/sharing` and updated live from other tabs.
+- Rendering stays DOM-only under the unchanged CSP, and CI now rejects HTML
+  string sinks in `priv/static/` (see Changed).
+- Root [README.md](README.md#try-the-live-simulation): a "Try the live
+  simulation" guide for the community simulator.
+- Verified by 22 headless browser assertions (0 JavaScript, console, or CSP
+  errors), run locally and reported in [#21]. They are not in CI (ROADMAP
+  F2).
 
 ### Changed
 
@@ -401,6 +538,31 @@ request merges.
   the protocol tests check the real responses. No behavior change ([#16]).
 - [#7]'s 45,360-config grid stays as an auxiliary check; the shared vectors
   are the authoritative parity check ([#16]).
+- README, [research/hardware-research.md](research/hardware-research.md), and
+  [ROADMAP.md](ROADMAP.md) link to the new power budget ([#17]).
+- Every dashboard REST route and both WebSocket routes now require an owner
+  session; before, they were open (ROADMAP gap 8). A new device belongs to
+  the owner who registered it ([#20]).
+- Telemetry ingestion also updates the device's last position inside the
+  same transaction and publishes `community_pet_updated` to other owners
+  when the pet is on the community map ([#20]).
+- [scripts/simulate_collar.py](backend/scripts/simulate_collar.py) registers
+  or logs in an owner (`--owner-email`, `--owner-password`). With
+  `--verify-ws` it also checks owner registration and login, `401` on REST
+  and on the WebSocket handshake, a cross-origin cookie logout refused with
+  `403`, a second owner getting `404` on every endpoint and the WebSocket of
+  the first owner's device, and the community map rules. CI `backend-e2e`
+  runs it as a fixed owner, checks the `004` schema, checks that
+  unauthenticated `GET /api/v1/devices`, `/api/v1/community/pets`, and
+  `/api/v1/auth/me` return `401` (and `/api/v1/devices` again after the API
+  restart), and logs in after the restart to read the devices back ([#20]).
+- CI `backend-unit` fails if any file in `backend/priv/static/` contains
+  `innerHTML`, `outerHTML`, or `insertAdjacentHTML`. CI `backend-e2e` also
+  checks that `GET /api/v1/auth/demo-accounts` returns `404` without
+  `DEMO_MODE` and runs `simulate_community.py --interval 0 --verify` ([#21]).
+- Root [README.md](README.md): a new "Try the live simulation" section, and
+  the status line and architecture table now list owner sign-in and the
+  community pet map ([#21]).
 
 ### Removed
 
@@ -422,10 +584,12 @@ request merges.
 
 Rows follow merge order on `main`: [#4] merged before [#2]. [#9] and [#10]
 merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
-`dc4e893`, [#12] (`476661b`) between `dc4e893` and `9379c1d`, and [#14]
-(`33c9fb2`) and [#15] (`c08073b`) after `9379c1d`. They change documentation
-only (no tests, image size, or CI jobs), so they have no rows. The last row
-is [#16] (V2), not yet merged.
+`dc4e893`, [#12] (`476661b`) between `dc4e893` and `9379c1d`, [#14]
+(`33c9fb2`) and [#15] (`c08073b`) between `9379c1d` and `b18b977`, and [#17]
+(`c3b55e1`) and [#19] (`301354a`) between `b18b977` and `7e6d565`, in that
+order. They change only documentation (and, in [#19], CAD files and an
+image), with no tests, image size, or CI jobs, so they have no rows. All
+three CI jobs are green on `c3b55e1` and `301354a`.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -436,26 +600,50 @@ is [#16] (V2), not yet merged.
 | `1ea5c7f` | [#7] B1 + F1 | unchanged | unchanged | unchanged | unchanged | 208 | 3, green |
 | `dc4e893` | [#8] M2 | 290 + 4 doctests | 40 (19 `tracker-core`, 7 `storage`, 13 `sim7080g`, 1 `axp2101`) | 2 x 6,702 | 225,376 B (7.16 %) | 208 | 3, green |
 | `9379c1d` | [#13] M3 (code + host E2E) | 353 + 8 doctests | 45 (19 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`) | 2 x 6,702 | 463,856 B (14.75 %) | 208 | 3, green |
-| `feat/protocol-v2` (not merged) | [#16] V2 protocol | 375 + 8 doctests | 45 (unchanged) | 2 x 6,702 | unchanged | 229 | 3, green on `ba1ec46` (before the `c08073b` merge) |
+| `b18b977` | [#16] V2 protocol | 375 + 8 doctests | 45 (unchanged) | 2 x 6,702 | unchanged | 229 | 3, green |
+| `7e6d565` | [#18] M4 (software half) | 433 + 8 doctests | 55 (29 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`) | 2 x 6,702 | 498,272 B (15.84 %) | 229 | 3, green |
+| `47cf946` | [#20] owner auth + community API | unchanged | unchanged | unchanged | unchanged | 298 | 3, green |
+| `9dcf0b4` | [#21] community map UI + simulator | unchanged | unchanged | unchanged | unchanged | 301 | 3, green |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
 119 tests, 2 doctests, and 14 property tests, and the image grew by
 64,592 B (+2.05 percentage points of `app0`). From M2 to M3, firmware gained
 63 tests, 4 doctests, and 5 property tests, and the image grew by
-238,480 B (+7.59 percentage points of `app0`). From the backend prototype to
-migrations, the backend gained 43 tests; B1 added 78 more. V2 ([#16]) adds 22
-firmware tests (the two `protocol_vectors.rs` suites) and 21 backend tests.
+238,480 B (+7.58 percentage points of `app0`). V2 ([#16]) added 22 firmware
+tests (the two `protocol_vectors.rs` suites) and 21 backend tests. From V2
+to M4 ([#18]), firmware gained 58 tests (36 in `tracker-core`, 12 in
+`axp2101`, 10 in `host-sim`), no doctests, and 10 property tests (all in
+`tracker-core`), and the image grew by 34,416 B (+1.09 percentage points of
+`app0`) over the M3 image, which V2 left unchanged. From the backend
+prototype to migrations, the backend gained 43 tests; B1 added 78 more, V2
+21, owner auth and the community API ([#20]) 69, and the community map UI
+and demo accounts ([#21]) 3. Percentage-point deltas are computed from the
+byte counts, not from the rounded percentages.
 
 Where each number comes from:
 
-- **Firmware tests on the V2 branch ([#16]):** measured by running
-  `./firmware/scripts/check-host.sh` (which runs
+- **Firmware tests at `7e6d565` ([#18]):** measured for this changelog by
+  running `cargo test --workspace --locked` on the host (rustc 1.99.1) at
+  `9dcf0b4`, whose `firmware/` and `protocol/` trees are identical to
+  `7e6d565`: 441 passed (433 tests plus 8 doctests), 0 failed, 0 ignored. By
+  crate: `tracker-core` 150, `sim7080g` 159, `storage` 41, `axp2101` 42,
+  `host-sim` 41; the doctests are 7 in `sim7080g` (4 of them
+  `compile_fail`) and 1 in `axp2101`. [#18] reports "411 unit/integration
+  tests + 8 doctests", also with the pinned Rust 1.95 image. That count was
+  taken on its branch before main was merged into it (`640cdd2`, based on
+  `c08073b`), so it lacks V2's 22 `protocol_vectors.rs` tests: 411 + 22 =
+  433. Running `host-sim` at `9dcf0b4` prints the deep-sleep timeline as
+  "14 boots over simulated RTC memory (59 B RtcState + 18 B SleepMeta)".
+- **Firmware tests at `b18b977` ([#16]):** measured on the V2 branch before
+  it merged, by running `./firmware/scripts/check-host.sh` (which runs
   `cargo test --workspace --locked`): 383 passed (375 tests plus 8 doctests),
   0 failed, 0 ignored. By crate: `tracker-core` 114, `sim7080g` 159,
   `storage` 41, `axp2101` 30, `host-sim` 31; the doctests are 7 in
   `sim7080g` (4 of them `compile_fail`) and 1 in `axp2101`. The host
-  toolchain was rustc 1.99.1.
+  toolchain was rustc 1.99.1. Between the V2 commit (`ba1ec46`) and
+  `b18b977`, only documentation changed (`firmware/README.md` among the
+  code directories), so the counts hold at the merge commit.
 - **Firmware tests at `9379c1d`:** measured for this changelog by running
   `cargo test --workspace --locked` on the host (rustc 1.99.1): 361 passed
   (353 tests plus 8 doctests), 0 failed, 0 ignored. By crate: `tracker-core`
@@ -480,23 +668,39 @@ Where each number comes from:
   re-run.
 - **Property tests:** the number of test functions inside `proptest!` blocks
   in the tree at each commit: 26 at `ce4866b`, 40 at `dc4e893` (matching the
-  "40 `proptest` suites" reported in [#8]), and 45 at `9379c1d` (19
-  `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`). V2 ([#16]) adds
+  "40 `proptest` suites" reported in [#8]), 45 at `9379c1d` (19
+  `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`), and 55 at
+  `7e6d565` (29 `tracker-core`, 18 `sim7080g`, 7 `storage`, 1 `axp2101`;
+  matching the "55 `proptest` suites" reported in [#18]). V2 ([#16]) adds
   none. They run as part of the measured totals above.
 - **Power-loss replays:** `storage/tests/power_loss.rs` runs a 690-operation
   workload and cuts power at each of its 2,234 flash writes and erases, in
   three tear modes (6,702 replays). It does this once with 1-byte and once with
-  4-byte read granularity. None of [#8], [#13], and [#16] touches `storage`,
-  so the figure is unchanged at `dc4e893`, `9379c1d`, and on the V2 branch.
+  4-byte read granularity. None of [#8], [#13], [#16], and [#18] touches
+  `storage`, so the figure is unchanged at `dc4e893`, `9379c1d`, `b18b977`,
+  and `7e6d565`.
 - **Backend tests:** the number of `gleeunit` test functions in the tree at
   each commit, matching the passing counts reported in [#2] (87), [#5]
   (130), and [#7] (208). Not re-run for this changelog. Neither [#8] nor
   [#13] touches `backend/`, so `dc4e893` and `9379c1d` have the same 208.
-- **Backend tests at `9379c1d` and on the V2 branch ([#16]):** measured. At
-  `9379c1d`, `gleam test` in the pinned Gleam image (source bind-mounted)
-  reported 208 passed, no failures. On the V2 branch,
-  `docker build -f backend/Dockerfile --target test .` reported 229 passed,
-  no failures.
+  Neither does [#18], so `7e6d565` has the same 229 as `b18b977`.
+- **Backend tests at `9379c1d`, `b18b977` ([#16]), `47cf946` ([#20]), and
+  `9dcf0b4` ([#21]):** at `9379c1d`, `gleam test` in the pinned Gleam image
+  (source bind-mounted) reported 208 passed, no failures (measured). On the
+  V2 branch, `docker build -f backend/Dockerfile --target test .` reported
+  229 passed, no failures (measured; the merge into `b18b977` changed no
+  backend file). At `47cf946`, 298 is the number of test functions in the
+  tree, matching the "298 unit/protocol tests passed" reported in [#20]; not
+  re-run at that commit. At `9dcf0b4`, the same Docker `test` stage (built
+  with `--no-cache` for this changelog) reported 301 passed, no failures
+  (measured), which matches [#21]'s "301 passed".
+- **Production startup guard ([#20]):** checked for this changelog by
+  reading `config.check_production` at `9dcf0b4` and running one throwaway
+  `gleeunit` test against it in a scratch copy of the tree (not committed).
+  With `APP_ENV=production`, a 32-character `SECRET_KEY_BASE`, and
+  `DEMO_MODE=true`, the check returns `Ok(Nil)`, so the API starts. [#20],
+  [#21], and [backend/README.md](backend/README.md#configuration) say
+  production refuses `DEMO_MODE=true` (ROADMAP gap 8).
 - **V2 single-side drift check ([#16]):** done by hand, then reverted.
   Changing the maximum `stationary_radius_m` from 500 to 400 only in
   `tracker-core` failed 3 tests, all in the new `protocol_vectors.rs` suites
@@ -521,29 +725,39 @@ Where each number comes from:
   and `476661b` ([#12]) are green. The run for `2f072d2` ([#10]) was
   cancelled while still pending, superseded under the workflow's
   `concurrency` group by the run for `1ea5c7f`, which is green and contains
-  the same files. On [#16], all three jobs passed on `ba1ec46`, the V2 commit
-  before `main` (`c08073b`, with the docs-only [#14] and [#15]) was merged
-  into the branch; the merge commit has not run in CI at the time of writing.
-- **Xtensa image sizes:** quoted from [#4], [#6], [#8], and [#13] (463,856 B,
-  14.75 % of `app0`), which ran `espflash save-image` in local Docker builds
-  with the pinned toolchain. Not reproduced for this changelog. V2 ([#16])
-  adds only host tests and a `tracker-core` dev-dependency, none of which is
-  linked into the image, so its row says "unchanged" without a new
-  measurement. CI does not build the Xtensa image yet (ROADMAP gap 3,
+  the same files. All three jobs are also green on `b18b977` ([#16]),
+  `c3b55e1` ([#17]), `301354a` ([#19]), `7e6d565` ([#18]), `47cf946` ([#20]),
+  and `9dcf0b4` ([#21]), checked for this changelog through the GitHub
+  check-runs API.
+- **Xtensa image sizes:** quoted from [#4], [#6], [#8], [#13] (463,856 B,
+  14.75 % of `app0`), and [#18] (498,272 B, 15.84 % of `app0`, with 80 B of
+  `.rtc_slow.persistent`), which ran `espflash save-image` in local Docker
+  builds with the pinned toolchain. Not reproduced for this changelog. [#18]
+  measured its branch before main was merged into it; that merge brought in
+  V2's host tests and `tracker-core` dev-dependency and documentation, none
+  of which is linked into the image. V2 ([#16]) itself adds only those, so
+  its row says "unchanged" without a new measurement, and [#20] and [#21]
+  touch no firmware. CI does not build the Xtensa image yet (ROADMAP gap 3,
   milestone V1).
 - **Browser checks:** the 82 headless Chromium checks for F1 are quoted from
-  [#7], which ran them locally. Not reproduced for this changelog, and not in
-  CI (ROADMAP milestone F2).
+  [#7], and the 22 headless browser assertions for the sign-in and community
+  map UI (0 JavaScript, console, or CSP errors) from [#21]. Both ran
+  locally. Not reproduced for this changelog, and not in CI (ROADMAP
+  milestone F2).
 - **Not verified at any commit:**
-  - physical ESP32-S3 hardware;
+  - physical ESP32-S3 hardware, including everything M4 needs from it
+    (RTC memory retention across deep sleep, the wake sources, the
+    boot-loop sleep after real panics, and sleep current);
   - a live cellular network;
   - field power or TTFF measurements;
   - firmware-encoded requests against the real backend and database in CI
     (they ran only locally, in [#13], through `host-sim e2e --backend-url`;
     V2's shared vectors check decoding and validation, not a running
     backend);
-  - owner authentication: there is none, and since [#7] collar tokens cover
-    only the two telemetry endpoints.
+  - automated browser tests in CI;
+  - rate limiting (no endpoint returns `429`), an explicit CORS allowlist,
+    and a cutoff for token-less legacy collars, which still upload without
+    a collar token until it is rotated (ROADMAP gap 8, milestone B2).
 
 [Unreleased]: https://github.com/lambdaclass/pet-tracker/commits/main
 [#1]: https://github.com/lambdaclass/pet-tracker/pull/1
@@ -562,3 +776,8 @@ Where each number comes from:
 [#14]: https://github.com/lambdaclass/pet-tracker/pull/14
 [#15]: https://github.com/lambdaclass/pet-tracker/pull/15
 [#16]: https://github.com/lambdaclass/pet-tracker/pull/16
+[#17]: https://github.com/lambdaclass/pet-tracker/pull/17
+[#18]: https://github.com/lambdaclass/pet-tracker/pull/18
+[#19]: https://github.com/lambdaclass/pet-tracker/pull/19
+[#20]: https://github.com/lambdaclass/pet-tracker/pull/20
+[#21]: https://github.com/lambdaclass/pet-tracker/pull/21

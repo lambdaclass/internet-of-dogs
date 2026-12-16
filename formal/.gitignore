@@ -1,0 +1,9 @@
+# Local TLC scratch output. scripts/check.sh runs TLC in a temporary
+# directory; these appear only when TLC is run by hand here. SpecTE.* is the
+# trace spec of TLC v1.7.4 with -generateSpecTE; later releases write
+# *_TTrace_* by default.
+states/
+*.out
+*_TTrace_*
+SpecTE.tla
+SpecTE.cfg

@@ -29,7 +29,12 @@ firmware), so `main` is at `7e6d565`; the firmware track and the firmware
 rows below do not reflect [#18] yet. V4 from [#23] (branch `feat/vopr-v4`:
 `host-sim vopr`, CI job `vopr-e2e`, and the nightly workflow) is already
 described as landed. Until [#23] merges, the V4 claims below do not hold on
-`main`.
+`main`. V5 (branch `feat/formal-tla-v5`: `formal/` and CI job `formal-tla`)
+is described as landed in the same way, as `Done (#TBD)`: `#TBD` is replaced
+with its pull request number once that PR is opened, and until it merges the
+V5 claims below do not hold on `main`. `formal-tla` has run locally in Docker
+(`docker build -t pet-tracker-formal formal && docker run --rm
+pet-tracker-formal`), not yet on GitHub Actions.
 
 ## Status legend
 
@@ -46,8 +51,8 @@ published measurement with its method. A PR description alone does not count.
 
 ## Trust model and verification matrix
 
-What each layer of `main` (`c08073b` plus V2 from [#16], and V4 from [#23])
-guarantees, and how we know.
+What each layer of `main` (`c08073b` plus V2 from [#16], V4 from [#23], and
+V5 from [#TBD]) guarantees, and how we know.
 "Enforced by construction" means a compiler, linter, or database constraint
 rejects the violation before it can run. "Tested or simulated" means an
 executable check exercises it; the column says whether that check runs in CI.
@@ -59,7 +64,7 @@ executable check exercises it; the column says whether that check runs in CI.
 | **Firmware drivers and board** (`sim7080g`, `axp2101`, board crate) | RF exclusivity: a GNSS-to-cellular handover that skips `Idle` does not compile. Since [#13], neither does a `ModemSlot` variant that holds a modem in another state, nor starting GNSS on a modem taken out of the cellular slot. Four `compile_fail` doctests check this: 2 for RF exclusivity and 2 for `ModemSession` typestate preservation. DC1 (ESP32-S3 core rail) is not representable in `axp2101::ControllableRail`, and the guarded read-modify-write path only accepts a `Register` variant, of which there is none for DC1's voltage register (`0x82`). The board crate proves at compile time that esp-hal's async UART implements `sim7080g::Transport`. `src/board.rs` rejects invalid, duplicate, and reserved GPIOs at compile time. | CI `firmware-host`, on the host only: the `sim7080g` AT/URC engine, typestate recovery, `+CGNSINF` parser, LTE-M/NB-IoT attach and TLS 1.2/HTTPS command sequences against the fault-injecting `SimModem`, including the chunked `AT+SHREAD=<offset>,<len>` response reads; the single-fix encoder and the `POST /api/v1/telemetry/batch` envelope encoder against `serde_json`, property tests, and the shared protocol vectors ([#16]); the streaming `"config"` downlink extractor and its strict parser, also against every upload-response and config vector ([#16]); `ModemSession` (`PositionSource` and `TelemetryUplink` adapters) driving `run_wake_cycle` over `SimModem` ([#13]); `axp2101` register helpers, the guard that refuses DC1 enable-bit changes, and `init_t_sim7080g_s3` against `SimPmu`; the [`partitions.csv`](firmware/boards/lilygo-t-sim7080g-s3/partitions.csv) layout. The M1, M2, and M3 on-target self-tests over `SimModem` and `SimPmu` are built into the Xtensa image but have never run, because no board is in hand. Xtensa release build and the `espflash save-image` fit check: **local Docker only, not in CI**. | Everything on silicon. No firmware has run on a physical board, and no AT command has reached a real modem or network. That `SimModem` and `SimPmu` match the real SIM7080G and AXP2101 (AT timings, URC ordering, register behavior). The board wiring from [#13] compiles in the local Docker build but has never executed: `esp-storage` and the partition table (`src/flash.rs`); the real `UART1`, PWRKEY, DTR, and `SharedPmu` (`src/modem_hw.rs`); build-time `PET_TRACKER_*` provisioning (`src/provisioning.rs`); the real `init_t_sim7080g_s3()`; and the provisioned wake loop and the unprovisioned bench mode (`src/main.rs`). There has been no power-cut test on the real SPI flash. There is no deep sleep and no `RtcState` persistence in RTC memory yet (M4). |
 | **Backend** (Gleam + TimescaleDB + PostGIS) | Gleam type checking with `--warnings-as-errors` and `gleam format --check`. Schema constraints in [001_initial_schema.sql](backend/priv/migrations/001_initial_schema.sql): coordinate and `battery_pct` range checks, `radius_m > 0`, `PRIMARY KEY (device_id, recorded_at)` (the basis of `409` deduplication), foreign-key cascades. [003_device_config_auth_and_battery_alerts.sql](backend/priv/migrations/003_device_config_auth_and_battery_alerts.sql): `DeviceConfig` field bounds and cross-field `CHECK` constraints (live <= normal <= eco, normal <= stationary max, warm <= cold timeout), `token_hash` format, `tracking_mode` and `battery_tier` domains, `alert_type` check extended with the battery alerts. | CI `backend-unit`: `gleeunit` suite, including the shared protocol vectors (`protocol_vectors_test.gleam`, V2, [#16]) and, as an auxiliary check, the 45,360-config grid against a hand-written Gleam port of the firmware's `DeviceConfig` rules. CI `backend-e2e`: real Compose stack, migration checksums and schema checks, [`simulate_collar.py`](backend/scripts/simulate_collar.py) `--verify-ws` (token provisioning and `401`/`403` checks, geofence exit and re-entry, Live-mode config piggybacked on upload responses, battery-tier alerts, `POST /api/v1/telemetry/batch`, safe-zone `PATCH`, alert `ack`, token rotation, WebSocket fan-out and per-device isolation), API restart idempotency. CI `vopr-e2e` (V4, [#23]): firmware-encoded batches against the same stack under seeded loss, delay, reordering and duplication: deduplication on `(device_id, recorded_at)`, `400` for future-dated points, stale points ignored by the geofence and battery tiers, `PATCH /config` interleaved with uploads, and a 10-round smoke test of `PATCH` racing `POST` under the device row lock. Against a live database, concurrent startup, legacy-database upgrade, and checksum-mismatch rejection were verified by hand in [#5], and the `002` to `003` upgrade in [#7], **not in CI** (the mismatch detection logic itself is unit-tested). | Owner authentication and tenant isolation: none exist. Every dashboard REST route and both WebSocket routes are open (gap 8). Collar tokens are checked on the two telemetry endpoints only, and token-less legacy devices bypass that check. Rate limiting. Behavior under load. Production deployment and TLS. Retention and compression. |
 | **Web map** (`backend/priv/static/`: `index.html`, `app.js`, `api.js`, `dom.js`, `format.js`, `zone-editor.js`, `history.js`, `notify.js`, `manifest.webmanifest`) | Content Security Policy (a `<meta>` tag in `index.html`) limits scripts, styles, and images to the server, unpkg (Leaflet pinned with SRI), and the OSM tile server. | **No automated browser test in CI**, and no CI step requests `/` or the static assets (`backend-e2e` exercises the API and WebSockets only). [#7]'s 82 headless Chromium checks (1440, 1280, and 390 px) ran locally, not in CI. "No `innerHTML`" is a code convention, checked by a grep in [#7], not by CI. | Cross-browser behavior; accessibility; offline behavior (there is a manifest but no service worker); notifications with the tab closed (no Web Push). |
-| **Collar-backend protocol** | One contract, [protocol/README.md](protocol/README.md), with golden vectors in `protocol/vectors/*.json` (V2, [#16]). Nothing is generated from it: Rust `TelemetryFix` / `DeviceConfig`, the `sim7080g` JSON encoders and `"config"` parser, and the Gleam domain modules are still written by hand, in two languages, and tests hold both to the same vector files. | CI `firmware-host` (`cargo test`): the firmware encodes every single and batch request vector to the exact expected bytes; `ConfigExtractor` and `parse_device_config_json` read every upload-response and config vector; `DeviceConfig` bounds, defaults, validation and updates, battery thresholds and hysteresis, and the status classification are checked against the same files. CI `backend-unit` (`gleam test`): the backend decodes and validates the same request bytes to the same values, agrees on every response's `config` (byte for byte where canonical), and checks the same bounds, rules, thresholds, battery alerts, and the status codes it emits. Changing a protocol constant on one side only fails that side's job; this was shown by hand for the maximum `stationary_radius_m` on each side in V2. [#13] aligned the batch envelope (`{"device_id", "points"}`). It then verified, locally, that real firmware-encoded batch requests and the piggybacked `"config"` responses work end to end against the Dockerized backend through `host-sim e2e` (19 wakes, 16/16 fixes reconciled). **That run is not in CI.** CI `firmware-host` runs `host-sim e2e --mock`, against an in-process model of the backend written on the firmware side. Since V4 ([#23]), CI `vopr-e2e` does run real firmware-encoded batches and the piggybacked `"config"` against the Compose backend, through seeded faults, and checks exactly-once storage, no fabricated rows, `config_version` monotonicity and bounded convergence, and one alert per real transition. | No CI job proves that a one-sided change fails (V3 automates the V2 demonstration). Safety of at-least-once upload plus deduplication under arbitrary loss and reordering: tested on the seeds V4 runs ([#23]), never model-checked (V5). Protocol versioning: none; deployed collars ignore unknown `config` keys, and nothing else is negotiated. |
+| **Collar-backend protocol** | One contract, [protocol/README.md](protocol/README.md), with golden vectors in `protocol/vectors/*.json` (V2, [#16]). Nothing is generated from it: Rust `TelemetryFix` / `DeviceConfig`, the `sim7080g` JSON encoders and `"config"` parser, and the Gleam domain modules are still written by hand, in two languages, and tests hold both to the same vector files. | CI `firmware-host` (`cargo test`): the firmware encodes every single and batch request vector to the exact expected bytes; `ConfigExtractor` and `parse_device_config_json` read every upload-response and config vector; `DeviceConfig` bounds, defaults, validation and updates, battery thresholds and hysteresis, and the status classification are checked against the same files. CI `backend-unit` (`gleam test`): the backend decodes and validates the same request bytes to the same values, agrees on every response's `config` (byte for byte where canonical), and checks the same bounds, rules, thresholds, battery alerts, and the status codes it emits. Changing a protocol constant on one side only fails that side's job; this was shown by hand for the maximum `stationary_radius_m` on each side in V2. [#13] aligned the batch envelope (`{"device_id", "points"}`). It then verified, locally, that real firmware-encoded batch requests and the piggybacked `"config"` responses work end to end against the Dockerized backend through `host-sim e2e` (19 wakes, 16/16 fixes reconciled). **That run is not in CI.** CI `firmware-host` runs `host-sim e2e --mock`, against an in-process model of the backend written on the firmware side. Since V4 ([#23]), CI `vopr-e2e` does run real firmware-encoded batches and the piggybacked `"config"` against the Compose backend, through seeded faults, and checks exactly-once storage, no fabricated rows, `config_version` monotonicity and bounded convergence, and one alert per real transition. Since V5 ([#TBD]), CI `formal-tla` runs TLC on [formal/PetTrackerProtocol.tla](formal/PetTrackerProtocol.tla), a model of one collar, a network that loses, duplicates, delays and reorders messages, and the backend. Within the bounds of `formal/PetTrackerProtocol.cfg` (189,295 distinct states), it checks every behavior for duplicate or fabricated rows, a discarded valid fix, a decreasing `config_version` and more than one alert per zone or battery transition, and, under stated fairness, that every fix is eventually stored (unless evicted or malformed) and the config converges. Eight variants, each with one guard of the code disabled, must be rejected with their expected violation, and gap 6 must still be reproduced ([formal/README.md](formal/README.md)). `formal-tla` has run locally in Docker, not yet on GitHub Actions. | No CI job proves that a one-sided change fails (V3 automates the V2 demonstration). At-least-once upload plus deduplication under loss, duplication and reordering is model-checked by V5 ([#TBD]) only within its bounds (3 fixes, a 2-fix queue and batches, 2 messages in flight, one owner config change, one malformed fix), for one collar and one safe zone, with time abstracted away; beyond those bounds only V4's seeds ([#23]) test it. Its liveness results assume that faults eventually stop. The model matches the Rust and Gleam code only through a hand-maintained mapping table in [formal/README.md](formal/README.md): it is not refined against or generated from the code. Protocol versioning: none; deployed collars ignore unknown `config` keys, and nothing else is negotiated. |
 | **RF, power, field** | n/a | Nothing. The M2 and M3 AT sequences, PMU register values, and `SimModem` timings have not been observed on hardware (the M3 hardware half confirms them). | Cellular attach and roaming in the target region, TLS on the modem, TTFF, current draw, battery life. All figures in [research/hardware-research.md](research/hardware-research.md) are datasheet-derived estimates. |
 
 ### Current verification gaps
@@ -91,8 +96,8 @@ executable check exercises it; the column says whether that check runs in CI.
      of `DeviceConfig::validate` and so cannot detect a change on the Rust
      side, remains only as an auxiliary check.
    - **Still open, under other gaps:** no CI job yet proves that a one-sided
-     change fails (gap 5, V3), and the upload protocol has no formal model
-     (gap 7, V5).
+     change fails (gap 5, V3). (The upload protocol's missing formal model,
+     gap 7, is closed by V5, [#TBD].)
 3. **The Xtensa build is not in CI.** `firmware-host` runs
    [check-host.sh](firmware/scripts/check-host.sh) only. The board crate is
    `rustfmt`-checked but never built or `clippy`-checked in CI, and the `app0`
@@ -144,12 +149,34 @@ executable check exercises it; the column says whether that check runs in CI.
      isolates a rejected batch one fix at a time only within a wake, so
      every wake re-sends the same full batch and gets `400` again. VOPR's
      generated patches keep `max_batches_per_wake` in 2 to 6 until this is
-     fixed.
-7. **No formal model of the upload protocol.** At-least-once delivery, `409`
-   deduplication, config piggybacking, and alert non-duplication are tested on
-   examples (the 10-wake `host-sim` scenario, the 19-wake `host-sim e2e`
-   flow, 15 stored points in `simulate_collar.py`) and, since V4 ([#23]), on
-   seeded random runs, not model-checked. Fixed by V5.
+     fixed. V5 ([#TBD]) reproduces the stall formally:
+     `formal/gaps/gap6_one_request_per_wake.cfg`, with every guard enabled
+     and one request per wake, must still violate `EventuallyStored`.
+7. **Closed by V5 ([#TBD]): there was no formal model of the upload
+   protocol.** (The number is kept so references to later gaps stay valid.)
+   - **What existed:** at-least-once delivery, `409` deduplication, config
+     piggybacking, and alert non-duplication were tested on examples (the
+     10-wake `host-sim` scenario, the 19-wake `host-sim e2e` flow, 15 stored
+     points in `simulate_collar.py`) and, since V4 ([#23]), on seeded random
+     runs, but not model-checked.
+   - **What V5 closed:** [formal/PetTrackerProtocol.tla](formal/PetTrackerProtocol.tla)
+     models the collar, a lossy, duplicating and reordering network, and the
+     backend. CI job `formal-tla` has TLC check every behavior within the
+     bounds of `formal/PetTrackerProtocol.cfg` against the invariants (no
+     duplicate or fabricated rows, no valid fix discarded, a monotonic
+     `config_version`, at most one alert per transition) and, under the
+     fairness assumptions F1-F8, eventual storage and config convergence.
+     Eight variants in `formal/broken/`, one guard disabled each, must be
+     rejected, so the checks cannot pass vacuously.
+     [formal/README.md](formal/README.md) has the bounds, the assumptions and
+     a table mapping every spec action to the code.
+   - **Still open:** the results hold only within the bounded state space (3
+     fixes, a 2-fix queue and batches, 2 messages in flight, one owner config
+     change, one malformed fix), for a single device and a single safe zone,
+     and liveness assumes that faults eventually stop. The model-to-code
+     mapping is maintained by hand: nothing fails when the code changes and
+     the model does not. `formal-tla` has run locally in Docker, not yet on
+     GitHub Actions.
 8. **Only collar ingestion is authenticated; the dashboard API and WebSockets
    are not.** Since [#7], `POST /api/v1/telemetry` and
    `POST /api/v1/telemetry/batch` require the device's `ptk_` token, but
@@ -178,8 +205,8 @@ executable check exercises it; the column says whether that check runs in CI.
 ## Roadmap by track
 
 Every `Next` and `Planned` item lists acceptance criteria. Paths written as
-code in those items (for example `formal/`) do not exist yet; they name the
-artifact the item must produce.
+code in those items (for example `scripts/bug_injection_test.sh`) do not
+exist yet; they name the artifact the item must produce.
 
 ### Track 0: Verification, single source of truth, reproducibility
 
@@ -364,7 +391,51 @@ Acceptance criteria:
 - CI runs a fixed seed set on every PR and a batch of random seeds nightly. A
   failure prints the seed and the command that replays it.
 
-#### V5: Formal protocol verification. `Planned` (after V2)
+#### V5: Formal protocol verification. `Done (#TBD)`
+
+Delivered by [formal/PetTrackerProtocol.tla](formal/PetTrackerProtocol.tla),
+its main TLC configuration `formal/PetTrackerProtocol.cfg`, eight broken
+variants in `formal/broken/`, the gap 6 reproduction in `formal/gaps/`,
+`formal/scripts/check.sh`, `formal/Dockerfile` (Eclipse Temurin 21 and
+`tla2tools.jar` v1.7.4, SHA-256 pinned), CI job `formal-tla` in
+[.github/workflows/ci.yml](.github/workflows/ci.yml) (the summary goes to the
+job summary), and [formal/README.md](formal/README.md) (bounds, fairness
+assumptions F1-F8, the spec-action-to-code table, limitations). Measured
+locally in Docker (`TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)`): the
+main model passes with 189,295 distinct states (907,502 generated), state
+graph depth 31, in 12.2 s; all 8 broken variants are rejected with exactly
+their expected violation; the gap 6 reproduction still violates
+`EventuallyStored`; the whole check takes 62.5 s. TLC v1.7.4 does not name
+a violated temporal property, so each temporal variant and the gap
+configuration check only the property they must break, and `check.sh`
+enforces that. The per-variant counts are
+in [CHANGELOG.md](CHANGELOG.md). `formal-tla` had not run on GitHub Actions
+when this was written. Four criteria are met with a caveat:
+
+- "Checked liveness, under stated fairness": the fairness includes F8,
+  `FaultsEventuallyStop`, which assumes that faults eventually stop
+  altogether. That is stronger than per-message fair-lossy links, and keeps
+  TLC to weak fairness.
+- "TLC runs in CI with a checked-in `.cfg` that bounds queue length and
+  in-flight messages": the results hold only within those bounds (3 fixes, a
+  2-fix queue and batches, 2 messages in flight, one owner config change, one
+  malformed fix), for one collar and one safe zone. `max_batches_per_wake` is
+  a constant (2 in the main model); the Critical tier's 1 is checked only by
+  the gap configuration.
+- "Each invariant has a deliberately broken variant": each of the 8 variants
+  disables one guard of the code and breaks one checked property
+  (`NoDuplicateTelemetry`, `NoFabricatedTelemetry`, `NoValidFixDiscarded`,
+  `ConfigVersionMonotonic`, `GeofenceAlertIntegrity`,
+  `BatteryAlertIntegrity`, `EventuallyStored`, `ConfigConverges`). `TypeOK`,
+  `ConfigVersionNeverDecreases` (the step form of `ConfigVersionMonotonic`)
+  and `SettledIsStable` (a lemma for `EventuallyStored`) have no variant of
+  their own.
+- "A table maps spec actions to code": it is maintained by hand and reviewed
+  by people; the model is not refined against or generated from the Rust and
+  Gleam code, so nothing fails when the code drifts from it.
+
+V5 also reproduces gap 6 formally: with one request per wake and every guard
+enabled, TLC finds a behavior in which a valid fix is never stored.
 
 Acceptance criteria:
 

@@ -307,3 +307,59 @@ jobs:
       - name: Tear down
         if: always()
         run: docker compose -f backend/docker-compose.yml down -v
+
+  formal-tla:
+    name: Formal protocol verification (TLA+)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Eclipse Temurin 21 JRE plus tla2tools.jar v1.7.4 (an immutable
+      # release asset); formal/Dockerfile verifies the jar's SHA-256. The
+      # cache scope keeps this small image from evicting the backend's build
+      # cache.
+      - name: Build the TLC image
+        uses: docker/build-push-action@v6
+        with:
+          context: formal
+          push: false
+          load: true
+          tags: pet-tracker-formal:ci
+          cache-from: type=gha,scope=formal-tla
+          cache-to: type=gha,mode=max,scope=formal-tla
+
+      # formal/scripts/check.sh model-checks PetTrackerProtocol.cfg (every
+      # invariant, EventuallyStored and ConfigConverges, deadlock checking
+      # on), then requires every variant in formal/broken/ (one guard
+      # disabled) and every known gap in formal/gaps/ to be rejected by TLC
+      # with exactly the violation its EXPECT line names (for a temporal
+      # property, the configuration must list only that property). The
+      # Markdown summary is written to the job summary whether or not it
+      # passed.
+      - name: Run TLC
+        run: |
+          out="$RUNNER_TEMP/formal-tla"
+          mkdir -p "$out"
+          status=0
+          docker run --rm -v "$out:/out" pet-tracker-formal:ci \
+            --summary-file /out/summary.md 2>&1 | tee formal-tla.log || status=$?
+          if [ -s "$out/summary.md" ]; then
+            cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            {
+              echo "### Formal protocol verification (TLA+)"
+              echo
+              echo "No summary was written (exit status $status). Last lines of the output:"
+              echo
+              echo '```'
+              tail -n 40 formal-tla.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"

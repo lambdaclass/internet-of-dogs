@@ -120,6 +120,7 @@ pub fn database_error(error: DbError) -> Response {
   case error {
     db.NotFound -> not_found("Not found")
     db.Conflict -> conflict("Conflict")
+    db.InvalidGeometry(message) -> bad_request(message)
     db.QueryFailed(error) -> {
       wisp.log_error("Database query failed: " <> string.inspect(error))
       error_response(500, "Internal server error")

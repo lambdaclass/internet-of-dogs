@@ -191,9 +191,11 @@ fn make_zone(device_id: Uuid) -> safe_zone.SafeZone {
     id: zone_id(),
     device_id:,
     name: "Home Yard",
-    center_lat: -34.6037,
-    center_lng: -58.3816,
-    radius_m: 150.0,
+    geometry: safe_zone.Circle(
+      center_lat: -34.6037,
+      center_lng: -58.3816,
+      radius_m: 150.0,
+    ),
     active: True,
     created_at: at(0),
   )
@@ -656,7 +658,16 @@ pub fn config_updated_json_test() {
 }
 
 pub fn safe_zone_updated_json_test() {
-  let zone = SafeZone(..make_zone(device_a()), active: False, radius_m: 80.0)
+  let zone =
+    SafeZone(
+      ..make_zone(device_a()),
+      active: False,
+      geometry: safe_zone.Circle(
+        center_lat: -34.6037,
+        center_lng: -58.3816,
+        radius_m: 80.0,
+      ),
+    )
   assert encode(pubsub.SafeZoneUpdated(owner_a(), zone))
     == "{\"type\":\"safe_zone_updated\",\"safe_zone\":"
     <> json.to_string(safe_zone.to_json(zone))

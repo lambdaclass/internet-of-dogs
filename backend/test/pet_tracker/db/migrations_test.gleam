@@ -337,6 +337,7 @@ pub fn load_bundled_migrations_test() {
       "002_drop_redundant_telemetry_index",
       "003_device_config_auth_and_battery_alerts",
       "004_owners_sessions_and_community_map",
+      "005_polygon_safe_zones",
     ]
 
   list.each(loaded, fn(migration) {
@@ -351,7 +352,7 @@ pub fn load_bundled_migrations_test() {
     })
   })
 
-  let assert [initial, drop_index, collar_protocol, owners] = loaded
+  let assert [initial, drop_index, collar_protocol, owners, polygons] = loaded
   // 3 extensions, 5 tables, the hypertable and 5 indexes.
   assert list.length(initial.statements) == 14
   assert list.first(initial.statements)
@@ -460,6 +461,48 @@ pub fn load_bundled_migrations_test() {
   )
   assert string.starts_with(backfill, "UPDATE devices d")
   assert string.contains(backfill, "WHERE d.last_recorded_at IS NULL")
+
+  // The shape and boundary columns, the dropped NOT NULLs, the shape/field
+  // consistency check (dropped first so the file is idempotent) and the
+  // boundary index.
+  let assert [
+    add_shape_columns,
+    drop_not_null,
+    drop_shape_check,
+    add_shape_check,
+    boundary_index,
+  ] = polygons.statements
+  [
+    "ADD COLUMN IF NOT EXISTS shape TEXT NOT NULL DEFAULT 'circle'",
+    "CHECK (shape IN ('circle', 'polygon'))",
+    "ADD COLUMN IF NOT EXISTS boundary GEOGRAPHY(POLYGON, 4326)",
+  ]
+  |> list.each(fn(fragment) {
+    assert string.contains(add_shape_columns, fragment)
+  })
+  ["center_lat", "center_lng", "radius_m", "center"]
+  |> list.each(fn(column) {
+    assert string.contains(
+      drop_not_null,
+      "ALTER COLUMN " <> column <> " DROP NOT NULL",
+    )
+  })
+  assert drop_shape_check
+    == "ALTER TABLE safe_zones DROP CONSTRAINT IF EXISTS safe_zones_shape_fields_check"
+  assert string.starts_with(
+    add_shape_check,
+    "ALTER TABLE safe_zones ADD CONSTRAINT safe_zones_shape_fields_check",
+  )
+  assert string.contains(
+    add_shape_check,
+    "(shape = 'circle' AND center_lat IS NOT NULL",
+  )
+  assert string.contains(
+    add_shape_check,
+    "(shape = 'polygon' AND boundary IS NOT NULL",
+  )
+  assert boundary_index
+    == "CREATE INDEX IF NOT EXISTS idx_safe_zones_boundary_gist\n    ON safe_zones USING GIST (boundary) WHERE boundary IS NOT NULL"
 }
 
 pub fn load_missing_directory_test() {

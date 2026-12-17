@@ -85,7 +85,8 @@ jobs:
           actual="$(q "SELECT version || ' ' || checksum FROM schema_migrations ORDER BY version COLLATE \"C\"")"
           expect "schema_migrations matches priv/migrations" "$actual" "$expected"
           for version in 001_initial_schema 002_drop_redundant_telemetry_index \
-            003_device_config_auth_and_battery_alerts 004_owners_sessions_and_community_map; do
+            003_device_config_auth_and_battery_alerts 004_owners_sessions_and_community_map \
+            005_polygon_safe_zones; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -102,6 +103,13 @@ jobs:
             "owner_sessions,owners"
           expect "devices has the owner and community map columns" \
             "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'devices' AND column_name IN ('owner_id', 'map_visibility', 'approximate_location', 'last_lat', 'last_lng', 'last_location', 'last_recorded_at')")" 7
+          expect "safe_zones has the shape and boundary columns" \
+            "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'safe_zones' AND column_name IN ('shape', 'boundary')")" 2
+          expect "safe_zones circle fields are nullable for polygons" \
+            "$(q "SELECT string_agg(column_name || '=' || is_nullable, ',' ORDER BY column_name) FROM information_schema.columns WHERE table_name = 'safe_zones' AND column_name IN ('center', 'center_lat', 'center_lng', 'radius_m', 'shape')")" \
+            "center=YES,center_lat=YES,center_lng=YES,radius_m=YES,shape=NO"
+          expect "safe_zones_shape_fields_check and idx_safe_zones_boundary_gist exist" \
+            "$(q "SELECT (SELECT count(*) FROM pg_constraint WHERE conname = 'safe_zones_shape_fields_check') + (SELECT count(*) FROM pg_indexes WHERE indexname = 'idx_safe_zones_boundary_gist')")" 2
 
       - name: Dashboard endpoints require an owner session
         run: |

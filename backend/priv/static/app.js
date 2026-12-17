@@ -19,6 +19,7 @@ import { copyText, h, hydrateIcons, icon, randomHex } from "./dom.js";
 import * as fmt from "./format.js";
 import { createHistory } from "./history.js";
 import { notifications } from "./notify.js";
+import * as poly from "./polygon.js";
 import { createZoneEditor } from "./zone-editor.js";
 
 const OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
@@ -249,6 +250,12 @@ const selectedView = () => state.views.get(state.selectedId) ?? null;
 const trackingMode = (view) => view?.device.config?.tracking_mode ?? null;
 const isLiveView = (view) => trackingMode(view) === "live";
 const zoneActive = (zone) => zone.active !== false;
+/** Polygon zones carry a closed ring of `{ lat, lng }` vertices instead of a center and radius. */
+const isPolygonZone = (zone) => zone?.shape === "polygon" && Array.isArray(zone.vertices) && zone.vertices.length >= 4;
+const isCircleZone = (zone) =>
+  fmt.isFiniteNumber(zone?.center_lat) && fmt.isFiniteNumber(zone?.center_lng) && zone.radius_m > 0;
+/** Distinct vertices of a polygon zone (its ring repeats the first one at the end). */
+const zoneVertexCount = (zone) => poly.openRing(zone.vertices).length;
 const hasLocation = (item) => fmt.isFiniteNumber(item?.latitude) && fmt.isFiniteNumber(item?.longitude);
 
 /** Drop the one-time token so it is never kept in application state. */
@@ -275,6 +282,14 @@ const zoneEditor = createZoneEditor({
     range: $("zone-radius-range"),
     rangeValue: $("zone-radius-value"),
     coords: $("zone-coords"),
+    shapeControl: $("zone-shape"),
+    shapeButtons: [...document.querySelectorAll("#zone-shape [data-shape]")],
+    circleFields: $("zone-circle-fields"),
+    polygonFields: $("zone-polygon-fields"),
+    vertexCount: $("zone-vertex-count"),
+    undo: $("zone-undo"),
+    clear: $("zone-clear"),
+    closeShape: $("zone-close-shape"),
     error: $("zone-error"),
     save: $("zone-save"),
     cancelCard: $("zone-cancel"),
@@ -378,7 +393,7 @@ function createView(device) {
   const view = {
     device: sanitizeDevice(device),
     color,
-    /** zone id -> { zone, circle } */
+    /** zone id -> { zone, layer } (an L.Circle or an L.Polygon) */
     zones: new Map(),
     /** zone id -> { inside, distance_m } for the latest fix (active zones only) */
     zoneStatus: new Map(),
@@ -450,7 +465,10 @@ function deviceStatus(view) {
     : { key: "outside", label: "Outside" };
 }
 
-/** The active zone whose center is closest to the latest fix. */
+/**
+ * The active zone nearest to the latest fix, by the server's distance_m: from
+ * the center of a circle, from the boundary of a polygon (0 inside it).
+ */
 function nearestZone(view) {
   let nearest = null;
   for (const [zoneId, status] of view.zoneStatus) {
@@ -488,7 +506,16 @@ function renderCard(view) {
   else refs.battery.removeAttribute("title");
 
   const nearest = nearestZone(view);
-  if (nearest) {
+  if (nearest && isPolygonZone(nearest.zone)) {
+    const { zone, status } = nearest;
+    const shape = `polygon, ${zoneVertexCount(zone)} vertices`;
+    refs.distance.textContent = status.inside
+      ? `Inside · ${zone.name}`
+      : `${fmt.formatDistance(status.distance_m)} · ${zone.name}`;
+    refs.distance.title = status.inside
+      ? `Inside ${zone.name} (${shape})`
+      : `${fmt.formatDistance(status.distance_m)} outside the boundary of ${zone.name} (${shape})`;
+  } else if (nearest) {
     refs.distance.textContent = `${fmt.formatDistance(nearest.status.distance_m)} · ${nearest.zone.name}`;
     refs.distance.title = `${fmt.formatDistance(nearest.status.distance_m)} from the center of ${nearest.zone.name} (radius ${fmt.formatDistance(nearest.zone.radius_m)})`;
   } else {
@@ -568,22 +595,43 @@ function zoneStatusKey(view, zone) {
 
 const ZONE_STATUS_LABELS = { paused: "Paused", inside: "Inside", outside: "Outside", unknown: "No fix yet" };
 
+/** "Polygon · 5 vertices" or "150 m radius". */
+function zoneShapeSummary(zone) {
+  return isPolygonZone(zone)
+    ? `Polygon · ${zoneVertexCount(zone)} vertices`
+    : `${fmt.formatDistance(zone.radius_m)} radius`;
+}
+
+/** Where the latest fix is relative to a zone, phrased for its shape; null when there is nothing to add. */
+function zoneDistanceLabel(zone, status) {
+  if (!status || !fmt.isFiniteNumber(status.distance_m)) return null;
+  if (isPolygonZone(zone)) {
+    return status.inside ? null : `${fmt.formatDistance(status.distance_m)} outside the boundary`;
+  }
+  return `${fmt.formatDistance(status.distance_m)} from center`;
+}
+
 function zoneTooltip(view, zoneId) {
   const entry = view.zones.get(zoneId);
   if (!entry) return h("span");
+  const zone = entry.zone;
   const status = view.zoneStatus.get(zoneId);
-  const key = zoneStatusKey(view, entry.zone);
+  const key = zoneStatusKey(view, zone);
+  const distance = zoneDistanceLabel(zone, status);
   const detail =
     key === "paused"
       ? "Paused · not monitored"
       : status
-        ? `${status.inside ? "Inside" : "Outside"} · ${fmt.formatDistance(status.distance_m)} from center`
+        ? [status.inside ? "Inside" : "Outside", distance].filter(Boolean).join(" · ")
         : "No fix yet";
+  const shape = isPolygonZone(zone)
+    ? `Polygon · ${zoneVertexCount(zone)} vertices`
+    : `Radius ${fmt.formatDistance(zone.radius_m)}`;
   return h(
     "div",
     { className: "zone-tooltip" },
-    h("strong", {}, entry.zone.name),
-    h("span", {}, `Radius ${fmt.formatDistance(entry.zone.radius_m)} · ${view.device.name}`),
+    h("strong", {}, zone.name),
+    h("span", {}, `${shape} · ${view.device.name}`),
     h("span", {}, detail),
   );
 }
@@ -595,7 +643,7 @@ function styleZone(view, zoneId) {
   const color = ZONE_COLORS[key];
   const editing = zoneEditor.isEditing(view.device.id, zoneId);
   const paused = key === "paused";
-  entry.circle.setStyle({
+  entry.layer.setStyle({
     color,
     fillColor: color,
     dashArray: paused ? "6 6" : null,
@@ -606,6 +654,11 @@ function styleZone(view, zoneId) {
 
 /** Client-side inside/outside estimate, replaced by the server's on the next fix. */
 function localZoneStatus(point, zone) {
+  if (isPolygonZone(zone)) {
+    const inside = poly.containsPoint(zone.vertices, point.latitude, point.longitude);
+    const distance_m = inside ? 0 : poly.distanceToPolygonMeters(zone.vertices, point.latitude, point.longitude);
+    return { inside, distance_m };
+  }
   const distance_m = fmt.distanceMeters(point.latitude, point.longitude, zone.center_lat, zone.center_lng);
   return { inside: distance_m <= zone.radius_m, distance_m };
 }
@@ -624,21 +677,29 @@ function recomputeLocalStatuses(view) {
   for (const zoneId of view.zones.keys()) refreshZoneStatus(view, zoneId);
 }
 
+/** Polygon ring for drawing, with continuous longitudes across the antimeridian. */
+function zoneLatLngs(zone) {
+  return poly.unwrapLongitudes(poly.openRing(zone.vertices)).map(({ lat, lng }) => [lat, lng]);
+}
+
+/** The map layer of a zone: an L.Polygon or an L.Circle, or null for malformed data. */
+function createZoneLayer(zone) {
+  const style = { pane: "zones", weight: 2, opacity: 0.9, fillOpacity: 0.12 };
+  if (isPolygonZone(zone)) return L.polygon(zoneLatLngs(zone), style);
+  if (isCircleZone(zone)) return L.circle([zone.center_lat, zone.center_lng], { ...style, radius: zone.radius_m });
+  return null;
+}
+
 function addZone(view, zone) {
   if (!zone || view.zones.has(zone.id)) return false;
-  const circle = L.circle([zone.center_lat, zone.center_lng], {
-    radius: zone.radius_m,
-    pane: "zones",
-    weight: 2,
-    opacity: 0.9,
-    fillOpacity: 0.12,
-  });
-  circle.bindTooltip(() => zoneTooltip(view, zone.id), { sticky: true });
-  circle.on("click", () => {
+  const layer = createZoneLayer(zone);
+  if (!layer) return false;
+  layer.bindTooltip(() => zoneTooltip(view, zone.id), { sticky: true });
+  layer.on("click", () => {
     if (!zoneEditor.isActive()) selectDevice(view.device.id, { focus: false });
   });
-  circle.addTo(map);
-  view.zones.set(zone.id, { zone, circle });
+  layer.addTo(map);
+  view.zones.set(zone.id, { zone, layer });
   refreshZoneStatus(view, zone.id);
   styleZone(view, zone.id);
   return true;
@@ -647,9 +708,20 @@ function addZone(view, zone) {
 function updateZone(view, zone) {
   const entry = view.zones.get(zone.id);
   if (!entry) return addZone(view, zone);
+  const polygon = isPolygonZone(zone);
+  const sameKind = polygon ? entry.layer instanceof L.Polygon : entry.layer instanceof L.Circle;
+  if (!sameKind || !(polygon || isCircleZone(zone))) {
+    // Shapes are fixed on creation; rebuild rather than guess on odd data.
+    removeZone(view, zone.id);
+    return addZone(view, zone);
+  }
   entry.zone = zone;
-  entry.circle.setLatLng([zone.center_lat, zone.center_lng]);
-  entry.circle.setRadius(zone.radius_m);
+  if (polygon) {
+    entry.layer.setLatLngs(zoneLatLngs(zone));
+  } else {
+    entry.layer.setLatLng([zone.center_lat, zone.center_lng]);
+    entry.layer.setRadius(zone.radius_m);
+  }
   refreshZoneStatus(view, zone.id);
   styleZone(view, zone.id);
   return true;
@@ -658,7 +730,7 @@ function updateZone(view, zone) {
 function removeZone(view, zoneId) {
   const entry = view.zones.get(zoneId);
   if (!entry) return false;
-  entry.circle.remove();
+  entry.layer.remove();
   view.zones.delete(zoneId);
   view.zoneStatus.delete(zoneId);
   return true;
@@ -781,7 +853,7 @@ function removeView(view) {
   for (const layer of [view.trail, view.marker, view.accuracy, view.halo]) {
     if (layer) liveLayer.removeLayer(layer);
   }
-  for (const { circle } of view.zones.values()) circle.remove();
+  for (const { layer } of view.zones.values()) layer.remove();
   view.card.root.remove();
   state.views.delete(view.device.id);
 }
@@ -845,7 +917,7 @@ function focusView(view) {
     );
   } else if (view.zones.size > 0) {
     const bounds = L.latLngBounds([]);
-    for (const { circle } of view.zones.values()) bounds.extend(circle.getBounds());
+    for (const { layer } of view.zones.values()) bounds.extend(layer.getBounds());
     map.fitBounds(bounds, { padding: [40, 40], maxZoom: FIX_ZOOM });
   } else {
     return false;
@@ -1334,8 +1406,9 @@ function updateZoneRow(row, view, zone) {
   root.setAttribute("aria-busy", String(busy));
   refs.dot.title = ZONE_STATUS_LABELS[key];
   refs.name.textContent = zone.name;
-  let meta = `${fmt.formatDistance(zone.radius_m)} radius · ${ZONE_STATUS_LABELS[key]}`;
-  if (status && active) meta += ` · ${fmt.formatDistance(status.distance_m)} from center`;
+  let meta = `${zoneShapeSummary(zone)} · ${ZONE_STATUS_LABELS[key]}`;
+  const distance = active ? zoneDistanceLabel(zone, status) : null;
+  if (distance) meta += ` · ${distance}`;
   if (editing) meta += " · editing";
   refs.meta.textContent = meta;
   refs.meta.title = meta;
@@ -1397,7 +1470,7 @@ function focusZone(view, zoneId) {
   const entry = view.zones.get(zoneId);
   if (!entry) return;
   setFollow(false);
-  map.fitBounds(entry.circle.getBounds(), { padding: [60, 60], maxZoom: FIX_ZOOM });
+  map.fitBounds(entry.layer.getBounds(), { padding: [60, 60], maxZoom: FIX_ZOOM });
   collapseSheet();
 }
 
@@ -2236,7 +2309,7 @@ function onSafeZoneCreated(zone) {
   renderZoneRows(view);
   // Opened before the simulator ran: show the new zone straight away.
   if (!state.viewInitialized) {
-    map.fitBounds(view.zones.get(zone.id).circle.getBounds(), { padding: [40, 40], maxZoom: FIX_ZOOM });
+    map.fitBounds(view.zones.get(zone.id).layer.getBounds(), { padding: [40, 40], maxZoom: FIX_ZOOM });
     state.viewInitialized = true;
   }
 }

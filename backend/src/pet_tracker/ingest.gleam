@@ -25,6 +25,7 @@ import pet_tracker/domain/device.{type Device}
 import pet_tracker/domain/device_config.{type DeviceConfig}
 import pet_tracker/domain/device_token
 import pet_tracker/domain/geofence.{type ZoneStatus, ZoneState}
+import pet_tracker/domain/safe_zone
 import pet_tracker/domain/telemetry.{type NewTelemetry, type Telemetry}
 import pet_tracker/domain/uuid.{type Uuid}
 import pog
@@ -295,7 +296,10 @@ fn apply_evaluation(
             alert_type,
             device_name: device.name,
             zone_name: status.name,
-            distance_m: status.distance_m,
+            distance: case evaluation.shape {
+              safe_zone.CircleShape -> alert.FromCenter(status.distance_m)
+              safe_zone.PolygonShape -> alert.FromBoundary(status.distance_m)
+            },
           ),
           latitude: point.latitude,
           longitude: point.longitude,

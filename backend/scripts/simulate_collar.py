@@ -21,6 +21,17 @@ whole collar protocol:
 7. Safe zone edits (resize and rename, disable, enable) and alert
    acknowledgement.
 8. Token rotation: the old token stops working and the new one works.
+9. Polygon safe zones, on a second short-lived device: invalid rings are
+   rejected with 400 (unclosed, fewer than 4 entries, a self-intersecting
+   bowtie, collinear points, 180 degrees or wider, larger than half the
+   Earth per PostGIS, fields of the other shape). A concave L and a ring
+   across the antimeridian near Fiji, each submitted clockwise and
+   counter-clockwise, are stored identically (counter-clockwise) and
+   evaluated by PostGIS: inside, the concave notch (or 179.5 degrees) is
+   outside with exited_safe_zone, a late out-of-order point raises nothing,
+   and re-entry raises entered_safe_zone. Polygon PATCHes: moving the
+   vertices resets the zone's state, renaming does not, and circle fields or
+   a shape change get 400.
 
 Around the collar protocol it checks owner accounts and tenant isolation:
 
@@ -39,7 +50,9 @@ With --verify-ws it also listens on the live WebSocket endpoints (using a
 minimal RFC 6455 client built on the standard library) and asserts that every
 change is broadcast in order and identical to its REST response, including
 config_updated, safe_zone_updated, alert_acknowledged, and the low_battery and
-critical_battery alerts inside telemetry events. /api/v1/ws must also carry a
+critical_battery alerts inside telemetry events. The polygon device's own
+socket must carry its safe_zone_created / safe_zone_updated /
+safe_zone_deleted events with the polygon vertices. /api/v1/ws must also carry a
 short-lived decoy device's events, and /api/v1/devices/:id/ws must not.
 Owner B's /api/v1/ws must receive community_pet_updated / community_pet_removed
 for Owner A's pets and none of Owner A's private events.
@@ -151,6 +164,20 @@ APPROXIMATE_RADIUS_M = 150
 # Coordinates are rounded to 6 decimals (about 0.1 m).
 DISTANCE_TOLERANCE_M = 1.0
 COMMUNITY_EVENTS = ("community_pet_updated", "community_pet_removed")
+
+# Polygon safe zones: a concave L as (lat, lng) offsets in units of 0.001
+# degrees from POLYGON_BASE, counter-clockwise: a 4 x 1.5 bottom arm and a
+# 1.5 x 4 left arm. The notch, which holds the center of the bounding box,
+# is outside the zone.
+POLYGON_BASE = (-34.6100, -58.3900)
+L_UNITS = [(0, 0), (0, 4), (1.5, 4), (1.5, 1.5), (4, 1.5), (4, 0)]
+L_SPOTS = {"arm": (0.7, 3.0), "other arm": (3.0, 0.7), "notch": (3.0, 3.0), "corner": (0.7, 0.7)}
+# Moving the L this far north puts every spot above outside it.
+L_MOVE_LAT = 0.01
+# 0.2 degrees across the antimeridian near Fiji, counter-clockwise.
+FIJI_RING = [(-17.0, 179.9), (-17.0, -179.9), (-16.8, -179.9), (-16.8, 179.9)]
+POLYGON_SLOT_SECONDS = 5
+POLYGON_SLOTS = 40
 
 
 class CheckFailed(Exception):
@@ -711,6 +738,7 @@ def scenario(state, listeners):
     acknowledge_alert(state)
     rotate_token(state)
     change_sharing(state)
+    verify_polygon_zones(state)
 
     if args.verify_ws:
         all_devices, this_device = listeners
@@ -1572,6 +1600,340 @@ def change_sharing(state):
     check(community_pet(b, device_id) is None, "a private pet must leave the community map")
     check(api.expect(200, "GET", f"/api/v1/devices/{device_id}") == hidden, "GET must show the new sharing settings")
     ok("map_visibility=private: gone from Owner B's community map")
+
+
+# Polygon safe zones ----------------------------------------------------------------
+
+
+def ring(points):
+    """A closed ring of {"lat", "lng"} vertices from (lat, lng) pairs."""
+    return [{"lat": lat, "lng": lng} for lat, lng in list(points) + list(points[:1])]
+
+
+def l_points(lat_offset=0.0):
+    return [
+        (round(POLYGON_BASE[0] + lat_offset + a * 0.001, 6), round(POLYGON_BASE[1] + b * 0.001, 6))
+        for a, b in L_UNITS
+    ]
+
+
+def l_spot(name, lat_offset=0.0):
+    a, b = L_SPOTS[name]
+    return (round(POLYGON_BASE[0] + lat_offset + a * 0.001, 6), round(POLYGON_BASE[1] + b * 0.001, 6))
+
+
+def planar_area(vertices):
+    """Signed shoelace area of a ring (positive when counter-clockwise), with
+    negative longitudes shifted by +360 when the ring crosses the antimeridian."""
+    crosses = any(abs(b["lng"] - a["lng"]) > 180 for a, b in zip(vertices, vertices[1:]))
+    xs = [v["lng"] + 360 if crosses and v["lng"] < 0 else v["lng"] for v in vertices]
+    ys = [v["lat"] for v in vertices]
+    return sum(xs[i] * ys[i + 1] - xs[i + 1] * ys[i] for i in range(len(vertices) - 1)) / 2
+
+
+def same_vertices(actual, expected):
+    return len(actual) == len(expected) and all(
+        abs(a["lat"] - e["lat"]) < 1e-9 and abs(a["lng"] - e["lng"]) < 1e-9 for a, e in zip(actual, expected)
+    )
+
+
+class PolygonRun:
+    """State of the polygon phase: its own device, so the main device's zone,
+    alerts and event stream stay exactly as the earlier steps expect."""
+
+    def __init__(self, state):
+        self.state = state
+        self.api = state.api
+        self.device = None
+        self.token = None
+        self.listener = None  # the device's own WebSocket, with --verify-ws
+        self.events = []  # ExpectedEvent on that socket
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        start = now - timedelta(seconds=POLYGON_SLOT_SECONDS * (POLYGON_SLOTS + 1))
+        self.slots = [iso(start + timedelta(seconds=POLYGON_SLOT_SECONDS * i)) for i in range(POLYGON_SLOTS)]
+        self.next_slot = 0
+
+    @property
+    def device_id(self):
+        return self.device["id"]
+
+    def zones_path(self, zone_id=None):
+        path = f"/api/v1/devices/{self.device_id}/safe-zones"
+        return f"{path}/{zone_id}" if zone_id else path
+
+    def slot(self):
+        check(self.next_slot < len(self.slots), "the polygon phase ran out of recorded_at slots")
+        self.next_slot += 1
+        return self.next_slot - 1
+
+    def expect_event(self, kind, description, payload):
+        self.events.append(ExpectedEvent(kind, description, payload))
+
+    def create_zone(self, body, label):
+        zone = self.api.expect(201, "POST", self.zones_path(), body=body)
+        self.expect_event("safe_zone_created", f"safe_zone_created {label}", {"type": "safe_zone_created", "safe_zone": zone})
+        return zone
+
+    def patch_zone(self, zone, body, label):
+        updated = self.api.expect(200, "PATCH", self.zones_path(zone["id"]), body=body)
+        self.expect_event("safe_zone_updated", f"safe_zone_updated {label}", {"type": "safe_zone_updated", "safe_zone": updated})
+        return updated
+
+    def delete_zone(self, zone):
+        self.api.expect(204, "DELETE", self.zones_path(zone["id"]))
+        self.expect_event(
+            "safe_zone_deleted",
+            f"safe_zone_deleted {zone['name']}",
+            {"type": "safe_zone_deleted", "device_id": self.device_id, "safe_zone_id": zone["id"]},
+        )
+
+    def upload(self, zone, slot, point):
+        """Store one point; return this zone's status and alerts for it."""
+        body = {
+            "device_id": self.device_id,
+            "recorded_at": self.slots[slot],
+            "latitude": point[0],
+            "longitude": point[1],
+        }
+        result = self.api.expect(201, "POST", "/api/v1/telemetry", body=body, headers=bearer(self.token))
+        self.expect_event("telemetry", f"telemetry {body['recorded_at']}", {"type": "telemetry", **without(result, "config")})
+        statuses = [s for s in result["geofence_status"] if s["safe_zone_id"] == zone["id"]]
+        check(len(statuses) == 1, f"expected one status for zone {zone['name']!r}: {result['geofence_status']}")
+        alerts = [a for a in result["alerts_triggered"] if a.get("safe_zone_id") == zone["id"]]
+        return statuses[0], alerts
+
+    def walk(self, zone, steps):
+        """steps: (label, slot, (lat, lng), inside, alert type or None[, (min, max)
+        distance in metres to the boundary when outside])."""
+        for label, slot, point, inside, alert, *distance in steps:
+            status, alerts = self.upload(zone, slot, point)
+            check(
+                status["inside"] is inside,
+                f"{zone['name']}: {label} {point} expected inside={inside}, got {status}",
+            )
+            # PostGIS distance to a polygon: 0 inside, to the nearest edge outside.
+            low, high = distance[0] if distance else ((0, 0) if inside else (1, math.inf))
+            check(
+                low <= status["distance_m"] <= high,
+                f"{zone['name']}: {label} has distance_m {status['distance_m']}, expected {low}..{high} m",
+            )
+            kinds = [a["alert_type"] for a in alerts]
+            check(kinds == ([alert] if alert else []), f"{zone['name']}: {label} expected alert {alert}, got {alerts}")
+            if alert == "exited_safe_zone":
+                check(
+                    "m outside the boundary)" in alerts[0]["message"],
+                    f"the exit alert should give the distance outside the polygon: {alerts[0]['message']}",
+                )
+            if alert == "entered_safe_zone":
+                check(
+                    alerts[0]["message"].endswith("(inside the boundary)"),
+                    f"unexpected entry alert message: {alerts[0]['message']}",
+                )
+            where = "inside " if status["inside"] else "outside"
+            ok(
+                f"{self.slots[slot]} {label:<22} {where} {status['distance_m']:>10.2f} m  "
+                f"alert={alerts[0]['message'] if alerts else '-'}"
+            )
+
+
+def verify_polygon_zones(state):
+    run = PolygonRun(state)
+    api, args = run.api, state.args
+    step("Polygon safe zones: register a second device")
+    created = api.expect(
+        201,
+        "POST",
+        "/api/v1/devices",
+        body={"name": f"{args.device_name} polygons", "hardware_id": f"sim-polygons-{uuid.uuid4().hex[:12]}"},
+    )
+    run.token = created["device_token"]
+    run.device = without(created, "device_token")
+    if args.verify_ws:
+        run.listener = open_listener(args.base_url, f"/api/v1/devices/{run.device_id}/ws", api.session_token)
+    try:
+        # Keep the test fixes off the community map.
+        hidden = api.expect(200, "PATCH", f"/api/v1/devices/{run.device_id}/sharing", body={"map_visibility": "private"})
+        run.expect_event("device_updated", "device_updated private", {"type": "device_updated", "device": hidden})
+        ok(f"device {run.device_id} (private)")
+
+        reject_invalid_polygons(run)
+        lower_left = None
+        for clockwise in (False, True):
+            stored = concave_l_zone(run, clockwise, keep=not clockwise)
+            if lower_left is None:
+                lower_left = stored
+        antimeridian_zone(run, clockwise=False)
+        antimeridian_zone(run, clockwise=True)
+        patch_polygon_zone(run, lower_left)
+        patch_circle_with_polygon_fields(run)
+        if run.listener is not None:
+            verify_polygon_events(run)
+    finally:
+        if run.listener is not None:
+            run.listener.close()
+    api.expect(204, "DELETE", f"/api/v1/devices/{run.device_id}")
+    ok("polygon device deleted")
+
+
+def reject_invalid_polygons(run):
+    step("Polygon safe zones: invalid shapes are rejected with 400")
+    api, path = run.api, run.zones_path()
+    square = [(0.0, 0.0), (0.0, 0.001), (0.001, 0.001), (0.001, 0.0)]
+    arc = [(round((i * 0.001) ** 2, 9), round(i * 0.001, 6)) for i in range(256)]
+    cases = [
+        ("unclosed ring", {"vertices": ring(square)[:-1]}, "closed ring"),
+        ("3 entries", {"vertices": ring(square[:2])}, "at least 4 entries"),
+        ("257 entries", {"vertices": ring(arc)}, "at most 256 entries"),
+        ("bowtie", {"vertices": ring([(0.0, 0.0), (0.002, 0.002), (0.0, 0.002), (0.002, 0.001)])}, "self-intersect"),
+        ("collinear points", {"vertices": ring([(0.0, 0.0), (0.001, 0.001), (0.002, 0.002)])}, "non-zero area"),
+        ("pinched figure 8", {"vertices": ring([(0, 0), (0, 1), (1, 1), (2, 1), (2, 2), (1, 1), (1, 0)])}, "repeats vertices[2]"),
+        ("180 degrees wide", {"vertices": ring([(0.0, -100.0), (0.0, 80.0), (10.0, 80.0)])}, "less than 180 degrees"),
+        ("out of range", {"vertices": ring([(0.0, 0.0), (91.0, 0.0), (1.0, 1.0)])}, "vertices[1].lat must be between"),
+        # Valid in planar terms, but PostGIS measures more than half the Earth.
+        ("larger than a hemisphere", {"vertices": ring([(-89.0, 0.0), (-89.0, 179.0), (89.0, 179.0), (89.0, 0.0)])}, "half of the Earth"),
+        ("polygon with radius_m", {"vertices": ring(square), "radius_m": 50}, "radius_m is not allowed with shape \"polygon\""),
+    ]
+    for label, extra, message in cases:
+        api.expect_error(400, "POST", path, message, body={"name": "Bad", "shape": "polygon", **extra})
+    api.expect_error(
+        400, "POST", path, "vertices requires shape \"polygon\"",
+        body={"name": "Bad", "center_lat": 0.0, "center_lng": 0.0, "radius_m": 50, "vertices": ring(square)},
+    )
+    api.expect_error(400, "POST", path, "shape must be \"circle\" or \"polygon\"", body={"name": "Bad", "shape": "hexagon", "vertices": ring(square)})
+    api.expect_error(400, "POST", path, "Missing required field: vertices", body={"name": "Bad", "shape": "polygon"})
+    listed = api.expect(200, "GET", path)["safe_zones"]
+    check(listed == [], f"no invalid zone may be stored: {listed}")
+    ok(f"{len(cases) + 3} invalid requests -> 400, nothing stored")
+
+
+def check_stored_ring(zone, submitted):
+    """The stored ring is the submitted one, oriented counter-clockwise."""
+    check(zone["shape"] == "polygon", f"expected a polygon zone: {zone}")
+    check(not any(key in zone for key in ("center_lat", "center_lng", "radius_m")), f"a polygon has no circle fields: {zone}")
+    vertices = zone["vertices"]
+    check(vertices[0] == vertices[-1], f"the stored ring must be closed: {vertices}")
+    check(planar_area(vertices) > 0, f"the stored ring must be counter-clockwise: {vertices}")
+    expected = submitted if planar_area(submitted) > 0 else list(reversed(submitted))
+    check(same_vertices(vertices, expected), f"stored vertices differ from the submitted ring:\n  {vertices}\n  {submitted}")
+
+
+def concave_l_zone(run, clockwise, keep):
+    orientation = "clockwise" if clockwise else "counter-clockwise"
+    step(f"Polygon safe zones: concave L, {orientation}")
+    points = l_points()
+    submitted = ring(list(reversed(points)) if clockwise else points)
+    zone = run.create_zone({"name": f"L Yard ({orientation})", "shape": "polygon", "vertices": submitted}, orientation)
+    check_stored_ring(zone, submitted)
+    check(planar_area(submitted) > 0 if not clockwise else planar_area(submitted) < 0, "fixture orientation")
+    ok(f"201 {zone['name']}: {len(zone['vertices']) - 1} vertices, stored counter-clockwise")
+
+    arm, other_arm, stale, notch, back = (run.slot() for _ in range(5))
+    run.walk(zone, [
+        ("bottom arm", arm, l_spot("arm"), True, None),
+        ("left arm", other_arm, l_spot("other arm"), True, None),
+        # 0.0015 degrees of longitude east of the left arm: ~137 m.
+        ("concave notch", notch, l_spot("notch"), False, "exited_safe_zone", (130, 145)),
+        # Older than the notch point: evaluated, but changes nothing.
+        ("late point (inside)", stale, l_spot("corner"), True, None),
+        ("back inside", back, l_spot("corner"), True, "entered_safe_zone"),
+    ])
+    listed = run.api.expect(200, "GET", run.zones_path())["safe_zones"]
+    check(zone in listed, f"the polygon zone is not listed: {listed}")
+    if keep:
+        # Pause it so the next zones are evaluated alone; patch_polygon_zone resumes it.
+        return run.patch_zone(zone, {"active": False}, "pause")
+    run.delete_zone(zone)
+    return None
+
+
+def antimeridian_zone(run, clockwise):
+    orientation = "clockwise" if clockwise else "counter-clockwise"
+    step(f"Polygon safe zones: across the antimeridian near Fiji, {orientation}")
+    submitted = ring(list(reversed(FIJI_RING)) if clockwise else FIJI_RING)
+    zone = run.create_zone({"name": f"Fiji ({orientation})", "shape": "polygon", "vertices": submitted}, orientation)
+    check_stored_ring(zone, submitted)
+    check(all(-180 <= v["lng"] <= 180 for v in zone["vertices"]), f"longitudes must stay in range: {zone['vertices']}")
+    ok(f"201 {zone['name']}: stored counter-clockwise, longitudes within [-180, 180]")
+    east, west, stale, outside, back = (run.slot() for _ in range(5))
+    run.walk(zone, [
+        ("179.95 (inside)", east, (-16.9, 179.95), True, None),
+        ("-179.95 (inside)", west, (-16.9, -179.95), True, None),
+        # 0.4 degrees of longitude west of the 179.9 edge: ~42.6 km.
+        ("179.5 (outside)", outside, (-16.9, 179.5), False, "exited_safe_zone", (42_000, 43_200)),
+        ("late point (inside)", stale, (-16.9, 179.95), True, None),
+        ("-179.95 again", back, (-16.9, -179.95), True, "entered_safe_zone"),
+    ])
+    run.delete_zone(zone)
+
+
+def patch_polygon_zone(run, zone):
+    step("Polygon safe zones: PATCH")
+    api, path = run.api, run.zones_path(zone["id"])
+    rejected = [
+        ({"radius_m": 50}, "can only be changed on a circle safe zone"),
+        ({"center_lat": -34.6, "center_lng": -58.4}, "can only be changed on a circle safe zone"),
+        ({"shape": "circle", "name": "Round"}, "shape cannot be changed: this safe zone is a polygon"),
+        ({"vertices": ring(l_points())[:-1]}, "closed ring"),
+        ({"vertices": ring(l_points()), "radius_m": 50}, "cannot be combined"),
+    ]
+    for body, message in rejected:
+        api.expect_error(400, "PATCH", path, message, body=body)
+    ok(f"{len(rejected)} invalid polygon patches -> 400")
+
+    zone = run.patch_zone(zone, {"active": True}, "resume")
+    # Echoing the zone back (shape and read-only fields included) changes nothing.
+    echoed = run.patch_zone(zone, zone, "echo")
+    check(echoed == zone, f"echoing the zone must not change it: {echoed}")
+    ok("PATCH active=true and an echo of the whole zone -> 200")
+
+    baseline, first, second = run.slot(), run.slot(), run.slot()
+    # Pausing cleared the zone's state: the first point is a new baseline.
+    run.walk(zone, [("resumed, inside", baseline, l_spot("corner"), True, None)])
+    moved = ring(l_points(L_MOVE_LAT))
+    updated = run.patch_zone(zone, {"vertices": moved}, "vertices")
+    check_stored_ring(updated, moved)
+    check(updated["name"] == zone["name"] and updated["active"] is True, f"PATCH vertices changed more: {updated}")
+    ok("PATCH vertices -> 200: the L moved 1.1 km north")
+    # The pet was inside; moving the zone reset its state, so the same spot
+    # (now outside) is a new baseline instead of an exit.
+    run.walk(updated, [("after the move", first, l_spot("corner"), False, None)])
+    renamed = run.patch_zone(updated, {"name": "L Yard (moved)"}, "rename")
+    check(renamed["vertices"] == updated["vertices"], f"a rename must keep the vertices: {renamed}")
+    # A rename keeps the state: walking into the moved L is an entry.
+    run.walk(renamed, [("into the moved L", second, l_spot("corner", L_MOVE_LAT), True, "entered_safe_zone")])
+    listed = api.expect(200, "GET", run.zones_path())["safe_zones"]
+    check(listed == [renamed], f"GET must list the renamed zone only: {listed}")
+    run.delete_zone(renamed)
+    ok("vertex moves reset the zone state, renames do not")
+
+
+def patch_circle_with_polygon_fields(run):
+    step("Polygon safe zones: a circle rejects polygon fields")
+    circle = run.create_zone(
+        {"name": "Round yard", "center_lat": POLYGON_BASE[0], "center_lng": POLYGON_BASE[1], "radius_m": 80},
+        "circle",
+    )
+    check(circle["shape"] == "circle" and "vertices" not in circle, f"a circle has no vertices: {circle}")
+    path = run.zones_path(circle["id"])
+    run.api.expect_error(400, "PATCH", path, "vertices can only be changed on a polygon safe zone", body={"vertices": ring(l_points())})
+    run.api.expect_error(400, "PATCH", path, "shape cannot be changed: this safe zone is a circle", body={"shape": "polygon", "name": "x"})
+    run.delete_zone(circle)
+    ok("PATCH vertices or shape on a circle -> 400")
+
+
+def verify_polygon_events(run):
+    path = f"/api/v1/devices/{run.device_id}/ws"
+    step(f"WebSocket {path} received the polygon zone events, in order")
+    run.listener.send_text("ping")
+    events = run.listener.collect_until(lambda m: m.get("type") == "pong")[:-1]
+    check_event_stream(path, events, run.events)
+    zone_events = [m for m in events if m["type"].startswith("safe_zone_")]
+    polygons = [m for m in zone_events if m.get("safe_zone", {}).get("shape") == "polygon"]
+    check(all(len(m["safe_zone"]["vertices"]) >= 4 for m in polygons), "zone events must carry the vertices")
+    counts = {}
+    for message in zone_events:
+        counts[message["type"]] = counts.get(message["type"], 0) + 1
+    ok(f"{len(events)} events, identical to the REST responses: " + ", ".join(f"{k} x{v}" for k, v in counts.items()))
 
 
 # WebSocket verification ----------------------------------------------------------

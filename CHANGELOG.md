@@ -16,9 +16,7 @@ which.
 
 ## [Unreleased]
 
-Everything on `main` from `08fe8f9` to `6edd88a` (2026-12-11 to 2026-12-16).
-The V5 entries from [#28] (the TLA+ protocol model) are not merged yet; they
-land on `main` when [#28] merges.
+Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
 
 ### Added
 
@@ -72,6 +70,33 @@ land on `main` when [#28] merges.
   Linked from [README.md](README.md),
   [research/hardware-research.md](research/hardware-research.md), and
   [ROADMAP.md](ROADMAP.md) ([#17]).
+- [research/location-privacy.md](research/location-privacy.md): an audit of
+  how the community pet map, as implemented on `main` at `6edd88a`, exposes
+  owners' home locations, and a proposed defense. It sets out a threat model
+  and privacy objectives, and reports six attack vectors (V1-V6): one rated
+  Critical (the SQL prefilter runs on the real position and is cut by
+  `LIMIT` before the handler filters the projected points, which the
+  document says turns `limit=1` into a membership oracle on the exact
+  stored fix), three High, one Medium, and one Low now but High as a design
+  trap. It then surveys
+  location-privacy designs and proposes four layers (an owner-scoped home
+  privacy zone, Lost mode decoupled from Live, an owner-keyed secret-origin
+  hexagonal grid, and a materialized community projection), with a phased
+  rollout and an adversarial test plan. Nothing it proposes is implemented,
+  and the community code it audits is unchanged on `main` through
+  `7627491` ([#31]).
+- [research/deterministic-fault-simulation.md](research/deterministic-fault-simulation.md):
+  the design rationale for V4's `host-sim vopr`: why it drives the real
+  firmware and the real backend through a fault proxy, with an oracle
+  independent of the mock backend; how its trace hash stays bit-for-bit
+  reproducible against a live database (a fixed logical epoch, a canonical
+  trace, and SplitMix64, xoshiro256** and SHA-256 written in the module);
+  how forced evictions, malformed fixes and the oracle's own mutation tests
+  keep it from passing vacuously; the CI seed budget; and how V4 sits
+  between the V2 vectors and the V5 model. Timings and hashes are quoted
+  from this changelog. Linked from [README.md](README.md),
+  [ROADMAP.md](ROADMAP.md), and [firmware/README.md](firmware/README.md)
+  ([#33]).
 
 **Firmware, Milestone M0** ([#4]; details in [firmware/README.md](firmware/README.md))
 
@@ -688,7 +713,7 @@ land on `main` when [#28] merges.
   encryption stays off until the OTA writer, `otadata`, and the `config`
   store use encrypted `esp-storage` reads and writes.
 
-**Verification, Milestone V5** ([#28], not yet merged; details in [formal/README.md](formal/README.md))
+**Verification, Milestone V5** ([#28], merged as `03568b5`; details in [formal/README.md](formal/README.md))
 
 - [formal/PetTrackerProtocol.tla](formal/PetTrackerProtocol.tla): a TLA+
   model of the collar-backend upload protocol.
@@ -731,10 +756,109 @@ land on `main` when [#28] merges.
   SHA-256 verified), `formal/.dockerignore` and `formal/.gitignore`.
 - CI job `formal-tla` ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
   builds that image and runs it, and appends the summary to the job summary.
+  Its first GitHub Actions run, on `03568b5`, is green.
 - [formal/README.md](formal/README.md): how to run it, the bounds, the
   properties, the fairness assumptions, a table mapping every spec action to
   the firmware and backend code, the variants with their measured counts,
   and the limitations.
+
+**Backend and web app, Milestone B3 (polygon safe zones and external alert delivery)** ([#29], [#32]; details in [backend/README.md](backend/README.md#alert-delivery-web-push-and-webhooks))
+
+- Migration `005_polygon_safe_zones.sql` ([#29]): `safe_zones.shape`
+  (`circle`, the default, or `polygon`), `boundary GEOGRAPHY(POLYGON, 4326)`
+  with the partial GiST index `idx_safe_zones_boundary_gist`, nullable
+  circle columns, and `safe_zones_shape_fields_check`, which requires
+  exactly the circle columns for a circle and exactly `boundary` for a
+  polygon. Existing circles migrate in place.
+- Polygon safe zones ([#29]): `POST` and `PATCH` on
+  `/api/v1/devices/:id/safe-zones` accept `"shape": "polygon"` with a
+  closed ring of `{lat, lng}` vertices; circle payloads are unchanged.
+  `domain/polygon.gleam` validates the ring (closed, 4 to 256 entries,
+  coordinates in range, no repeated vertex, no crossing, touching or
+  folding edges, non-zero area, less than 180 degrees of longitude, a ring
+  across the antimeridian unwrapped first), then PostGIS checks
+  `ST_IsValid` and an area below half the Earth and stores the ring
+  counter-clockwise; either failure returns `400`. On `PATCH`, the other
+  shape's fields or a `shape` change return `400`, and new vertices or a
+  change of `active` reset the zone's geofence state.
+- Geofencing on polygons ([#29]): `ST_Covers` and `ST_Distance` on the
+  geography, through the same out-of-order-safe `safe_zone_states` and
+  `geofence.decide` state machine as circles; an exit alert gives the
+  distance outside the boundary.
+- Web app ([#29]): `polygon.js`, a DOM-free ES module with the server's ring
+  rules, and a **Circle | Polygon** selector in the safe-zone editor (locked
+  while editing a zone): vertices placed by click, dragged, inserted at edge
+  midpoints, and removed by right-click; **Undo point**, **Clear points**,
+  and **Close shape**; live red feedback for an invalid ring; `L.polygon`
+  rendering. Rendering stays DOM-only under the unchanged CSP. Verified by
+  31 fixtures against `polygon.js` and 14 headless browser checks (Brave
+  over CDP), run locally and reported in [#29]; neither is checked in or in
+  CI (ROADMAP F2).
+- Tests ([#29]): the new `polygon_test.gleam`, more cases in
+  `safe_zone_test.gleam`, and a 240-trial seeded property test in
+  `geofence_test.gleam`: random point sequences, with out-of-order and
+  duplicate timestamps, over concave L and U rings near Buenos Aires and
+  across the antimeridian near Fiji, each in both orientations, must raise
+  exactly the alerts of a reference model. It runs over the pure Gleam
+  `polygon.contains`, not PostGIS.
+- Migration `006_alert_deliveries_push_and_webhooks.sql` ([#32]):
+  `push_subscriptions` (unique per owner and endpoint), `webhooks` (name,
+  URL, secret, `active`), and `alert_deliveries`, one row per alert,
+  channel, and target (`UNIQUE (alert_id, channel, target_id)`), with the
+  alert id as `idempotency_key`, `status` (`pending`, `delivered`,
+  `dead_letter`), the attempt count, `max_attempts`, the next attempt time,
+  and the last status code and error.
+- Transactional outbox ([#32]): the ingestion transaction that stores an
+  alert also inserts a `pending` delivery for each of the owner's push
+  subscriptions and active webhooks; the telemetry handler wakes the
+  delivery worker after the commit. All four alert types are delivered.
+- `delivery_worker.gleam` ([#32]), a supervised OTP actor: it leases up to
+  16 due deliveries at a time (`FOR UPDATE SKIP LOCKED`, a 60 s lease) and
+  sends them with OTP `httpc` (10 s timeout, redirects never followed,
+  peers verified against the system CA store). A `2xx` is `delivered`;
+  `408`, `425`, `429`, `5xx`, or a transport error is retried after
+  `DELIVERY_RETRY_BASE_MS x 2^(attempts - 1)`, at least `Retry-After`, at
+  most 5 minutes; after `DELIVERY_MAX_ATTEMPTS` attempts, or on any other
+  `3xx` or `4xx`, the delivery is `dead_letter`; a Web Push `404` or `410`
+  also deletes the subscription.
+- Web Push ([#32]): RFC 8292 VAPID (an ES256 JWT with a raw `R || S`
+  signature, `aud` the endpoint's origin, 12 h expiry) and RFC 8291
+  `aes128gcm` encryption with a fresh P-256 key and salt per message,
+  checked against the RFC 8291 Appendix A vector, all through OTP `crypto`
+  (`pet_tracker_crypto_ffi.erl`, no third-party NIF). `Topic` is the alert
+  id without dashes. Without VAPID keys, the API generates a pair at every
+  start outside production and disables Web Push with `APP_ENV=production`.
+- Webhooks ([#32]): every attempt carries `X-PetTracker-Timestamp`,
+  `X-PetTracker-Delivery-Id` and `Idempotency-Key` (both the alert id), and
+  `X-PetTracker-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<body>">`
+  keyed with the webhook's `whsec_` secret, which is returned only on
+  creation and on rotation, with `Cache-Control: no-store`.
+- Owner routes ([#32]; `401` without a session, `404` across owners):
+  `GET /api/v1/push/vapid-public-key`; `GET` and `POST
+  /api/v1/push/subscriptions`, `DELETE /api/v1/push/subscriptions/:id`;
+  `GET` and `POST /api/v1/webhooks`, `PATCH` and `DELETE
+  /api/v1/webhooks/:id`, `POST /api/v1/webhooks/:id/rotate-secret`; and
+  `GET /api/v1/deliveries` (filters `alert_id`, `status`, `limit`).
+- Configuration ([#32]): `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`,
+  `VAPID_SUBJECT`, `DELIVERY_RETRY_BASE_MS` (default 2000),
+  `DELIVERY_MAX_ATTEMPTS` (5), `DELIVERY_POLL_MS` (1000), and
+  `ALLOW_INSECURE_DELIVERY_URLS`, which allows `http://` delivery URLs and
+  is on by default outside `APP_ENV=production`. A delivery URL must be
+  absolute, at most 2048 characters, with a host and no credentials or
+  fragment; it is not checked against private, loopback, or link-local
+  addresses (ROADMAP B3).
+- [scripts/verify_deliveries.py](backend/scripts/verify_deliveries.py)
+  ([#32]): a standard-library fake receiver and five scenarios: webhook
+  retries (`500`, `429`, `200`) with valid signatures; Web Push retries
+  (`503`, `201`) with a verified VAPID JWT and a well-formed `aes128gcm`
+  body; each alert processed exactly once; a dead letter after the last
+  attempt; a `410 Gone` subscription deleted; and tenant isolation of the
+  new routes.
+- Tests ([#32]): the new `vapid_test`, `web_push_test`, `webhook_test`,
+  `push_subscription_test`, and `delivery_test`, which drives retries, a
+  lost response, dead letters, and `410` removal against the in-memory
+  `fake_receiver.gleam`; more `config_test` cases; and the 10 new routes in
+  `router_test`.
 
 ### Changed
 
@@ -846,6 +970,33 @@ land on `main` when [#28] merges.
   the collar-backend protocol row of the trust model cite the TLA+ model.
   [README.md](README.md) links [formal/](formal/README.md) from the status
   and "Device protocol" paragraphs ([#28]).
+- [ROADMAP.md](ROADMAP.md) and this changelog were synced through `6edd88a`
+  ([#27]) ([#30]).
+- Safe zones: `center_lat`, `center_lng`, `radius_m`, and `center` became
+  nullable (null for a polygon), every safe-zone response carries `shape`,
+  and the geofence query evaluates either shape ([#29]).
+- [scripts/simulate_collar.py](backend/scripts/simulate_collar.py)
+  `--verify-ws` also checks polygon safe zones on a second device: 13
+  invalid rings refused with `400`, a concave L and a ring across the
+  antimeridian near Fiji, each in both orientations, stored
+  counter-clockwise and evaluated by PostGIS (exit, a late out-of-order
+  point, re-entry), and the polygon `PATCH` rules. CI `backend-e2e` checks
+  migration `005`, the nullable circle columns,
+  `safe_zones_shape_fields_check`, and `idx_safe_zones_boundary_gist`
+  ([#29]).
+- Telemetry ingestion inserts the deliveries of every new alert in its
+  transaction, and the telemetry handler wakes the delivery worker after
+  the commit ([#32]).
+- CI `backend-e2e` starts the stack with `DELIVERY_RETRY_BASE_MS=150`,
+  `DELIVERY_POLL_MS=100`, and `DELIVERY_MAX_ATTEMPTS=3`, checks migration
+  `006` (its three tables, four indexes, and the unique key), and runs
+  `verify_deliveries.py` against a receiver on the runner.
+  [backend/docker-compose.yml](backend/docker-compose.yml) passes the
+  delivery variables to the API and maps `host.docker.internal` to the
+  host gateway ([#32]).
+- [README.md](README.md), [ROADMAP.md](ROADMAP.md), and
+  [firmware/README.md](firmware/README.md) link to the new V4 design
+  rationale ([#33]).
 
 ### Removed
 
@@ -892,13 +1043,15 @@ merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
 `dc4e893`, [#12] (`476661b`) between `dc4e893` and `9379c1d`, [#14]
 (`33c9fb2`) and [#15] (`c08073b`) between `9379c1d` and `b18b977`, [#17]
 (`c3b55e1`) and [#19] (`301354a`) between `b18b977` and `7e6d565`, in that
-order, and [#24] (`cf0e034`) between `4aaaf5d` and `6edd88a`. They change
-only documentation (and, in [#19], CAD files and an image), with no tests,
-image size, or CI jobs, so they have no rows. All three CI jobs are green on
-`c3b55e1` and `301354a`, and all four on `cf0e034`. From `5f8f646` ([#23])
-on, CI has four jobs; the last column gives the red ones by name. The last
-row, V5 ([#28]), is not merged yet. V5 changes no firmware or backend code,
-so its test and image cells were not re-counted; its TLC counts are listed
+order, [#24] (`cf0e034`) between `4aaaf5d` and `6edd88a`, [#30]
+(`0f9bf2d`) and [#31] (`35048d7`) between `6edd88a` and `03568b5`, in that
+order, and [#33] (`7627491`) after `b9a42f6`. They change only
+documentation (and, in [#19], CAD files and an image), with no tests, image
+size, or CI jobs, so they have no rows. All three CI jobs are green on
+`c3b55e1` and `301354a`, all four on `cf0e034`, `0f9bf2d`, and `35048d7`,
+and all five on `7627491`. From `5f8f646` ([#23]) on, CI has four jobs, and
+from `03568b5` ([#28]) on, five; the last column gives the red ones by name.
+V5 ([#28]) changes no firmware or backend code; its TLC counts are listed
 below the table.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
@@ -919,7 +1072,9 @@ below the table.
 | `178098a` | [#26] `host-sim` owner sessions | 508 + 9 doctests | 55 (none added) | unchanged | unchanged | 301 | 4, green |
 | `4aaaf5d` | [#25] `DEMO_MODE` production guard | unchanged | unchanged | unchanged | unchanged | 303 | 4, green |
 | `6edd88a` | [#27] M6 (software half) | 559 + 10 doctests | 55 (none added) | 2 x 6,702, plus 2 x 906 over `config`, plus 2 x 42 over `otadata` | 706,144 B (22.45 %) | 303 | 4: `firmware-host` green; `backend-unit`, `backend-e2e`, and `vopr-e2e` red (Docker Hub pull failure) |
-| `feat/formal-tla-v5` (not merged) | [#28] V5 TLA+ model | not re-counted (no firmware change) | not re-counted | not re-counted | not re-counted | not re-counted (no backend change) | 5 plus the nightly workflow (`formal-tla` added); `formal-tla` not yet run on GitHub Actions |
+| `03568b5` | [#28] V5 TLA+ model | unchanged | unchanged | unchanged | unchanged | 303 | 5, green |
+| `345ec91` | [#29] B3 polygon safe zones + F2 polygon editor | unchanged | unchanged | unchanged | unchanged | 335 | 5, green |
+| `b9a42f6` | [#32] B3 Web Push + webhook delivery | unchanged | unchanged | unchanged | unchanged | 405 | 5, green |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
@@ -947,7 +1102,8 @@ firmware or backend test; it adds the CI job `formal-tla`. From the backend
 prototype to migrations, the
 backend gained 43 tests; B1 added 78 more, V2 21, owner auth and the
 community API ([#20]) 69, the community map UI and demo accounts ([#21]) 3,
-and the `DEMO_MODE` production guard ([#25]) 2. Percentage-point deltas are
+the `DEMO_MODE` production guard ([#25]) 2, polygon safe zones ([#29]) 32,
+and external alert delivery ([#32]) 70. Percentage-point deltas are
 computed from the byte counts, not from the rounded percentages.
 
 Where each number comes from:
@@ -990,6 +1146,25 @@ Where each number comes from:
   in five runs (one of them with a single worker, which gives the shortest
   paths) and 37 in both re-runs, because a worker can reach a state first
   by a longer path. The times vary too.
+
+  On GitHub Actions, read from the job logs: `formal-tla` on the merge
+  commit `03568b5` (run `50054173434`) reproduced every count above, with
+  907,502 states generated, 189,295 distinct states and depth 31 for the
+  main model, the same distinct states and depth for each variant
+  (`no_config_on_409` at 36), and 156,276 distinct states at depth 24 for
+  the gap configuration; it took 408.4 s in all (78.3 s for the main
+  model). The job is also green on `345ec91` (229.2 s), `b9a42f6`
+  (320.8 s), and `7627491` (343.6 s), each reporting 189,295 distinct
+  states for the main model, 8/8 variants rejected, and the gap reproduced.
+- **Backend tests at `345ec91` ([#29]) and `7627491`:** measured for this
+  changelog with `docker build -f backend/Dockerfile --target test .`, built
+  with `--no-cache`: at `7627491`, in this sync's working tree, 405 passed,
+  no failures; at `345ec91`, from a `git archive` of that commit, 335
+  passed, no failures. The `backend/` and `protocol/` trees of `b9a42f6`
+  ([#32]) are identical to those of `7627491`, so it has the same 405. Both
+  match the counts reported in [#29] ("335 passed, 0 failures (+32 tests)")
+  and [#32] ("405 passed, 0 failures (+70 tests)"): 303 + 32 = 335 and
+  335 + 70 = 405.
 - **Firmware tests at `6edd88a` ([#27]):** measured for this changelog by
   running `cargo test --workspace --locked` on the host (rustc 1.99.1) in
   this sync's working tree, whose `firmware/` and `protocol/` trees are
@@ -1120,7 +1295,18 @@ Where each number comes from:
   session set-up and the request are now shared with the new `GET`); the
   five traces are unchanged by it. CI `vopr-e2e` on `6edd88a` stopped
   before the simulation (see CI jobs below), so no CI run has checked these
-  hashes against the Compose backend at `6edd88a`.
+  hashes against the Compose backend at `6edd88a`. The CI `vopr-e2e` runs
+  on all six merge commits from `0f9bf2d` through `7627491`, whose
+  `firmware/` trees differ from `6edd88a` only in `firmware/README.md`, give
+  the same five hashes (read from the job logs), and each time `psql` found
+  383 rows, 383 distinct keys, 7 devices, 97 alerts, and no future-dated
+  row. [#29] and [#32] change the backend's geofence query and alert path,
+  and the traces are unchanged by them.
+- **VOPR nightly on GitHub Actions:** the first scheduled
+  `vopr-nightly.yml` run (run `49972325475`, 2026-12-17 at 04:01 UTC, at
+  `0f9bf2d`) passed: 30 random seeds x 60 wakes, after which `psql` found
+  2,215 telemetry rows (2,215 distinct `(device_id, recorded_at)`), 32
+  devices, 554 alerts, and no future-dated row (read from the job log).
 - **Firmware tests at `7e6d565` ([#18]):** measured for this changelog by
   running `cargo test --workspace --locked` on the host (rustc 1.99.1) at
   `9dcf0b4`, whose `firmware/` and `protocol/` trees are identical to
@@ -1212,7 +1398,10 @@ Where each number comes from:
   same 301 as `9dcf0b4`. Nor do [#24] and [#27]: the `backend/` and
   `protocol/` trees of `6edd88a` are identical to those of `4aaaf5d`, so it
   has the same 303 (not re-run; CI `backend-unit` did not get to its tests
-  on `6edd88a`, see CI jobs).
+  on `6edd88a`, see CI jobs). Nor do [#30], [#31], and [#28]: the
+  `backend/` and `protocol/` trees of `0f9bf2d`, `35048d7`, and `03568b5`
+  are identical to those of `4aaaf5d`, so `03568b5` has the same 303 (not
+  re-run; CI `backend-unit` is green on all three).
 - **Backend tests at `9379c1d`, `b18b977` ([#16]), `47cf946` ([#20]), `9dcf0b4`
   ([#21]), and `4aaaf5d` ([#25]):** at `9379c1d`, `gleam test` in the pinned
   Gleam image (source bind-mounted) reported 208 passed, no failures
@@ -1263,10 +1452,10 @@ Where each number comes from:
   and `vopr-nightly.yml` were taken from the YAML and executed locally
   against the isolated Compose project, with only the project name and port
   rewritten. The nightly's input validation and its failure summary (on a
-  synthetic failing log) were checked the same way. The `formal-tla` job
-  from [#28] (not merged) has not run on GitHub Actions: its image was
-  built and run locally with `docker build` and `docker run`, not through
-  the workflow. Of the docs-only
+  synthetic failing log) were checked the same way. Before [#28] merged,
+  the image of its `formal-tla` job was built and run locally with
+  `docker build` and `docker run`, not through the workflow; the job first
+  ran on GitHub Actions on the merge commit `03568b5`. Of the docs-only
   merges, `2a0f9ec` ([#9]), `4756254` ([#11]), and `476661b` ([#12]) are
   green. The run for `2f072d2` ([#10]) was cancelled while still pending,
   superseded under the workflow's `concurrency` group by the run for
@@ -1296,6 +1485,10 @@ Where each number comes from:
     `auth.docker.io`), and `vopr-e2e` while pulling the same image
     (`authentication required`). [#27] changes no file under `backend/`.
   - `vopr-nightly.yml` had no run on GitHub Actions at `6edd88a`.
+  - `0f9bf2d` ([#30]) and `35048d7` ([#31]): all four green. The first
+    scheduled `vopr-nightly.yml` run, at `0f9bf2d`, is green too.
+  - `03568b5` ([#28]), `345ec91` ([#29]), `b9a42f6` ([#32]), and `7627491`
+    ([#33]): all five green, `formal-tla` included.
 - **Xtensa image sizes:** quoted from [#4], [#6], [#8], [#13] (463,856 B,
   14.75 % of `app0`), and [#18] (498,272 B, 15.84 % of `app0`, with 80 B of
   `.rtc_slow.persistent`), which ran `espflash save-image` in local Docker
@@ -1317,13 +1510,18 @@ Where each number comes from:
   `--features bench-deep-sleep,bench-panic-test`, 706,672 B (22.46 %). Its
   branch is based on `a73fef9`, and its merge brought in no change under
   `firmware/crates/` or `firmware/boards/` (only [#26]'s `host-sim`
-  changes), so the figure holds at `6edd88a`. CI does not build the Xtensa
-  image yet (ROADMAP gap 3, milestone V1).
+  changes), so the figure holds at `6edd88a`. [#28], [#29], and [#32]
+  change no file under `firmware/`, so their rows say "unchanged". CI does
+  not build the Xtensa image yet (ROADMAP gap 3, milestone V1).
 - **Browser checks:** the 82 headless Chromium checks for F1 are quoted from
   [#7], and the 22 headless browser assertions for the sign-in and community
-  map UI (0 JavaScript, console, or CSP errors) from [#21]. Both ran
-  locally. Not reproduced for this changelog, and not in CI (ROADMAP
-  milestone F2).
+  map UI (0 JavaScript, console, or CSP errors) from [#21]. The 31 fixtures
+  against `polygon.js` and the 14 headless browser checks of the polygon
+  editor (Brave over CDP, 0 JavaScript, console, or CSP errors) are quoted
+  from [#29]; neither the fixtures nor the browser script is in the
+  repository. All of them ran locally. Not reproduced for this changelog,
+  and not in CI (ROADMAP milestone F2, whose browser suite is paused for
+  later).
 - **Not verified at any commit:**
   - physical ESP32-S3 hardware, including everything M4, M5, and M6 need
     from it (RTC memory retention across deep sleep, the wake sources, the
@@ -1334,8 +1532,11 @@ Where each number comes from:
     soak, and real stack high-water marks);
   - a live cellular network;
   - field power or TTFF measurements;
-  - a scheduled `vopr-nightly.yml` run on GitHub Actions;
-  - automated browser tests in CI;
+  - automated browser tests in CI, a service worker, and a browser that
+    subscribes to Web Push (ROADMAP F2, paused for later);
+  - Web Push delivery through a real push service (only fake receivers);
+  - a filter against private, loopback, or link-local delivery URLs
+    (ROADMAP B3);
   - rate limiting (no endpoint returns `429`), an explicit CORS allowlist,
     and a cutoff for token-less legacy collars, which still upload without
     a collar token until it is rotated (ROADMAP gap 8, milestone B2).
@@ -1369,3 +1570,8 @@ Where each number comes from:
 [#26]: https://github.com/lambdaclass/pet-tracker/pull/26
 [#27]: https://github.com/lambdaclass/pet-tracker/pull/27
 [#28]: https://github.com/lambdaclass/pet-tracker/pull/28
+[#29]: https://github.com/lambdaclass/pet-tracker/pull/29
+[#30]: https://github.com/lambdaclass/pet-tracker/pull/30
+[#31]: https://github.com/lambdaclass/pet-tracker/pull/31
+[#32]: https://github.com/lambdaclass/pet-tracker/pull/32
+[#33]: https://github.com/lambdaclass/pet-tracker/pull/33

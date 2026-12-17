@@ -1,5 +1,7 @@
 import gleam/dynamic/decode.{type Decoder}
+import gleam/list
 import gleam/option.{type Option}
+import gleam/string
 import gleam/time/timestamp.{type Timestamp}
 import pet_tracker/db.{type DbError}
 import pet_tracker/domain/alert.{type Alert, type AlertType, Alert}
@@ -9,6 +11,17 @@ import pog
 /// The columns decoded by `decoder`, in order.
 const columns = "id::text, device_id::text, safe_zone_id::text, alert_type,
   message, latitude, longitude, recorded_at, created_at, acknowledged_at"
+
+/// `columns` qualified with a table alias, for queries that join alerts.
+/// `decoder_from` reads them back.
+pub fn qualified_columns(alias: String) -> String {
+  [
+    "id::text", "device_id::text", "safe_zone_id::text", "alert_type", "message",
+    "latitude", "longitude", "recorded_at", "created_at", "acknowledged_at",
+  ]
+  |> list.map(fn(column) { alias <> "." <> column })
+  |> string.join(", ")
+}
 
 pub type NewAlert {
   NewAlert(
@@ -82,17 +95,23 @@ pub fn acknowledge(
 }
 
 fn decoder() -> Decoder(Alert) {
-  use id <- decode.field(0, uuid.decoder())
-  use device_id <- decode.field(1, uuid.decoder())
-  use safe_zone_id <- decode.field(2, decode.optional(uuid.decoder()))
-  use alert_type <- decode.field(3, alert_type_decoder())
-  use message <- decode.field(4, decode.string)
-  use latitude <- decode.field(5, decode.float)
-  use longitude <- decode.field(6, decode.float)
-  use recorded_at <- decode.field(7, db.timestamptz_decoder())
-  use created_at <- decode.field(8, db.timestamptz_decoder())
+  decoder_from(0)
+}
+
+/// Decode an alert whose columns (see `qualified_columns`) start at
+/// position `offset` of the row.
+pub fn decoder_from(offset: Int) -> Decoder(Alert) {
+  use id <- decode.field(offset, uuid.decoder())
+  use device_id <- decode.field(offset + 1, uuid.decoder())
+  use safe_zone_id <- decode.field(offset + 2, decode.optional(uuid.decoder()))
+  use alert_type <- decode.field(offset + 3, alert_type_decoder())
+  use message <- decode.field(offset + 4, decode.string)
+  use latitude <- decode.field(offset + 5, decode.float)
+  use longitude <- decode.field(offset + 6, decode.float)
+  use recorded_at <- decode.field(offset + 7, db.timestamptz_decoder())
+  use created_at <- decode.field(offset + 8, db.timestamptz_decoder())
   use acknowledged_at <- decode.field(
-    9,
+    offset + 9,
     decode.optional(db.timestamptz_decoder()),
   )
   decode.success(Alert(

@@ -338,6 +338,7 @@ pub fn load_bundled_migrations_test() {
       "003_device_config_auth_and_battery_alerts",
       "004_owners_sessions_and_community_map",
       "005_polygon_safe_zones",
+      "006_alert_deliveries_push_and_webhooks",
     ]
 
   list.each(loaded, fn(migration) {
@@ -352,7 +353,14 @@ pub fn load_bundled_migrations_test() {
     })
   })
 
-  let assert [initial, drop_index, collar_protocol, owners, polygons] = loaded
+  let assert [
+    initial,
+    drop_index,
+    collar_protocol,
+    owners,
+    polygons,
+    deliveries,
+  ] = loaded
   // 3 extensions, 5 tables, the hypertable and 5 indexes.
   assert list.length(initial.statements) == 14
   assert list.first(initial.statements)
@@ -503,6 +511,68 @@ pub fn load_bundled_migrations_test() {
   )
   assert boundary_index
     == "CREATE INDEX IF NOT EXISTS idx_safe_zones_boundary_gist\n    ON safe_zones USING GIST (boundary) WHERE boundary IS NOT NULL"
+
+  // Three tables, each followed by its indexes.
+  let assert [
+    create_push_subscriptions,
+    push_subscriptions_index,
+    create_webhooks,
+    webhooks_index,
+    create_deliveries,
+    deliveries_pending_index,
+    deliveries_owner_index,
+  ] = deliveries.statements
+  assert string.starts_with(
+    create_push_subscriptions,
+    "CREATE TABLE IF NOT EXISTS push_subscriptions (",
+  )
+  [
+    "owner_id   UUID NOT NULL REFERENCES owners (id) ON DELETE CASCADE",
+    "endpoint   TEXT NOT NULL CHECK (char_length(trim(endpoint)) > 0)",
+    "p256dh     TEXT NOT NULL CHECK (char_length(trim(p256dh)) > 0)",
+    "auth       TEXT NOT NULL CHECK (char_length(trim(auth)) > 0)",
+    "user_agent TEXT", "UNIQUE (owner_id, endpoint)",
+  ]
+  |> list.each(fn(fragment) {
+    assert string.contains(create_push_subscriptions, fragment) as fragment
+  })
+  assert push_subscriptions_index
+    == "CREATE INDEX IF NOT EXISTS idx_push_subscriptions_owner ON push_subscriptions (owner_id)"
+  assert string.starts_with(
+    create_webhooks,
+    "CREATE TABLE IF NOT EXISTS webhooks (",
+  )
+  [
+    "owner_id   UUID NOT NULL REFERENCES owners (id) ON DELETE CASCADE",
+    "secret     TEXT NOT NULL CHECK (char_length(secret) >= 32)",
+    "active     BOOLEAN NOT NULL DEFAULT TRUE",
+  ]
+  |> list.each(fn(fragment) {
+    assert string.contains(create_webhooks, fragment) as fragment
+  })
+  assert webhooks_index
+    == "CREATE INDEX IF NOT EXISTS idx_webhooks_owner ON webhooks (owner_id)"
+  assert string.starts_with(
+    create_deliveries,
+    "CREATE TABLE IF NOT EXISTS alert_deliveries (",
+  )
+  [
+    "alert_id         UUID NOT NULL REFERENCES alerts (id) ON DELETE CASCADE",
+    "CHECK (channel IN ('web_push', 'webhook'))",
+    "target_id        UUID NOT NULL",
+    "CHECK (status IN ('pending', 'delivered', 'dead_letter'))",
+    "attempts         INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0)",
+    "max_attempts     INTEGER NOT NULL DEFAULT 5 CHECK (max_attempts >= 1)",
+    "next_attempt_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+    "UNIQUE (alert_id, channel, target_id)",
+  ]
+  |> list.each(fn(fragment) {
+    assert string.contains(create_deliveries, fragment) as fragment
+  })
+  assert deliveries_pending_index
+    == "CREATE INDEX IF NOT EXISTS idx_alert_deliveries_pending\n    ON alert_deliveries (next_attempt_at, created_at) WHERE status = 'pending'"
+  assert deliveries_owner_index
+    == "CREATE INDEX IF NOT EXISTS idx_alert_deliveries_owner_created\n    ON alert_deliveries (owner_id, created_at DESC)"
 }
 
 pub fn load_missing_directory_test() {

@@ -5,6 +5,7 @@ import gleam/int
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import pet_tracker/domain/vapid.{type KeyPair}
 
 /// The `SECRET_KEY_BASE` shipped in `docker-compose.yml` for local
 /// development. Production refuses to start with it.
@@ -35,7 +36,37 @@ pub type Config {
     /// `COOKIE_SECURE`: whether the session cookie gets the `Secure`
     /// attribute. Defaults to `True` in production, `False` otherwise.
     cookie_secure: Bool,
+    /// The VAPID key pair that signs Web Push messages
+    /// (`VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY`).
+    vapid: Vapid,
+    /// `VAPID_SUBJECT`: the `mailto:` or `https://` contact sent to push
+    /// services in every VAPID JWT.
+    vapid_subject: String,
+    /// `DELIVERY_RETRY_BASE_MS`: the first retry delay of an alert delivery;
+    /// each further retry doubles it (capped at 5 minutes).
+    delivery_retry_base_ms: Int,
+    /// `DELIVERY_MAX_ATTEMPTS`: attempts per delivery before it is dead
+    /// lettered.
+    delivery_max_attempts: Int,
+    /// `DELIVERY_POLL_MS`: how often the delivery worker looks for due
+    /// deliveries (retries, and rows left over from a restart).
+    delivery_poll_ms: Int,
+    /// `ALLOW_INSECURE_DELIVERY_URLS`: whether webhook URLs and push
+    /// endpoints may use `http://`. Defaults to `False` in production.
+    allow_insecure_delivery_urls: Bool,
   )
+}
+
+/// Where the VAPID key pair comes from.
+pub type Vapid {
+  /// Both keys are set, and they belong together.
+  VapidConfigured(KeyPair)
+  /// Neither key is set outside production: a random key pair is generated
+  /// at startup. Browsers must subscribe again after every restart.
+  VapidEphemeral
+  /// Neither key is set in production: Web Push is disabled and
+  /// `GET /api/v1/push/vapid-public-key` answers `503`.
+  VapidDisabled
 }
 
 /// Load configuration from the process environment.
@@ -80,6 +111,42 @@ pub fn from_lookup(
     "COOKIE_SECURE",
     app_env == "production",
   ))
+  use vapid_keys <- result.try(vapid_setting(
+    lookup("VAPID_PUBLIC_KEY"),
+    lookup("VAPID_PRIVATE_KEY"),
+    production: app_env == "production",
+  ))
+  use vapid_subject <- result.try(
+    lookup("VAPID_SUBJECT")
+    |> result.unwrap(vapid.default_subject)
+    |> vapid.validate_subject,
+  )
+  use delivery_retry_base_ms <- result.try(int_var(
+    lookup,
+    "DELIVERY_RETRY_BASE_MS",
+    2000,
+    min: 50,
+    max: 60_000,
+  ))
+  use delivery_max_attempts <- result.try(int_var(
+    lookup,
+    "DELIVERY_MAX_ATTEMPTS",
+    5,
+    min: 1,
+    max: 20,
+  ))
+  use delivery_poll_ms <- result.try(int_var(
+    lookup,
+    "DELIVERY_POLL_MS",
+    1000,
+    min: 50,
+    max: 60_000,
+  ))
+  use allow_insecure_delivery_urls <- result.try(bool_var(
+    lookup,
+    "ALLOW_INSECURE_DELIVERY_URLS",
+    app_env != "production",
+  ))
   Ok(Config(
     port:,
     db_host: string("DB_HOST", "localhost"),
@@ -92,7 +159,31 @@ pub fn from_lookup(
     app_env:,
     demo_mode:,
     cookie_secure:,
+    vapid: vapid_keys,
+    vapid_subject:,
+    delivery_retry_base_ms:,
+    delivery_max_attempts:,
+    delivery_poll_ms:,
+    allow_insecure_delivery_urls:,
   ))
+}
+
+/// Both VAPID keys, or neither: one without the other is an error.
+fn vapid_setting(
+  public_key: Result(String, Nil),
+  private_key: Result(String, Nil),
+  production production: Bool,
+) -> Result(Vapid, String) {
+  case public_key, private_key, production {
+    Ok(public_key), Ok(private_key), _ ->
+      vapid.from_env(public_key:, private_key:) |> result.map(VapidConfigured)
+    Ok(_), Error(Nil), _ ->
+      Error("VAPID_PRIVATE_KEY must be set together with VAPID_PUBLIC_KEY")
+    Error(Nil), Ok(_), _ ->
+      Error("VAPID_PUBLIC_KEY must be set together with VAPID_PRIVATE_KEY")
+    Error(Nil), Error(Nil), True -> Ok(VapidDisabled)
+    Error(Nil), Error(Nil), False -> Ok(VapidEphemeral)
+  }
 }
 
 /// Refuse to run in production with a missing, short, or development

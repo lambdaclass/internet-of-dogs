@@ -53,6 +53,25 @@ services:
       APP_ENV: ${APP_ENV:-}
       DEMO_MODE: ${DEMO_MODE:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-}
+      # Alert delivery (Web Push and webhooks). Empty means "use the API
+      # default". Without VAPID keys the API generates a random pair at every
+      # start outside production, and disables Web Push with
+      # APP_ENV=production. Retries back off from DELIVERY_RETRY_BASE_MS
+      # (2000), up to DELIVERY_MAX_ATTEMPTS (5) attempts, polled every
+      # DELIVERY_POLL_MS (1000). ALLOW_INSECURE_DELIVERY_URLS defaults to true
+      # outside production, so local receivers can use http://.
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      DELIVERY_RETRY_BASE_MS: ${DELIVERY_RETRY_BASE_MS:-}
+      DELIVERY_MAX_ATTEMPTS: ${DELIVERY_MAX_ATTEMPTS:-}
+      DELIVERY_POLL_MS: ${DELIVERY_POLL_MS:-}
+      ALLOW_INSECURE_DELIVERY_URLS: ${ALLOW_INSECURE_DELIVERY_URLS:-}
+    # Lets the API reach receivers on the Docker host (for example
+    # scripts/verify_deliveries.py's fake receiver) as host.docker.internal,
+    # on Linux as well as Docker Desktop.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "${API_PORT:-8080}:8080"
     healthcheck:

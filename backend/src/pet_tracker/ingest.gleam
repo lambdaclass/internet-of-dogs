@@ -3,10 +3,12 @@
 //// Everything an upload does happens in one transaction: lock the device
 //// row, check the collar token, then for each point (oldest first) store
 //// it, evaluate it against the device's safe zones and battery tier, and
-//// record any alerts. Finally the newest stored point becomes the device's
+//// record any alerts, enqueueing one delivery per push subscription and
+//// active webhook of the device's owner for each (the `alert_deliveries`
+//// outbox). Finally the newest stored point becomes the device's
 //// `last_location` if it is newer than the current one. The telemetry rows,
-//// per-zone state, battery tier, alerts and last location are committed
-//// together or not at all.
+//// per-zone state, battery tier, alerts, their deliveries and the last
+//// location are committed together or not at all.
 
 import gleam/json.{type Json}
 import gleam/list
@@ -15,6 +17,7 @@ import gleam/result
 import gleam/time/timestamp.{type Timestamp}
 import pet_tracker/db.{type DbError}
 import pet_tracker/db/alerts
+import pet_tracker/db/deliveries
 import pet_tracker/db/devices
 import pet_tracker/db/geofence as geofence_db
 import pet_tracker/db/telemetry as telemetry_db
@@ -94,12 +97,14 @@ pub fn to_json_fields(ingested: Ingested) -> List(#(String, Json)) {
 ///
 /// `points` must all belong to `device_id` and are processed in the given
 /// order; batch uploads sort them oldest first beforehand. `token` is the
-/// collar token presented with the request, if any.
+/// collar token presented with the request, if any. Every alert's
+/// deliveries get `delivery_max_attempts` attempts.
 pub fn ingest(
   conn: pog.Connection,
   device_id: Uuid,
   points: List(NewTelemetry),
   token: Option(String),
+  delivery_max_attempts delivery_max_attempts: Int,
 ) -> Result(Outcome, IngestError) {
   pog.transaction(conn, fn(tx) {
     // Locking the device row serialises ingestion per device, which makes
@@ -115,7 +120,7 @@ pub fn ingest(
       }),
     )
     use _ <- result.try(authorize(locked, token))
-    store_all(tx, locked, points)
+    store_all(tx, locked, points, delivery_max_attempts)
     |> result.map_error(DatabaseFailure)
   })
   |> result.map_error(fn(error) {
@@ -144,6 +149,7 @@ fn store_all(
   tx: pog.Connection,
   locked: devices.Locked,
   points: List(NewTelemetry),
+  max_attempts: Int,
 ) -> Result(Outcome, DbError) {
   let device = locked.device
   let initial =
@@ -154,7 +160,13 @@ fn store_all(
   use #(battery_state, accepted, duplicates) <- result.try(
     list.try_fold(points, #(initial, [], 0), fn(acc, point) {
       let #(battery_state, accepted, duplicates) = acc
-      use stored <- result.try(store_point(tx, device, battery_state, point))
+      use stored <- result.try(store_point(
+        tx,
+        device,
+        battery_state,
+        point,
+        max_attempts,
+      ))
       case stored {
         None -> Ok(#(battery_state, accepted, duplicates + 1))
         Some(#(ingested, battery_state)) ->
@@ -224,6 +236,7 @@ fn store_point(
   device: Device,
   battery_state: BatteryState,
   point: NewTelemetry,
+  max_attempts: Int,
 ) -> Result(Option(#(Ingested, BatteryState)), DbError) {
   case telemetry_db.insert(tx, point) {
     Error(db.Conflict) -> Ok(None)
@@ -235,13 +248,20 @@ fn store_point(
         stored.recorded_at,
       ))
       use zone_alerts <- result.try(
-        list.try_map(evaluations, apply_evaluation(tx, device, stored, _)),
+        list.try_map(evaluations, apply_evaluation(
+          tx,
+          device,
+          stored,
+          _,
+          max_attempts,
+        )),
       )
       use #(battery_alert, battery_state) <- result.try(apply_battery(
         tx,
         device,
         battery_state,
         stored,
+        max_attempts,
       ))
       let ingested =
         Ingested(
@@ -264,6 +284,7 @@ fn apply_evaluation(
   device: Device,
   point: Telemetry,
   evaluation: geofence_db.Evaluation,
+  max_attempts: Int,
 ) -> Result(Option(Alert), DbError) {
   let status = evaluation.status
   let save_state = fn() {
@@ -286,8 +307,10 @@ fn apply_evaluation(
       save_state() |> result.replace(None)
     geofence.Advance(alert: Some(alert_type)) -> {
       use _ <- result.try(save_state())
-      alerts.insert(
+      insert_alert(
         tx,
+        device,
+        max_attempts,
         alerts.NewAlert(
           device_id: device.id,
           safe_zone_id: Some(status.safe_zone_id),
@@ -318,6 +341,7 @@ fn apply_battery(
   device: Device,
   state: BatteryState,
   point: Telemetry,
+  max_attempts: Int,
 ) -> Result(#(Option(Alert), BatteryState), DbError) {
   let decision =
     battery.decide(
@@ -332,8 +356,10 @@ fn apply_battery(
       let next = BatteryState(tier:, updated_at: Some(point.recorded_at))
       case alert, point.battery_pct {
         Some(alert_type), Some(battery_pct) ->
-          alerts.insert(
+          insert_alert(
             tx,
+            device,
+            max_attempts,
             alerts.NewAlert(
               device_id: device.id,
               safe_zone_id: None,
@@ -352,5 +378,22 @@ fn apply_battery(
         _, _ -> Ok(#(None, next))
       }
     }
+  }
+}
+
+/// Store an alert and, for a device with an owner, enqueue its external
+/// deliveries in the same transaction (`deliveries.enqueue_for_alert`).
+fn insert_alert(
+  tx: pog.Connection,
+  device: Device,
+  max_attempts: Int,
+  new: alerts.NewAlert,
+) -> Result(Alert, DbError) {
+  use created <- result.try(alerts.insert(tx, new))
+  case device.owner_id {
+    Some(owner_id) ->
+      deliveries.enqueue_for_alert(tx, owner_id, created.id, max_attempts)
+      |> result.replace(created)
+    None -> Ok(created)
   }
 }

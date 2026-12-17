@@ -1,6 +1,9 @@
 import gleam/dict
+import gleam/list
 import gleam/option.{None, Some}
+import gleam/string
 import pet_tracker/config.{type Config, Config}
+import pet_tracker/domain/vapid
 
 fn lookup_from(
   pairs: List(#(String, String)),
@@ -23,6 +26,12 @@ pub fn defaults_test() {
       app_env: "development",
       demo_mode: False,
       cookie_secure: False,
+      vapid: config.VapidEphemeral,
+      vapid_subject: "mailto:alerts@pet-tracker.local",
+      delivery_retry_base_ms: 2000,
+      delivery_max_attempts: 5,
+      delivery_poll_ms: 1000,
+      allow_insecure_delivery_urls: True,
     ))
 }
 
@@ -154,4 +163,160 @@ pub fn other_environments_allow_demo_mode_test() {
       lookup_from([#("APP_ENV", "staging"), #("DEMO_MODE", "true")]),
     )
   assert config.check_production(config) == Ok(Nil)
+}
+
+// Alert delivery ------------------------------------------------------------------
+
+/// The application server key pair of RFC 8291, Appendix A.
+const public_key = "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8"
+
+const private_key = "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"
+
+/// A valid public key that belongs to another private key (the RFC's user
+/// agent key).
+const other_public_key = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+
+pub fn vapid_keys_are_validated_and_matched_test() {
+  let assert Ok(config) =
+    config.from_lookup(
+      lookup_from([
+        #("VAPID_PUBLIC_KEY", public_key),
+        #("VAPID_PRIVATE_KEY", private_key),
+      ]),
+    )
+  let assert config.VapidConfigured(keypair) = config.vapid
+  assert vapid.public_key_base64url(keypair) == public_key
+  assert vapid.private_key_base64url(keypair) == private_key
+
+  // Padded base64url is accepted too.
+  let assert Ok(config) =
+    config.from_lookup(
+      lookup_from([
+        #("VAPID_PUBLIC_KEY", public_key <> "="),
+        #("VAPID_PRIVATE_KEY", private_key <> "="),
+      ]),
+    )
+  let assert config.VapidConfigured(_) = config.vapid
+}
+
+pub fn vapid_keys_must_come_in_pairs_test() {
+  assert config.from_lookup(lookup_from([#("VAPID_PUBLIC_KEY", public_key)]))
+    == Error("VAPID_PRIVATE_KEY must be set together with VAPID_PUBLIC_KEY")
+  assert config.from_lookup(
+      lookup_from([
+        #("APP_ENV", "production"),
+        #("VAPID_PRIVATE_KEY", private_key),
+      ]),
+    )
+    == Error("VAPID_PUBLIC_KEY must be set together with VAPID_PRIVATE_KEY")
+}
+
+pub fn vapid_keys_must_match_test() {
+  assert config.from_lookup(
+      lookup_from([
+        #("VAPID_PUBLIC_KEY", other_public_key),
+        #("VAPID_PRIVATE_KEY", private_key),
+      ]),
+    )
+    == Error("VAPID_PUBLIC_KEY does not match VAPID_PRIVATE_KEY")
+}
+
+pub fn vapid_keys_must_have_the_right_size_and_encoding_test() {
+  let with = fn(public, private) {
+    config.from_lookup(
+      lookup_from([
+        #("VAPID_PUBLIC_KEY", public),
+        #("VAPID_PRIVATE_KEY", private),
+      ]),
+    )
+  }
+  assert with(string.drop_end(public_key, 4), private_key)
+    == Error("VAPID_PUBLIC_KEY must decode to 65 bytes, got 62")
+  assert with(public_key, private_key <> "AAAA")
+    == Error("VAPID_PRIVATE_KEY must decode to 32 bytes, got 35")
+  // Standard base64 characters are not base64url.
+  assert with(string.replace(public_key, "_", "/"), private_key)
+    == Error("VAPID_PUBLIC_KEY must be base64url encoded")
+  // A zero scalar is not a private key.
+  assert with(public_key, string.repeat("A", 43))
+    == Error("VAPID_PRIVATE_KEY is not a valid P-256 private key")
+}
+
+pub fn production_without_vapid_disables_web_push_test() {
+  let assert Ok(config) =
+    config.from_lookup(lookup_from([#("APP_ENV", "production")]))
+  assert config.vapid == config.VapidDisabled
+  assert !config.allow_insecure_delivery_urls
+  // Web Push stays optional: the production checks still pass.
+  let assert Ok(config) =
+    config.from_lookup(
+      lookup_from([
+        #("APP_ENV", "production"),
+        #("SECRET_KEY_BASE", "0123456789abcdef0123456789abcdef"),
+      ]),
+    )
+  assert config.check_production(config) == Ok(Nil)
+}
+
+pub fn vapid_subject_test() {
+  let assert Ok(config) =
+    config.from_lookup(
+      lookup_from([#("VAPID_SUBJECT", "https://pets.example.com/contact")]),
+    )
+  assert config.vapid_subject == "https://pets.example.com/contact"
+  let assert Ok(config) =
+    config.from_lookup(
+      lookup_from([#("VAPID_SUBJECT", "mailto:ops@example.com")]),
+    )
+  assert config.vapid_subject == "mailto:ops@example.com"
+  ["http://example.com", "ops@example.com", "mailto:", "https://"]
+  |> list.each(fn(subject) {
+    let assert Error(message) =
+      config.from_lookup(lookup_from([#("VAPID_SUBJECT", subject)]))
+    assert string.starts_with(message, "VAPID_SUBJECT must be") as subject
+  })
+}
+
+pub fn delivery_settings_test() {
+  let assert Ok(config) =
+    config.from_lookup(
+      lookup_from([
+        #("DELIVERY_RETRY_BASE_MS", "150"),
+        #("DELIVERY_MAX_ATTEMPTS", "3"),
+        #("DELIVERY_POLL_MS", "100"),
+        #("ALLOW_INSECURE_DELIVERY_URLS", "false"),
+      ]),
+    )
+  assert config.delivery_retry_base_ms == 150
+  assert config.delivery_max_attempts == 3
+  assert config.delivery_poll_ms == 100
+  assert !config.allow_insecure_delivery_urls
+  // Production may opt in to http:// receivers explicitly.
+  let assert Ok(config) =
+    config.from_lookup(
+      lookup_from([
+        #("APP_ENV", "production"),
+        #("ALLOW_INSECURE_DELIVERY_URLS", "1"),
+      ]),
+    )
+  assert config.allow_insecure_delivery_urls
+
+  assert config.from_lookup(lookup_from([#("DELIVERY_RETRY_BASE_MS", "49")]))
+    == Error(
+      "DELIVERY_RETRY_BASE_MS must be an integer between 50 and 60000, got: 49",
+    )
+  assert config.from_lookup(lookup_from([#("DELIVERY_MAX_ATTEMPTS", "21")]))
+    == Error(
+      "DELIVERY_MAX_ATTEMPTS must be an integer between 1 and 20, got: 21",
+    )
+  assert config.from_lookup(lookup_from([#("DELIVERY_MAX_ATTEMPTS", "0")]))
+    == Error(
+      "DELIVERY_MAX_ATTEMPTS must be an integer between 1 and 20, got: 0",
+    )
+  assert config.from_lookup(lookup_from([#("DELIVERY_POLL_MS", "60001")]))
+    == Error(
+      "DELIVERY_POLL_MS must be an integer between 50 and 60000, got: 60001",
+    )
+  let assert Error(_) =
+    config.from_lookup(lookup_from([#("ALLOW_INSECURE_DELIVERY_URLS", "yes")]))
 }

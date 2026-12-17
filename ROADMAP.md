@@ -21,9 +21,10 @@ web/companion app, and the verification infrastructure that ties them together.
   the head-to-head trial protocol),
   [research/backend-and-database.md](research/backend-and-database.md)
   (database and runtime choice), and
-  [research/location-privacy.md](research/location-privacy.md) (an audit of
-  how the community map exposes owners' home locations, and a proposed
-  defense, none of it implemented).
+  [research/location-privacy.md](research/location-privacy.md) (community
+  map threat model, home-address protection architecture, and adversarial
+  verification matrix; its phase P0 landed in [#34], and P1 and P2 are B5's
+  open work).
 - **What CI runs:** [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 Snapshot: `main` at `7627491` (2026-12-17), after [#16] through [#33]
@@ -926,6 +927,68 @@ Acceptance criteria:
   It is re-run before each release, and the results are compared with the
   previous run.
 
+#### B5: Community map location privacy (P0 to P2). `Planned` (P0 done in #34; P1 and P2 paused)
+
+The design, threat model, and test matrix are in
+[research/location-privacy.md](research/location-privacy.md) ([#31]), which
+splits the work into three PRs. Status: P0 landed in [#34]. Migration
+[007_community_privacy_hardening.sql](backend/priv/migrations/007_community_privacy_hardening.sql)
+materializes the public projection in `devices.community_*`, and the
+community read path selects and filters only those columns, which closes
+the SQL `LIMIT` oracle (V1 in the research document) by construction. Lost
+is explicit (`POST` and `DELETE /api/v1/devices/:id/lost`, 24 h by default)
+and no longer tied to `tracking_mode`. Sharing is opt-in: `map_visibility`
+defaults to `lost_only`, and `007` downgraded existing `community` devices.
+Approximate positions are static owner-keyed anchors within 150 m of the
+fix, with no 15-minute re-jitter; a fix that leaves the published state
+unchanged sends no WebSocket frame; and an optional
+`owners.community_handle` replaces the owner's account name on the map.
+[`privacy_probe.py`](backend/scripts/privacy_probe.py) `--verify` runs in CI
+`backend-e2e` with a victim, a Sybil, and an attacker account. The item
+stays `Planned` because P1 and P2, which protect the home itself, are not
+built; both are paused while work focuses on the physical device. Their
+product decisions are confirmed in the research document's
+[§7](research/location-privacy.md#7-open-product-and-engineering-decisions).
+
+P1, core home protection (migration `008` or later), the next phase:
+
+- An owner-scoped asymmetric Home Privacy Zone (`owner_privacy_zones`). Its
+  centre is offset from the home by a secret vector drawn uniformly over the
+  disc `d in [0, 0.55 R]`; presets are 400 m urban, 700 m suburban, and
+  1,500 m rural; hysteresis uses `R_out = R_in + 100 m`, a 2-fix exit
+  streak, and a `privacy_zone_updated_at` guard against stale fixes. The
+  home point the owner enters is discarded once the offset is drawn.
+- A Lost mode Home Guard: exact broadcast is held while the pet is inside
+  the zone, unless the owner overrides it for that incident after a
+  warning, and is paused automatically when a lost pet re-enters `R_in`.
+- Outside the zone, a pure-Gleam owner-keyed secret-origin hexagonal grid
+  (`R_hex = 300 m`, one static anchor drawn uniformly in each hexagon, and a
+  600 m circle as the advertised halo), timestamps floored to 15 minutes
+  (`date_bin`), and a 15-minute publication delay through a
+  `community_pending_updates` queue and a supervised `community_ticker` OTP
+  actor, which also expires overdue lost reports.
+- Adversarial tests T2 (hexagon averaging), T3 (hysteresis, with
+  out-of-order batches), T4 (one zone and grid per household), T5 (Home
+  Guard hold, override, and auto-pause), and T7 (a delay queue that a
+  continuous walk cannot starve, and the `date_bin` constraint).
+
+P2, community belonging and anti-scraping (migration `009` or later), after
+P1:
+
+- A static Neighborhood Roster (`GET /api/v1/community/roster`) for pets
+  hidden at home: membership only, with no live occupancy, coordinates, or
+  wake timestamps, and a cell with fewer than 5 distinct owners merged into
+  its parent (`k >= 5`).
+- An automatic nighttime home-cluster prompt (a rolling 7 nights, 00:00 to
+  05:00 local solar time).
+- Viewport-scoped WebSockets (an inbound `community_viewport` frame, at most
+  25 km x 25 km, one re-subscription per 10 s), bounded REST area queries,
+  a 7-day freshness cutoff, and per-owner and per-IP rate limits (`429` with
+  `Retry-After`, shared with B2).
+- Adversarial tests T8 (viewport scoping and rate limits), a roster
+  k-anonymity test, and the T9 fail-closed privacy mutants `m1` to `m8`,
+  added to V3's mutant list.
+
 ### Track 3: Web app and companion client (`backend/priv/static/`, then PWA or mobile)
 
 #### F0: Live OpenStreetMap map served by the backend. `Done (#2)`
@@ -1230,3 +1293,4 @@ Sequencing, in order:
 [#31]: https://github.com/lambdaclass/pet-tracker/pull/31
 [#32]: https://github.com/lambdaclass/pet-tracker/pull/32
 [#33]: https://github.com/lambdaclass/pet-tracker/pull/33
+[#34]: https://github.com/lambdaclass/pet-tracker/pull/34

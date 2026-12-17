@@ -17,6 +17,8 @@ which.
 ## [Unreleased]
 
 Everything on `main` from `08fe8f9` to `6edd88a` (2026-12-11 to 2026-12-16).
+The V5 entries from [#28] (the TLA+ protocol model) are not merged yet; they
+land on `main` when [#28] merges.
 
 ### Added
 
@@ -686,6 +688,54 @@ Everything on `main` from `08fe8f9` to `6edd88a` (2026-12-11 to 2026-12-16).
   encryption stays off until the OTA writer, `otadata`, and the `config`
   store use encrypted `esp-storage` reads and writes.
 
+**Verification, Milestone V5** ([#28], not yet merged; details in [formal/README.md](formal/README.md))
+
+- [formal/PetTrackerProtocol.tla](formal/PetTrackerProtocol.tla): a TLA+
+  model of the collar-backend upload protocol.
+  - The collar: a bounded drop-oldest flash queue, wakes with at most one
+    GNSS fix, batched flushes limited by `max_batches_per_wake`,
+    one-fix-at-a-time isolation after a `400`, the upload backoff, HTTP
+    timeouts, failed pops, power loss, and monotonic adoption of the
+    piggybacked `config`.
+  - A network that loses, duplicates, delays and reorders requests and
+    answers.
+  - The backend: whole-batch validation, deduplication on
+    `(device_id, recorded_at)`, `201` and `409` carrying the current
+    `config_version`, one safe zone and the battery tier with their
+    stale-point guards, and owner config patches.
+- Checked by TLC, with deadlock checking on: 7 invariants (`TypeOK`,
+  `NoDuplicateTelemetry`, `NoFabricatedTelemetry`, `NoValidFixDiscarded`,
+  `ConfigVersionMonotonic`, `GeofenceAlertIntegrity`,
+  `BatteryAlertIntegrity`) and 4 temporal properties
+  (`ConfigVersionNeverDecreases`, `SettledIsStable`, and, under the fairness
+  assumptions F1-F8, `EventuallyStored` and `ConfigConverges`).
+- `formal/PetTrackerProtocol.cfg`: 3 fixes, a 2-fix queue and batches, 2
+  requests per wake, 2 messages in flight, `config_version` up to 2, 1
+  malformed fix, battery readings 50, 12 and 8 %, every guard enabled.
+- `formal/broken/`: 8 variants, each disabling one guard of the real code
+  (deduplication, monotonic config adoption, the stale geofence and battery
+  guards, keeping the batch on a transient failure, `config` on `409`, batch
+  validation, malformed-fix isolation). TLC must reject each one with the
+  violation its `EXPECT` line names. A variant that expects a temporal
+  violation lists only that property in `PROPERTIES`, and `check.sh`
+  enforces it, because TLC v1.7.4 does not name a violated temporal
+  property.
+- `formal/gaps/gap6_one_request_per_wake.cfg`: [ROADMAP.md](ROADMAP.md) gap
+  6 reproduced with every guard enabled: with `MaxRequestsPerWake = 1`, TLC
+  must still find a violation of `EventuallyStored`.
+- `formal/scripts/check.sh`: runs the main model, the variants and the gap,
+  fails unless each result is the expected one, and reports the states
+  generated, distinct states, depth and time (`--summary-file` also writes
+  them as Markdown).
+- `formal/Dockerfile` (Eclipse Temurin 21 JRE and `tla2tools.jar` v1.7.4,
+  SHA-256 verified), `formal/.dockerignore` and `formal/.gitignore`.
+- CI job `formal-tla` ([.github/workflows/ci.yml](.github/workflows/ci.yml)):
+  builds that image and runs it, and appends the summary to the job summary.
+- [formal/README.md](formal/README.md): how to run it, the bounds, the
+  properties, the fairness assumptions, a table mapping every spec action to
+  the firmware and backend code, the variants with their measured counts,
+  and the limitations.
+
 ### Changed
 
 - Backend schema management: the first-boot init script was replaced by
@@ -792,6 +842,10 @@ Everything on `main` from `08fe8f9` to `6edd88a` (2026-12-11 to 2026-12-16).
   the phase watchdog within 45 s; before, no watchdog ran ([#27]).
 - [firmware/README.md](firmware/README.md): the status, the test table, the
   bench features, the image sizes, and the roadmap now cover M6 ([#27]).
+- [ROADMAP.md](ROADMAP.md): V5 is `Done`, gap 7 is closed, and gap 6 and
+  the collar-backend protocol row of the trust model cite the TLA+ model.
+  [README.md](README.md) links [formal/](formal/README.md) from the status
+  and "Device protocol" paragraphs ([#28]).
 
 ### Removed
 
@@ -842,7 +896,10 @@ order, and [#24] (`cf0e034`) between `4aaaf5d` and `6edd88a`. They change
 only documentation (and, in [#19], CAD files and an image), with no tests,
 image size, or CI jobs, so they have no rows. All three CI jobs are green on
 `c3b55e1` and `301354a`, and all four on `cf0e034`. From `5f8f646` ([#23])
-on, CI has four jobs; the last column gives the red ones by name.
+on, CI has four jobs; the last column gives the red ones by name. The last
+row, V5 ([#28]), is not merged yet. V5 changes no firmware or backend code,
+so its test and image cells were not re-counted; its TLC counts are listed
+below the table.
 
 | Merge commit | PR | Firmware host tests | Property tests | Power-loss crash replays | Xtensa image in `app0` (3,145,728 B) | Backend unit tests | CI jobs |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -862,6 +919,7 @@ on, CI has four jobs; the last column gives the red ones by name.
 | `178098a` | [#26] `host-sim` owner sessions | 508 + 9 doctests | 55 (none added) | unchanged | unchanged | 301 | 4, green |
 | `4aaaf5d` | [#25] `DEMO_MODE` production guard | unchanged | unchanged | unchanged | unchanged | 303 | 4, green |
 | `6edd88a` | [#27] M6 (software half) | 559 + 10 doctests | 55 (none added) | 2 x 6,702, plus 2 x 906 over `config`, plus 2 x 42 over `otadata` | 706,144 B (22.45 %) | 303 | 4: `firmware-host` green; `backend-unit`, `backend-e2e`, and `vopr-e2e` red (Docker Hub pull failure) |
+| `feat/formal-tla-v5` (not merged) | [#28] V5 TLA+ model | not re-counted (no firmware change) | not re-counted | not re-counted | not re-counted | not re-counted (no backend change) | 5 plus the nightly workflow (`formal-tla` added); `formal-tla` not yet run on GitHub Actions |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
@@ -884,7 +942,8 @@ added 7 `host-sim` tests. M6 ([#27]) added 51 firmware tests (27 in
 `storage`, 17 in `sim7080g`, 7 in `host-sim`), 1 doctest (in `storage`), and
 no property tests to the 508 + 9 doctests at `4aaaf5d`, and the image grew
 by 24,496 B (+0.78 percentage points of `app0`) over the M5 image
-(681,648 B), which [#26] and [#25] left unchanged. From the backend
+(681,648 B), which [#26] and [#25] left unchanged. V5 ([#28]) adds no
+firmware or backend test; it adds the CI job `formal-tla`. From the backend
 prototype to migrations, the
 backend gained 43 tests; B1 added 78 more, V2 21, owner auth and the
 community API ([#20]) 69, the community map UI and demo accounts ([#21]) 3,
@@ -893,6 +952,44 @@ computed from the byte counts, not from the rounded percentages.
 
 Where each number comes from:
 
+- **TLC model checking on the V5 branch ([#28]):** measured by running
+  `docker build -t pet-tracker-formal formal && docker run --rm
+  pet-tracker-formal` locally, with `tla2tools.jar` v1.7.4
+  (`TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)`) on the Eclipse
+  Temurin 21 JRE. The whole run took 62.5 s; two re-runs after the
+  documentation was updated reproduced every count of states generated and
+  distinct states exactly (61.2 s and 60.5 s), and every depth but one (see
+  below).
+  - Main model `PetTrackerProtocol.cfg`: passed, with 907,502 states
+    generated, 189,295 distinct states, state graph depth 31, in 12.2 s.
+  - 8/8 broken variants rejected with exactly their expected violation
+    (distinct states, depth, time):
+    - `drop_on_transient` (`EnableKeepOnTransient`): `EventuallyStored`;
+      527,167, 32, 23.6 s;
+    - `no_batch_validation` (`EnableBatchValidation`):
+      `NoFabricatedTelemetry`; 21, 4, 0.6 s;
+    - `no_config_on_409` (`EnableConfigOn409`): `ConfigConverges`;
+      227,098, 36, 11.7 s;
+    - `no_dedupe` (`EnableDedupe`): `NoDuplicateTelemetry`; 170, 6, 0.6 s;
+    - `no_malformed_isolation` (`EnableMalformedIsolation`):
+      `NoValidFixDiscarded`; 808, 8, 0.7 s;
+    - `no_stale_battery_guard` (`EnableStaleBatteryGuard`):
+      `BatteryAlertIntegrity`; 3,009, 10, 0.8 s;
+    - `no_stale_geofence_guard` (`EnableStaleGeofenceGuard`):
+      `GeofenceAlertIntegrity`; 2,999, 10, 0.8 s;
+    - `non_monotonic_config` (`EnableMonotonicConfig`):
+      `ConfigVersionMonotonic`; 9,270, 11, 0.9 s.
+  - 1/1 known firmware gap reproduced: `gap6_one_request_per_wake`
+    (`MaxRequestsPerWake = 1`, every guard enabled) still violates
+    `EventuallyStored`; 156,276, 24, 10.0 s.
+
+  The states generated and the distinct states are deterministic: liveness
+  is checked once on the complete state graph, and the variants that stop
+  at an invariant violation run with one worker. The depth of a complete
+  exploration with several workers is not: `no_config_on_409` reported 36
+  in five runs (one of them with a single worker, which gives the shortest
+  paths) and 37 in both re-runs, because a worker can reach a state first
+  by a longer path. The times vary too.
 - **Firmware tests at `6edd88a` ([#27]):** measured for this changelog by
   running `cargo test --workspace --locked` on the host (rustc 1.99.1) in
   this sync's working tree, whose `firmware/` and `protocol/` trees are
@@ -1166,7 +1263,10 @@ Where each number comes from:
   and `vopr-nightly.yml` were taken from the YAML and executed locally
   against the isolated Compose project, with only the project name and port
   rewritten. The nightly's input validation and its failure summary (on a
-  synthetic failing log) were checked the same way. Of the docs-only
+  synthetic failing log) were checked the same way. The `formal-tla` job
+  from [#28] (not merged) has not run on GitHub Actions: its image was
+  built and run locally with `docker build` and `docker run`, not through
+  the workflow. Of the docs-only
   merges, `2a0f9ec` ([#9]), `4756254` ([#11]), and `476661b` ([#12]) are
   green. The run for `2f072d2` ([#10]) was cancelled while still pending,
   superseded under the workflow's `concurrency` group by the run for
@@ -1268,3 +1368,4 @@ Where each number comes from:
 [#25]: https://github.com/lambdaclass/pet-tracker/pull/25
 [#26]: https://github.com/lambdaclass/pet-tracker/pull/26
 [#27]: https://github.com/lambdaclass/pet-tracker/pull/27
+[#28]: https://github.com/lambdaclass/pet-tracker/pull/28

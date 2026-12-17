@@ -2,7 +2,10 @@
 
 An audit of how the `pet-tracker` community pet map exposes owners' home locations, and a proposed defense-in-depth design that protects homes without emptying the map of the local community it exists to build.
 
-> **Status:** working research document. §2 audits the community map as implemented in [`backend/`](../backend/README.md) on `main` (`6edd88a`). The community code landed in [#20] (API) and [#21] (UI and simulator) and has not changed since. §3 to §7 propose a defense-in-depth architecture against other users and scrapers. **Nothing proposed in §3 to §7 is implemented.** No migration, module, test, or UI element named there exists on the current tree unless a link to it is given.
+> **Status:** working research document. §2 audits the community map as implemented in [`backend/`](../backend/README.md) on `main` (`6edd88a`), before any of the defense below: the community code landed in [#20] (API) and [#21] (UI and simulator), and §2's `[Code]` line references are to that tree. §3 to §7 propose a defense-in-depth architecture against other users and scrapers, rolled out in three phases (§5.1).
+>
+> - **P0 landed in [#34]:** migration [`007_community_privacy_hardening.sql`](../backend/priv/migrations/007_community_privacy_hardening.sql), checked by [`backend/scripts/privacy_probe.py`](../backend/scripts/privacy_probe.py) `--verify` in CI `backend-e2e`. It closes V1 and V5, and the V4 and V6 items listed for P0 in §5.1.
+> - **P1 and P2 are not built.** They are planned, with their product decisions confirmed in §7, and paused while work focuses on the physical device. No migration, module, test, or UI element proposed for P1 or P2 exists on the current tree unless a link to it is given.
 >
 > **Provenance tags:**
 >
@@ -15,7 +18,7 @@ An audit of how the `pet-tracker` community pet map exposes owners' home locatio
 >
 > - [backend-and-database.md](backend-and-database.md): why the stack is Gleam, PostGIS, and TimescaleDB.
 > - [power-budget.md](power-budget.md#25-home-offload-rev-1): the home-offload radio scans that §6 reuses.
-> - [ROADMAP.md](../ROADMAP.md): B2 (rate limiting, still open), B4 (retention), V3 (fail-closed mutants), and the "Enforced by construction" column of the trust model.
+> - [ROADMAP.md](../ROADMAP.md): B5 (this rollout), B2 (rate limiting, still open), B4 (retention), V3 (fail-closed mutants), and the "Enforced by construction" column of the trust model.
 > - [backend/README.md](../backend/README.md): `SECRET_KEY_BASE` and the community map demo.
 
 ## Executive summary
@@ -40,7 +43,7 @@ However, the community code has **six attack vectors** that let an authenticated
 3. **Outside-home obfuscation.** The grid is an owner-keyed secret-origin hexagonal grid of about 300 m, written in pure Gleam. Each cell has one static, owner-keyed anchor point, never re-jittered. Timestamps are coarsened to 15 minutes, publication is delayed 15 minutes, and a frame is published only when something visible changed.
 4. **Materialized community projection and anti-scraping hardening.** The community read path queries only precomputed public columns, which **removes V1 by construction**. Visibility becomes opt-in (`lost_only` by default), WebSockets are scoped to the viewport, and rate limits close the open B2 gap.
 
-The first phase (P0, §5) closes the two critical leaks, V1 and V5, without any new product surface. It materializes the projection, decouples Lost from Live, flips the default, and removes the jitter rotation and duplicate frames.
+The first phase (P0, §5) closes the two critical leaks, V1 and V5, without any new product surface. It materializes the projection, decouples Lost from Live, flips the default, and removes the jitter rotation and duplicate frames. P0 landed in [#34]; P1 and P2 are planned.
 
 ## 1. Product goals, threat model, and privacy objectives
 
@@ -509,10 +512,12 @@ To reach ROADMAP's **"Enforced by construction"** column (a database constraint 
 
 ### 4.6 Architecture and schema sketch `[Proposed]`
 
-**Migration sketch.** This is *not implemented*. Names and bounds are illustrative, and idempotency guards (`DO` blocks for constraints) are omitted.
+**Migration sketch.** This is *not implemented* as written. Names and bounds are illustrative, and idempotency guards (`DO` blocks for constraints) are omitted.
+
+**Migration numbering.** The sketch was written as `005`, but `005` and `006` went to polygon safe zones ([#29]) and alert deliveries ([#32]). P0 shipped in [#34] as [`007_community_privacy_hardening.sql`](../backend/priv/migrations/007_community_privacy_hardening.sql): the `lost_only` default, the explicit lost columns, `devices_lost_state`, `devices_private_never_published`, the `community_*` projection (which also stores `community_lat`, `community_lng`, and `community_is_approximate`), and the index swap. The rest of the sketch (`owner_privacy_zones`, the zone-state columns, `devices_coarse_community_time`, and `community_pending_updates`) is P1, migration `008` or later; P2 is `009` or later.
 
 ```sql
--- 005 (PROPOSED): owner privacy zones, explicit lost state, materialized community projection.
+-- PROPOSED (numbering: see the note above): owner privacy zones, explicit lost state, materialized community projection.
 
 CREATE TABLE IF NOT EXISTS owner_privacy_zones (
     owner_id      UUID PRIMARY KEY REFERENCES owners (id) ON DELETE CASCADE,
@@ -575,7 +580,7 @@ CREATE INDEX IF NOT EXISTS idx_community_pending_updates_due
     ON community_pending_updates (publish_at, device_id);
 ```
 
-Note that `004` named its GiST index on `last_location` `idx_devices_community_location_gist`. The proposal drops it and uses a distinct name for the new one, so the two are never confused.
+Note that `004` named its GiST index on `last_location` `idx_devices_community_location_gist`. The proposal drops it and uses a distinct name for the new one, so the two are never confused; `007` does exactly this.
 
 **Ingestion and delayed-publication flow:**
 
@@ -658,17 +663,17 @@ These risks remain and should be stated, not hidden:
 
 ### 5.1 Phases
 
-| Phase | Items | Main code touchpoints | Closes |
-| --- | --- | --- | --- |
-| **P0: immediate hardening (critical leaks first)** | **(1)** Materialize `community_location` / `community_recorded_at`, still using today's 150 m cell, and make `list_visible` read only them. This kills the `LIMIT` oracle. **(2)** Decouple `is_lost` from `tracking_mode = live`: explicit state, confirmation, TTL. **(3)** Default `map_visibility` to `lost_only`, plus the existing-device sub-decision. **(4)** Remove the 15-minute jitter rotation: a static anchor per (owner, cell), keyed by `owner_id`. **(5)** No frame when the published state is unchanged. | `db/community.gleam`, `handlers/community.gleam`, `domain/community.gleam`, `ingest.gleam`, `handlers/telemetry.gleam`, `handlers/devices.gleam`, `domain/device.gleam`, migration `005`, `app.js` | V1, V5, V4, V6 (default and cadence) |
-| **P1: core home protection** | Owner-scoped asymmetric Home Privacy Zones with hysteresis; Home Guard; owner-keyed offset hex grid (R_hex = 300 m) outside home; 15-minute temporal coarsening and 15-minute publication delay (community ticker actor) | New `domain/privacy_zone.gleam` and `domain/hex_grid.gleam`, `owner_privacy_zones`, ticker actor in the supervision tree, `community.js`, zone onboarding | V2, V3, V6 (absence) |
-| **P2: community belonging and anti-scraping** | Neighborhood roster for pets at home; automatic nighttime home-cluster prompt; viewport-scoped WebSockets and rate limits (B2); optional park and POI snapping; optional k ≥ 5 heatmaps; community handle instead of `owner_display_name`; freshness cutoff | `pubsub.gleam` (geo filter), `ws.gleam` (inbound viewport message), rate-limit middleware in `web.gleam`, OSM POI and neighborhood data, `community.js` | V6 (fan-out, linkage), G7 |
+| Phase | Status | Items | Main code touchpoints | Closes |
+| --- | --- | --- | --- | --- |
+| **P0: immediate hardening (critical leaks first)** | `Done (#34)` | **(1)** Materialize `community_location` / `community_recorded_at`, still using today's 150 m cell, and make `list_visible` read only them. This kills the `LIMIT` oracle. **(2)** Decouple `is_lost` from `tracking_mode = live`: explicit state, confirmation, TTL. **(3)** Default `map_visibility` to `lost_only`, plus the existing-device sub-decision. **(4)** Remove the 15-minute jitter rotation: a static anchor per (owner, cell), keyed by `owner_id`. **(5)** No frame when the published state is unchanged. | `db/community.gleam`, `handlers/community.gleam`, `domain/community.gleam`, `ingest.gleam`, `handlers/telemetry.gleam`, `handlers/devices.gleam`, `domain/device.gleam`, migration [`007`](../backend/priv/migrations/007_community_privacy_hardening.sql) (planned as `005`), `app.js` | V1, V5, V4, V6 (default and cadence) |
+| **P1: core home protection** | `Planned` | Owner-scoped asymmetric Home Privacy Zones with hysteresis; Home Guard; owner-keyed offset hex grid (R_hex = 300 m) outside home; 15-minute temporal coarsening and 15-minute publication delay (community ticker actor) | New `domain/privacy_zone.gleam` and `domain/hex_grid.gleam`, `owner_privacy_zones`, ticker actor in the supervision tree, `community.js`, zone onboarding, migration `008` or later | V2, V3, V6 (absence) |
+| **P2: community belonging and anti-scraping** | `Planned` | Neighborhood roster for pets at home; automatic nighttime home-cluster prompt; viewport-scoped WebSockets and rate limits (B2); optional park and POI snapping; optional k ≥ 5 heatmaps; community handle instead of `owner_display_name` (shipped early, in P0: `owners.community_handle`, [#34]); freshness cutoff | Migration `009` or later, `pubsub.gleam` (geo filter), `ws.gleam` (inbound viewport message), rate-limit middleware in `web.gleam`, OSM POI and neighborhood data, `community.js` | V6 (fan-out, linkage), G7 |
 
 P0 is deliberately small. Items (1), (2), and (4) change no visible UI except the Lost confirmation. Item (3) changes only a default.
 
 ### 5.2 Adversarial verification matrix
 
-This matches the rigor of `pet-tracker`'s V3 and V4: each property gets a check that fails when the property breaks, and each check is proven to fail by a mutant. All tests below are **proposed**.
+This matches the rigor of `pet-tracker`'s V3 and V4: each property gets a check that fails when the property breaks, and each check is proven to fail by a mutant. Since [#34], T1 and the P0 parts of T2, T4, T5, T6, and T7 run in CI: `community_test` in `backend-unit`, and `privacy_probe.py --verify` (T1, T5, T6, T7) in `backend-e2e`. The P1 and P2 parts, T3, T8, and the T9 mutants are still **proposed**.
 
 | ID | Test | Asserts | Kind and CI job | Phase |
 | --- | --- | --- | --- | --- |
@@ -698,6 +703,15 @@ If the threat model expands, these are the next layers, each a separate project:
 
 ## 7. Open product and engineering decisions
 
+**Confirmed decisions for P1 and P2.** The team has confirmed:
+
+1. **Home state on the community map (row 1): (a).** Inside the Home Privacy Zone the street-map pin is fully suppressed, and the pet appears only on a static **Neighborhood Roster**: no live occupancy, no wake timestamps, and owners merged until `k >= 5` (§4.2). P2.
+2. **Lost mode Home Guard (§4.3).** Exact location is held inside the Home Privacy Zone, with an **explicit per-incident override** after a warning, and exact broadcast is **paused automatically** if the pet re-enters R_in. P1.
+3. **Owner identity on the community map (row 4): optional community handle**, pet name only by default. Already shipped in P0 as `owners.community_handle` ([#34]).
+4. **Rollout: three PRs.** P0 `Done (#34)`, P1 `Planned`, P2 `Planned` (§5.1).
+
+Rows 2, 3, and 5, and the other decisions listed under the table, are not separately confirmed; the P1 plan in [ROADMAP.md](../ROADMAP.md) B5 uses their recommended defaults.
+
 | # | Decision | Options | Trade-offs | Recommended default |
 | --- | --- | --- | --- | --- |
 | 1 | Home state on the community map | (a) Full pin suppression + ambient neighborhood roster; (b) a macro-cell anchor pin at the neighborhood level | (a) Strongest privacy, but needs roster UI and neighborhood data. (b) Keeps pets "on the map", but a nightly anchor is a coarse home marker, and a roster without live state conveys belonging just as well. | **(a)** suppression + roster, with no live home state |
@@ -706,7 +720,7 @@ If the threat model expands, these are the next layers, each a separate project:
 | 4 | Owner identity on the community map | Full `owner_display_name`; pet-only; optional community handle (first name or nickname) | The full name enables doxxing and household linkage. Pet-only maximizes privacy but weakens "who are my neighbors". A handle is the owner's choice. | **Optional community handle**, pet-only by default |
 | 5 | Outside-home spatial grid | Pure-Gleam owner-keyed offset hexagons; PostGIS with `h3-pg`; an H3 NIF | Pure Gleam: secret per-owner edges, no native dependency, about 100 lines. H3: standard ids and a public grid, but a C extension or NIF and public edges. | **Pure-Gleam owner-keyed hexagons** for per-pet projection; H3 only for future aggregates (M5) |
 
-Other decisions raised in this document: R_hex = 300 m or 400 m (§4.4); the treatment of existing `community` devices in P0 (§4.5); the lost-pet visibility radius (25 km) and TTL (24 h) (§4.3); and whether community access requires account age or a verified email (§4.5).
+Other decisions raised in this document: R_hex = 300 m or 400 m (§4.4); the treatment of existing `community` devices in P0 (§4.5; resolved in [#34]: `007` downgrades them to `lost_only`); the lost-pet visibility radius (25 km) and TTL (24 h) (§4.3; [#34] shipped the TTL, 24 h by default); and whether community access requires account age or a verified email (§4.5).
 
 ## 8. References
 
@@ -726,3 +740,6 @@ Other decisions raised in this document: R_hex = 300 m or 400 m (§4.4); the tre
 
 [#20]: https://github.com/lambdaclass/pet-tracker/pull/20
 [#21]: https://github.com/lambdaclass/pet-tracker/pull/21
+[#29]: https://github.com/lambdaclass/pet-tracker/pull/29
+[#32]: https://github.com/lambdaclass/pet-tracker/pull/32
+[#34]: https://github.com/lambdaclass/pet-tracker/pull/34

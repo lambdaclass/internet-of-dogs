@@ -1,4 +1,4 @@
--- 005: community map privacy hardening (P0 of research/location-privacy.md).
+-- 007: community map privacy hardening (P0 of research/location-privacy.md).
 --
 -- - owners.community_handle: an optional public name shown next to an
 --   owner's pets on the community map instead of the account's display

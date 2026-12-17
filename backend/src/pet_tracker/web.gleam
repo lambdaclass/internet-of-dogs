@@ -14,6 +14,7 @@ import gleam/uri
 import pet_tracker/db.{type DbError}
 import pet_tracker/db/devices
 import pet_tracker/db/owners
+import pet_tracker/delivery_worker
 import pet_tracker/domain/device.{type Device}
 import pet_tracker/domain/owner.{type Owner, type Session, Session}
 import pet_tracker/domain/session_token
@@ -36,6 +37,16 @@ pub type Context {
     demo_mode: Bool,
     /// Whether the session cookie carries the `Secure` attribute.
     cookie_secure: Bool,
+    /// The alert delivery worker; telemetry handlers wake it up after
+    /// storing alerts.
+    delivery_worker: Subject(delivery_worker.Message),
+    /// The base64url VAPID public key browsers subscribe with, `None` when
+    /// Web Push is disabled.
+    vapid_public_key: Option(String),
+    /// Whether webhook URLs and push endpoints may use `http://`.
+    allow_insecure_delivery_urls: Bool,
+    /// Attempts per alert delivery before it is dead lettered.
+    delivery_max_attempts: Int,
   )
 }
 
@@ -120,6 +131,7 @@ pub fn database_error(error: DbError) -> Response {
   case error {
     db.NotFound -> not_found("Not found")
     db.Conflict -> conflict("Conflict")
+    db.InvalidGeometry(message) -> bad_request(message)
     db.QueryFailed(error) -> {
       wisp.log_error("Database query failed: " <> string.inspect(error))
       error_response(500, "Internal server error")

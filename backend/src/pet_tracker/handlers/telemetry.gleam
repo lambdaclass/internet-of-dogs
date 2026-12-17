@@ -4,6 +4,7 @@ import gleam/option.{None, Some}
 import gleam/time/timestamp
 import pet_tracker/db
 import pet_tracker/db/telemetry as telemetry_db
+import pet_tracker/delivery_worker
 import pet_tracker/domain/alert
 import pet_tracker/domain/device_config
 import pet_tracker/domain/device_token
@@ -29,6 +30,7 @@ pub fn create(request: Request, context: Context) -> Response {
     device_token.from_headers(request.headers),
     secret_key_base: context.secret_key_base,
     now:,
+    delivery_max_attempts: context.delivery_max_attempts,
   ))
   let config = #("config", device_config.to_json(outcome.config))
   case outcome.accepted {
@@ -64,6 +66,7 @@ pub fn create_batch(request: Request, context: Context) -> Response {
     device_token.from_headers(request.headers),
     secret_key_base: context.secret_key_base,
     now:,
+    delivery_max_attempts: context.delivery_max_attempts,
   ))
   let counts = [
     #("accepted", json.int(list.length(outcome.accepted))),
@@ -123,10 +126,21 @@ pub fn create_batch(request: Request, context: Context) -> Response {
 /// sanitized projection, or `community_pet_removed`). A non-lost pet that
 /// stays in its cell publishes no community event at all. Devices without an
 /// owner publish nothing.
+///
+/// If the upload raised alerts, the delivery worker is woken up to send
+/// their Web Push and webhook deliveries, enqueued by the same transaction.
 fn publish(context: Context, outcome: Outcome, device_id: uuid.Uuid) -> Nil {
   case outcome.owner_id {
     None -> Nil
     Some(owner_id) -> {
+      case
+        list.any(outcome.accepted, fn(ingested) {
+          ingested.alerts_triggered != []
+        })
+      {
+        True -> delivery_worker.notify(context.delivery_worker)
+        False -> Nil
+      }
       list.each(outcome.accepted, fn(ingested) {
         pubsub.publish(
           context.pubsub,

@@ -32,16 +32,35 @@ pub fn message_test() {
       ExitedSafeZone,
       device_name: "Luna",
       zone_name: "Home Yard",
-      distance_m: 312.46,
+      distance: alert.FromCenter(312.46),
     )
     == "Luna left safe zone 'Home Yard' (312.5 m from center)"
   assert alert.message(
       EnteredSafeZone,
       device_name: "Luna",
       zone_name: "Home Yard",
-      distance_m: 42.0,
+      distance: alert.FromCenter(42.0),
     )
     == "Luna entered safe zone 'Home Yard' (42.0 m from center)"
+}
+
+pub fn polygon_message_test() {
+  // Outside a polygon, distance_m is the distance to its nearest edge.
+  assert alert.message(
+      ExitedSafeZone,
+      device_name: "Luna",
+      zone_name: "Park",
+      distance: alert.FromBoundary(137.04),
+    )
+    == "Luna left safe zone 'Park' (137.0 m outside the boundary)"
+  // Inside it is 0, so an entry reads without a distance.
+  assert alert.message(
+      EnteredSafeZone,
+      device_name: "Luna",
+      zone_name: "Park",
+      distance: alert.FromBoundary(0.0),
+    )
+    == "Luna entered safe zone 'Park' (inside the boundary)"
 }
 
 pub fn to_json_with_deleted_zone_test() {

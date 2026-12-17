@@ -151,6 +151,7 @@ fn describe(error: db.DbError) -> String {
   case error {
     db.NotFound -> "not found"
     db.Conflict -> "conflict"
+    db.InvalidGeometry(message) -> "invalid geometry: " <> message
     db.QueryFailed(_) -> "query failed"
   }
 }

@@ -65,7 +65,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Short delivery retry settings so verify_deliveries.py sees retries,
+      # backoff and dead letters within seconds.
       - name: Start the stack
+        env:
+          DELIVERY_RETRY_BASE_MS: 150
+          DELIVERY_POLL_MS: 100
+          DELIVERY_MAX_ATTEMPTS: 3
         run: docker compose up --build -d --wait
 
       - name: Verify migrations and schema
@@ -86,7 +92,8 @@ jobs:
           expect "schema_migrations matches priv/migrations" "$actual" "$expected"
           for version in 001_initial_schema 002_drop_redundant_telemetry_index \
             003_device_config_auth_and_battery_alerts 004_owners_sessions_and_community_map \
-            005_community_privacy_hardening; do
+            005_polygon_safe_zones 006_alert_deliveries_push_and_webhooks \
+            007_community_privacy_hardening; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -103,8 +110,20 @@ jobs:
             "owner_sessions,owners"
           expect "devices has the owner and community map columns" \
             "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'devices' AND column_name IN ('owner_id', 'map_visibility', 'approximate_location', 'last_lat', 'last_lng', 'last_location', 'last_recorded_at')")" 7
+          expect "safe_zones has the shape and boundary columns" \
+            "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'safe_zones' AND column_name IN ('shape', 'boundary')")" 2
+          expect "safe_zones circle fields are nullable for polygons" \
+            "$(q "SELECT string_agg(column_name || '=' || is_nullable, ',' ORDER BY column_name) FROM information_schema.columns WHERE table_name = 'safe_zones' AND column_name IN ('center', 'center_lat', 'center_lng', 'radius_m', 'shape')")" \
+            "center=YES,center_lat=YES,center_lng=YES,radius_m=YES,shape=NO"
+          expect "safe_zones_shape_fields_check and idx_safe_zones_boundary_gist exist" \
+            "$(q "SELECT (SELECT count(*) FROM pg_constraint WHERE conname = 'safe_zones_shape_fields_check') + (SELECT count(*) FROM pg_indexes WHERE indexname = 'idx_safe_zones_boundary_gist')")" 2
+          expect "push_subscriptions, webhooks and alert_deliveries exist" \
+            "$(q "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('push_subscriptions', 'webhooks', 'alert_deliveries')")" \
+            "alert_deliveries,push_subscriptions,webhooks"
+          expect "alert_deliveries indexes and unique key exist" \
+            "$(q "SELECT (SELECT count(*) FROM pg_indexes WHERE indexname IN ('idx_alert_deliveries_pending', 'idx_alert_deliveries_owner_created', 'idx_push_subscriptions_owner', 'idx_webhooks_owner')) + (SELECT count(*) FROM pg_constraint WHERE conrelid = 'alert_deliveries'::regclass AND contype = 'u')")" 5
 
-          # 005: community sharing is opt-in, Lost is explicit, and the
+          # 007: community sharing is opt-in, Lost is explicit, and the
           # community read path has its own materialized projection whose
           # GiST index replaces the one on the real last_location.
           expect "devices.map_visibility defaults to lost_only" \
@@ -155,6 +174,15 @@ jobs:
       # frame (T7).
       - name: Run the community privacy probe
         run: python3 scripts/privacy_probe.py --verify
+
+      # A fake receiver on the runner (reached from the API container as
+      # host.docker.internal) checks webhook HMAC-SHA256 signatures, VAPID
+      # and RFC 8291 Web Push, retries with backoff, dead letters, 410 Gone
+      # cleanup, exactly-once processing by alert id, and tenant isolation.
+      - name: Verify Web Push and webhook alert delivery
+        run: |
+          python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \
+            --receiver-host host.docker.internal
 
       - name: Restart the API and verify migrations are idempotent
         run: |

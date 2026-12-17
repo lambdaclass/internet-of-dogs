@@ -1730,6 +1730,35 @@ input:disabled {
   margin-top: 4px;
 }
 
+.segmented.segmented--shape {
+  grid-template-columns: 1fr 1fr;
+}
+
+/* Locked on edit: the zone's own shape stays readable, the other one fades. */
+.segmented--shape button:disabled {
+  cursor: not-allowed;
+}
+
+.segmented--shape button:disabled:not([aria-pressed="true"]) {
+  opacity: 0.45;
+}
+
+.zone-form__coords output {
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+}
+
+.zone-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.zone-tools .btn {
+  flex: 1 1 auto;
+}
+
 /* Bottom overlays: drawing banner and playback bar */
 
 .map-bottom {
@@ -2035,6 +2064,65 @@ input:disabled {
   border: 2px solid #fff;
   border-radius: 50%;
   box-shadow: 0 0 0 1px rgb(15 23 42 / 0.2);
+}
+
+/* Polygon editor handles: points (the first one closes the shape) and "+"
+   handles that insert a point on an edge. */
+.zone-vertex-icon {
+  background: transparent;
+  border: none;
+}
+
+.zone-vertex {
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  margin: 2px;
+  border: 3px solid;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px rgb(15 23 42 / 0.35);
+  cursor: grab;
+}
+
+.zone-vertex:active {
+  cursor: grabbing;
+}
+
+.zone-vertex--first {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+
+.zone-vertex--closable {
+  box-shadow:
+    0 0 0 4px rgb(37 99 235 / 0.3),
+    0 1px 4px rgb(15 23 42 / 0.35);
+  cursor: pointer;
+  animation: pop 0.25s ease-out;
+}
+
+.zone-midpoint {
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border: 1px solid rgb(15 23 42 / 0.25);
+  border-radius: 50%;
+  background: rgb(255 255 255 / 0.92);
+  color: #0f172a;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 14px;
+  text-align: center;
+  box-shadow: 0 1px 3px rgb(15 23 42 / 0.3);
+  cursor: copy;
+  user-select: none;
+}
+
+.zone-midpoint:hover {
+  background: #fff;
+  color: var(--accent);
 }
 
 .lost-halo,

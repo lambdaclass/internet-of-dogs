@@ -20,6 +20,10 @@ pub type DbError {
   NotFound
   /// The write would violate a uniqueness rule.
   Conflict
+  /// The submitted geometry was rejected: PostGIS found a polygon invalid
+  /// (`ST_IsValid`, or an area outside the accepted range), or a patch set
+  /// fields of the other shape. Safe to return to API clients as a `400`.
+  InvalidGeometry(String)
   /// Any other database failure.
   QueryFailed(pog.QueryError)
 }

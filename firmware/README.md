@@ -1243,6 +1243,11 @@ on the first failed check.
 
 ### Deterministic fault simulation (`host-sim vopr`)
 
+The architecture rationale, the determinism rules, and the design trade-offs
+are in
+[research/deterministic-fault-simulation.md](../research/deterministic-fault-simulation.md);
+this section covers usage.
+
 `host-sim vopr` is milestone V4 of [../ROADMAP.md](../ROADMAP.md): a seeded,
 deterministic simulator in the style of TigerBeetle's VOPR. One `u64` seed
 fixes a whole run. The collar is the same real stack as `host-sim e2e`:

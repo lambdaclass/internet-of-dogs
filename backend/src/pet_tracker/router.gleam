@@ -11,10 +11,13 @@ import gleam/http/request
 import pet_tracker/handlers/alerts
 import pet_tracker/handlers/auth
 import pet_tracker/handlers/community
+import pet_tracker/handlers/deliveries
 import pet_tracker/handlers/devices
 import pet_tracker/handlers/health
+import pet_tracker/handlers/push
 import pet_tracker/handlers/safe_zones
 import pet_tracker/handlers/telemetry
+import pet_tracker/handlers/webhooks
 import pet_tracker/web.{type Context}
 import wisp.{type Request, type Response}
 
@@ -118,6 +121,40 @@ pub fn handle_request(request: Request, context: Context) -> Response {
       alerts.acknowledge(request, context, id, alert_id)
     ["api", "v1", "devices", _, "alerts", _, "ack"], _ ->
       web.method_not_allowed([Post])
+
+    ["api", "v1", "push", "vapid-public-key"], Get ->
+      push.vapid_public_key(request, context)
+    ["api", "v1", "push", "vapid-public-key"], _ ->
+      web.method_not_allowed([Get])
+
+    ["api", "v1", "push", "subscriptions"], Get -> push.list(request, context)
+    ["api", "v1", "push", "subscriptions"], Post ->
+      push.create(request, context)
+    ["api", "v1", "push", "subscriptions"], _ ->
+      web.method_not_allowed([Get, Post])
+
+    ["api", "v1", "push", "subscriptions", id], Delete ->
+      push.delete(request, context, id)
+    ["api", "v1", "push", "subscriptions", _], _ ->
+      web.method_not_allowed([Delete])
+
+    ["api", "v1", "webhooks"], Get -> webhooks.list(request, context)
+    ["api", "v1", "webhooks"], Post -> webhooks.create(request, context)
+    ["api", "v1", "webhooks"], _ -> web.method_not_allowed([Get, Post])
+
+    ["api", "v1", "webhooks", id], Patch ->
+      webhooks.update(request, context, id)
+    ["api", "v1", "webhooks", id], Delete ->
+      webhooks.delete(request, context, id)
+    ["api", "v1", "webhooks", _], _ -> web.method_not_allowed([Patch, Delete])
+
+    ["api", "v1", "webhooks", id, "rotate-secret"], Post ->
+      webhooks.rotate_secret(request, context, id)
+    ["api", "v1", "webhooks", _, "rotate-secret"], _ ->
+      web.method_not_allowed([Post])
+
+    ["api", "v1", "deliveries"], Get -> deliveries.list(request, context)
+    ["api", "v1", "deliveries"], _ -> web.method_not_allowed([Get])
 
     ["api", "v1", "telemetry"], Post -> telemetry.create(request, context)
     ["api", "v1", "telemetry"], _ -> web.method_not_allowed([Post])

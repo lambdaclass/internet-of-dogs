@@ -8,6 +8,7 @@ import gleam/http.{type Method, Delete, Get, Patch, Post, Put}
 import gleam/http/response
 import gleam/json
 import gleam/list
+import gleam/option.{Some}
 import gleam/string
 import pet_tracker/router
 import pet_tracker/web
@@ -19,8 +20,9 @@ const device = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
 const other = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
 
-/// No database pool or PubSub actor runs under these names, so any request
-/// that reached the database would fail with 500 instead of 401.
+/// No database pool, PubSub actor or delivery worker runs under these
+/// names, so any request that reached the database would fail with 500
+/// instead of 401.
 fn context() -> web.Context {
   web.Context(
     db: pog.named_connection(process.new_name("router_test_db")),
@@ -29,6 +31,12 @@ fn context() -> web.Context {
     secret_key_base: "router-test-secret-key-base-0123456789abcdef",
     demo_mode: False,
     cookie_secure: False,
+    delivery_worker: process.named_subject(process.new_name(
+      "router_test_delivery_worker",
+    )),
+    vapid_public_key: Some("router-test-vapid-public-key"),
+    allow_insecure_delivery_urls: False,
+    delivery_max_attempts: 5,
   )
 }
 
@@ -61,6 +69,34 @@ fn owner_routes() -> List(#(Method, String)) {
     #(Post, "/api/v1/auth/logout"),
     #(Get, "/api/v1/auth/me"),
     #(Patch, "/api/v1/auth/me"),
+    ..delivery_routes()
+  ]
+}
+
+/// The alert delivery routes (Web Push, webhooks, deliveries).
+fn delivery_routes() -> List(#(Method, String)) {
+  list.append(delivery_write_routes(), [
+    #(Get, "/api/v1/push/vapid-public-key"),
+    #(Get, "/api/v1/push/subscriptions"),
+    #(Get, "/api/v1/webhooks"),
+    #(Get, "/api/v1/deliveries"),
+    // Query parameters are not validated before authentication.
+    #(Get, "/api/v1/deliveries?status=nope&limit=0"),
+  ])
+}
+
+/// The state changing alert delivery routes.
+fn delivery_write_routes() -> List(#(Method, String)) {
+  [
+    #(Post, "/api/v1/push/subscriptions"),
+    #(Delete, "/api/v1/push/subscriptions/" <> other),
+    #(Post, "/api/v1/webhooks"),
+    #(Patch, "/api/v1/webhooks/" <> other),
+    #(Delete, "/api/v1/webhooks/" <> other),
+    #(Post, "/api/v1/webhooks/" <> other <> "/rotate-secret"),
+    // Malformed ids are not validated before authentication either.
+    #(Delete, "/api/v1/push/subscriptions/not-a-uuid"),
+    #(Patch, "/api/v1/webhooks/not-a-uuid"),
   ]
 }
 
@@ -225,4 +261,41 @@ pub fn demo_accounts_rejects_other_methods_test() {
   assert response.status == 405
   assert response.get_header(response, "allow") == Ok("GET")
   assert error_message(response) == "Method not allowed"
+}
+
+pub fn delivery_routes_reject_cross_origin_cookie_writes_test() {
+  // Checked before the session is looked up, so no database is needed.
+  let cookie = #("cookie", "pt_session=pts_" <> string.repeat("a", 64))
+  list.each(delivery_write_routes(), fn(route) {
+    let #(method, path) = route
+    let label = http.method_to_string(method) <> " " <> path
+    let response =
+      send(method, path, [cookie, #("origin", "https://evil.example")])
+    assert response.status == 403 as label
+    assert error_message(response) == "Cross-origin request rejected" as label
+  })
+}
+
+pub fn delivery_routes_answer_405_for_other_methods_test() {
+  let webhook = "/api/v1/webhooks/" <> other
+  let subscription = "/api/v1/push/subscriptions/" <> other
+  [
+    #("/api/v1/push/vapid-public-key", [Post, Put, Patch, Delete], "GET"),
+    #("/api/v1/push/subscriptions", [Put, Patch, Delete], "GET, POST"),
+    #(subscription, [Get, Post, Put, Patch], "DELETE"),
+    #("/api/v1/webhooks", [Put, Patch, Delete], "GET, POST"),
+    #(webhook, [Get, Post, Put], "DELETE, PATCH"),
+    #(webhook <> "/rotate-secret", [Get, Put, Patch, Delete], "POST"),
+    #("/api/v1/deliveries", [Post, Put, Patch, Delete], "GET"),
+  ]
+  |> list.each(fn(route) {
+    let #(path, methods, allow) = route
+    list.each(methods, fn(method) {
+      let label = http.method_to_string(method) <> " " <> path
+      let response = send(method, path, [])
+      assert response.status == 405 as label
+      assert response.get_header(response, "allow") == Ok(allow) as label
+      assert error_message(response) == "Method not allowed" as label
+    })
+  })
 }

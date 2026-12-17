@@ -13,8 +13,12 @@ map, where other owners see them at an approximate position (about 150 m). A
 pet the owner explicitly reports lost is shown at its exact position until it
 is found or the report expires; new pets appear only then (`lost_only` is the
 default). Changes are pushed live over WebSockets, and a built-in
-OpenStreetMap web map shows the collars in real time. The community map's
-threat model and hardening plan are in
+OpenStreetMap web map shows the collars in real time. Every alert is also
+delivered outside the dashboard, at least once and keyed by the alert id:
+to the owner's browsers through Web Push (VAPID, RFC 8291 encryption) and to
+the owner's webhooks as JSON signed with HMAC-SHA256, with retry backoff and
+a dead-letter state (see [Alert delivery](#alert-delivery-web-push-and-webhooks)).
+The community map's threat model and hardening plan are in
 [../research/location-privacy.md](../research/location-privacy.md); this
 backend implements its phase P0 (see
 [Sharing and the community map](#sharing-and-the-community-map)).
@@ -81,15 +85,35 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, and makes `COOKIE_SECURE` default to `true` |
 | `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported by `GET /api/v1/auth/me`; enables `GET /api/v1/auth/demo-accounts` (one-click demo logins and the user switcher in the web map). Refused with `APP_ENV=production` |
 | `COOKIE_SECURE` | `true` when `APP_ENV=production`, else `false` | `true`/`1` or `false`/`0`. Adds `Secure` to the session cookie (needed behind HTTPS) |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | unset | The Web Push key pair, unpadded base64url: the 65-byte uncompressed P-256 public point and the 32-byte private scalar. Set both or neither; the public key must belong to the private key. Unset outside production: a random pair at every start (browsers must subscribe again after a restart). Unset with `APP_ENV=production`: Web Push is disabled (`503`), webhooks still work |
+| `VAPID_SUBJECT` | `mailto:alerts@pet-tracker.local` | Contact sent to push services in every VAPID JWT (`sub`); must start with `mailto:` or `https://` |
+| `DELIVERY_RETRY_BASE_MS` | `2000` | First retry delay of an alert delivery (`50..60000`); each retry doubles it, up to 5 minutes |
+| `DELIVERY_MAX_ATTEMPTS` | `5` | Attempts per delivery before it is dead lettered (`1..20`) |
+| `DELIVERY_POLL_MS` | `1000` | How often the delivery worker looks for due retries and leftover deliveries (`50..60000`) |
+| `ALLOW_INSECURE_DELIVERY_URLS` | `true` unless `APP_ENV=production` | `true`/`1` or `false`/`0`. Whether webhook URLs and push endpoints may use `http://`; when `false` they must use `https://` |
 
 The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
-`DB_PASSWORD`, `DB_POOL_SIZE`, `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`, and
-`COOKIE_SECURE`. Empty values count as unset. An invalid value (for example
-`DEMO_MODE=yes`) or a failed production check stops the API with exit status 1
-and an `Invalid configuration: ...` message. Outside production an unset
-`SECRET_KEY_BASE` is replaced by a random key at every start, which also
-moves every approximate community position (each pet's stored anchor is
-recomputed with the new key at its next fix or sharing change).
+`DB_PASSWORD`, `DB_POOL_SIZE`, `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`,
+`COOKIE_SECURE`, and the delivery variables above. Empty values count as
+unset. An invalid value (for example `DEMO_MODE=yes`, a VAPID key of the wrong
+size, or only one of the two VAPID keys) or a failed production check stops
+the API with exit status 1 and an `Invalid configuration: ...` message.
+Outside production an unset `SECRET_KEY_BASE` is replaced by a random key at
+every start, which also moves every approximate community position (each
+pet's stored anchor is recomputed with the new key at its next fix or sharing
+change).
+
+To create a permanent VAPID key pair with OpenSSL:
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out vapid.pem
+# VAPID_PRIVATE_KEY: the 32-byte scalar inside the SEC1 DER encoding
+openssl ec -in vapid.pem -outform DER 2>/dev/null | tail -c +8 | head -c 32 \
+  | base64 | tr '/+' '_-' | tr -d '=\n'; echo
+# VAPID_PUBLIC_KEY: the 65-byte uncompressed point at the end of the public key DER
+openssl ec -in vapid.pem -pubout -outform DER 2>/dev/null | tail -c 65 \
+  | base64 | tr '/+' '_-' | tr -d '=\n'; echo
+```
 
 ## Unit tests
 
@@ -119,7 +143,9 @@ dashboard requests get `401`, runs the collar simulator with `--verify-ws` as a
 fixed owner account, runs the multi-user community simulator with `--verify`
 (see [Community map demo](#community-map-demo)), runs the community privacy
 probe with `--verify` (see [Community privacy probe](#community-privacy-probe)),
-and restarts the API. After
+runs `scripts/verify_deliveries.py` against a fake receiver on the runner (with
+`DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3`, see
+[Delivery end-to-end check](#delivery-end-to-end-check)), and restarts the API. After
 the restart it confirms that migrations are idempotent and unauthenticated
 requests still get `401`, then logs in as that owner and reads back the
 devices the simulator registered. It also checks that
@@ -187,6 +213,18 @@ stack, using only the Python standard library:
     nothing). Back to `community`, the pet returns at its approximate anchor;
     `private` removes it, and a `POST /lost` while `private` switches the
     collar to `live` but publishes nothing.
+14. Polygon safe zones, on a second (private) device it deletes at the end:
+    invalid rings get `400` (unclosed, fewer than 4 entries, more than 256, a
+    bowtie, collinear points, a repeated vertex, 180 degrees or wider, out of
+    range, larger than half the Earth according to PostGIS, `radius_m` with
+    `shape: "polygon"`, `vertices` on a circle). A concave L and a 0.2 degree
+    ring across the antimeridian near Fiji, each sent clockwise and
+    counter-clockwise, come back closed and counter-clockwise. For each, two
+    points inside, one outside (in the L's notch, ~137 m from the boundary;
+    at 179.5 degrees, ~42.6 km away) with `exited_safe_zone`, a late point
+    inside with no alert, then `entered_safe_zone`. Moving a polygon's
+    vertices resets its state (the next point is a baseline, not an exit), a
+    rename does not, and circle fields or a shape change get `400`.
 
 Around those steps it checks tenant isolation and the community map:
 
@@ -257,6 +295,12 @@ client built on the Python standard library. It:
    must have received one update and one removal, and none of Owner A's
    private events.
 
+In step 14 it also opens the polygon device's own socket and asserts that it
+received exactly that device's events, in order and identical to the REST
+responses: `device_updated`, every `safe_zone_created` / `safe_zone_updated`
+(carrying the `shape` and the closed `vertices` ring), `telemetry` and
+`safe_zone_deleted`.
+
 ## Live map
 
 Open <http://localhost:8080/>. Without a session the page shows a sign-in
@@ -285,8 +329,9 @@ internet access.
 - **Connection indicator:** shows `Live`, `Reconnecting...` (exponential
   backoff from 0.5 s up to 10 s), `Offline` (browser offline) or `Signed out`.
 - **Devices panel:** a card per device with a status badge (`Inside`,
-  `Outside`, or `No fix`), battery, distance to the nearest safe zone center,
-  and time of the last fix; `Private` and `Lost only` pets carry a chip. Click
+  `Outside`, or `No fix`), battery, distance to the nearest safe zone (from a
+  circle's center; for a polygon, `Inside` or the distance outside its
+  boundary), and time of the last fix; `Private` and `Lost only` pets carry a chip. Click
   a card to select the device and zoom to it. `Follow` (on by default) keeps
   the selected device centered as fixes arrive; dragging the map turns it off.
 - **Inspector** (selected device): tracking mode (`Eco`, `Normal`, `Live`;
@@ -294,17 +339,32 @@ internet access.
   or shares it), intervals, a separate **Lost pet** control, **Community map
   sharing** (`Community`, `Lost only`, `Private`, plus **Approximate location
   (~150 m)**, which only applies to `Community`; saved with
-  `PATCH /api/v1/devices/:id/sharing`), safe zones, token rotation, and
-  deletion. **Report Lost** asks for confirmation (explaining that other
-  users will see the exact location for 24 hours, or that a `Private` pet
-  stays hidden, and that the collar switches to Live) and then calls
-  `POST /api/v1/devices/:id/lost`; while the report is active the control
-  shows its expiry and **Mark as Found** (`DELETE .../lost`), and after it
-  expires it offers **Report Lost again**. Sharing and lost changes made in
-  another tab arrive as `device_updated` and update the controls live.
+  `PATCH /api/v1/devices/:id/sharing`), safe zones (`150 m radius` or
+  `Polygon · 5 vertices`), token rotation, and deletion. **Report Lost** asks
+  for confirmation (explaining that other users will see the exact location
+  for 24 hours, or that a `Private` pet stays hidden, and that the collar
+  switches to Live) and then calls `POST /api/v1/devices/:id/lost`; while the
+  report is active the control shows its expiry and **Mark as Found**
+  (`DELETE .../lost`), and after it expires it offers **Report Lost again**.
+  Sharing and lost changes made in another tab arrive as `device_updated` and
+  update the controls live.
 - **Map:** a colored marker per device with a details popup, the GPS trail,
-  an accuracy ring, and safe zone circles drawn at their real radius. A zone
-  is green while its device is inside it and red while it is outside.
+  an accuracy ring, and safe zones: circles at their real radius and polygons
+  along their vertices. A zone is green while its device is inside it and red
+  while it is outside.
+- **Safe zone editor** (**Safe Zone** in the inspector's zone list, or a
+  zone's pencil button): a **Circle | Polygon** shape switch, which is locked when editing an
+  existing zone. A circle is a center (click the map or drag the pin) and a
+  radius. A polygon is drawn point by point: click the map to add points
+  (**Add point at map center** works too), drag a point to move it, click
+  **+** on an edge to insert one, right-click a point to remove it, and click
+  the first point or **Close shape** to finish; **Undo point** and **Clear
+  points** start over. The outline and the vertex count update live, and a
+  ring that crosses itself, has too few points, repeats a point, has no area,
+  or spans 180 degrees or more turns red with the reason under the form and
+  cannot be saved. Errors the server returns (`400`) are shown in the same
+  place. Polygons may cross the antimeridian. Editing a polygon loads its
+  points and fits the map to them; saving sends only what changed.
 - **Community layer:** other owners' pets from `GET /api/v1/community/pets`,
   kept live by `community_pet_updated` / `community_pet_removed`. An
   approximate pet is a teal paw pin inside a dashed ~150 m circle (drawn below
@@ -575,6 +635,16 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/devices/:id/alerts/:alert_id/ack` | 200 | 400, 404 |
 | `GET` | `/api/v1/ws` | 101 (WebSocket) | 401, 403, 405, 426 |
 | `GET` | `/api/v1/devices/:id/ws` | 101 (WebSocket) | 400, 401, 403, 404, 405, 426 |
+| `GET` | `/api/v1/push/vapid-public-key` | 200 (`public_key`) | 401, 503 (Web Push disabled) |
+| `GET` | `/api/v1/push/subscriptions` | 200 (`subscriptions`) | 401 |
+| `POST` | `/api/v1/push/subscriptions` | 201 (created, or updated for the same endpoint) | 400, 401, 403, 415, 503 (Web Push disabled) |
+| `DELETE` | `/api/v1/push/subscriptions/:id` | 204 | 400, 401, 403, 404 |
+| `GET` | `/api/v1/webhooks` | 200 (`webhooks`, never the secret) | 401 |
+| `POST` | `/api/v1/webhooks` | 201 (includes `secret`, once) | 400, 401, 403, 415 |
+| `PATCH` | `/api/v1/webhooks/:id` | 200 (`name`, `url`, `active` edited; no secret) | 400, 401, 403, 404, 415 |
+| `POST` | `/api/v1/webhooks/:id/rotate-secret` | 200 (includes the new `secret`, once) | 400, 401, 403, 404 |
+| `DELETE` | `/api/v1/webhooks/:id` | 204 | 400, 401, 403, 404 |
+| `GET` | `/api/v1/deliveries` | 200 (`deliveries`, newest first) | 400 (invalid filter), 401 |
 
 A known path called with the wrong method returns `405` with an `allow` header
 (for example `allow: GET, PATCH` on `/config`). Unknown paths return `404`.
@@ -588,14 +658,17 @@ Authentication:
 - The two telemetry endpoints require the collar's device token (see
   [Collar authentication](#collar-authentication)).
 - Every other endpoint (`/api/v1/devices*`, `/api/v1/community/pets`,
-  `logout`, `me`, and both WebSockets) requires an owner session. Without one
+  `/api/v1/push/*`, `/api/v1/webhooks*`, `/api/v1/deliveries`, `logout`,
+  `me`, and both WebSockets) requires an owner session. Without one
   it returns `401 {"error": "Authentication required"}` with
   `WWW-Authenticate: Bearer`. These endpoints never accept a `ptk_` collar
   token.
 - Every `/api/v1/devices/:id...` endpoint answers a device of another owner
   exactly like a device that does not exist (`404 {"error": "Device not
   found"}`), so device ids cannot be probed. `GET /api/v1/devices` lists only
-  the caller's devices.
+  the caller's devices. Webhooks and push subscriptions of another owner
+  answer `404` the same way, and `GET /api/v1/deliveries` lists only the
+  caller's deliveries.
 
 ### Owner accounts
 
@@ -756,8 +829,21 @@ immediately. Both responses carry `Cache-Control: no-store`.
 curl -X POST http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones \
   -H 'Content-Type: application/json' \
   -d '{"name": "Home Yard", "center_lat": -34.6037, "center_lng": -58.3816, "radius_m": 150}'
-# 201 {"id":"...","device_id":"...","name":"Home Yard","center_lat":-34.6037,
-#      "center_lng":-58.3816,"radius_m":150.0,"active":true,"created_at":"..."}
+# 201 {"id":"...","device_id":"...","name":"Home Yard","shape":"circle",
+#      "center_lat":-34.6037,"center_lng":-58.3816,"radius_m":150.0,
+#      "active":true,"created_at":"..."}
+
+# A polygon: a closed ring of {lat, lng} vertices (the last one repeats the first).
+curl -X POST http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones \
+  -H 'Content-Type: application/json' \
+  -d '{"name": "Park", "shape": "polygon", "vertices": [
+        {"lat": -34.610, "lng": -58.390}, {"lat": -34.610, "lng": -58.386},
+        {"lat": -34.6085, "lng": -58.386}, {"lat": -34.6085, "lng": -58.3885},
+        {"lat": -34.606, "lng": -58.3885}, {"lat": -34.606, "lng": -58.390},
+        {"lat": -34.610, "lng": -58.390}]}'
+# 201 {"id":"...","device_id":"...","name":"Park","shape":"polygon",
+#      "vertices":[{"lat":-34.61,"lng":-58.39}, ..., {"lat":-34.61,"lng":-58.39}],
+#      "active":true,"created_at":"..."}
 
 curl http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones   # {"safe_zones": [...]}
 
@@ -769,21 +855,51 @@ curl -X PATCH http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones/$ZONE_I
 curl -X DELETE http://localhost:8080/api/v1/devices/$DEVICE_ID/safe-zones/$ZONE_ID
 ```
 
+A zone is a `circle` (the default when `shape` is omitted, so existing clients
+keep working unchanged) or a `polygon`. Responses always include `shape`, plus
+`center_lat`, `center_lng`, and `radius_m` for a circle or `vertices` for a
+polygon, never both. Sending the other shape's fields returns `400`
+(`vertices` without `shape: "polygon"`, or `center_lat`, `center_lng`,
+`radius_m` with it), as does any other `shape`.
+
 Validation rules:
 
 - `center_lat` must be in `[-90, 90]` and `center_lng` in `[-180, 180]`.
 - `radius_m` must be in `(0, 100000]` metres.
+- `vertices` must be an explicitly closed ring of 4 to 256 entries (3 to 255
+  distinct vertices plus the first one repeated at the end), with every
+  `lat` in `[-90, 90]` and `lng` in `[-180, 180]`. The ring may not repeat a
+  vertex (consecutively or anywhere else), touch or cross itself (including
+  T-junctions and edges doubling back over each other), or enclose (nearly)
+  zero area. It may cross the antimeridian (an edge whose longitudes differ by
+  more than 180 degrees goes the short way across it), but it must span less
+  than 180 degrees of longitude. PostGIS then checks the ring again
+  (`ST_IsValid`) and its area on the sphere, which must be greater than 0 and
+  less than half of the Earth's surface. A failed check is a `400` with the
+  reason, never a `500`.
+- Either orientation is accepted. Polygons are stored and returned
+  counter-clockwise (`ST_ForcePolygonCCW`), starting at the same vertex, with
+  longitudes in `[-180, 180]`.
 - Numbers may be sent as JSON integers or floats.
 
-`PATCH` accepts any non-empty subset of `name`, `center_lat`, `center_lng`,
-`radius_m`, and `active`, validated with the same rules. Unknown fields, wrong
-types, and `null` values return `400`; the read-only `id`, `device_id`, and
-`created_at` are ignored. The PostGIS `center` is recomputed from the merged
-coordinates. When the center, radius, or `active` flag changes, the zone's
-stored inside/outside state is cleared, so the next point for that zone sets a
-new baseline without an alert (a zone that moved or was re-enabled does not
-report a crossing the pet never made). A missing device or a zone of another
-device returns `404`.
+`PATCH` accepts any non-empty subset of `name`, `active`, and the current
+shape's geometry fields: `center_lat`, `center_lng`, and `radius_m` for a
+circle, `vertices` (a whole new ring) for a polygon, validated with the same
+rules. The other shape's fields return `400`. `shape` is read-only: echoing
+the current shape is allowed, changing it returns `400` (delete the zone and
+create a new one instead). Unknown fields, wrong types, and `null` values
+return `400`; the read-only `id`, `device_id`, and `created_at` are ignored.
+The PostGIS `center` (circles) or `boundary` (polygons) is recomputed from
+the merged fields. When the geometry or the `active` flag changes, the zone's
+stored inside/outside state is cleared in the same transaction, so the next
+point for that zone sets a new baseline without an alert (a zone that moved
+or was re-enabled does not report a crossing the pet never made). A missing
+device or a zone of another device returns `404`.
+
+Polygons are stored as `GEOGRAPHY(POLYGON, 4326)` in `safe_zones.boundary`
+(GIST-indexed), so their edges are great-circle arcs; over the distances of a
+safe zone they match the straight lines drawn on the map to well under a
+metre.
 
 Deleting a zone keeps its past alerts, with `safe_zone_id` set to `null`.
 
@@ -827,6 +943,12 @@ curl -X POST http://localhost:8080/api/v1/telemetry \
 }
 ```
 
+For a circle, `distance_m` is the distance to its center and the alert message
+says `(345.2 m from center)`. For a polygon, `distance_m` is `0` inside and the
+distance to the nearest edge outside, and the messages say
+`Luna left safe zone 'Park' (137.0 m outside the boundary)` and
+`Luna entered safe zone 'Park' (inside the boundary)`.
+
 `config` is the device's current configuration, piggybacked so the collar
 picks up changes on its next upload. A duplicate `(device_id, recorded_at)`
 returns:
@@ -859,8 +981,10 @@ Ingestion runs in a single transaction:
 3. Insert the point with `ON CONFLICT DO NOTHING`. A duplicate
    `(device_id, recorded_at)` returns `409`, and neither geofences nor the
    battery are evaluated again.
-4. Measure the stored point against every active safe zone with
-   `ST_DWithin` / `ST_Distance` on `geography` (metres, WGS 84).
+4. Measure the stored point against every active safe zone on `geography`
+   (metres, WGS 84): `ST_DWithin` / `ST_Distance` to the center of a circle,
+   `ST_Covers` / `ST_Distance` to the boundary of a polygon (a point on the
+   boundary is inside; `distance_m` is `0` inside a polygon).
 5. Compare the result with each zone's last known state in `safe_zone_states`:
 
    | Prior state | Observation | Effect |
@@ -1130,7 +1254,7 @@ curl -X PATCH http://localhost:8080/api/v1/devices/$DEVICE_ID/sharing \
 | `private` | Never, not even while reported lost |
 
 Sharing is opt-in: a new device is `lost_only` unless `POST /api/v1/devices`
-says otherwise, and migration `005` moved every existing `community` device
+says otherwise, and migration `007` moved every existing `community` device
 to `lost_only`. `tracking_mode` plays no part: a pet in `live` mode that is
 not reported lost is shown exactly like one in `normal` mode.
 
@@ -1258,6 +1382,196 @@ transaction whenever a stored point is newer than it. It is private: it only
 feeds the projection above, which is recomputed in the same transaction and
 published to other owners only if it changed.
 
+### Alert delivery: Web Push and webhooks
+
+Every alert (`exited_safe_zone`, `entered_safe_zone`, `low_battery`,
+`critical_battery`) is delivered to each of the owner's push subscriptions
+and active webhooks:
+
+- **Transactional outbox.** The ingestion transaction that stores an alert
+  also inserts one `pending` row per target into `alert_deliveries`, so an
+  alert is never stored without its deliveries (and never delivered if the
+  upload rolls back). After the commit, the telemetry handler wakes the
+  delivery worker.
+- **Delivery worker.** A supervised OTP actor runs a batch when woken and
+  every `DELIVERY_POLL_MS`, which also picks up retries and deliveries left
+  pending by a restart. A batch leases up to 16 due deliveries in one
+  statement (`FOR UPDATE SKIP LOCKED`, moving `next_attempt_at` 60 s ahead so
+  no other worker or API instance claims them meanwhile) and sends them
+  concurrently with OTP's `httpc` (10 s timeout, redirects never followed,
+  HTTPS peers verified against the system CA store).
+- **At least once, keyed by the alert id.** Every attempt of every channel
+  carries `X-PetTracker-Delivery-Id: <alert id>` (also `Idempotency-Key` for
+  webhooks, and the Web Push `Topic`). A response can be lost after the
+  receiver processed it, so receivers must use the alert id to process each
+  alert once.
+
+| Outcome of an attempt | Result |
+| --- | --- |
+| `2xx` | `delivered` |
+| `408`, `425`, `429`, `5xx`, or no response (connection error, timeout) | Retry after `DELIVERY_RETRY_BASE_MS × 2^(attempts − 1)` (at most 5 minutes), or after `Retry-After` seconds if that is longer. `dead_letter` once `DELIVERY_MAX_ATTEMPTS` attempts failed |
+| Web Push `404` or `410` | `dead_letter`, and the push subscription is deleted (the browser unsubscribed or it expired) |
+| `3xx` (redirects are not followed) or any other `4xx` | `dead_letter` |
+| The webhook was deleted or deactivated, or the subscription deleted, before the attempt | `dead_letter` without an attempt |
+| The URL is no longer allowed (`http://` with `ALLOW_INSECURE_DELIVERY_URLS=false`), or Web Push is disabled | `dead_letter` without an attempt |
+
+`max_attempts` is fixed per delivery from `DELIVERY_MAX_ATTEMPTS` when the
+alert is stored.
+
+#### Webhooks
+
+```sh
+curl -X POST http://localhost:8080/api/v1/webhooks -H "Authorization: Bearer $SESSION" \
+  -H 'Content-Type: application/json' \
+  -d '{"name": "Home automation", "url": "https://hooks.example.com/pet-alerts"}'
+# 201 {"id":"...","name":"Home automation","url":"https://hooks.example.com/pet-alerts",
+#      "active":true,"created_at":"...","secret":"whsec_3b1f...(64 hex digits)"}
+```
+
+- `url` must be an absolute `https://` URL (or `http://` while
+  `ALLOW_INSECURE_DELIVERY_URLS` is on) of at most 2048 characters, with a
+  host and no credentials, fragment, whitespace, or control characters.
+  `name` is 1 to 100 characters; `active` defaults to `true`.
+- The secret (`whsec_` + 64 hex digits) is returned only by `POST` and by
+  `POST /api/v1/webhooks/:id/rotate-secret` (with `Cache-Control: no-store`),
+  never by `GET` or `PATCH`. Rotating takes effect for every later attempt.
+- `PATCH /api/v1/webhooks/:id` accepts `name`, `url`, and `active`. An
+  inactive webhook gets no new deliveries; its pending ones are dead
+  lettered.
+
+Each delivery is a `POST` with `Content-Type: application/json`:
+
+```text
+X-PetTracker-Event: alert
+X-PetTracker-Delivery-Id: 5f0c...   (the alert id; also Idempotency-Key)
+X-PetTracker-Timestamp: 1765000000  (Unix seconds of this attempt)
+X-PetTracker-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>
+
+{"event":"alert","delivery_id":"5f0c...","alert":{"id":"5f0c...","device_id":"...",
+ "safe_zone_id":null,"alert_type":"low_battery","message":"Luna battery is low (15%)",
+ "latitude":-34.6037,"longitude":-58.3816,"recorded_at":"...","created_at":"...",
+ "acknowledged_at":null}}
+```
+
+The HMAC key is the whole secret string, `whsec_` prefix included. A
+receiver should recompute the signature over the raw body bytes, compare it
+in constant time, reject stale timestamps, and skip delivery ids it has
+already processed:
+
+```python
+import hashlib, hmac, time
+
+def is_authentic(secret: str, timestamp: str, signature: str, body: bytes) -> bool:
+    if abs(time.time() - int(timestamp)) > 300:
+        return False
+    mac = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256)
+    return hmac.compare_digest("sha256=" + mac.hexdigest(), signature)
+```
+
+#### Web Push
+
+The browser subscribes with the server's VAPID key and sends the result of
+`PushSubscription.toJSON()`:
+
+```sh
+curl http://localhost:8080/api/v1/push/vapid-public-key -H "Authorization: Bearer $SESSION"
+# 200 {"public_key":"BPs2jcoA1lA-..."}  -> PushManager.subscribe({applicationServerKey})
+
+curl -X POST http://localhost:8080/api/v1/push/subscriptions -H "Authorization: Bearer $SESSION" \
+  -H 'Content-Type: application/json' \
+  -d '{"endpoint": "https://push.example.net/send/abc", "expirationTime": null,
+       "keys": {"p256dh": "<base64url, 65 bytes>", "auth": "<base64url, 16 bytes>"},
+       "user_agent": "Firefox on Android"}'
+# 201 {"id":"...","endpoint":"https://push.example.net/send/abc",
+#      "user_agent":"Firefox on Android","created_at":"..."}
+```
+
+- `endpoint` follows the webhook URL rules. `keys.p256dh` must decode to a
+  point on P-256 and `keys.auth` to 16 bytes; both are stored as unpadded
+  base64url and never returned. Subscribing the same endpoint again updates
+  its keys. `user_agent` is an optional label (at most 512 characters).
+- Without VAPID keys in production, `GET /api/v1/push/vapid-public-key` and
+  `POST /api/v1/push/subscriptions` answer `503`.
+
+Each message is the webhook JSON body above, encrypted for the subscription
+(RFC 8291, `aes128gcm` content coding of RFC 8188) with a fresh P-256 key and
+salt, as one record (`rs` 4096) of at most 3993 bytes of plaintext (long alert
+messages are shortened). The request carries:
+
+```text
+Authorization: vapid t=<ES256 JWT>, k=<VAPID public key>   (RFC 8292)
+Content-Encoding: aes128gcm
+TTL: 86400
+Urgency: high
+Topic: <alert id without dashes>   (32 characters; retries replace each other at the push service)
+X-PetTracker-Delivery-Id: <alert id>
+```
+
+The JWT is signed with the VAPID private key (ES256, raw `R || S`
+signature), with `aud` set to the push endpoint's origin, `exp` 12 hours
+ahead, and `sub` set to `VAPID_SUBJECT`.
+
+#### Deliveries
+
+```sh
+curl "http://localhost:8080/api/v1/deliveries?alert_id=$ALERT_ID" -H "Authorization: Bearer $SESSION"
+```
+
+```json
+{"deliveries": [{
+  "id": "...", "alert_id": "5f0c...", "channel": "webhook", "target_id": "<webhook id>",
+  "idempotency_key": "5f0c...", "status": "delivered", "attempts": 3, "max_attempts": 5,
+  "next_attempt_at": null, "last_status_code": 200, "last_error": null,
+  "created_at": "...", "delivered_at": "...", "dead_lettered_at": null
+}]}
+```
+
+Optional filters: `alert_id` (UUID), `status` (`pending`, `delivered`,
+`dead_letter`), and `limit` (`1..200`, default 50). `channel` is `webhook`
+or `web_push`. `next_attempt_at` is set only while a delivery is `pending`;
+`last_status_code` and `last_error` describe the latest attempt.
+
+#### Delivery end-to-end check
+
+`scripts/verify_deliveries.py` (standard library only) starts a fake
+receiver on an ephemeral port, registers two owners with a webhook and a
+push subscription each pointing at it, raises a low-battery alert for each,
+and checks five scenarios:
+
+1. Webhook retries: `500`, then `429` with `Retry-After: 0`, then `200`.
+   Every attempt has a valid HMAC-SHA256 signature, a fresh timestamp, the
+   same body, and the alert id; the receiver processes the alert exactly
+   once; the delivery is `delivered` after 3 attempts, spaced by the backoff.
+2. Web Push retries: `503`, then `201`. Every attempt has a VAPID header
+   whose `k` is the API's public key and whose ES256 JWT verifies (with
+   `aud`, `sub`, `exp` checked), `Content-Encoding: aes128gcm` with a valid
+   86-byte header and a fresh salt and key, a `TTL`, a 32-character `Topic`,
+   and the alert id; processed exactly once; `delivered` after 2 attempts.
+3. A webhook that always answers `500`: `dead_letter` after 3 attempts,
+   `last_status_code` 500.
+4. A push endpoint answering `410 Gone`: `dead_letter` after 1 attempt, and
+   the subscription is deleted.
+5. Tenant isolation: each owner gets `404` on the other's webhook and
+   subscription and sees none of its deliveries; then the webhook `PATCH`,
+   `rotate-secret`, and `DELETE` endpoints.
+
+Start the stack with short retry settings. The API container reaches the
+receiver on the Docker host as `host.docker.internal` (mapped to the host
+gateway in `docker-compose.yml`, so this also works on Linux):
+
+```sh
+DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3 \
+  docker compose up --build -d --wait
+python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \
+  --receiver-host host.docker.internal
+```
+
+Use `--receiver-host 127.0.0.1` for an API running directly on the host.
+`--max-attempts` and `--retry-base-ms` must match the API's settings, and
+the receiver listens on all interfaces unless the receiver host is loopback
+(`--bind` overrides it). Each run registers new owners, so it can be
+repeated against the same database.
+
 ## Database migrations
 
 The schema is managed by versioned SQL files in `priv/migrations/`, applied by
@@ -1283,8 +1597,10 @@ INFO Applied migration 001_initial_schema
 INFO Applied migration 002_drop_redundant_telemetry_index
 INFO Applied migration 003_device_config_auth_and_battery_alerts
 INFO Applied migration 004_owners_sessions_and_community_map
-INFO Applied migration 005_community_privacy_hardening
-INFO Database schema is up to date: 5 migration(s) applied now, 0 already applied
+INFO Applied migration 005_polygon_safe_zones
+INFO Applied migration 006_alert_deliveries_push_and_webhooks
+INFO Applied migration 007_community_privacy_hardening
+INFO Database schema is up to date: 7 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -1312,10 +1628,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/006_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/008_add_device_notes.sql`:
 
    ```sql
-   -- 006: free-form notes per device.
+   -- 008: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -1324,7 +1640,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 006_add_device_notes`.
+   reports `Applied migration 008_add_device_notes`.
 
 Rules for migration files:
 
@@ -1357,8 +1673,8 @@ Earlier versions created the schema with a first-boot script,
 created, and `docker-compose.yml` no longer mounts it. Its statements are now
 `001_initial_schema.sql`, unchanged and still idempotent, so no manual step is
 needed. On first startup against such a database, the API re-applies `001` as
-a no-op, applies `002` to `005`, and records them. Existing data is kept,
-apart from the sharing downgrade of migration `005` described below.
+a no-op, applies `002` to `007`, and records them. Existing data is kept,
+apart from the sharing downgrade of migration `007` described below.
 
 Migration `003` gives existing devices the default configuration, battery tier
 `normal`, and no token (`token_hash` is `NULL`), so their collars keep
@@ -1366,7 +1682,7 @@ uploading without a token until one is issued with `rotate-token`.
 
 Migration `004` adds owner accounts and sessions. Existing devices get
 `owner_id = NULL`, `map_visibility = 'community'` (downgraded to
-`lost_only` by `005`), and `approximate_location = true`, and their last
+`lost_only` by `007`), and `approximate_location = true`, and their last
 position is backfilled from
 their newest telemetry point. A device without an owner keeps ingesting
 telemetry, but no owner can see it (it is not listed, its endpoints return
@@ -1374,7 +1690,7 @@ telemetry, but no owner can see it (it is not listed, its endpoints return
 assign it in SQL if needed, for example
 `UPDATE devices SET owner_id = (SELECT id FROM owners WHERE email = 'me@example.com') WHERE hardware_id = 'collar-001';`.
 
-Migration `005_community_privacy_hardening` is phase P0 of
+Migration `007_community_privacy_hardening` is phase P0 of
 [../research/location-privacy.md](../research/location-privacy.md#51-phases):
 
 - **Opt-in sharing:** `devices.map_visibility` defaults to `lost_only`, and
@@ -1414,7 +1730,7 @@ Tables:
   CASCADE`; `NULL` only for devices created before `004`), `map_visibility` (`community`, `private`, or `lost_only`),
   `approximate_location`, and the real last position (`last_lat`,
   `last_lng`, a `GEOGRAPHY(POINT, 4326)` `last_location`, and
-  `last_recorded_at`), with an index on `owner_id`. Migration `005` made
+  `last_recorded_at`), with an index on `owner_id`. Migration `007` made
   `lost_only` the `map_visibility` default and added the lost report
   (`is_lost`, `lost_since`, `lost_expires_at`) and the materialized public
   projection (`community_lat`, `community_lng`, `community_location`,
@@ -1426,7 +1742,7 @@ Tables:
   `idx_devices_published_location_gist`, a partial GiST index on
   `community_location` for published devices.
 - **`owners`**: owner accounts. `email` is unique and stored lowercased;
-  `password_hash` is the PBKDF2 PHC string. Migration `005` added the
+  `password_hash` is the PBKDF2 PHC string. Migration `007` added the
   optional public `community_handle` (`NULL`, or trimmed and 1 to 40
   characters).
 - **`owner_sessions`**: the SHA-256 of each session token (primary key), its
@@ -1447,6 +1763,23 @@ Tables:
 - **`alerts`**: boundary crossings and battery alerts. Zone alerts are kept
   when their zone is deleted (`safe_zone_id` is set to `NULL`); battery alerts
   never have a zone. `acknowledged_at` is set by the ack endpoint.
+- **`push_subscriptions`** (migration `006`): an owner's browser Web Push
+  subscriptions: `endpoint`, `p256dh`, `auth` (canonical unpadded base64url),
+  optional `user_agent`. `UNIQUE (owner_id, endpoint)`; `ON DELETE CASCADE`
+  from `owners`; index on `owner_id`.
+- **`webhooks`** (migration `006`): an owner's webhooks: `name`, `url`,
+  `secret` (`CHECK (char_length(secret) >= 32)`), `active`. `ON DELETE
+  CASCADE` from `owners`; index on `owner_id`.
+- **`alert_deliveries`** (migration `006`): the delivery outbox, one row per
+  alert and target: `channel` (`web_push` or `webhook`), `target_id` (the
+  subscription or webhook; no foreign key, since it points at either table),
+  `idempotency_key` (the alert id), `status` (`pending`, `delivered`,
+  `dead_letter`), `attempts`, `max_attempts`, `next_attempt_at` (when due, or
+  the end of the worker's lease), `last_status_code`, `last_error`,
+  `delivered_at`, `dead_lettered_at`. `UNIQUE (alert_id, channel, target_id)`
+  makes enqueueing idempotent; `ON DELETE CASCADE` from `owners` and
+  `alerts`. A partial index on `(next_attempt_at, created_at) WHERE status =
+  'pending'` serves the worker, and `(owner_id, created_at DESC)` the listing.
 - **`schema_migrations`**: applied migrations (see
   [Database migrations](#database-migrations)).
 
@@ -1474,21 +1807,28 @@ backend/
 │                              # (+ --verify multi-user checks)
 ├── scripts/privacy_probe.py   # adversarial community map probe: LIMIT oracle, live
 │                              # decoupling, default visibility, duplicate frames (--verify)
+├── scripts/verify_deliveries.py # fake receiver: Web Push and webhook delivery end to end
 ├── priv/
 │   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
 │   └── static/                # live map: index.html, styles.css, app.js, auth.js (sign-in),
 │                              # community.js (community layer), api.js, ... (Leaflet + OSM)
 ├── src/
-│   ├── pet_tracker.gleam      # entrypoint: config, pog pool, migrations, then PubSub and mist
-│   ├── pet_tracker_crypto_ffi.erl  # PBKDF2-HMAC-SHA256 through OTP's crypto module
+│   ├── pet_tracker.gleam      # entrypoint: config, pog pool, migrations, then PubSub,
+│   │                          # the delivery worker and mist
+│   ├── pet_tracker_crypto_ffi.erl  # OTP crypto: PBKDF2-HMAC-SHA256, P-256 (ECDH, ES256), AES-128-GCM
+│   ├── pet_tracker_http_ffi.erl    # outgoing HTTPS POSTs through OTP's httpc (no redirects)
 │   └── pet_tracker/
 │       ├── config.gleam       # environment variables
 │       ├── domain/            # pure types, validation, JSON encoding, geofence and battery
 │       │                          # state machines, device config and token rules, owners,
-│       │                          # passwords, sessions, sharing, community projection and anchors
+│       │                          # passwords, sessions, sharing, community projection and anchors,
+│       │                          # VAPID, RFC 8291 Web Push, webhook signing, delivery retries
 │       ├── db.gleam, db/      # parameterised SQL queries per table
 │       │   └── migrations.gleam  # migration runner: discovery, statement splitter, checksums, lock
-│       ├── ingest.gleam       # transactional telemetry pipeline: auth, geofences, battery tier
+│       ├── ingest.gleam       # transactional telemetry pipeline: auth, geofences, battery tier,
+│       │                          # alert delivery outbox
+│       ├── delivery_worker.gleam  # supervised actor: sends Web Push and webhook deliveries, retries
+│       ├── http_client.gleam  # outgoing requests (the worker takes an injectable Sender)
 │       ├── pubsub.gleam       # supervised PubSub actor: events, filters, subscriber monitors
 │       ├── ws.gleam           # WebSocket routes in front of wisp (mist.websocket)
 │       ├── web.gleam          # context, middleware (owner authentication, origin checks), JSON helpers

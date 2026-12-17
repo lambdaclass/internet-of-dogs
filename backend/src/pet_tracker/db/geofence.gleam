@@ -6,17 +6,23 @@ import pet_tracker/db.{type DbError}
 import pet_tracker/domain/geofence.{
   type ZoneState, type ZoneStatus, ZoneState, ZoneStatus,
 }
+import pet_tracker/domain/safe_zone.{type Shape}
 import pet_tracker/domain/uuid.{type Uuid}
 import pog
 
 /// A stored telemetry point measured against one active safe zone, together
-/// with the zone's previously recorded state (if any).
+/// with the zone's shape and previously recorded state (if any).
 pub type Evaluation {
-  Evaluation(status: ZoneStatus, prior: Option(ZoneState))
+  Evaluation(status: ZoneStatus, shape: Shape, prior: Option(ZoneState))
 }
 
 /// Measure a stored telemetry point against every active safe zone of its
 /// device using PostGIS geography (metres, WGS 84 spheroid).
+///
+/// A circle contains the points within `radius_m` of its center, and
+/// `distance_m` is the distance from the center. A polygon covers the points
+/// inside it or on its boundary, and `distance_m` is the distance from the
+/// polygon: 0 inside, the distance to the nearest edge outside.
 pub fn evaluate(
   conn: pog.Connection,
   device_id: Uuid,
@@ -25,10 +31,17 @@ pub fn evaluate(
   pog.query(
     "SELECT sz.id::text,
             sz.name,
-            ST_DWithin(t.location, sz.center, sz.radius_m) AS inside,
-            ST_Distance(t.location, sz.center) AS distance_m,
+            CASE WHEN sz.shape = 'polygon'
+                 THEN ST_Covers(sz.boundary, t.location)
+                 ELSE ST_DWithin(t.location, sz.center, sz.radius_m)
+            END AS inside,
+            CASE WHEN sz.shape = 'polygon'
+                 THEN ST_Distance(t.location, sz.boundary)
+                 ELSE ST_Distance(t.location, sz.center)
+            END AS distance_m,
             st.is_inside,
-            st.updated_at
+            st.updated_at,
+            sz.shape
      FROM telemetry t
      JOIN safe_zones sz
        ON sz.device_id = t.device_id AND sz.active
@@ -77,13 +90,21 @@ fn evaluation_decoder() -> Decoder(Evaluation) {
     5,
     decode.optional(db.timestamptz_decoder()),
   )
+  use shape <- decode.field(6, decode.string)
   let prior = case prior_inside, prior_updated_at {
     Some(is_inside), Some(updated_at) ->
       Some(ZoneState(is_inside:, updated_at:))
     _, _ -> None
   }
-  decode.success(Evaluation(
-    status: ZoneStatus(safe_zone_id:, name:, inside:, distance_m:),
-    prior:,
-  ))
+  let evaluation = fn(shape) {
+    Evaluation(
+      status: ZoneStatus(safe_zone_id:, name:, inside:, distance_m:),
+      shape:,
+      prior:,
+    )
+  }
+  case safe_zone.shape_from_string(shape) {
+    Ok(shape) -> decode.success(evaluation(shape))
+    Error(Nil) -> decode.failure(evaluation(safe_zone.CircleShape), "Shape")
+  }
 }

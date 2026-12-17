@@ -28,6 +28,10 @@
   --live-2: #f59e0b;
   --live-bg: #fff1f2;
   --live-gradient: linear-gradient(100deg, #e11d48 0%, #f43f5e 55%, #f59e0b 100%);
+  /* Reported lost (own pets and community pins); Live is only a cadence. */
+  --lost: #dc2626;
+  --lost-dark: #b91c1c;
+  --lost-bg: #fef2f2;
   --dark: #0f172a;
   --radius: 12px;
   --radius-sm: 8px;
@@ -552,13 +556,13 @@ button:disabled {
   box-shadow: 0 0 0 1px var(--accent);
 }
 
-.device--live {
-  border-color: var(--live);
-  background: linear-gradient(180deg, var(--live-bg), #fff 70%);
-  animation: live-glow 2s ease-out infinite;
+.device--lost {
+  border-color: var(--lost);
+  background: linear-gradient(180deg, var(--lost-bg), #fff 70%);
+  animation: lost-glow 2s ease-out infinite;
 }
 
-.device--live.device--selected {
+.device--lost.device--selected {
   padding: 11px;
   border-width: 2px;
 }
@@ -672,6 +676,22 @@ button:disabled {
   box-shadow: 0 1px 6px rgb(225 29 72 / 0.35);
 }
 
+.lost-chip {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--lost);
+  color: #fff;
+  font-size: 0.64rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  line-height: 1.4;
+  box-shadow: 0 1px 6px rgb(220 38 38 / 0.35);
+}
+
 .mode-chip--eco {
   background: #ecfdf5;
   color: #047857;
@@ -722,8 +742,8 @@ button:disabled {
   background: var(--surface-2);
 }
 
-.inspector--live {
-  background: linear-gradient(180deg, var(--live-bg), var(--surface-2) 200px);
+.inspector--lost {
+  background: linear-gradient(180deg, var(--lost-bg), var(--surface-2) 220px);
 }
 
 .inspector__head {
@@ -830,7 +850,7 @@ button:disabled {
 
 .segmented {
   display: grid;
-  grid-template-columns: 0.8fr 0.95fr 1.35fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   padding: 4px;
   border: 1px solid var(--border);
@@ -1484,6 +1504,12 @@ input:disabled {
   animation: live-glow 2s ease-out infinite;
 }
 
+.live-chip--lost {
+  background: var(--lost);
+  box-shadow: 0 6px 20px rgb(220 38 38 / 0.45);
+  animation-name: lost-glow;
+}
+
 .live-chip__name {
   max-width: 160px;
   overflow: hidden;
@@ -2011,14 +2037,14 @@ input:disabled {
   box-shadow: 0 0 0 1px rgb(15 23 42 / 0.2);
 }
 
-.live-halo,
+.lost-halo,
 .playback-halo,
 .alert-pulse {
   transform-box: fill-box;
   transform-origin: center;
 }
 
-.live-halo {
+.lost-halo {
   animation: halo 1.8s ease-out infinite;
 }
 
@@ -2208,6 +2234,24 @@ input:disabled {
   }
 }
 
+@keyframes lost-glow {
+  0% {
+    box-shadow:
+      0 0 0 1px rgb(220 38 38 / 0.9),
+      0 0 0 0 rgb(220 38 38 / 0.45);
+  }
+  70% {
+    box-shadow:
+      0 0 0 1px rgb(220 38 38 / 0.9),
+      0 0 0 10px rgb(220 38 38 / 0);
+  }
+  100% {
+    box-shadow:
+      0 0 0 1px rgb(220 38 38 / 0.9),
+      0 0 0 0 rgb(220 38 38 / 0);
+  }
+}
+
 @keyframes flash {
   from {
     box-shadow: 0 0 0 3px rgb(245 158 11 / 0.7);
@@ -2249,8 +2293,8 @@ input:disabled {
     transition-duration: 0.01ms !important;
   }
 
-  /* Keep the live and playback halos visible, just static. */
-  .live-halo,
+  /* Keep the lost and playback halos visible, just static. */
+  .lost-halo,
   .playback-halo {
     animation: none !important;
     opacity: 0.5;
@@ -2875,6 +2919,11 @@ input:disabled {
   font-size: 0.8rem;
 }
 
+/* No community handle: the status badge follows the pet name directly. */
+.community-popup .popup__title + .community-badge {
+  margin-top: 6px;
+}
+
 .community-popup__footer {
   display: flex;
   align-items: center;
@@ -2954,6 +3003,190 @@ input:disabled {
 .sharing-chip--lost_only {
   background: var(--warning-bg);
   color: var(--warning);
+}
+
+/* Inspector: lost pet report ----------------------------------------------------------------------- */
+
+.lost-control {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.lost-control[aria-busy="true"] .btn {
+  animation: pending 0.9s ease-in-out infinite alternate;
+}
+
+.lost-control__pulse {
+  position: relative;
+  display: none;
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--lost);
+}
+
+.lost-control__pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--lost);
+  animation: ping 1.4s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.lost-control__text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--neutral);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.lost-control__title {
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.lost-control__actions {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.lost-control[data-state="active"] {
+  border-color: var(--lost);
+  background: var(--lost-bg);
+  animation: lost-glow 2s ease-out infinite;
+}
+
+.lost-control[data-state="active"] .lost-control__pulse {
+  display: block;
+}
+
+.lost-control[data-state="active"] .lost-control__title {
+  color: var(--lost-dark);
+}
+
+.lost-control[data-state="active"] .lost-control__detail {
+  color: #7f1d1d;
+}
+
+.lost-control[data-state="expired"] {
+  border-color: #fde68a;
+  background: var(--warning-bg);
+}
+
+.lost-control[data-state="expired"] .lost-control__title {
+  color: var(--warning);
+}
+
+.lost-control[data-state="expired"] .lost-control__detail {
+  color: #78350f;
+}
+
+/* Account bar: community handle ------------------------------------------------------------------- */
+
+.account-handle {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.account-handle__summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 10px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.account-handle__summary::-webkit-details-marker {
+  display: none;
+}
+
+.account-handle__summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
+}
+
+.account-handle__chevron {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+  transform: rotate(-45deg);
+  transition: transform 0.15s;
+}
+
+.account-handle[open] .account-handle__chevron {
+  transform: rotate(45deg);
+}
+
+.account-handle__label {
+  flex-shrink: 0;
+  color: var(--text-2);
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+.account-handle__current {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.account-handle__current.is-empty {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.account-handle[open] .account-handle__summary {
+  border-bottom: 1px solid var(--border);
+}
+
+.account-handle__form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px 10px;
+}
+
+.account-handle__row {
+  display: flex;
+  gap: 8px;
+}
+
+.account-handle__row input {
+  flex: 1;
+  min-width: 0;
+  min-height: 30px;
+  font-size: 0.82rem;
+}
+
+.account-handle__form .form-error {
+  margin: 0;
 }
 
 .dialog__note {
@@ -3201,10 +3434,6 @@ input:disabled {
   .inspector {
     padding-right: 14px;
     padding-left: 14px;
-  }
-
-  .segmented {
-    grid-template-columns: 0.8fr 1fr 1.45fr;
   }
 
   .segmented button {

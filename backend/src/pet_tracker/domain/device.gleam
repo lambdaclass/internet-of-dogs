@@ -2,7 +2,8 @@
 
 import gleam/dynamic/decode.{type Decoder}
 import gleam/json.{type Json}
-import gleam/option.{type Option}
+import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/time/timestamp.{type Timestamp}
 import pet_tracker/domain/battery.{type BatteryTier}
@@ -33,6 +34,14 @@ pub type Device {
     /// Whether the community map shows an approximate (~150 m) position
     /// instead of the exact one while the pet is not lost.
     approximate_location: Bool,
+    /// Whether the owner reported the pet lost (`POST .../lost`). The
+    /// report stops counting at `lost_expires_at`, even while this is still
+    /// `True`.
+    is_lost: Bool,
+    /// When the current lost report started; `None` while not lost.
+    lost_since: Option(Timestamp),
+    /// When the current lost report expires; `None` while not lost.
+    lost_expires_at: Option(Timestamp),
   )
 }
 
@@ -77,8 +86,9 @@ pub fn request_decoder() -> Decoder(DeviceRequest) {
   ))
 }
 
-/// New devices are shared with the community, at an approximate position,
-/// unless the request says otherwise.
+/// New devices appear on the community map only while reported lost
+/// (`lost_only`), at an approximate position when they do appear without
+/// being lost, unless the request says otherwise.
 pub fn validate(request: DeviceRequest) -> Result(NewDevice, String) {
   use name <- result.try(validation.non_empty(request.name, "name"))
   use hardware_id <- result.try(validation.non_empty(
@@ -91,7 +101,7 @@ pub fn validate(request: DeviceRequest) -> Result(NewDevice, String) {
   Ok(NewDevice(
     name:,
     hardware_id:,
-    map_visibility: option.unwrap(map_visibility, sharing.Community),
+    map_visibility: option.unwrap(map_visibility, sharing.LostOnly),
     approximate_location: option.unwrap(request.approximate_location, True),
   ))
 }
@@ -110,6 +120,9 @@ pub fn to_json_fields(device: Device) -> List(#(String, Json)) {
     #("config", device_config.to_json(device.config)),
     #("map_visibility", sharing.visibility_to_json(device.map_visibility)),
     #("approximate_location", json.bool(device.approximate_location)),
+    #("is_lost", json.bool(device.is_lost)),
+    #("lost_since", json.nullable(device.lost_since, time.to_json)),
+    #("lost_expires_at", json.nullable(device.lost_expires_at, time.to_json)),
   ]
 }
 
@@ -124,4 +137,48 @@ pub fn with_token_to_json(device: Device, device_token: String) -> Json {
     #("device_token", json.string(device_token)),
     ..to_json_fields(device)
   ])
+}
+
+// Lost reports ------------------------------------------------------------------
+
+/// How long a lost report lasts unless the request says otherwise.
+pub const default_lost_ttl_hours = 24
+
+pub const max_lost_ttl_hours = 168
+
+/// The fields `POST /api/v1/devices/:id/lost` accepts.
+pub const lost_request_fields = ["ttl_hours"]
+
+/// The raw body of `POST /api/v1/devices/:id/lost`. `fields` lists every
+/// key of the JSON object, so unknown keys can be rejected.
+pub type LostRequest {
+  LostRequest(fields: List(String), ttl_hours: Option(Int))
+}
+
+/// An empty body means "use the defaults".
+pub const empty_lost_request = LostRequest(fields: [], ttl_hours: None)
+
+/// `ttl_hours` is optional; when present it must be an integer.
+pub fn lost_request_decoder() -> Decoder(LostRequest) {
+  use fields <- decode.then(validation.object_keys())
+  use ttl_hours <- validation.present_field("ttl_hours", decode.int)
+  decode.success(LostRequest(fields:, ttl_hours:))
+}
+
+/// The validated report duration in hours: `default_lost_ttl_hours` unless
+/// the request sets 1 to `max_lost_ttl_hours`. Unknown keys are rejected.
+pub fn validate_lost_request(request: LostRequest) -> Result(Int, String) {
+  case
+    list.find(request.fields, fn(field) {
+      !list.contains(lost_request_fields, field)
+    })
+  {
+    Ok(field) -> Error("Unknown field: " <> field <> " (allowed: ttl_hours)")
+    Error(Nil) ->
+      case request.ttl_hours {
+        None -> Ok(default_lost_ttl_hours)
+        Some(hours) ->
+          validation.int_in_range(hours, "ttl_hours", 1, max_lost_ttl_hours)
+      }
+  }
 }

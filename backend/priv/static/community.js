@@ -1,16 +1,17 @@
 // Community pet map layer: other owners' pets, read-only.
 //
-// The server only ever sends sanitized `CommunityPet` objects (name, owner
-// display name, status, position, approximation flags and time), and this
-// module never asks for or shows anything else: no edit controls, no private
-// fields.
+// The server only ever sends sanitized `CommunityPet` objects (name, the
+// owner's optional community handle, status, position, approximation flags
+// and time), and this module never asks for or shows anything else: no edit
+// controls, no private fields. Owners without a handle are shown by pet name
+// only.
 //
 // Map layers (panes are created by app.js):
 // - `community-halos` (z 340, below safe zones): the dashed ~150 m area of an
 //   approximate position, so it never looks like an owner's safe zone.
 // - `community-pins` (z 440, below own fixes): a teal paw pin.
-// - `community-lost` (z 455, above own fixes): a pulsing red pin for lost pets,
-//   which the server always reports at their exact position.
+// - `community-lost` (z 455, above own fixes): a pulsing red pin for pets their
+//   owners reported lost, which the server reports at their exact position.
 //
 // Security: every API string reaches the DOM through `textContent` (the `h`
 // helper), and Leaflet only ever receives DOM nodes, never HTML strings.
@@ -41,6 +42,15 @@ function validPet(pet) {
     isFiniteNumber(pet.latitude) &&
     isFiniteNumber(pet.longitude)
   );
+}
+
+/**
+ * The owner's optional public handle, or null when they chose to show only
+ * the pet's name (the server sends `owner_handle: null`).
+ */
+export function ownerHandle(pet) {
+  const handle = typeof pet?.owner_handle === "string" ? pet.owner_handle.trim() : "";
+  return handle || null;
 }
 
 /** "lost" | "approx" | "exact" */
@@ -123,17 +133,20 @@ export function createCommunity({ map, layer, elements: el, onBeforeFocus, onCha
 
   function tooltip(entry) {
     const { pet } = entry;
+    const handle = ownerHandle(pet);
+    const status = statusOf(pet).short;
     return h(
       "div",
       { className: "community-tooltip" },
       h("strong", {}, pet.name),
-      h("span", {}, `${pet.owner_display_name} · ${statusOf(pet).short}`),
+      h("span", {}, handle ? `${handle} · ${status}` : status),
     );
   }
 
   function popup(entry) {
     const { pet } = entry;
     const status = statusOf(pet);
+    const handle = ownerHandle(pet);
     const time = h("span", { className: "community-popup__time", title: fmt.formatTime(pet.recorded_at) });
     entry.popupTime = time;
     renderPopupTime(entry);
@@ -141,7 +154,7 @@ export function createCommunity({ map, layer, elements: el, onBeforeFocus, onCha
       "div",
       { className: "popup community-popup" },
       h("div", { className: "popup__title" }, icon("paw", { size: 15, className: "community-popup__paw" }), pet.name),
-      h("div", { className: "community-popup__owner" }, `Owned by ${pet.owner_display_name}`),
+      handle ? h("div", { className: "community-popup__owner" }, `Owned by ${handle}`) : null,
       h("span", { className: `community-badge community-badge--${kindOf(pet)}` }, status.long),
       h(
         "div",
@@ -260,16 +273,19 @@ export function createCommunity({ map, layer, elements: el, onBeforeFocus, onCha
     const { root, refs, button } = entry.row;
     const kind = kindOf(pet);
     const status = statusOf(pet);
+    const handle = ownerHandle(pet);
     root.className = `community-card community-card--${kind}`;
     refs.name.textContent = pet.name;
     refs.badge.className = `community-badge community-badge--${kind}`;
     refs.badge.textContent = status.short;
-    refs.owner.textContent = pet.owner_display_name;
+    refs.owner.textContent = handle ?? "";
+    refs.owner.hidden = !handle;
     refs.time.textContent = fmt.formatAgo(pet.recorded_at);
     refs.time.title = fmt.formatTime(pet.recorded_at);
+    const owner = handle ? `, owned by ${handle}` : "";
     button.setAttribute(
       "aria-label",
-      `${pet.name}, owned by ${pet.owner_display_name}, ${status.long}, updated ${fmt.formatAgo(pet.recorded_at)}. Show on the map`,
+      `${pet.name}${owner}, ${status.long}, updated ${fmt.formatAgo(pet.recorded_at)}. Show on the map`,
     );
   }
 
@@ -292,7 +308,7 @@ export function createCommunity({ map, layer, elements: el, onBeforeFocus, onCha
     el.panelLost.hidden = lost === 0;
     el.empty.hidden = visible.length > 0 || !s.loaded;
     el.empty.textContent = s.lostOnly
-      ? "No lost pets right now. Pets that other owners mark as lost (Live mode) show up here with their exact location."
+      ? "No lost pets right now. Pets that other owners have reported as lost show up here with their exact location."
       : "No community pets yet. Pets shared by other owners appear here and on the map.";
 
     el.toggleCount.textContent = String(all.length);

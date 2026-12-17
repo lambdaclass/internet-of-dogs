@@ -337,6 +337,7 @@ pub fn load_bundled_migrations_test() {
       "002_drop_redundant_telemetry_index",
       "003_device_config_auth_and_battery_alerts",
       "004_owners_sessions_and_community_map",
+      "005_community_privacy_hardening",
     ]
 
   list.each(loaded, fn(migration) {
@@ -351,7 +352,7 @@ pub fn load_bundled_migrations_test() {
     })
   })
 
-  let assert [initial, drop_index, collar_protocol, owners] = loaded
+  let assert [initial, drop_index, collar_protocol, owners, privacy] = loaded
   // 3 extensions, 5 tables, the hypertable and 5 indexes.
   assert list.length(initial.statements) == 14
   assert list.first(initial.statements)
@@ -460,6 +461,74 @@ pub fn load_bundled_migrations_test() {
   )
   assert string.starts_with(backfill, "UPDATE devices d")
   assert string.contains(backfill, "WHERE d.last_recorded_at IS NULL")
+
+  // The handle column and its check, the opt-in default and downgrade, one
+  // ALTER TABLE adding every devices column, the devices constraints, and
+  // the swap of the real-location index for the published-location one.
+  assert list.length(privacy.statements) == 8
+  let assert [
+    add_handle,
+    handle_check,
+    visibility_default,
+    downgrade,
+    add_device_columns,
+    device_checks,
+    drop_real_location_index,
+    published_index,
+  ] = privacy.statements
+  assert add_handle
+    == "ALTER TABLE owners\n    ADD COLUMN IF NOT EXISTS community_handle TEXT"
+  assert string.starts_with(handle_check, "DO $$")
+  assert string.contains(
+    handle_check,
+    "conname = 'owners_community_handle_check'",
+  )
+  assert string.contains(
+    handle_check,
+    "char_length(community_handle) BETWEEN 1 AND 40",
+  )
+  assert visibility_default
+    == "ALTER TABLE devices\n    ALTER COLUMN map_visibility SET DEFAULT 'lost_only'"
+  // The downgrade only runs before the projection columns exist: running the
+  // file again must not revoke opt-ins made since.
+  assert string.starts_with(downgrade, "DO $$")
+  assert string.contains(downgrade, "column_name = 'community_location'")
+  assert string.contains(
+    downgrade,
+    "UPDATE devices SET map_visibility = 'lost_only' WHERE map_visibility = 'community'",
+  )
+  [
+    "is_lost BOOLEAN NOT NULL DEFAULT FALSE", "lost_since TIMESTAMPTZ",
+    "lost_expires_at TIMESTAMPTZ", "community_lat DOUBLE PRECISION",
+    "community_lng DOUBLE PRECISION",
+    "community_location GEOGRAPHY(POINT, 4326)",
+    "community_recorded_at TIMESTAMPTZ",
+    "community_is_lost BOOLEAN NOT NULL DEFAULT FALSE",
+    "community_is_approximate BOOLEAN NOT NULL DEFAULT TRUE",
+    "community_radius_m INTEGER",
+    "CHECK (community_radius_m IS NULL OR community_radius_m > 0)",
+  ]
+  |> list.each(fn(fragment) {
+    assert string.contains(add_device_columns, fragment) as fragment
+  })
+  [
+    "conname = 'devices_lost_state'",
+    "conname = 'devices_private_never_published'",
+    "conname = 'devices_lost_only_guard'",
+    "conname = 'devices_community_projection_consistent'",
+    "map_visibility <> 'private' OR community_location IS NULL",
+    "map_visibility <> 'lost_only' OR community_location IS NULL OR community_is_lost",
+  ]
+  |> list.each(fn(fragment) {
+    assert string.contains(device_checks, fragment) as fragment
+  })
+  assert drop_real_location_index
+    == "DROP INDEX IF EXISTS idx_devices_community_location_gist"
+  assert string.starts_with(
+    published_index,
+    "CREATE INDEX IF NOT EXISTS idx_devices_published_location_gist",
+  )
+  assert string.contains(published_index, "USING GIST (community_location)")
 }
 
 pub fn load_missing_directory_test() {

@@ -76,6 +76,12 @@ const zone = (id, zoneId) => `${device(id)}/safe-zones/${encodeURIComponent(zone
 export const api = {
   // Owner session
   me: () => request("GET", "/api/v1/auth/me"),
+  /**
+   * Update the signed-in owner's profile. Only `community_handle` is editable:
+   * a string sets the optional public handle, `null` clears it. Resolves with
+   * the same `{owner, demo_mode}` shape as `me()`.
+   */
+  patchMe: (patch) => request("PATCH", "/api/v1/auth/me", patch),
   login: (email, password) => request("POST", "/api/v1/auth/login", { email, password }),
   register: (email, password, displayName) =>
     request("POST", "/api/v1/auth/register", { email, password, display_name: displayName }),
@@ -90,6 +96,13 @@ export const api = {
   deleteDevice: (id) => request("DELETE", device(id)),
   rotateToken: (id) => request("POST", `${device(id)}/rotate-token`),
   patchSharing: (id, patch) => request("PATCH", `${device(id)}/sharing`, patch),
+  /**
+   * Report a pet lost (or renew an active report). `body` may set
+   * `ttl_hours` (1..168, server default 24). Resolves with the device.
+   */
+  markLost: (id, body = {}) => request("POST", `${device(id)}/lost`, body),
+  /** Mark a pet as found: clears the lost report. Resolves with the device. */
+  clearLost: (id) => request("DELETE", `${device(id)}/lost`),
 
   // Tracking configuration
   getConfig: (id) => request("GET", `${device(id)}/config`),

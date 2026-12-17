@@ -29,26 +29,37 @@ Around the collar protocol it checks owner accounts and tenant isolation:
 - Register, login (wrong password and unknown email get the same 401),
   /auth/me with the bearer token and with the pt_session cookie, logout.
 - A second owner (Owner B) gets 404 on every endpoint of Owner A's device,
-  including its WebSocket, and never sees it in GET /api/v1/devices.
-- The community map: Owner B sees Owner A's pet with only the public fields,
-  at an approximate position (within 150 m) in normal mode and at the exact
-  position with is_lost=true in live mode. Spatial filters match the reported
-  position, never the real one. Switching the pet to "private" removes it.
+  including its WebSocket and the lost endpoints, and never sees it in
+  GET /api/v1/devices.
+- The community map: a new device is "lost_only" (hidden) until Owner A opts
+  it in to "community". Owner B then sees only the public fields at a static
+  approximate anchor (one point per owner and 150 m cell, within 150 m of the
+  fix) whose recorded_at only changes when the published state changes.
+  Spatial filters match the published point, never the real fix. Switching
+  tracking_mode to "live" changes nothing Owner B sees; only
+  POST /api/v1/devices/:id/lost publishes the exact position (is_lost=true),
+  renewing keeps lost_since, and DELETE .../lost ("found") removes or
+  re-approximates it. Owner A's optional community handle (PATCH
+  /api/v1/auth/me) is the only owner detail on the map. "private" pets are
+  never published, not even while lost.
 
 With --verify-ws it also listens on the live WebSocket endpoints (using a
 minimal RFC 6455 client built on the standard library) and asserts that every
 change is broadcast in order and identical to its REST response, including
-config_updated, safe_zone_updated, alert_acknowledged, and the low_battery and
-critical_battery alerts inside telemetry events. /api/v1/ws must also carry a
-short-lived decoy device's events, and /api/v1/devices/:id/ws must not.
-Owner B's /api/v1/ws must receive community_pet_updated / community_pet_removed
-for Owner A's pets and none of Owner A's private events.
+config_updated, device_updated, safe_zone_updated, alert_acknowledged, and the
+low_battery and critical_battery alerts inside telemetry events. /api/v1/ws
+must also carry a short-lived decoy device's events, and
+/api/v1/devices/:id/ws must not. Owner B's /api/v1/ws must receive exactly the
+predicted community_pet_updated / community_pet_removed frames for Owner A's
+pet (one per change of the published state, none for uploads that stay in
+the same cell, none for the live toggle) and none of Owner A's private events.
 
 To drive a device created elsewhere (for example in the web dashboard), pass
 --device-id and, if the device has a token, --device-token. The simulator then
-skips registration and token rotation, appends its points after the device's
-latest one, and only checks what this run created. Such a device belongs to an
-owner, so pass that owner's session with --session-token (pts_...).
+skips registration, token rotation, and every community map, lost-report and
+handle step, appends its points after the device's latest one, and only checks
+what this run created. Such a device belongs to an owner, so pass that owner's
+session with --session-token (pts_...).
 
 Uses only the Python 3 standard library. Exits 0 when every check passes and
 1 on the first failure.
@@ -137,7 +148,7 @@ WRONG_TOKEN = "ptk_" + "0" * 64
 COMMUNITY_PET_KEYS = {
     "pet_id",
     "name",
-    "owner_display_name",
+    "owner_handle",
     "status",
     "is_lost",
     "latitude",
@@ -151,6 +162,13 @@ APPROXIMATE_RADIUS_M = 150
 # Coordinates are rounded to 6 decimals (about 0.1 m).
 DISTANCE_TOLERANCE_M = 1.0
 COMMUNITY_EVENTS = ("community_pet_updated", "community_pet_removed")
+OWNER_KEYS = {"id", "email", "display_name", "community_handle", "created_at"}
+HANDLE_LENGTH_ERROR = "community_handle must be between 1 and 40 characters long"
+# The community map grid (domain/community.gleam): 150 m rows, each split into
+# 150 m columns at the row's centre latitude.
+METRES_PER_DEGREE = 111_320.0
+CELL_SIZE_M = 150.0
+MIN_COS_LATITUDE = 0.1
 
 
 class CheckFailed(Exception):
@@ -171,6 +189,33 @@ def haversine_m(a, b):
         + math.cos(lat1) * math.cos(lat2) * math.sin((lng2 - lng1) / 2) ** 2
     )
     return 2 * 6_371_008.8 * math.asin(math.sqrt(h))
+
+
+def community_cell(latitude, longitude):
+    """The (row, column) of the server's 150 m community grid cell holding a
+    fix, computed exactly like `community.fuzz` (domain/community.gleam).
+    A non-lost approximate pet is published at one static anchor per (owner,
+    cell), within 40 m of the cell centre, so this predicts every change of
+    its published point."""
+    cell_lat = CELL_SIZE_M / METRES_PER_DEGREE
+    row = math.floor(latitude / cell_lat)
+    center_lat = (row + 0.5) * cell_lat
+    lng_scale = METRES_PER_DEGREE * max(math.cos(center_lat * math.pi / 180.0), MIN_COS_LATITUDE)
+    return row, math.floor(longitude / (CELL_SIZE_M / lng_scale))
+
+
+def community_cell_bounds(row, column):
+    """(min_lat, max_lat, min_lng, max_lng) of a community grid cell."""
+    cell_lat = CELL_SIZE_M / METRES_PER_DEGREE
+    center_lat = (row + 0.5) * cell_lat
+    lng_scale = METRES_PER_DEGREE * max(math.cos(center_lat * math.pi / 180.0), MIN_COS_LATITUDE)
+    cell_lng = CELL_SIZE_M / lng_scale
+    return row * cell_lat, (row + 1) * cell_lat, column * cell_lng, (column + 1) * cell_lng
+
+
+def community_cell_center(row, column):
+    min_lat, max_lat, min_lng, max_lng = community_cell_bounds(row, column)
+    return (min_lat + max_lat) / 2, (min_lng + max_lng) / 2
 
 
 def iso(ts):
@@ -554,9 +599,17 @@ class Run:
         self.owner = owner  # Owner A's account JSON
         self.owner_b = owner_b  # Owner B's session: another tenant
         self.community_listener = None  # Owner B's /api/v1/ws, with --verify-ws
-        # Community events Owner B must receive about the device, in order:
-        # ("community_pet_updated", point, is_exact) or
-        # ("community_pet_removed", None, None).
+        # Community map model, kept only for a device this run registered:
+        # the settings that decide what other owners see, and what they see.
+        self.sharing = None  # {"map_visibility": ..., "approximate_location": ...}
+        self.lost = False  # reported lost with POST .../lost (never expires here)
+        self.handle = owner.get("community_handle")  # Owner A's community handle
+        # What other owners see now: None (hidden) or {"key": published_key(),
+        # "point": the stored point whose position/recorded_at is published}.
+        self.published = None
+        # Community frames Owner B must receive about the device, in order:
+        # {"type": "community_pet_removed"} or {"type": "community_pet_updated",
+        # "point", "exact", "lost", "handle"} (see expected_pet()).
         self.community = []
         self.device = None  # public Device JSON (never carries the token)
         self.token = None
@@ -578,13 +631,80 @@ class Run:
     def expect_event(self, kind, description, payload=None, verify=None):
         self.events.append(ExpectedEvent(kind, description, payload, verify))
 
-    def expect_community_update(self):
-        """Owner B's feed now shows the pet at its newest fix (exact while it
-        is lost). Only tracked for a device created with the default
-        sharing settings."""
-        if self.created:
-            live = self.config["tracking_mode"] == "live"
-            self.community.append(("community_pet_updated", self.sent[-1], live))
+    # Community map model. The server publishes a pet only while it is visible
+    # (community, or lost_only while reported lost; never private), exactly
+    # while it is reported lost or approximate_location is off, and otherwise
+    # at a static anchor per (owner, 150 m cell). It emits a frame only when
+    # the published state changes: a new cell (approximate), new coordinates
+    # (exact), every advancing fix while lost, a visibility change, or a new
+    # owner handle.
+
+    def published_key(self, point):
+        """What other owners would see for `point` under the current settings,
+        as a comparable key, or None when the pet is hidden."""
+        if point is None or self.sharing is None:
+            return None
+        visibility = self.sharing["map_visibility"]
+        if visibility == "private" or (visibility == "lost_only" and not self.lost):
+            return None
+        exact = self.lost or not self.sharing["approximate_location"]
+        where = (
+            (point["latitude"], point["longitude"])
+            if exact
+            else community_cell(point["latitude"], point["longitude"])
+        )
+        return (self.lost, exact, where)
+
+    def expected_pet(self):
+        """What other owners must see now (None while hidden)."""
+        if self.published is None:
+            return None
+        lost, exact, _ = self.published["key"]
+        return {
+            "type": "community_pet_updated",
+            "point": self.published["point"],
+            "exact": exact,
+            "lost": lost,
+            "handle": self.handle,
+        }
+
+    def _publish(self, key, point):
+        if key is None:
+            self.published = None
+            self.community.append({"type": "community_pet_removed"})
+        else:
+            self.published = {"key": key, "point": point}
+            self.community.append(self.expected_pet())
+
+    def community_after_upload(self):
+        """An upload advanced the pet's last location to `self.sent[-1]`."""
+        if not self.created:
+            return
+        point = self.sent[-1]
+        key = self.published_key(point)
+        current = self.published["key"] if self.published else None
+        if key is None:
+            if current is not None:
+                self._publish(None, None)
+        elif current is None or key[0] or key != current:
+            # First appearance, every fix while lost, or a new cell/position.
+            self._publish(key, point)
+
+    def community_after_change(self):
+        """Sharing settings or the lost state changed (no new fix): publish
+        only if what other owners see changes."""
+        if not self.created:
+            return
+        point = self.sent[-1] if self.sent else None
+        key = self.published_key(point)
+        current = self.published["key"] if self.published else None
+        if key != current:
+            self._publish(key, point)
+
+    def community_after_handle_change(self):
+        """Owner A's community handle changed: a published pet is re-sent."""
+        if self.created and self.published is not None:
+            self.community.append(self.expected_pet())
 
     def fix(self, slot, offset, battery):
         lat = round(ZONE_CENTER[0] + offset[0], 6)
@@ -622,7 +742,7 @@ class Run:
         self.sent.append(
             {key: body[key] for key in ("recorded_at", "latitude", "longitude")}
         )
-        self.expect_community_update()
+        self.community_after_upload()
         for alert in self.relevant_alerts(result):
             self.alerts[alert["id"]] = alert
         # The telemetry event is the REST response without `config`.
@@ -698,9 +818,11 @@ def scenario(state, listeners):
     plan_slots(state)
     check_authentication(state)
     create_zone(state)
+    share_with_community(state)
     walk(state)
     check_community_approximate(state)
     switch_to_live_mode(state)
+    report_lost(state)
     check_community_lost(state)
     drain_battery(state)
     upload_batches(state)
@@ -710,6 +832,7 @@ def scenario(state, listeners):
     edit_zone(state)
     acknowledge_alert(state)
     rotate_token(state)
+    set_community_handle(state)
     change_sharing(state)
 
     if args.verify_ws:
@@ -743,7 +866,7 @@ def check_session_payload(api, payload, email, display_name):
     check(token.startswith("pts_") and len(token) == 68, f"expected a pts_ session token: {payload}")
     owner = payload.get("owner", {})
     check(
-        set(owner) == {"id", "email", "display_name", "created_at"}
+        set(owner) == OWNER_KEYS
         and owner["email"] == email
         and owner["display_name"] == display_name,
         f"unexpected owner: {owner}",
@@ -769,7 +892,8 @@ def register_owner(anon, label, email, password, display_name, allow_existing=Fa
         return anon.as_owner(token), owner
     check(status == 201, f"POST /api/v1/auth/register: expected HTTP 201, got {status}: {payload}")
     token, owner = check_session_payload(anon, payload, email, display_name)
-    ok(f"owner {owner['id']}, session {token[:8]}...")
+    check(owner["community_handle"] is None, f"a new owner must have no community handle: {owner}")
+    ok(f"owner {owner['id']}, session {token[:8]}..., community_handle=null")
     return anon.as_owner(token), owner
 
 
@@ -787,6 +911,12 @@ def owner_a_session(anon, args):
     password = args.owner_password or random_password()
     api, owner = register_owner(anon, "Owner A", email, password, "Sim Owner A", allow_existing=bool(args.owner_email))
     check_owner_sessions(anon, api, owner, password)
+    if owner["community_handle"] is not None:
+        # A fixed --owner-email account keeps the handle a previous run set;
+        # the community checks start from "no handle" (pet name only).
+        owner = api.expect(200, "PATCH", "/api/v1/auth/me", body={"community_handle": None})["owner"]
+        check(owner["community_handle"] is None, f"PATCH community_handle=null did not clear it: {owner}")
+        ok("cleared the community handle left by a previous run")
     return api, owner
 
 
@@ -893,12 +1023,21 @@ def register_device(state):
         f"a new device must start with the default config: {device['config']}",
     )
     check(
-        device["map_visibility"] == "community" and device["approximate_location"] is True,
-        f"a new device is shared with the community at an approximate position: {device}",
+        device["map_visibility"] == "lost_only" and device["approximate_location"] is True,
+        f"a new device must default to map_visibility=lost_only (opt-in community sharing) "
+        f"with approximate_location=true: {device}",
+    )
+    check(
+        device["is_lost"] is False and device["lost_since"] is None and device["lost_expires_at"] is None,
+        f"a new device must not be lost: {device}",
     )
     state.device, state.token, state.created = device, token, True
     state.config = device["config"]
-    ok(f"device id {device['id']}, token {token[:8]}..., config v{state.config['config_version']}")
+    state.sharing = {key: device[key] for key in ("map_visibility", "approximate_location")}
+    ok(
+        f"device id {device['id']}, token {token[:8]}..., config v{state.config['config_version']}, "
+        "map_visibility=lost_only, is_lost=false"
+    )
 
     fetched = api.expect(200, "GET", f"/api/v1/devices/{device['id']}")
     check(fetched == device, f"GET differs from the registration response: {fetched}")
@@ -1007,6 +1146,24 @@ def create_zone(state):
     ok(f"safe zone id {zone['id']}")
 
 
+def share_with_community(state):
+    """New devices are lost_only; opt this one in to the community map."""
+    if not state.created:
+        return
+    api, b = state.api, state.owner_b
+    step("Opt in to the community map (new devices are lost_only)")
+    check(community_pet(b, state.device_id) is None, "Owner B must not see a lost_only device")
+    shared = api.expect(
+        200, "PATCH", f"/api/v1/devices/{state.device_id}/sharing", body={"map_visibility": "community"}
+    )
+    check(shared == {**state.device, "map_visibility": "community"}, f"PATCH sharing returned {shared}")
+    state.expect_event("device_updated", "device_updated community", payload={"type": "device_updated", "device": shared})
+    state.sharing["map_visibility"] = "community"
+    state.community_after_change()  # no fix yet: nothing to publish
+    check(community_pet(b, state.device_id) is None, "a device without a fix must not be on the community map")
+    ok("map_visibility=community; still not on Owner B's map until its first fix")
+
+
 def walk(state):
     api, args = state.api, state.args
     step(f"Send {len(ROUTE)} GPS points")
@@ -1093,6 +1250,7 @@ def switch_to_live_mode(state):
     ok(f"{len(rejected)} invalid patches -> 400 (bounds, cross-field rules, types, unknown fields)")
 
     before = state.config["config_version"]
+    seen_before = community_pet(state.owner_b, state.device_id) if state.created else None
     updated = api.expect(200, "PATCH", path, body={"tracking_mode": "live"})
     expected = {**state.config, "tracking_mode": "live", "config_version": before + 1}
     check(updated == expected, f"PATCH config: expected {expected}, got {updated}")
@@ -1102,9 +1260,109 @@ def switch_to_live_mode(state):
     state.expect_event(
         "config_updated", "config_updated", payload={"type": "config_updated", "config": updated}
     )
-    # Lost: other owners now see the exact position.
-    state.expect_community_update()
     ok(f"PATCH tracking_mode=live -> v{updated['config_version']}")
+    if state.created:
+        # Live is private high-frequency tracking: it neither marks the pet
+        # lost nor changes what other owners see (no community frame either;
+        # the WebSocket stream check covers that).
+        device = api.expect(200, "GET", f"/api/v1/devices/{state.device_id}")
+        check(
+            device["is_lost"] is False and device["lost_since"] is None,
+            f"tracking_mode=live must not mark the pet lost: {device}",
+        )
+        seen_after = community_pet(state.owner_b, state.device_id)
+        check(
+            seen_after == seen_before,
+            f"tracking_mode=live changed what Owner B sees:\n  before {seen_before}\n  after  {seen_after}",
+        )
+        check(
+            seen_after is not None and seen_after["is_lost"] is False and seen_after["is_approximate"] is True,
+            f"live mode must leave the pet on the map, approximate and not lost: {seen_after}",
+        )
+        ok("live mode alone: is_lost=false, Owner B's view identical (approximate, not lost), no community frame")
+
+
+def parse_timestamp(value, where):
+    check(isinstance(value, str), f"{where}: expected an RFC 3339 timestamp, got {value!r}")
+    try:
+        return parse_utc(value)
+    except ValueError:
+        raise CheckFailed(f"{where}: not an RFC 3339 timestamp: {value!r}") from None
+
+
+def check_lost_report(device, ttl_hours, where):
+    """A lost device: lost_expires_at is exactly ttl_hours after the moment
+    the server handled the report. Returns (lost_since, lost_expires_at)."""
+    check(device["is_lost"] is True, f"{where}: expected is_lost=true: {device}")
+    since = parse_timestamp(device["lost_since"], f"{where} lost_since")
+    expires = parse_timestamp(device["lost_expires_at"], f"{where} lost_expires_at")
+    now = datetime.now(timezone.utc)
+    skew = abs((since - now).total_seconds())
+    check(skew < 300, f"{where}: lost_since {device['lost_since']} is {skew:.0f} s away from this machine's clock")
+    off = abs((expires - (now + timedelta(hours=ttl_hours))).total_seconds())
+    check(off < 300, f"{where}: lost_expires_at {device['lost_expires_at']} is not about {ttl_hours} h from now")
+    return since, expires
+
+
+def report_lost(state):
+    """POST /api/v1/devices/:id/lost: the explicit Lost report that, and only
+    that, publishes the exact position."""
+    if not state.created:
+        return
+    api = state.api
+    device_path = f"/api/v1/devices/{state.device_id}"
+    path = f"{device_path}/lost"
+    step("Report the pet lost (POST /lost)")
+    rejected = [
+        ({"ttl_hours": 0}, "ttl_hours must be between 1 and 168"),
+        ({"ttl_hours": 169}, "ttl_hours must be between 1 and 168"),
+        ({"ttl_hours": "24"}, "ttl_hours"),
+        ({"ttl": 24}, "Unknown field: ttl"),
+    ]
+    for body, message in rejected:
+        api.expect_error(400, "POST", path, message, body=body)
+    api.expect_error(404, "POST", f"/api/v1/devices/{uuid.uuid4()}/lost", "Device not found")
+    api.expect_error(404, "DELETE", f"/api/v1/devices/{uuid.uuid4()}/lost", "Device not found")
+    api.expect(405, "GET", path)
+    before = api.expect(200, "GET", device_path)
+    check(before["is_lost"] is False, f"rejected lost reports must change nothing: {before}")
+    ok(f"{len(rejected)} invalid bodies -> 400, unknown device -> 404, GET -> 405")
+
+    # No body at all (and no Content-Type): the default 24 h report.
+    reported = api.expect(200, "POST", path)
+    since, expires = check_lost_report(reported, 24, "POST /lost")
+    check(
+        (expires - since).total_seconds() == 24 * 3600,
+        f"lost_expires_at must be lost_since + 24 h by default: {reported['lost_since']} .. {reported['lost_expires_at']}",
+    )
+    expected = {
+        **before,
+        "is_lost": True,
+        "lost_since": reported["lost_since"],
+        "lost_expires_at": reported["lost_expires_at"],
+    }
+    # Already in live mode, so the configuration (and config_version) stays.
+    check(reported == expected, f"POST /lost: expected {expected}, got {reported}")
+    state.expect_event("device_updated", "device_updated lost", payload={"type": "device_updated", "device": reported})
+    state.lost = True
+    state.community_after_change()
+    ok(f"is_lost=true since {reported['lost_since']}, expires {reported['lost_expires_at']} (24 h); config unchanged (already live)")
+
+    renewed = api.expect(200, "POST", path, body={"ttl_hours": 48})
+    _, renewed_expires = check_lost_report(renewed, 48, "POST /lost renewal")
+    check(renewed["lost_since"] == reported["lost_since"], f"renewing must keep lost_since: {renewed}")
+    extension = (renewed_expires - since).total_seconds()
+    check(
+        48 * 3600 <= extension <= 48 * 3600 + 300,
+        f"a 48 h renewal must expire 48 h after the renewal: {renewed['lost_expires_at']} (lost since {renewed['lost_since']})",
+    )
+    check(
+        renewed == {**reported, "lost_expires_at": renewed["lost_expires_at"]},
+        f"renewing must only move lost_expires_at: {renewed}",
+    )
+    state.expect_event("device_updated", "device_updated lost renewed", payload={"type": "device_updated", "device": renewed})
+    state.community_after_change()  # same exact pin: nothing new for other owners
+    ok("renewed with ttl_hours=48: lost_since kept, lost_expires_at extended, no new community frame")
 
 
 def drain_battery(state):
@@ -1165,8 +1423,9 @@ def upload_batches(state):
     check(statuses and statuses[0]["inside"], f"newest point should be inside: {result['geofence_status']}")
     for index, point in enumerate(result["telemetry"]):
         state.sent.append({key: point[key] for key in ("recorded_at", "latitude", "longitude")})
-    # One community update per upload, for its newest point.
-    state.expect_community_update()
+    # At most one community update per upload, for its newest point (the pet
+    # is lost here, so exactly one).
+    state.community_after_upload()
     for index, point in enumerate(result["telemetry"]):
 
         def verify(message, index=index, last=index == len(result["telemetry"]) - 1):
@@ -1385,39 +1644,51 @@ def check_public_fields(pet, where):
     check(not leaked, f"{where}: a community pet leaked {leaked}: {pet}")
 
 
-def check_projection(pet, point, exact, where):
-    """A community pet shows `point` exactly (lost) or within 150 m."""
+def check_projection(pet, expected, where):
+    """A community pet as `expected` (Run.expected_pet()) says: the published
+    stored point exactly while lost (or with approximate_location off), else
+    the static anchor of that point's 150 m cell, within 150 m of it; and the
+    recorded_at of the fix that last changed the published state."""
+    check(expected is not None, f"{where}: the pet must not be on the community map: {pet}")
+    point = expected["point"]
     real = (point["latitude"], point["longitude"])
     reported = (pet["latitude"], pet["longitude"])
-    check(pet["recorded_at"] == point["recorded_at"], f"{where}: recorded_at {pet['recorded_at']} != {point['recorded_at']}")
-    if exact:
+    check(
+        pet["recorded_at"] == point["recorded_at"],
+        f"{where}: recorded_at {pet['recorded_at']} != {point['recorded_at']} (the fix that last changed "
+        "the published state; same-cell fixes of a pet that is not lost must not move it)",
+    )
+    check(pet["owner_handle"] == expected["handle"], f"{where}: owner_handle {pet['owner_handle']!r} != {expected['handle']!r}")
+    status = "lost" if expected["lost"] else "community"
+    check(
+        pet["is_lost"] is expected["lost"] and pet["status"] == status,
+        f"{where}: expected is_lost={expected['lost']} status={status}: {pet}",
+    )
+    if expected["exact"]:
         check(
-            reported == real
-            and pet["is_lost"] is True
-            and pet["status"] == "lost"
-            and pet["is_approximate"] is False
-            and pet["approximate_radius_m"] is None,
-            f"{where}: a lost pet must be exact: {pet} (real {real})",
+            reported == real and pet["is_approximate"] is False and pet["approximate_radius_m"] is None,
+            f"{where}: expected the exact position {real}: {pet}",
         )
     else:
         distance = haversine_m(real, reported)
         check(
-            pet["is_lost"] is False
-            and pet["status"] == "community"
-            and pet["is_approximate"] is True
-            and pet["approximate_radius_m"] == APPROXIMATE_RADIUS_M,
-            f"{where}: expected an approximate community pet: {pet}",
+            pet["is_approximate"] is True and pet["approximate_radius_m"] == APPROXIMATE_RADIUS_M,
+            f"{where}: expected an approximate position (approximate_radius_m=150): {pet}",
         )
         check(
             reported != real and distance <= APPROXIMATE_RADIUS_M + DISTANCE_TOLERANCE_M,
-            f"{where}: approximate position {reported} is {distance:.1f} m from the real fix {real}",
+            f"{where}: approximate position {reported} is {distance:.1f} m from the fix {real}",
+        )
+        check(
+            community_cell(*reported) == community_cell(*real),
+            f"{where}: the anchor {reported} is not in the fix's 150 m cell {community_cell(*real)}",
         )
     return reported
 
 
 def community_pet(api, device_id, query=None):
     """The device as `api`'s owner sees it on the community map, or None."""
-    pets = api.expect(200, "GET", "/api/v1/community/pets", query=query)["pets"]
+    pets = api.expect(200, "GET", "/api/v1/community/pets", query={"limit": 500, **(query or {})})["pets"]
     found = [pet for pet in pets if pet["pet_id"] == device_id]
     check(len(found) <= 1, f"the pet is listed twice: {found}")
     for pet in pets:
@@ -1433,13 +1704,16 @@ def check_community_approximate(state):
     pet = community_pet(b, device_id)
     check(pet is not None, "Owner B does not see Owner A's community pet")
     check(
-        pet["name"] == state.device["name"] and pet["owner_display_name"] == state.owner["display_name"],
-        f"unexpected community pet: {pet}",
+        pet["name"] == state.device["name"] and pet["owner_handle"] is None,
+        f"unexpected community pet (no community handle set, so owner_handle must be null): {pet}",
     )
+    reported = check_projection(pet, state.expected_pet(), "normal mode")
     real_point = state.sent[-1]
-    reported = check_projection(pet, real_point, exact=False, where="normal mode")
     real = (real_point["latitude"], real_point["longitude"])
-    ok(f"only public fields; {haversine_m(real, reported):.0f} m from the real fix, approximate_radius_m=150")
+    ok(
+        f"only public fields, owner_handle=null; {haversine_m(real, reported):.0f} m from the newest fix, "
+        f"approximate_radius_m=150, recorded_at {pet['recorded_at']} (fix that entered the current cell)"
+    )
     check(community_pet(state.api, device_id) is None, "an owner must not see their own pets on the community map")
     ok("Owner A does not see their own pet there")
 
@@ -1458,14 +1732,19 @@ def check_community_approximate(state):
     check(not listed(box((reported[0] + 1, reported[1]), 0.0005)), "a box 1 degree away must not find the pet")
     check(listed({"lat": reported[0], "lng": reported[1], "radius_m": 30}), "a 30 m circle around the reported position must find the pet")
     check(not listed({"lost_only": "true"}), "lost_only=true must skip a pet that is not lost")
-    # Filters see only the reported position: probing around the real fix
-    # answers exactly as the reported position dictates.
+    # Filters see only the published position: probing around the real fix
+    # answers exactly as the published position dictates.
     tiny = box(real, 0.00001)
     inside = tiny["min_lat"] <= reported[0] <= tiny["max_lat"] and tiny["min_lng"] <= reported[1] <= tiny["max_lng"]
     check(listed(tiny) == inside, "a box around the real fix must answer by the reported position")
     near = haversine_m(real, reported) <= 1.0
     check(listed({"lat": real[0], "lng": real[1], "radius_m": 1}) == near, "a 1 m circle around the real fix must answer by the reported position")
-    ok("box and circle filters match the reported position (never the real fix); lost_only=true skips it")
+    check(listed(box(reported, 0.0000005)), "a box of +-0.0000005 deg around the published point must find the pet (no widening)")
+    check(
+        not listed(box((reported[0] + 0.00002, reported[1]), 0.000005)),
+        "a box 2 m north of the published point must not find the pet (filters are exact, not widened)",
+    )
+    ok("box and circle filters match the published position exactly (never the real fix); lost_only=true skips it")
 
     for query, message in (
         ({"limit": 0}, "limit must be an integer between 1 and 500"),
@@ -1481,10 +1760,10 @@ def check_community_approximate(state):
 def check_community_lost(state):
     if not state.created:
         return
-    step("In live mode Owner B sees the exact position, marked lost")
+    step("Reported lost: Owner B sees the exact position, marked lost")
     pet = community_pet(state.owner_b, state.device_id)
     check(pet is not None, "the lost pet disappeared from the community map")
-    check_projection(pet, state.sent[-1], exact=True, where="live mode")
+    check_projection(pet, state.expected_pet(), "reported lost")
     check(
         community_pet(state.owner_b, state.device_id, query={"lost_only": "true"}) == pet,
         "lost_only=true must list a lost pet",
@@ -1518,6 +1797,9 @@ def check_tenant_isolation(state):
         ("GET", base + "/config", None, "Device not found"),
         ("PATCH", base + "/config", {"tracking_mode": "eco"}, "Device not found"),
         ("PATCH", base + "/sharing", {"map_visibility": "private"}, "Device not found"),
+        ("POST", base + "/lost", None, "Device not found"),
+        ("POST", base + "/lost", {"ttl_hours": 1}, "Device not found"),
+        ("DELETE", base + "/lost", None, "Device not found"),
         ("GET", base + "/safe-zones", None, "Device not found"),
         ("POST", base + "/safe-zones", zone, "Device not found"),
         ("PATCH", zone_path, {"active": False}, "Device not found"),
@@ -1534,11 +1816,74 @@ def check_tenant_isolation(state):
     ok(f"{len(attempts)} REST calls and the device WebSocket -> 404 (same as an unknown device); nothing changed")
 
 
-def change_sharing(state):
+def set_community_handle(state):
+    """PATCH /api/v1/auth/me: the optional public handle is the only owner
+    detail on the community map, and changing it re-sends Owner A's
+    published pets to other owners."""
     if not state.created:
         return
     api, b, device_id = state.api, state.owner_b, state.device_id
-    path = f"/api/v1/devices/{device_id}/sharing"
+    path = "/api/v1/auth/me"
+    step("Community handle (PATCH /api/v1/auth/me)")
+    before = community_pet(b, device_id)
+    check(before is not None and before["owner_handle"] is None, f"expected a published pet with owner_handle=null: {before}")
+    rejected = [
+        ({"community_handle": "   "}, HANDLE_LENGTH_ERROR),
+        ({"community_handle": "x" * 41}, HANDLE_LENGTH_ERROR),
+        ({"community_handle": 7}, "community_handle"),
+        ({"handle": "Ana"}, "Unknown field: handle"),
+        ({"community_handle": "Ana", "display_name": "Ana"}, "Unknown field: display_name"),
+        ({}, "at least one of: community_handle"),
+    ]
+    for body, message in rejected:
+        api.expect_error(400, "PATCH", path, message, body=body)
+    anon = Api(api.base_url)
+    anon.expect_error(
+        403,
+        "PATCH",
+        path,
+        "Cross-origin request rejected",
+        body={"community_handle": "Evil"},
+        headers={"Cookie": f"pt_session={api.session_token}", "Origin": "https://evil.example"},
+    )
+    anon.expect_error(401, "PATCH", path, "Authentication required", body={"community_handle": "Anon"})
+    check(api.expect(200, "GET", path)["owner"]["community_handle"] is None, "rejected PATCHes must change nothing")
+    ok(f"{len(rejected)} invalid bodies -> 400, cross-origin cookie -> 403, no session -> 401")
+
+    updated = api.expect(200, "PATCH", path, body={"community_handle": "  Sim A  "})
+    expected_owner = {**state.owner, "community_handle": "Sim A"}
+    check(
+        updated.get("owner") == expected_owner and isinstance(updated.get("demo_mode"), bool),
+        f"PATCH /auth/me: expected owner {expected_owner}, got {updated}",
+    )
+    check(api.expect(200, "GET", path)["owner"] == expected_owner, "GET /auth/me must show the new handle")
+    state.owner = expected_owner
+    state.handle = "Sim A"
+    state.community_after_handle_change()
+    after = community_pet(b, device_id)
+    check(
+        after == {**before, "owner_handle": "Sim A"},
+        f"only owner_handle may change on the community map:\n  before {before}\n  after  {after}",
+    )
+    check_projection(after, state.expected_pet(), "after setting the handle")
+    ok("handle trimmed to 'Sim A'; Owner B sees owner_handle='Sim A' (same pin and recorded_at)")
+
+    again = api.expect(200, "PATCH", path, body={"community_handle": "Sim A"})
+    check(again.get("owner") == expected_owner, f"re-setting the same handle: {again}")
+    ok("setting the same handle again -> 200, no new community frame")
+
+
+def change_sharing(state):
+    """Sharing changes and the end of the lost report, in an order that
+    exercises every published-state transition: no frame while the pin stays
+    the same, a removal when the pet leaves the map, an approximate pin when
+    it comes back, and nothing at all while it is private."""
+    if not state.created:
+        return
+    api, b, device_id = state.api, state.owner_b, state.device_id
+    device_path = f"/api/v1/devices/{device_id}"
+    path = f"{device_path}/sharing"
+    lost_path = f"{device_path}/lost"
     step("Sharing settings")
     rejected = [
         ({}, "at least one of: map_visibility, approximate_location"),
@@ -1553,25 +1898,72 @@ def change_sharing(state):
     check(api.last_headers.get("allow") == "PATCH", f"405 allow header: {api.last_headers}")
     ok(f"{len(rejected)} invalid patches -> 400; PUT -> 405 (allow: PATCH)")
 
-    device = api.expect(200, "GET", f"/api/v1/devices/{device_id}")
-    before = community_pet(b, device_id)
-    lost_only = api.expect(200, "PATCH", path, body={"map_visibility": "lost_only"})
-    check(lost_only == {**device, "map_visibility": "lost_only"}, f"PATCH sharing returned {lost_only}")
-    state.expect_event("device_updated", "device_updated lost_only", payload={"type": "device_updated", "device": lost_only})
-    state.expect_community_update()
-    check(community_pet(b, device_id) == before, "a lost pet stays visible with map_visibility=lost_only")
-    ok("map_visibility=lost_only: still visible to Owner B while the pet is lost")
+    def patch_sharing(body, description):
+        current = api.expect(200, "GET", device_path)
+        updated = api.expect(200, "PATCH", path, body=body)
+        check(updated == {**current, **body}, f"PATCH sharing {body} returned {updated}")
+        state.expect_event("device_updated", f"device_updated {description}", payload={"type": "device_updated", "device": updated})
+        state.sharing.update(body)
+        state.community_after_change()
+        return updated
 
-    hidden = api.expect(200, "PATCH", path, body={"map_visibility": "private", "approximate_location": False})
-    check(
-        hidden == {**device, "map_visibility": "private", "approximate_location": False},
-        f"PATCH sharing returned {hidden}",
+    def lost_request(method, body, description):
+        current = api.expect(200, "GET", device_path)
+        updated = api.expect(200, method, lost_path, body=body)
+        if method == "POST":
+            check_lost_report(updated, body["ttl_hours"], description)
+            config = {**state.config, "tracking_mode": "live"}
+            lost = {"is_lost": True, "lost_since": updated["lost_since"], "lost_expires_at": updated["lost_expires_at"]}
+        else:
+            # Found: a pet that was reported lost leaves live mode.
+            config = {**state.config, "tracking_mode": "normal"}
+            lost = {"is_lost": False, "lost_since": None, "lost_expires_at": None}
+        if config["tracking_mode"] != state.config["tracking_mode"]:
+            config["config_version"] = state.config["config_version"] + 1
+        expected = {**current, **lost, "config": config}
+        check(updated == expected, f"{description}: expected {expected}, got {updated}")
+        state.expect_event("device_updated", f"device_updated {description}", payload={"type": "device_updated", "device": updated})
+        if config != state.config:
+            state.expect_event("config_updated", f"config_updated {description}", payload={"type": "config_updated", "config": config})
+            state.config = config
+        state.lost = method == "POST"
+        state.community_after_change()
+        return updated
+
+    before = community_pet(b, device_id)
+    patch_sharing({"map_visibility": "lost_only"}, "lost_only")
+    check(community_pet(b, device_id) == before, "a lost pet must stay on the map, unchanged, with map_visibility=lost_only")
+    ok("map_visibility=lost_only while lost: same exact pin for Owner B, no community frame")
+
+    found = lost_request("DELETE", None, "DELETE /lost (found)")
+    check(community_pet(b, device_id) is None, "a found lost_only pet must leave the community map")
+    check(community_pet(b, device_id, query={"lost_only": "true"}) is None, "a found pet must not be listed as lost")
+    ok(
+        f"DELETE /lost: is_lost=false, tracking_mode=normal (v{found['config']['config_version']}); "
+        "lost_only pet removed from Owner B's map"
     )
-    state.expect_event("device_updated", "device_updated private", payload={"type": "device_updated", "device": hidden})
-    state.community.append(("community_pet_removed", None, None))
+    again = api.expect(200, "DELETE", lost_path)
+    check(again == found, f"DELETE /lost on a pet that is not lost must change nothing: {again}")
+    ok("DELETE /lost again -> 200, unchanged, no events")
+
+    patch_sharing({"map_visibility": "community"}, "community again")
+    pet = community_pet(b, device_id)
+    check(pet is not None, "Owner B must see the pet again once it is shared with the community")
+    check_projection(pet, state.expected_pet(), "community again")
+    ok(f"map_visibility=community: back on Owner B's map at the approximate anchor ({pet['latitude']}, {pet['longitude']})")
+
+    hidden = patch_sharing({"map_visibility": "private", "approximate_location": False}, "private")
     check(community_pet(b, device_id) is None, "a private pet must leave the community map")
-    check(api.expect(200, "GET", f"/api/v1/devices/{device_id}") == hidden, "GET must show the new sharing settings")
+    check(api.expect(200, "GET", device_path) == hidden, "GET must show the new sharing settings")
     ok("map_visibility=private: gone from Owner B's community map")
+
+    lost_request("POST", {"ttl_hours": 1}, "POST /lost while private")
+    check(community_pet(b, device_id) is None, "a private pet must never be published, not even while lost")
+    check(community_pet(b, device_id, query={"lost_only": "true"}) is None, "a private lost pet must not be listed as lost")
+    ok("reported lost while private: tracking_mode=live, still invisible to Owner B, no community frame")
+    final = lost_request("DELETE", None, "DELETE /lost while private")
+    check(api.expect(200, "GET", device_path) == final, "GET must show the found pet")
+    ok(f"found again: is_lost=false, tracking_mode=normal (v{final['config']['config_version']}), nothing published")
 
 
 # WebSocket verification ----------------------------------------------------------
@@ -1584,12 +1976,19 @@ def verify_websockets(state, all_devices, this_device):
     # A second, short-lived device produces device, zone, telemetry and
     # deletion events, which must not leak into the device-scoped socket.
     step("Create, update and delete a decoy device")
+    # Shared with the community explicitly (the default is lost_only), so its
+    # fix and deletion also reach Owner B's feed.
     decoy = api.expect(
         201,
         "POST",
         "/api/v1/devices",
-        body={"name": f"{state.device['name']} decoy", "hardware_id": f"sim-decoy-{uuid.uuid4().hex[:12]}"},
+        body={
+            "name": f"{state.device['name']} decoy",
+            "hardware_id": f"sim-decoy-{uuid.uuid4().hex[:12]}",
+            "map_visibility": "community",
+        },
     )
+    check(decoy["map_visibility"] == "community", f"the decoy must be created as a community pet: {decoy}")
     decoy_id = decoy["id"]
     decoy_zone = api.expect(
         201,
@@ -1665,8 +2064,9 @@ def verify_websockets(state, all_devices, this_device):
 
 
 def verify_community_stream(state, decoy_id):
-    """Owner B's /api/v1/ws must carry community events about Owner A's pets
-    and nothing else."""
+    """Owner B's /api/v1/ws must carry exactly the predicted community events
+    about Owner A's pet (one per change of the published state) and nothing
+    else of Owner A's."""
     listener = state.community_listener
     step("WebSocket /api/v1/ws of Owner B received only community events")
     events = listener.collect_until(
@@ -1688,15 +2088,47 @@ def verify_community_stream(state, decoy_id):
     check(decoy_kinds == list(COMMUNITY_EVENTS), f"decoy community events: {decoy_kinds}")
     mine = [m for m in events if pet_id(m) == state.device_id]
     if state.created:
-        expected = [entry[0] for entry in state.community]
-        check([m["type"] for m in mine] == expected, f"community events for the pet:\n  expected {expected}\n  got      {[m['type'] for m in mine]}")
-        for index, (message, (kind, point, exact)) in enumerate(zip(mine, state.community)):
-            if kind == "community_pet_updated":
-                check_projection(message["pet"], point, exact, f"community event {index}")
-        approximate = sum(1 for kind, _, exact in state.community if kind == "community_pet_updated" and not exact)
+        expected = [entry["type"] for entry in state.community]
+
+        def describe(entries):
+            return [
+                entry["type"].replace("community_pet_", "")
+                + (
+                    f"({'lost' if entry['lost'] else 'exact' if entry['exact'] else 'approx'} "
+                    f"{entry['point']['recorded_at']})"
+                    if entry["type"] == "community_pet_updated"
+                    else ""
+                )
+                for entry in entries
+            ]
+
+        check(
+            [m["type"] for m in mine] == expected,
+            f"community events for the pet:\n  expected {describe(state.community)}\n"
+            f"  got      {[m['type'] for m in mine]} "
+            f"{[m['pet']['recorded_at'] for m in mine if m['type'] == 'community_pet_updated']}",
+        )
+        anchors = {}
+        for index, (message, entry) in enumerate(zip(mine, state.community)):
+            if entry["type"] != "community_pet_updated":
+                continue
+            reported = check_projection(message["pet"], entry, f"community event {index}")
+            if not entry["exact"]:
+                # One static anchor per (owner, cell): no time bucket.
+                cell = community_cell(entry["point"]["latitude"], entry["point"]["longitude"])
+                check(
+                    anchors.setdefault(cell, reported) == reported,
+                    f"community event {index}: cell {cell} was published at {anchors[cell]} before, now {reported}",
+                )
+        updates = [entry for entry in state.community if entry["type"] == "community_pet_updated"]
+        approximate = sum(1 for entry in updates if not entry["exact"])
+        lost = sum(1 for entry in updates if entry["lost"])
+        removals = len(state.community) - len(updates)
         ok(
-            f"{len(mine)} events for the pet ({approximate} approximate, "
-            f"{len(mine) - approximate - 1} exact while lost, then removed); decoy: {', '.join(decoy_kinds)}"
+            f"{len(mine)} events for the pet over {len(state.sent)} stored fixes: {approximate} approximate "
+            f"(one per new cell, {len(anchors)} distinct cells, static anchors), {lost} exact while reported lost, "
+            f"{len(updates) - approximate - lost} for other changes, {removals} removals; "
+            f"decoy: {', '.join(decoy_kinds)}"
         )
     ok(f"{len(events)} frames, all community events with only public fields; 0 private events")
 

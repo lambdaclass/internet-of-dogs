@@ -22,7 +22,10 @@ import gleam/json.{type Json}
 import gleam/otp/actor
 import gleam/otp/supervision.{type ChildSpecification}
 import pet_tracker/domain/alert.{type Alert}
-import pet_tracker/domain/community.{type CommunityPet}
+import pet_tracker/domain/community.{
+  type CommunityDiff, type CommunityPet, CommunityPublished, CommunityRemoved,
+  CommunityUnchanged,
+}
 import pet_tracker/domain/device.{type Device}
 import pet_tracker/domain/device_config.{type DeviceConfig}
 import pet_tracker/domain/safe_zone.{type SafeZone}
@@ -35,7 +38,8 @@ import wisp
 pub type Event {
   DeviceCreated(owner_id: Uuid, device: Device)
   DeviceDeleted(owner_id: Uuid, device_id: Uuid)
-  /// A device's sharing settings changed (`PATCH .../sharing`).
+  /// A device's sharing settings or lost report changed (`PATCH
+  /// .../sharing`, `POST`/`DELETE .../lost`).
   DeviceUpdated(owner_id: Uuid, device: Device)
   /// A device's remote configuration changed (new `config_version`).
   ConfigUpdated(owner_id: Uuid, config: DeviceConfig)
@@ -46,11 +50,11 @@ pub type Event {
   /// accepted point, oldest first.
   TelemetryIngested(owner_id: Uuid, ingested: Ingested)
   AlertAcknowledged(owner_id: Uuid, alert: Alert)
-  /// A pet appeared on, or moved on, the community map. Only reaches other
-  /// owners.
+  /// A pet appeared on, or changed on, the community map. Published only
+  /// when what other owners see actually changed. Only reaches other owners.
   CommunityPetUpdated(owner_id: Uuid, pet: CommunityPet)
-  /// A pet left the community map (hidden, no longer lost, or deleted).
-  /// Only reaches other owners.
+  /// A pet left the community map (hidden, found, or deleted). Only reaches
+  /// other owners.
   CommunityPetRemoved(owner_id: Uuid, pet_id: Uuid)
 }
 
@@ -261,6 +265,23 @@ pub fn publish(pubsub: Subject(Message), event: Event) -> Nil {
     True -> Nil
     False ->
       wisp.log_warning("PubSub is not running; dropping a live update event")
+  }
+}
+
+/// Publish how a committed write changed what other owners see of the pet
+/// `pet_id` of `owner_id`: `community_pet_updated`, `community_pet_removed`
+/// or nothing.
+pub fn publish_community(
+  pubsub: Subject(Message),
+  owner_id: Uuid,
+  pet_id: Uuid,
+  diff: CommunityDiff,
+) -> Nil {
+  case diff {
+    CommunityPublished(pet:) ->
+      publish(pubsub, CommunityPetUpdated(owner_id:, pet:))
+    CommunityRemoved -> publish(pubsub, CommunityPetRemoved(owner_id:, pet_id:))
+    CommunityUnchanged -> Nil
   }
 }
 

@@ -48,7 +48,8 @@ pub fn handle_request(request: Request, context: Context) -> Response {
     ["api", "v1", "auth", "logout"], _ -> web.method_not_allowed([Post])
 
     ["api", "v1", "auth", "me"], Get -> auth.me(request, context)
-    ["api", "v1", "auth", "me"], _ -> web.method_not_allowed([Get])
+    ["api", "v1", "auth", "me"], Patch -> auth.update_me(request, context)
+    ["api", "v1", "auth", "me"], _ -> web.method_not_allowed([Get, Patch])
 
     ["api", "v1", "auth", "demo-accounts"], Get -> auth.demo_accounts(context)
     ["api", "v1", "auth", "demo-accounts"], _ -> web.method_not_allowed([Get])
@@ -88,6 +89,13 @@ pub fn handle_request(request: Request, context: Context) -> Response {
     ["api", "v1", "devices", id, "sharing"], Patch ->
       devices.update_sharing(request, context, id)
     ["api", "v1", "devices", _, "sharing"], _ -> web.method_not_allowed([Patch])
+
+    ["api", "v1", "devices", id, "lost"], Post ->
+      devices.mark_lost(request, context, id)
+    ["api", "v1", "devices", id, "lost"], Delete ->
+      devices.clear_lost(request, context, id)
+    ["api", "v1", "devices", _, "lost"], _ ->
+      web.method_not_allowed([Post, Delete])
 
     ["api", "v1", "devices", id, "rotate-token"], Post ->
       devices.rotate_token(request, context, id)

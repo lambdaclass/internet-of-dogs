@@ -4,17 +4,19 @@
 Seeds five demo owners in Buenos Aires, each with two pets, and keeps their
 collars reporting so the web map shows several owners' pets moving at once:
 
-    Owner      Email                  Pet     Sharing
-    Sofía      sofia@demo.local       Luna    community, ~150 m   (Bosques de Palermo)
-                                      Milo    private             (indoor cat, Palermo Soho)
-    Mateo      mateo@demo.local       Rocky   community, exact    (Recoleta)
-                                      Nina    community, ~150 m   (Plaza Francia)
-    Valentina  valentina@demo.local   Coco    community, ~150 m   (Parque Las Heras; gets lost)
-                                      Lola    lost only, ~150 m   (Alto Palermo)
-    Lucas      lucas@demo.local       Max     community, exact    (Puerto Madero)
-                                      Toby    community, ~150 m   (Reserva Ecológica)
-    Camila     camila@demo.local      Kira    community, ~150 m   (Parque Centenario)
-                                      Simón   private             (Caballito)
+    Owner      Handle   Email                  Pet     Sharing
+    Sofía      Sofi     sofia@demo.local       Luna    community, ~150 m   (Bosques de Palermo)
+                                               Milo    private             (indoor cat, Palermo Soho)
+    Mateo      -        mateo@demo.local       Rocky   community, exact    (Recoleta)
+                                               Nina    community, ~150 m   (Plaza Francia)
+    Valentina  Vale     valentina@demo.local   Coco    community, ~150 m   (Parque Las Heras; gets lost)
+                                               Lola    lost only, ~150 m   (Alto Palermo)
+    Lucas      -        lucas@demo.local       Max     community, exact    (Puerto Madero)
+                                               Toby    community, ~150 m   (Reserva Ecológica)
+    Camila     Cami     camila@demo.local      Kira    community, ~150 m   (Parque Centenario; naps in one spot)
+                                               Simón   private             (Caballito)
+
+Owners without a handle ("-") appear on the community map by pet name only.
 
 Every demo account uses the documented LOCAL DEMO password
 "demo-pet-tracker". Never reuse it anywhere real. Start the API with
@@ -22,27 +24,37 @@ DEMO_MODE=true to get one-click demo logins and the "Switch user" picker in
 the web map; the simulator itself works with or without it.
 
 Setup is idempotent: each owner is registered (or logged in if the email is
-taken), existing demo-* collars are reused with a freshly rotated token (or
-created), the sharing settings and one safe zone per pet are enforced, and
-every pet starts in "normal" tracking mode.
+taken) and gets the community handle above (set or cleared), existing demo-*
+collars are reused with a freshly rotated token (or created), the sharing
+settings and one safe zone per pet are enforced, any lost report left by an
+earlier run is cleared, and every pet starts in "normal" tracking mode.
 
-Then, once per tick, every pet uploads one GPS fix. Coco switches to "live"
-(Lost Pet) mode at tick --lost-at, wanders out of its safe zone, and is found
-again (back to "normal") at tick --found-at. In continuous mode the story
+Then, once per tick, every pet uploads one GPS fix. Coco is reported lost
+(POST /api/v1/devices/:id/lost, which also switches the collar to "live")
+at tick --lost-at, wanders out of its safe zone, and is found again (DELETE
+.../lost, back to "normal") at tick --found-at. In continuous mode the story
 repeats every --cycle ticks, and Lola (lost only) also goes missing for a
 while, so whoever watches the map sees her appear and disappear.
 
-With --verify it runs a bounded scenario (8 ticks, no delay unless
---interval is given) and checks, as each owner:
+With --verify it runs a bounded scenario (--found-at + 2 ticks, no delay
+unless --interval is given) and checks, as each owner:
 
 1. GET /api/v1/devices lists exactly that owner's two demo pets.
 2. GET /api/v1/community/pets shows other owners' "community" pets and
-   "lost_only" pets only while lost, never their own or "private" pets.
-3. Approximate pets are within 160 m of the real fix with
-   approximate_radius_m=150; exact pets report the real fix.
-4. Once Coco is lost: is_lost, status "lost", exact position, and
-   ?lost_only=true lists Coco alone among the demo pets.
+   "lost_only" pets only while reported lost, never their own or "private"
+   pets, with owner_handle set to the owner's handle (or null).
+3. Approximate pets sit at a static anchor in the real fix's 150 m cell
+   (within 160 m of it) with approximate_radius_m=150; exact pets report the
+   real fix. recorded_at is that of the fix that last changed what the map
+   shows, so a pet that stays in its cell does not reveal its wake cadence.
+4. Once Coco is reported lost: is_lost, status "lost", exact position, and
+   ?lost_only=true lists Coco alone among the demo pets. Once found, Coco is
+   approximate again.
 5. No community pet carries a private field.
+6. Sofía's /api/v1/ws received exactly one community frame per change of a
+   pet's published state (a new cell, new exact coordinates, every fix while
+   lost, lost/found): no duplicate frames, none for Kira while it naps in one
+   cell, and no other owner's private events.
 
 Uses only the Python 3 standard library. Exits 0 when every check passes and
 1 on the first failure.
@@ -55,6 +67,7 @@ Uses only the Python 3 standard library. Exits 0 when every check passes and
 import argparse
 import json
 import math
+import os
 import sys
 import time
 import urllib.error
@@ -63,18 +76,32 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+# The WebSocket client, the community grid and the failure type are shared
+# with the collar simulator (a sibling file without import side effects).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from simulate_collar import (  # noqa: E402
+    CheckFailed,
+    check,
+    community_cell,
+    community_cell_center,
+    event_device_id,
+    open_listener,
+)
+
 DEMO_PASSWORD = "demo-pet-tracker"
 METRES_PER_DEGREE = 111_320.0
 APPROXIMATE_RADIUS_M = 150
 # The server's approximation stays within ~146 m; this leaves room for rounding.
 APPROXIMATE_TOLERANCE_M = 160.0
 EXACT_TOLERANCE_M = 1.0
-VERIFY_TICKS = 8
+# Wait this long after the last request before closing the WebSocket stream
+# with a ping, so every frame already published has been delivered.
+WS_SETTLE_SECONDS = 0.5
 
 COMMUNITY_PET_KEYS = {
     "pet_id",
     "name",
-    "owner_display_name",
+    "owner_handle",
     "status",
     "is_lost",
     "latitude",
@@ -91,19 +118,15 @@ FORBIDDEN_FIELDS = {
     "config",
     "token_hash",
     "email",
+    "display_name",
+    "owner_display_name",
     "signal_rssi",
     "device_token",
     "owner_id",
+    "lost_since",
+    "lost_expires_at",
 }
-
-
-class CheckFailed(Exception):
-    """Raised when an expectation about the API is not met."""
-
-
-def check(condition, message):
-    if not condition:
-        raise CheckFailed(message)
+COMMUNITY_EVENTS = ("community_pet_updated", "community_pet_removed")
 
 
 # Scenario -----------------------------------------------------------------------
@@ -125,12 +148,17 @@ class PetSpec:
     zone_name: str = "Home"
     zone_radius_m: float = 250.0
     battery: int = 90
+    # Indoor pets only: stay around the centre of the center's 150 m community
+    # cell, so the pet never changes cell and must produce no community frames.
+    pin_to_cell: bool = False
 
 
 @dataclass
 class OwnerSpec:
     email: str
     display_name: str
+    # Public community handle; None shows the owner's pets by name only.
+    handle: object
     pets: list
 
 
@@ -138,6 +166,7 @@ OWNERS = [
     OwnerSpec(
         "sofia@demo.local",
         "Sofía",
+        "Sofi",
         [
             PetSpec("Luna", "demo-luna", "community", True, (-34.5735, -58.4145), "Bosques de Palermo",
                     radius_m=180, period=28, zone_name="Home", zone_radius_m=320, battery=88),
@@ -148,6 +177,7 @@ OWNERS = [
     OwnerSpec(
         "mateo@demo.local",
         "Mateo",
+        None,
         [
             PetSpec("Rocky", "demo-rocky", "community", False, (-34.5880, -58.3935), "Recoleta",
                     radius_m=130, period=22, phase=1.2, zone_name="Home", zone_radius_m=260, battery=93),
@@ -158,6 +188,7 @@ OWNERS = [
     OwnerSpec(
         "valentina@demo.local",
         "Valentina",
+        "Vale",
         [
             PetSpec("Coco", "demo-coco", "community", True, (-34.5842, -58.4068), "Parque Las Heras",
                     radius_m=110, period=20, phase=0.6, zone_name="Parque Las Heras", zone_radius_m=200,
@@ -169,6 +200,7 @@ OWNERS = [
     OwnerSpec(
         "lucas@demo.local",
         "Lucas",
+        None,
         [
             PetSpec("Max", "demo-max", "community", False, (-34.6095, -58.3635), "Puerto Madero",
                     radius_m=160, period=26, phase=4.0, zone_name="Home", zone_radius_m=300, battery=95),
@@ -179,19 +211,22 @@ OWNERS = [
     OwnerSpec(
         "camila@demo.local",
         "Camila",
+        "Cami",
         [
             PetSpec("Kira", "demo-kira", "community", True, (-34.6065, -58.4355), "Parque Centenario",
-                    radius_m=150, period=24, phase=1.9, zone_name="Parque Centenario", zone_radius_m=280,
-                    battery=86),
+                    route="indoor", pin_to_cell=True, phase=1.9, zone_name="Parque Centenario",
+                    zone_radius_m=280, battery=86),
             PetSpec("Simón", "demo-simon", "private", True, (-34.6185, -58.4420), "Caballito",
                     route="indoor", zone_name="Home", zone_radius_m=60, battery=69),
         ],
     ),
 ]
 
-# Pets whose owners put them in Live (Lost Pet) mode during the scenario.
+# Pets whose owners report them lost during the scenario.
 COCO = "demo-coco"
 LOLA = "demo-lola"
+# Stays in one community cell: its frames prove that unchanged fixes publish nothing.
+KIRA = "demo-kira"
 
 
 def offset(center, north_m, east_m):
@@ -209,12 +244,20 @@ def haversine_m(a, b):
     return 2 * 6_371_008.8 * math.asin(math.sqrt(h))
 
 
+def home(spec):
+    """Where an indoor pet stays: its center, or the centre of the center's
+    community cell for pets pinned to one cell."""
+    if spec.pin_to_cell:
+        return community_cell_center(*community_cell(*spec.center))
+    return spec.center
+
+
 def position(spec, tick, lost_for):
     """Where a pet is at a tick. `lost_for` counts ticks spent lost (0 when
     not lost): a lost pet wanders away from its safe zone."""
-    if spec.route == "indoor":
+    if spec.route == "indoor" and lost_for == 0:
         angle = tick * 1.7 + spec.phase
-        return offset(spec.center, 4 * math.sin(angle), 4 * math.cos(angle * 0.7))
+        return offset(home(spec), 4 * math.sin(angle), 4 * math.cos(angle * 0.7))
     if lost_for > 0:
         distance = min(spec.zone_radius_m + 60 + 45 * lost_for, spec.zone_radius_m + 600)
         angle = spec.phase + 0.35 * lost_for
@@ -290,8 +333,16 @@ class Pet:
     token: str = ""
     zone_id: str = ""
     mode: str = "normal"
+    lost: bool = False  # reported lost (POST .../lost) and not found yet
     lost_for: int = 0
     last_fix: dict = field(default_factory=dict)
+    fixes: int = 0  # fixes uploaded since the WebSocket observer opened
+    # What other owners see now: None (hidden) or {"key": published_key(),
+    # "point": {"latitude", "longitude", "recorded_at"} of the fix that last
+    # changed the published state}.
+    published: object = None
+    # Community frames other owners must receive since the observer opened.
+    frames: list = field(default_factory=list)
 
 
 @dataclass
@@ -306,8 +357,64 @@ def log(message):
     print(message, flush=True)
 
 
+# Community map model -------------------------------------------------------------
+#
+# The server publishes a pet only while it is visible (community, or lost_only
+# while reported lost; never private), exactly while it is reported lost or
+# approximate_location is off, and otherwise at a static anchor per (owner,
+# 150 m cell). It sends a frame only when that published state changes: a new
+# cell (approximate), new coordinates (exact), every fix while lost, or a
+# lost/found transition.
+
+
+def published_key(pet, point):
+    if not point:
+        return None
+    visibility = pet.spec.map_visibility
+    if visibility == "private" or (visibility == "lost_only" and not pet.lost):
+        return None
+    exact = pet.lost or not pet.spec.approximate_location
+    where = (point["latitude"], point["longitude"]) if exact else community_cell(point["latitude"], point["longitude"])
+    return (pet.lost, exact, where)
+
+
+def expected_frame(pet):
+    if pet.published is None:
+        return {"type": "community_pet_removed"}
+    lost, exact, _ = pet.published["key"]
+    return {"type": "community_pet_updated", "point": pet.published["point"], "lost": lost, "exact": exact}
+
+
+def publish(pet, key, point):
+    pet.published = None if key is None else {"key": key, "point": dict(point)}
+    pet.frames.append(expected_frame(pet))
+
+
+def note_upload(pet):
+    """The pet's last location advanced to `pet.last_fix`."""
+    key = published_key(pet, pet.last_fix)
+    current = pet.published["key"] if pet.published else None
+    if key is None:
+        if current is not None:
+            publish(pet, None, None)
+    elif current is None or key[0] or key != current:
+        publish(pet, key, pet.last_fix)
+
+
+def note_change(pet):
+    """The lost state changed without a new fix."""
+    key = published_key(pet, pet.last_fix)
+    current = pet.published["key"] if pet.published else None
+    if key != current:
+        publish(pet, key, pet.last_fix)
+
+
+# Setup ---------------------------------------------------------------------------
+
+
 def login_owner(anon, spec):
-    """Register the demo owner, or log in when the email is taken."""
+    """Register the demo owner, or log in when the email is taken, and set
+    (or clear) its community handle."""
     body = {"email": spec.email, "password": DEMO_PASSWORD, "display_name": spec.display_name}
     status, payload = anon.request("POST", "/api/v1/auth/register", body=body)
     if status == 409:
@@ -325,12 +432,18 @@ def login_owner(anon, spec):
         action = "registered"
     token = payload["session_token"]
     owner = Owner(spec=spec, api=Api(anon.base_url, token), id=payload["owner"]["id"])
+    if payload["owner"].get("community_handle") != spec.handle:
+        updated = owner.api.expect(200, "PATCH", "/api/v1/auth/me", body={"community_handle": spec.handle})
+        check(
+            updated["owner"]["community_handle"] == spec.handle,
+            f"{spec.email}: PATCH /api/v1/auth/me did not set community_handle={spec.handle!r}: {updated}",
+        )
     return owner, action
 
 
 def ensure_pet(owner, spec, existing):
     """Reuse (rotating its token) or create a demo collar, then enforce its
-    sharing settings, safe zone and normal tracking mode."""
+    sharing settings, safe zone, no lost report and normal tracking mode."""
     api = owner.api
     pet = Pet(spec=spec, owner=owner)
     device = existing.get(spec.hardware_id)
@@ -347,6 +460,9 @@ def ensure_pet(owner, spec, existing):
                 f"/api/v1/devices/{pet.id}/sharing",
                 body={"map_visibility": spec.map_visibility, "approximate_location": spec.approximate_location},
             )
+        if device.get("is_lost"):
+            # Left lost by an interrupted run (the report may have expired).
+            api.expect(200, "DELETE", f"/api/v1/devices/{pet.id}/lost")
         reused = True
     else:
         status, created = api.request(
@@ -364,6 +480,10 @@ def ensure_pet(owner, spec, existing):
             f"hardware_id {spec.hardware_id} is registered to another account; delete that device first",
         )
         check(status == 201, f"create {spec.name}: expected HTTP 201, got {status}: {created}")
+        check(
+            created["map_visibility"] == spec.map_visibility and created["is_lost"] is False,
+            f"create {spec.name}: unexpected sharing or lost state: {created}",
+        )
         pet.id = created["id"]
         pet.token = created["device_token"]
         reused = False
@@ -389,6 +509,11 @@ def ensure_pet(owner, spec, existing):
     if config["tracking_mode"] != "normal":
         api.expect(200, "PATCH", f"/api/v1/devices/{pet.id}/config", body={"tracking_mode": "normal"})
     pet.mode = "normal"
+    pet.lost = False
+    status, latest = api.request("GET", f"/api/v1/devices/{pet.id}/latest")
+    if status == 200:
+        point = latest["telemetry"]
+        pet.last_fix = {key: point[key] for key in ("latitude", "longitude", "recorded_at")}
     return pet, reused
 
 
@@ -407,8 +532,32 @@ def setup(base_url):
             owner.pets.append(pet)
             notes.append(f"{pet_spec.name} ({'reused' if reused else 'created'})")
         owners.append(owner)
-        log(f"  {spec.display_name:<10} {action:<10} {', '.join(notes)}")
+        handle = spec.handle if spec.handle is not None else "no handle"
+        log(f"  {spec.display_name:<10} {action:<10} {handle:<10} {', '.join(notes)}")
+    load_published(owners)
     return owners
+
+
+def load_published(owners):
+    """Read what the community map shows for every demo pet before the
+    first tick (earlier runs may have published them), checking it agrees
+    with the model."""
+    lists = {owner.id: community_list(owner) for owner in owners[:2]}
+    for owner in owners:
+        viewer = owners[0] if owner is not owners[0] else owners[1]
+        listed = lists[viewer.id]
+        for pet in owner.pets:
+            pet.frames = []
+            key = published_key(pet, pet.last_fix)
+            item = listed.get(pet.id)
+            where = f"{viewer.spec.display_name} -> {pet.spec.name} (before the first tick)"
+            if key is None:
+                check(item is None, f"{where}: the pet must not be on the community map: {item}")
+                pet.published = None
+                continue
+            check(item is not None, f"{where}: the pet has a fix and must be on the community map")
+            pet.published = {"key": key, "point": {**pet.last_fix, "recorded_at": item["recorded_at"]}}
+            check_projection(item, pet, where)
 
 
 def last_recorded_at(owners):
@@ -416,9 +565,8 @@ def last_recorded_at(owners):
     newest = None
     for owner in owners:
         for pet in owner.pets:
-            status, payload = owner.api.request("GET", f"/api/v1/devices/{pet.id}/latest")
-            if status == 200:
-                recorded = parse_utc(payload["telemetry"]["recorded_at"])
+            if pet.last_fix:
+                recorded = parse_utc(pet.last_fix["recorded_at"])
                 newest = recorded if newest is None or recorded > newest else newest
     return newest
 
@@ -436,10 +584,10 @@ def print_banner(base_url, verify):
     log(f"Open {base_url.rstrip('/')}/ and sign in as any demo owner.")
     log(f"Password for every demo account (local demo only): {DEMO_PASSWORD}")
     log("")
-    log(f"  {'Login':<22} {'Name':<10} Pets")
+    log(f"  {'Login':<22} {'Name':<10} {'Handle':<7} Pets")
     for spec in OWNERS:
         pets = ", ".join(f"{pet.name} ({sharing_label(pet)})" for pet in spec.pets)
-        log(f"  {spec.email:<22} {spec.display_name:<10} {pets}")
+        log(f"  {spec.email:<22} {spec.display_name:<10} {spec.handle or '-':<7} {pets}")
     log("")
     log("Tip: start the API with DEMO_MODE=true for one-click demo logins and the user switcher.")
     if verify:
@@ -472,10 +620,25 @@ class Schedule:
         return False
 
 
-def set_mode(pet, mode):
-    pet.owner.api.expect(200, "PATCH", f"/api/v1/devices/{pet.id}/config", body={"tracking_mode": mode})
-    pet.mode = mode
+def set_lost(pet, lost):
+    """Report the pet lost (POST .../lost) or found (DELETE .../lost)."""
+    path = f"/api/v1/devices/{pet.id}/lost"
+    if lost:
+        device = pet.owner.api.expect(200, "POST", path, body={})
+        check(
+            device["is_lost"] is True and device["config"]["tracking_mode"] == "live",
+            f"{pet.spec.name}: POST /lost must mark the pet lost and switch it to live: {device}",
+        )
+    else:
+        device = pet.owner.api.expect(200, "DELETE", path)
+        check(
+            device["is_lost"] is False and device["config"]["tracking_mode"] == "normal",
+            f"{pet.spec.name}: DELETE /lost must clear the report and switch it back to normal: {device}",
+        )
+    pet.lost = lost
+    pet.mode = device["config"]["tracking_mode"]
     pet.lost_for = 0
+    note_change(pet)
 
 
 def upload(pet, recorded_at, tick):
@@ -497,6 +660,8 @@ def upload(pet, recorded_at, tick):
     status, payload = api.request("POST", "/api/v1/telemetry", body=body, token=pet.token)
     check(status == 201, f"{pet.spec.name}: upload at {body['recorded_at']} returned HTTP {status}: {payload}")
     pet.last_fix = {"latitude": lat, "longitude": lng, "recorded_at": body["recorded_at"]}
+    pet.fixes += 1
+    note_upload(pet)
     return payload
 
 
@@ -505,12 +670,12 @@ def run_tick(owners, schedule, tick, recorded_at):
     for owner in owners:
         for pet in owner.pets:
             lost = schedule.is_lost(pet.spec.hardware_id, tick)
-            if lost and pet.mode != "live":
-                set_mode(pet, "live")
-                events.append(f"{pet.spec.name} is LOST (Live mode)")
-            elif not lost and pet.mode == "live":
-                set_mode(pet, "normal")
-                events.append(f"{pet.spec.name} was found (Normal mode)")
+            if lost and not pet.lost:
+                set_lost(pet, True)
+                events.append(f"{pet.spec.name} is reported LOST")
+            elif not lost and pet.lost:
+                set_lost(pet, False)
+                events.append(f"{pet.spec.name} was found")
             if lost:
                 pet.lost_for += 1
             result = upload(pet, recorded_at, tick)
@@ -519,15 +684,15 @@ def run_tick(owners, schedule, tick, recorded_at):
     return events
 
 
-def reset_modes(owners):
-    """Best effort: leave no demo pet stuck in Live mode."""
+def reset_lost(owners):
+    """Best effort: leave no demo pet reported lost (or in live mode)."""
     for owner in owners:
         for pet in owner.pets:
-            if pet.mode == "live":
+            if pet.lost:
                 try:
-                    set_mode(pet, "normal")
+                    set_lost(pet, False)
                 except CheckFailed as error:
-                    log(f"warning: could not reset {pet.spec.name} to normal mode: {error}")
+                    log(f"warning: could not mark {pet.spec.name} as found: {error}")
 
 
 # Verification -------------------------------------------------------------------------
@@ -539,8 +704,8 @@ def all_pets(owners):
 
 def visible_to_others(pet):
     if pet.spec.map_visibility == "community":
-        return True
-    return pet.spec.map_visibility == "lost_only" and pet.mode == "live"
+        return bool(pet.last_fix)
+    return pet.spec.map_visibility == "lost_only" and pet.lost and bool(pet.last_fix)
 
 
 def check_public_fields(item, where):
@@ -561,48 +726,61 @@ def community_list(owner, query=None):
     return {item["pet_id"]: item for item in pets}
 
 
-def check_projection(item, pet, where):
+def check_frame_projection(item, pet, expected, where):
+    """`item` (a community pet) matches the expected published state."""
+    point = expected["point"]
     real = (pet.last_fix["latitude"], pet.last_fix["longitude"])
+    published = (point["latitude"], point["longitude"])
     reported = (item["latitude"], item["longitude"])
-    distance = haversine_m(real, reported)
     check(
-        item["recorded_at"] == pet.last_fix["recorded_at"],
-        f"{where}: recorded_at {item['recorded_at']} != last fix {pet.last_fix['recorded_at']}",
+        item["recorded_at"] == point["recorded_at"],
+        f"{where}: recorded_at {item['recorded_at']} != {point['recorded_at']}, the fix that last changed "
+        f"what the map shows (newest fix {pet.last_fix.get('recorded_at')})",
     )
     check(
-        item["name"] == pet.spec.name and item["owner_display_name"] == pet.owner.spec.display_name,
-        f"{where}: unexpected name or owner: {item}",
+        item["name"] == pet.spec.name and item["owner_handle"] == pet.owner.spec.handle,
+        f"{where}: expected name {pet.spec.name!r} and owner_handle {pet.owner.spec.handle!r}: {item}",
     )
-    lost = pet.mode == "live"
-    if lost:
+    if expected["lost"]:
         check(
             item["is_lost"] is True and item["status"] == "lost",
-            f"{where}: a pet in Live mode must be lost: {item}",
+            f"{where}: a pet reported lost must be lost: {item}",
         )
     else:
         check(
             item["is_lost"] is False and item["status"] == "community",
-            f"{where}: a pet in Normal mode must not be lost: {item}",
+            f"{where}: a pet that is not reported lost must not be lost: {item}",
         )
-    if pet.spec.approximate_location and not lost:
-        check(
-            item["is_approximate"] is True and item["approximate_radius_m"] == APPROXIMATE_RADIUS_M,
-            f"{where}: expected an approximate position with approximate_radius_m=150: {item}",
-        )
-        check(
-            distance <= APPROXIMATE_TOLERANCE_M,
-            f"{where}: approximate position is {distance:.1f} m from the real fix (max {APPROXIMATE_TOLERANCE_M:.0f})",
-        )
-    else:
+    if expected["exact"]:
+        distance = haversine_m(published, reported)
         check(
             item["is_approximate"] is False and item["approximate_radius_m"] is None,
             f"{where}: expected an exact position: {item}",
         )
         check(
             distance <= EXACT_TOLERANCE_M,
-            f"{where}: exact position is {distance:.2f} m from the real fix {real}: {reported}",
+            f"{where}: exact position is {distance:.2f} m from the published fix {published}: {reported}",
         )
-    return distance
+    else:
+        distance = haversine_m(real, reported)
+        check(
+            item["is_approximate"] is True and item["approximate_radius_m"] == APPROXIMATE_RADIUS_M,
+            f"{where}: expected an approximate position with approximate_radius_m=150: {item}",
+        )
+        check(
+            community_cell(*reported) == community_cell(*published),
+            f"{where}: the anchor {reported} is not in the published fix's 150 m cell {community_cell(*published)}",
+        )
+        check(
+            distance <= APPROXIMATE_TOLERANCE_M,
+            f"{where}: approximate position is {distance:.1f} m from the real fix (max {APPROXIMATE_TOLERANCE_M:.0f})",
+        )
+    return haversine_m(real, reported)
+
+
+def check_projection(item, pet, where):
+    check(pet.published is not None, f"{where}: the pet must not be on the community map: {item}")
+    return check_frame_projection(item, pet, expected_frame(pet), where)
 
 
 def verify_devices(owners):
@@ -626,7 +804,9 @@ def verify_devices(owners):
     sofia, mateo = owners[0], owners[1]
     rocky = mateo.pets[0]
     sofia.api.expect(404, "GET", f"/api/v1/devices/{rocky.id}")
-    log("  ok  another owner's device answers 404 (Sofía -> Rocky)")
+    sofia.api.expect(404, "POST", f"/api/v1/devices/{rocky.id}/lost", body={})
+    sofia.api.expect(404, "DELETE", f"/api/v1/devices/{rocky.id}/lost")
+    log("  ok  another owner's device answers 404, including POST/DELETE .../lost (Sofía -> Rocky)")
 
 
 def verify_community(owners, label):
@@ -649,7 +829,7 @@ def verify_community(owners, label):
         log(f"  ok  {viewer.spec.display_name:<10} sees {', '.join(names(seen))}")
 
 
-def verify_sofia_view(owners, label):
+def verify_sofia_view(owners, label, lost=()):
     """The spec's headline check, from Sofía's account."""
     sofia = owners[0]
     by_name = {pet.spec.name: pet for pet in all_pets(owners)}
@@ -665,14 +845,15 @@ def verify_sofia_view(owners, label):
         distance = check_projection(listed[pet.id], pet, f"Sofía -> {name}")
         item = listed[pet.id]
         kind = "LOST exact" if item["is_lost"] else ("~150 m" if item["is_approximate"] else "exact")
-        details.append(f"{name} {kind} ({distance:.0f} m)")
+        owner = item["owner_handle"] or "no handle"
+        details.append(f"{name} [{owner}] {kind} ({distance:.0f} m)")
     log(f"  ok  Sofía sees {len(must)} pets: {', '.join(details)}")
-    log("  ok  Sofía does not see Luna/Milo (own), Simón (private) or Lola (lost only, not lost)")
+    log("  ok  Sofía does not see Luna/Milo (own), Simón (private) or Lola (lost only, not reported lost)")
     return listed
 
 
 def verify_lost(owners):
-    log("check: Coco is lost")
+    log("check: Coco is reported lost")
     sofia = owners[0]
     coco = next(pet for pet in all_pets(owners) if pet.spec.hardware_id == COCO)
     listed = verify_sofia_view(owners, "Coco lost")
@@ -682,8 +863,9 @@ def verify_lost(owners):
         and item["status"] == "lost"
         and item["is_approximate"] is False
         and item["approximate_radius_m"] is None
-        and (item["latitude"], item["longitude"]) == (coco.last_fix["latitude"], coco.last_fix["longitude"]),
-        f"Sofía must see Coco lost at its exact position {coco.last_fix}: {item}",
+        and (item["latitude"], item["longitude"]) == (coco.last_fix["latitude"], coco.last_fix["longitude"])
+        and item["recorded_at"] == coco.last_fix["recorded_at"],
+        f"Sofía must see Coco lost at its exact newest fix {coco.last_fix}: {item}",
     )
     log(f"  ok  Coco: is_lost=true status=lost exact {item['latitude']}, {item['longitude']}")
     lost = community_list(sofia, {"lost_only": "true"})
@@ -695,6 +877,103 @@ def verify_lost(owners):
     others = len(lost) - len(lost_demo)
     suffix = f" (plus {others} lost pet(s) of non-demo owners)" if others else ""
     log(f"  ok  ?lost_only=true lists only Coco{suffix}")
+
+
+def verify_found(owners):
+    log("check: Coco was found")
+    coco = next(pet for pet in all_pets(owners) if pet.spec.hardware_id == COCO)
+    listed = verify_sofia_view(owners, "Coco found")
+    item = listed[coco.id]
+    check(
+        item["is_lost"] is False and item["status"] == "community" and item["is_approximate"] is True,
+        f"Sofía must see Coco approximate and not lost once found: {item}",
+    )
+    device = coco.owner.api.expect(200, "GET", f"/api/v1/devices/{coco.id}")
+    check(
+        device["is_lost"] is False and device["lost_since"] is None and device["config"]["tracking_mode"] == "normal",
+        f"a found pet must not be lost and must be back in normal mode: {device}",
+    )
+    lost = community_list(owners[0], {"lost_only": "true"})
+    check(coco.id not in lost, "?lost_only=true must not list Coco once found")
+    log("  ok  Coco: is_lost=false, approximate again, tracking_mode=normal, not in ?lost_only=true")
+
+
+def verify_frames(owners, observer, listener):
+    """Every community frame the observer received since it connected,
+    against the frames predicted from each pet's published state."""
+    log(f"check: {observer.spec.display_name}'s /api/v1/ws carried one community frame per published change")
+    time.sleep(WS_SETTLE_SECONDS)
+    listener.send_text("ping")
+    messages = listener.collect_until(lambda m: m.get("type") == "pong")[:-1]
+    own_ids = {pet.id for pet in observer.pets}
+    demo = {pet.id: pet for pet in all_pets(owners) if pet.owner is not observer}
+    received = {pet_id: [] for pet_id in demo}
+    for message in messages:
+        kind = message.get("type")
+        if kind in COMMUNITY_EVENTS:
+            pet_id = message["pet"]["pet_id"] if kind == "community_pet_updated" else message["pet_id"]
+            check(pet_id not in own_ids, f"{observer.spec.display_name} received a community frame about their own pet: {message}")
+            if kind == "community_pet_updated":
+                check_public_fields(message["pet"], f"{kind} frame")
+            if pet_id in received:
+                received[pet_id].append(message)
+        else:
+            check(
+                event_device_id(message) in own_ids,
+                f"{observer.spec.display_name} received another owner's private event: {message}",
+            )
+    total = 0
+    for pet_id, pet in demo.items():
+        frames = received[pet_id]
+        expected = pet.frames
+        name = pet.spec.name
+        got = [
+            (m["type"].replace("community_pet_", ""), m["pet"]["recorded_at"] if "pet" in m else None)
+            for m in frames
+        ]
+        want = [
+            (e["type"].replace("community_pet_", ""), e["point"]["recorded_at"] if "point" in e else None)
+            for e in expected
+        ]
+        check(
+            len(frames) == len(expected) and [m["type"] for m in frames] == [e["type"] for e in expected],
+            f"{name}: expected {len(expected)} community frame(s) {want}, got {len(frames)} {got}",
+        )
+        previous = None
+        for index, (message, entry) in enumerate(zip(frames, expected)):
+            if entry["type"] != "community_pet_updated":
+                previous = None
+                continue
+            item = message["pet"]
+            check_frame_projection_at(item, pet, entry, f"{name} frame {index}")
+            shown = (item["latitude"], item["longitude"], item["is_lost"], item["is_approximate"])
+            check(
+                item["is_lost"] or shown != previous,
+                f"{name} frame {index}: duplicate frame for an unchanged published state {shown}",
+            )
+            previous = shown
+        total += len(frames)
+    kira = next(pet for pet in demo.values() if pet.spec.hardware_id == KIRA)
+    kira_frames = len(received[kira.id])
+    check(
+        kira_frames <= 1,
+        f"Kira stayed in one 150 m cell for {kira.fixes} fixes but produced {kira_frames} community frames",
+    )
+    log(
+        f"  ok  {total} community frames for {len(demo)} pets over {sum(p.fixes for p in demo.values())} fixes, "
+        f"all predicted, no duplicates; Kira (napping in one cell): {kira_frames} frame(s) for {kira.fixes} fixes"
+    )
+
+
+def check_frame_projection_at(item, pet, entry, where):
+    """Like check_frame_projection, against the fix the frame published
+    rather than the pet's newest fix."""
+    snapshot = pet.last_fix
+    try:
+        pet.last_fix = entry["point"]
+        check_frame_projection(item, pet, entry, where)
+    finally:
+        pet.last_fix = snapshot
 
 
 def verify_demo_accounts(base_url):
@@ -727,6 +1006,18 @@ def verify_demo_accounts(base_url):
     log(f"  ok  GET /api/v1/auth/demo-accounts (DEMO_MODE on): {', '.join(names)}, 2 pets each, no secrets")
 
 
+def verify_handles(owners):
+    log("check: community handles")
+    for owner in owners:
+        me = owner.api.expect(200, "GET", "/api/v1/auth/me")["owner"]
+        check(
+            me["community_handle"] == owner.spec.handle,
+            f"{owner.spec.email}: community_handle {me['community_handle']!r} != {owner.spec.handle!r}",
+        )
+    named = ", ".join(f"{o.spec.display_name}={o.spec.handle!r}" for o in owners)
+    log(f"  ok  {named} (None: pets shown by name only)")
+
+
 # Main --------------------------------------------------------------------------------
 
 
@@ -737,9 +1028,14 @@ def run(args):
     newest = last_recorded_at(owners)
     schedule = Schedule(args.lost_at, args.found_at, 0 if args.verify else args.cycle)
     ticks = args.ticks
+    listener = None
     if args.verify:
         verify_demo_accounts(args.base_url)
+        verify_handles(owners)
         verify_devices(owners)
+        observer = owners[0]
+        listener = open_listener(args.base_url, "/api/v1/ws", observer.api.token)
+        log(f"  ok  {observer.spec.display_name} is watching /api/v1/ws")
 
     log(f"Simulating {'until Ctrl+C' if ticks == 0 else f'{ticks} ticks'} every {args.interval:g} s...")
     previous = newest
@@ -772,24 +1068,31 @@ def run(args):
             log(f"tick {tick:>4}  {iso(recorded_at)}  {len(all_pets(owners))} fixes{suffix}")
 
             if args.verify and tick == args.lost_at - 1:
-                verify_sofia_view(owners, "all pets in normal mode")
-                verify_community(owners, "normal mode")
+                verify_sofia_view(owners, "nobody reported lost")
+                verify_community(owners, "nobody reported lost")
             if args.verify and tick == args.lost_at:
                 verify_lost(owners)
                 verify_community(owners, "Coco lost")
+            if args.verify and tick == args.found_at:
+                verify_found(owners)
+                verify_community(owners, "Coco found")
 
             tick += 1
             if args.interval > 0 and (ticks == 0 or tick < ticks):
                 time.sleep(args.interval)
+        if listener is not None:
+            verify_frames(owners, owners[0], listener)
     except KeyboardInterrupt:
         log("\nStopping...")
     finally:
-        reset_modes(owners)
+        if listener is not None:
+            listener.close()
+        reset_lost(owners)
 
     if args.verify:
         log(f"\nPASS: community map verified for {len(owners)} owners and {len(all_pets(owners))} pets")
     else:
-        log(f"\nDone after {tick} tick(s). Demo pets were left in normal tracking mode.")
+        log(f"\nDone after {tick} tick(s). Demo pets were left found, in normal tracking mode.")
 
 
 def main():
@@ -805,7 +1108,7 @@ def main():
         help="seconds between ticks (default: 2.0, or 0 with --verify)",
     )
     parser.add_argument("--ticks", type=int, default=None, help="number of ticks; 0 runs until Ctrl+C (default: 0)")
-    parser.add_argument("--lost-at", type=int, default=5, help="tick at which Coco gets lost (default: 5)")
+    parser.add_argument("--lost-at", type=int, default=5, help="tick at which Coco is reported lost (default: 5)")
     parser.add_argument("--found-at", type=int, default=15, help="tick at which Coco is found (default: 15)")
     parser.add_argument(
         "--cycle",
@@ -816,7 +1119,8 @@ def main():
     parser.add_argument(
         "--verify",
         action="store_true",
-        help=f"run {VERIFY_TICKS} ticks (or --ticks) and assert tenant isolation and the community map rules",
+        help="run --found-at + 2 ticks (or --ticks) and assert tenant isolation, the community map rules "
+        "and the community WebSocket frames",
     )
     args = parser.parse_args()
     if args.interval is None:
@@ -828,7 +1132,7 @@ def main():
     if args.cycle and args.cycle <= args.found_at:
         parser.error("--cycle must be greater than --found-at (or 0)")
     if args.ticks is None:
-        args.ticks = VERIFY_TICKS if args.verify else 0
+        args.ticks = args.found_at + 2 if args.verify else 0
     if args.ticks < 0:
         parser.error("--ticks must not be negative")
     if args.verify and args.ticks < args.lost_at + 1:

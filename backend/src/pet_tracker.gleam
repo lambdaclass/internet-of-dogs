@@ -1,6 +1,6 @@
 //// Application entrypoint: loads configuration, starts the PostgreSQL pool,
 //// applies pending database migrations, and only then starts the live-update
-//// PubSub actor and the HTTP server.
+//// PubSub actor, the alert delivery worker and the HTTP server.
 
 import gleam/erlang/process
 import gleam/int
@@ -13,6 +13,9 @@ import mist
 import pet_tracker/config
 import pet_tracker/db
 import pet_tracker/db/migrations
+import pet_tracker/delivery_worker
+import pet_tracker/domain/vapid
+import pet_tracker/http_client
 import pet_tracker/pubsub
 import pet_tracker/router
 import pet_tracker/web
@@ -43,11 +46,14 @@ pub fn main() -> Nil {
     }
   }
 
-  // The pool and the PubSub actor register under these names; handlers reach
-  // them through the named handles stored in the request context, which stay
-  // valid across restarts.
+  let vapid_keys = resolve_vapid(config.vapid)
+
+  // The pool, the PubSub actor and the delivery worker register under these
+  // names; handlers reach them through the named handles stored in the
+  // request context, which stay valid across restarts.
   let pool_name = process.new_name("pet_tracker_db")
   let pubsub_name = process.new_name("pet_tracker_pubsub")
+  let delivery_worker_name = process.new_name("pet_tracker_delivery_worker")
   let context =
     web.Context(
       db: pog.named_connection(pool_name),
@@ -56,6 +62,10 @@ pub fn main() -> Nil {
       secret_key_base:,
       demo_mode: config.demo_mode,
       cookie_secure: config.cookie_secure,
+      delivery_worker: process.named_subject(delivery_worker_name),
+      vapid_public_key: option.map(vapid_keys, vapid.public_key_base64url),
+      allow_insecure_delivery_urls: config.allow_insecure_delivery_urls,
+      delivery_max_attempts: config.delivery_max_attempts,
     )
 
   // WebSocket routes are upgraded by mist directly; everything else goes
@@ -84,15 +94,45 @@ pub fn main() -> Nil {
 
   // OneForOne: a PubSub restart does not drop HTTP connections. Open
   // WebSockets monitor the PubSub actor and close when it exits, so clients
-  // reconnect and subscribe to its replacement.
+  // reconnect and subscribe to its replacement. A delivery worker restart
+  // loses nothing either: the outbox lives in the database, and leased
+  // deliveries become due again when their lease runs out.
   let assert Ok(_) =
     supervisor.new(supervisor.OneForOne)
     |> supervisor.add(pubsub.supervised(pubsub_name))
+    |> supervisor.add(delivery_worker.supervised(
+      delivery_worker_name,
+      context.db,
+      delivery_worker.settings(config, vapid_keys),
+      http_client.sender(),
+    ))
     |> supervisor.add(http_server)
     |> supervisor.start
     as "failed to start the application supervision tree"
 
   process.sleep_forever()
+}
+
+/// The VAPID key pair Web Push messages are signed with, if any.
+fn resolve_vapid(setting: config.Vapid) -> option.Option(vapid.KeyPair) {
+  case setting {
+    config.VapidConfigured(keypair) -> Some(keypair)
+    config.VapidEphemeral -> {
+      wisp.log_warning(
+        "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not set; using a random "
+        <> "VAPID key pair (browsers must subscribe to Web Push again after "
+        <> "every restart)",
+      )
+      Some(vapid.generate())
+    }
+    config.VapidDisabled -> {
+      wisp.log_warning(
+        "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not set; Web Push alert "
+        <> "delivery is disabled (webhooks still work)",
+      )
+      None
+    }
+  }
 }
 
 /// How many times to try reaching the database before giving up on

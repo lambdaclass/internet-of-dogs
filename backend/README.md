@@ -11,7 +11,11 @@ accounts: every dashboard endpoint requires an owner session and only ever
 shows that owner's devices. Owners can also share their pets on a community
 map, at an approximate position (about 150 m) or, while a pet is lost, at its
 exact position. Changes are pushed live over WebSockets, and a built-in
-OpenStreetMap web map shows the collars in real time.
+OpenStreetMap web map shows the collars in real time. Every alert is also
+delivered outside the dashboard, at least once and keyed by the alert id:
+to the owner's browsers through Web Push (VAPID, RFC 8291 encryption) and to
+the owner's webhooks as JSON signed with HMAC-SHA256, with retry backoff and
+a dead-letter state (see [Alert delivery](#alert-delivery-web-push-and-webhooks)).
 
 The collar-backend wire contract (request and response formats, the
 piggybacked `config`, `DeviceConfig` bounds and rules, battery tiers, and the
@@ -75,14 +79,33 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, and makes `COOKIE_SECURE` default to `true` |
 | `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported by `GET /api/v1/auth/me`; enables `GET /api/v1/auth/demo-accounts` (one-click demo logins and the user switcher in the web map). Refused with `APP_ENV=production` |
 | `COOKIE_SECURE` | `true` when `APP_ENV=production`, else `false` | `true`/`1` or `false`/`0`. Adds `Secure` to the session cookie (needed behind HTTPS) |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | unset | The Web Push key pair, unpadded base64url: the 65-byte uncompressed P-256 public point and the 32-byte private scalar. Set both or neither; the public key must belong to the private key. Unset outside production: a random pair at every start (browsers must subscribe again after a restart). Unset with `APP_ENV=production`: Web Push is disabled (`503`), webhooks still work |
+| `VAPID_SUBJECT` | `mailto:alerts@pet-tracker.local` | Contact sent to push services in every VAPID JWT (`sub`); must start with `mailto:` or `https://` |
+| `DELIVERY_RETRY_BASE_MS` | `2000` | First retry delay of an alert delivery (`50..60000`); each retry doubles it, up to 5 minutes |
+| `DELIVERY_MAX_ATTEMPTS` | `5` | Attempts per delivery before it is dead lettered (`1..20`) |
+| `DELIVERY_POLL_MS` | `1000` | How often the delivery worker looks for due retries and leftover deliveries (`50..60000`) |
+| `ALLOW_INSECURE_DELIVERY_URLS` | `true` unless `APP_ENV=production` | `true`/`1` or `false`/`0`. Whether webhook URLs and push endpoints may use `http://`; when `false` they must use `https://` |
 
 The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
-`DB_PASSWORD`, `DB_POOL_SIZE`, `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`, and
-`COOKIE_SECURE`. Empty values count as unset. An invalid value (for example
-`DEMO_MODE=yes`) or a failed production check stops the API with exit status 1
-and an `Invalid configuration: ...` message. Outside production an unset
-`SECRET_KEY_BASE` is replaced by a random key at every start, which also
-changes every approximate community position.
+`DB_PASSWORD`, `DB_POOL_SIZE`, `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`,
+`COOKIE_SECURE`, and the delivery variables above. Empty values count as
+unset. An invalid value (for example `DEMO_MODE=yes`, a VAPID key of the wrong
+size, or only one of the two VAPID keys) or a failed production check stops
+the API with exit status 1 and an `Invalid configuration: ...` message.
+Outside production an unset `SECRET_KEY_BASE` is replaced by a random key at
+every start, which also changes every approximate community position.
+
+To create a permanent VAPID key pair with OpenSSL:
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out vapid.pem
+# VAPID_PRIVATE_KEY: the 32-byte scalar inside the SEC1 DER encoding
+openssl ec -in vapid.pem -outform DER 2>/dev/null | tail -c +8 | head -c 32 \
+  | base64 | tr '/+' '_-' | tr -d '=\n'; echo
+# VAPID_PUBLIC_KEY: the 65-byte uncompressed point at the end of the public key DER
+openssl ec -in vapid.pem -pubout -outform DER 2>/dev/null | tail -c 65 \
+  | base64 | tr '/+' '_-' | tr -d '=\n'; echo
+```
 
 ## Unit tests
 
@@ -110,7 +133,10 @@ request and push to `main`. It also runs an end-to-end job that starts the
 Compose stack, checks the migrated schema, checks that unauthenticated
 dashboard requests get `401`, runs the collar simulator with `--verify-ws` as a
 fixed owner account, runs the multi-user community simulator with `--verify`
-(see [Community map demo](#community-map-demo)), and restarts the API. After
+(see [Community map demo](#community-map-demo)), runs
+`scripts/verify_deliveries.py` against a fake receiver on the runner (with
+`DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3`, see
+[Delivery end-to-end check](#delivery-end-to-end-check)), and restarts the API. After
 the restart it confirms that migrations are idempotent and unauthenticated
 requests still get `401`, then logs in as that owner and reads back the
 devices the simulator registered. It also checks that
@@ -504,6 +530,16 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/devices/:id/alerts/:alert_id/ack` | 200 | 400, 404 |
 | `GET` | `/api/v1/ws` | 101 (WebSocket) | 401, 403, 405, 426 |
 | `GET` | `/api/v1/devices/:id/ws` | 101 (WebSocket) | 400, 401, 403, 404, 405, 426 |
+| `GET` | `/api/v1/push/vapid-public-key` | 200 (`public_key`) | 401, 503 (Web Push disabled) |
+| `GET` | `/api/v1/push/subscriptions` | 200 (`subscriptions`) | 401 |
+| `POST` | `/api/v1/push/subscriptions` | 201 (created, or updated for the same endpoint) | 400, 401, 403, 415, 503 (Web Push disabled) |
+| `DELETE` | `/api/v1/push/subscriptions/:id` | 204 | 400, 401, 403, 404 |
+| `GET` | `/api/v1/webhooks` | 200 (`webhooks`, never the secret) | 401 |
+| `POST` | `/api/v1/webhooks` | 201 (includes `secret`, once) | 400, 401, 403, 415 |
+| `PATCH` | `/api/v1/webhooks/:id` | 200 (`name`, `url`, `active` edited; no secret) | 400, 401, 403, 404, 415 |
+| `POST` | `/api/v1/webhooks/:id/rotate-secret` | 200 (includes the new `secret`, once) | 400, 401, 403, 404 |
+| `DELETE` | `/api/v1/webhooks/:id` | 204 | 400, 401, 403, 404 |
+| `GET` | `/api/v1/deliveries` | 200 (`deliveries`, newest first) | 400 (invalid filter), 401 |
 
 A known path called with the wrong method returns `405` with an `allow` header
 (for example `allow: GET, PATCH` on `/config`). Unknown paths return `404`.
@@ -516,14 +552,17 @@ Authentication:
 - The two telemetry endpoints require the collar's device token (see
   [Collar authentication](#collar-authentication)).
 - Every other endpoint (`/api/v1/devices*`, `/api/v1/community/pets`,
-  `logout`, `me`, and both WebSockets) requires an owner session. Without one
+  `/api/v1/push/*`, `/api/v1/webhooks*`, `/api/v1/deliveries`, `logout`,
+  `me`, and both WebSockets) requires an owner session. Without one
   it returns `401 {"error": "Authentication required"}` with
   `WWW-Authenticate: Bearer`. These endpoints never accept a `ptk_` collar
   token.
 - Every `/api/v1/devices/:id...` endpoint answers a device of another owner
   exactly like a device that does not exist (`404 {"error": "Device not
   found"}`), so device ids cannot be probed. `GET /api/v1/devices` lists only
-  the caller's devices.
+  the caller's devices. Webhooks and push subscriptions of another owner
+  answer `404` the same way, and `GET /api/v1/deliveries` lists only the
+  caller's deliveries.
 
 ### Owner accounts
 
@@ -1096,6 +1135,196 @@ The pet's last position (`devices.last_lat`, `last_lng`, `last_location`,
 stored point is newer than it. Then the API publishes `community_pet_updated`
 to other owners.
 
+### Alert delivery: Web Push and webhooks
+
+Every alert (`exited_safe_zone`, `entered_safe_zone`, `low_battery`,
+`critical_battery`) is delivered to each of the owner's push subscriptions
+and active webhooks:
+
+- **Transactional outbox.** The ingestion transaction that stores an alert
+  also inserts one `pending` row per target into `alert_deliveries`, so an
+  alert is never stored without its deliveries (and never delivered if the
+  upload rolls back). After the commit, the telemetry handler wakes the
+  delivery worker.
+- **Delivery worker.** A supervised OTP actor runs a batch when woken and
+  every `DELIVERY_POLL_MS`, which also picks up retries and deliveries left
+  pending by a restart. A batch leases up to 16 due deliveries in one
+  statement (`FOR UPDATE SKIP LOCKED`, moving `next_attempt_at` 60 s ahead so
+  no other worker or API instance claims them meanwhile) and sends them
+  concurrently with OTP's `httpc` (10 s timeout, redirects never followed,
+  HTTPS peers verified against the system CA store).
+- **At least once, keyed by the alert id.** Every attempt of every channel
+  carries `X-PetTracker-Delivery-Id: <alert id>` (also `Idempotency-Key` for
+  webhooks, and the Web Push `Topic`). A response can be lost after the
+  receiver processed it, so receivers must use the alert id to process each
+  alert once.
+
+| Outcome of an attempt | Result |
+| --- | --- |
+| `2xx` | `delivered` |
+| `408`, `425`, `429`, `5xx`, or no response (connection error, timeout) | Retry after `DELIVERY_RETRY_BASE_MS × 2^(attempts − 1)` (at most 5 minutes), or after `Retry-After` seconds if that is longer. `dead_letter` once `DELIVERY_MAX_ATTEMPTS` attempts failed |
+| Web Push `404` or `410` | `dead_letter`, and the push subscription is deleted (the browser unsubscribed or it expired) |
+| `3xx` (redirects are not followed) or any other `4xx` | `dead_letter` |
+| The webhook was deleted or deactivated, or the subscription deleted, before the attempt | `dead_letter` without an attempt |
+| The URL is no longer allowed (`http://` with `ALLOW_INSECURE_DELIVERY_URLS=false`), or Web Push is disabled | `dead_letter` without an attempt |
+
+`max_attempts` is fixed per delivery from `DELIVERY_MAX_ATTEMPTS` when the
+alert is stored.
+
+#### Webhooks
+
+```sh
+curl -X POST http://localhost:8080/api/v1/webhooks -H "Authorization: Bearer $SESSION" \
+  -H 'Content-Type: application/json' \
+  -d '{"name": "Home automation", "url": "https://hooks.example.com/pet-alerts"}'
+# 201 {"id":"...","name":"Home automation","url":"https://hooks.example.com/pet-alerts",
+#      "active":true,"created_at":"...","secret":"whsec_3b1f...(64 hex digits)"}
+```
+
+- `url` must be an absolute `https://` URL (or `http://` while
+  `ALLOW_INSECURE_DELIVERY_URLS` is on) of at most 2048 characters, with a
+  host and no credentials, fragment, whitespace, or control characters.
+  `name` is 1 to 100 characters; `active` defaults to `true`.
+- The secret (`whsec_` + 64 hex digits) is returned only by `POST` and by
+  `POST /api/v1/webhooks/:id/rotate-secret` (with `Cache-Control: no-store`),
+  never by `GET` or `PATCH`. Rotating takes effect for every later attempt.
+- `PATCH /api/v1/webhooks/:id` accepts `name`, `url`, and `active`. An
+  inactive webhook gets no new deliveries; its pending ones are dead
+  lettered.
+
+Each delivery is a `POST` with `Content-Type: application/json`:
+
+```text
+X-PetTracker-Event: alert
+X-PetTracker-Delivery-Id: 5f0c...   (the alert id; also Idempotency-Key)
+X-PetTracker-Timestamp: 1765000000  (Unix seconds of this attempt)
+X-PetTracker-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>
+
+{"event":"alert","delivery_id":"5f0c...","alert":{"id":"5f0c...","device_id":"...",
+ "safe_zone_id":null,"alert_type":"low_battery","message":"Luna battery is low (15%)",
+ "latitude":-34.6037,"longitude":-58.3816,"recorded_at":"...","created_at":"...",
+ "acknowledged_at":null}}
+```
+
+The HMAC key is the whole secret string, `whsec_` prefix included. A
+receiver should recompute the signature over the raw body bytes, compare it
+in constant time, reject stale timestamps, and skip delivery ids it has
+already processed:
+
+```python
+import hashlib, hmac, time
+
+def is_authentic(secret: str, timestamp: str, signature: str, body: bytes) -> bool:
+    if abs(time.time() - int(timestamp)) > 300:
+        return False
+    mac = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha256)
+    return hmac.compare_digest("sha256=" + mac.hexdigest(), signature)
+```
+
+#### Web Push
+
+The browser subscribes with the server's VAPID key and sends the result of
+`PushSubscription.toJSON()`:
+
+```sh
+curl http://localhost:8080/api/v1/push/vapid-public-key -H "Authorization: Bearer $SESSION"
+# 200 {"public_key":"BPs2jcoA1lA-..."}  -> PushManager.subscribe({applicationServerKey})
+
+curl -X POST http://localhost:8080/api/v1/push/subscriptions -H "Authorization: Bearer $SESSION" \
+  -H 'Content-Type: application/json' \
+  -d '{"endpoint": "https://push.example.net/send/abc", "expirationTime": null,
+       "keys": {"p256dh": "<base64url, 65 bytes>", "auth": "<base64url, 16 bytes>"},
+       "user_agent": "Firefox on Android"}'
+# 201 {"id":"...","endpoint":"https://push.example.net/send/abc",
+#      "user_agent":"Firefox on Android","created_at":"..."}
+```
+
+- `endpoint` follows the webhook URL rules. `keys.p256dh` must decode to a
+  point on P-256 and `keys.auth` to 16 bytes; both are stored as unpadded
+  base64url and never returned. Subscribing the same endpoint again updates
+  its keys. `user_agent` is an optional label (at most 512 characters).
+- Without VAPID keys in production, `GET /api/v1/push/vapid-public-key` and
+  `POST /api/v1/push/subscriptions` answer `503`.
+
+Each message is the webhook JSON body above, encrypted for the subscription
+(RFC 8291, `aes128gcm` content coding of RFC 8188) with a fresh P-256 key and
+salt, as one record (`rs` 4096) of at most 3993 bytes of plaintext (long alert
+messages are shortened). The request carries:
+
+```text
+Authorization: vapid t=<ES256 JWT>, k=<VAPID public key>   (RFC 8292)
+Content-Encoding: aes128gcm
+TTL: 86400
+Urgency: high
+Topic: <alert id without dashes>   (32 characters; retries replace each other at the push service)
+X-PetTracker-Delivery-Id: <alert id>
+```
+
+The JWT is signed with the VAPID private key (ES256, raw `R || S`
+signature), with `aud` set to the push endpoint's origin, `exp` 12 hours
+ahead, and `sub` set to `VAPID_SUBJECT`.
+
+#### Deliveries
+
+```sh
+curl "http://localhost:8080/api/v1/deliveries?alert_id=$ALERT_ID" -H "Authorization: Bearer $SESSION"
+```
+
+```json
+{"deliveries": [{
+  "id": "...", "alert_id": "5f0c...", "channel": "webhook", "target_id": "<webhook id>",
+  "idempotency_key": "5f0c...", "status": "delivered", "attempts": 3, "max_attempts": 5,
+  "next_attempt_at": null, "last_status_code": 200, "last_error": null,
+  "created_at": "...", "delivered_at": "...", "dead_lettered_at": null
+}]}
+```
+
+Optional filters: `alert_id` (UUID), `status` (`pending`, `delivered`,
+`dead_letter`), and `limit` (`1..200`, default 50). `channel` is `webhook`
+or `web_push`. `next_attempt_at` is set only while a delivery is `pending`;
+`last_status_code` and `last_error` describe the latest attempt.
+
+#### Delivery end-to-end check
+
+`scripts/verify_deliveries.py` (standard library only) starts a fake
+receiver on an ephemeral port, registers two owners with a webhook and a
+push subscription each pointing at it, raises a low-battery alert for each,
+and checks five scenarios:
+
+1. Webhook retries: `500`, then `429` with `Retry-After: 0`, then `200`.
+   Every attempt has a valid HMAC-SHA256 signature, a fresh timestamp, the
+   same body, and the alert id; the receiver processes the alert exactly
+   once; the delivery is `delivered` after 3 attempts, spaced by the backoff.
+2. Web Push retries: `503`, then `201`. Every attempt has a VAPID header
+   whose `k` is the API's public key and whose ES256 JWT verifies (with
+   `aud`, `sub`, `exp` checked), `Content-Encoding: aes128gcm` with a valid
+   86-byte header and a fresh salt and key, a `TTL`, a 32-character `Topic`,
+   and the alert id; processed exactly once; `delivered` after 2 attempts.
+3. A webhook that always answers `500`: `dead_letter` after 3 attempts,
+   `last_status_code` 500.
+4. A push endpoint answering `410 Gone`: `dead_letter` after 1 attempt, and
+   the subscription is deleted.
+5. Tenant isolation: each owner gets `404` on the other's webhook and
+   subscription and sees none of its deliveries; then the webhook `PATCH`,
+   `rotate-secret`, and `DELETE` endpoints.
+
+Start the stack with short retry settings. The API container reaches the
+receiver on the Docker host as `host.docker.internal` (mapped to the host
+gateway in `docker-compose.yml`, so this also works on Linux):
+
+```sh
+DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3 \
+  docker compose up --build -d --wait
+python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \
+  --receiver-host host.docker.internal
+```
+
+Use `--receiver-host 127.0.0.1` for an API running directly on the host.
+`--max-attempts` and `--retry-base-ms` must match the API's settings, and
+the receiver listens on all interfaces unless the receiver host is loopback
+(`--bind` overrides it). Each run registers new owners, so it can be
+repeated against the same database.
+
 ## Database migrations
 
 The schema is managed by versioned SQL files in `priv/migrations/`, applied by
@@ -1122,7 +1351,8 @@ INFO Applied migration 002_drop_redundant_telemetry_index
 INFO Applied migration 003_device_config_auth_and_battery_alerts
 INFO Applied migration 004_owners_sessions_and_community_map
 INFO Applied migration 005_polygon_safe_zones
-INFO Database schema is up to date: 5 migration(s) applied now, 0 already applied
+INFO Applied migration 006_alert_deliveries_push_and_webhooks
+INFO Database schema is up to date: 6 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -1150,10 +1380,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/006_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/007_add_device_notes.sql`:
 
    ```sql
-   -- 006: free-form notes per device.
+   -- 007: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -1162,7 +1392,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 006_add_device_notes`.
+   reports `Applied migration 007_add_device_notes`.
 
 Rules for migration files:
 
@@ -1247,6 +1477,23 @@ Tables:
 - **`alerts`**: boundary crossings and battery alerts. Zone alerts are kept
   when their zone is deleted (`safe_zone_id` is set to `NULL`); battery alerts
   never have a zone. `acknowledged_at` is set by the ack endpoint.
+- **`push_subscriptions`** (migration `006`): an owner's browser Web Push
+  subscriptions: `endpoint`, `p256dh`, `auth` (canonical unpadded base64url),
+  optional `user_agent`. `UNIQUE (owner_id, endpoint)`; `ON DELETE CASCADE`
+  from `owners`; index on `owner_id`.
+- **`webhooks`** (migration `006`): an owner's webhooks: `name`, `url`,
+  `secret` (`CHECK (char_length(secret) >= 32)`), `active`. `ON DELETE
+  CASCADE` from `owners`; index on `owner_id`.
+- **`alert_deliveries`** (migration `006`): the delivery outbox, one row per
+  alert and target: `channel` (`web_push` or `webhook`), `target_id` (the
+  subscription or webhook; no foreign key, since it points at either table),
+  `idempotency_key` (the alert id), `status` (`pending`, `delivered`,
+  `dead_letter`), `attempts`, `max_attempts`, `next_attempt_at` (when due, or
+  the end of the worker's lease), `last_status_code`, `last_error`,
+  `delivered_at`, `dead_lettered_at`. `UNIQUE (alert_id, channel, target_id)`
+  makes enqueueing idempotent; `ON DELETE CASCADE` from `owners` and
+  `alerts`. A partial index on `(next_attempt_at, created_at) WHERE status =
+  'pending'` serves the worker, and `(owner_id, created_at DESC)` the listing.
 - **`schema_migrations`**: applied migrations (see
   [Database migrations](#database-migrations)).
 
@@ -1272,21 +1519,28 @@ backend/
 │                              # (+ --verify-ws WebSocket checks)
 ├── scripts/simulate_community.py # five demo owners and ten live pets for the community map
 │                              # (+ --verify multi-user checks)
+├── scripts/verify_deliveries.py # fake receiver: Web Push and webhook delivery end to end
 ├── priv/
 │   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
 │   └── static/                # live map: index.html, styles.css, app.js, auth.js (sign-in),
 │                              # community.js (community layer), api.js, ... (Leaflet + OSM)
 ├── src/
-│   ├── pet_tracker.gleam      # entrypoint: config, pog pool, migrations, then PubSub and mist
-│   ├── pet_tracker_crypto_ffi.erl  # PBKDF2-HMAC-SHA256 through OTP's crypto module
+│   ├── pet_tracker.gleam      # entrypoint: config, pog pool, migrations, then PubSub,
+│   │                          # the delivery worker and mist
+│   ├── pet_tracker_crypto_ffi.erl  # OTP crypto: PBKDF2-HMAC-SHA256, P-256 (ECDH, ES256), AES-128-GCM
+│   ├── pet_tracker_http_ffi.erl    # outgoing HTTPS POSTs through OTP's httpc (no redirects)
 │   └── pet_tracker/
 │       ├── config.gleam       # environment variables
 │       ├── domain/            # pure types, validation, JSON encoding, geofence and battery
 │       │                          # state machines, device config and token rules, owners,
-│       │                          # passwords, sessions, sharing, community map fuzzing
+│       │                          # passwords, sessions, sharing, community map fuzzing,
+│       │                          # VAPID, RFC 8291 Web Push, webhook signing, delivery retries
 │       ├── db.gleam, db/      # parameterised SQL queries per table
 │       │   └── migrations.gleam  # migration runner: discovery, statement splitter, checksums, lock
-│       ├── ingest.gleam       # transactional telemetry pipeline: auth, geofences, battery tier
+│       ├── ingest.gleam       # transactional telemetry pipeline: auth, geofences, battery tier,
+│       │                          # alert delivery outbox
+│       ├── delivery_worker.gleam  # supervised actor: sends Web Push and webhook deliveries, retries
+│       ├── http_client.gleam  # outgoing requests (the worker takes an injectable Sender)
 │       ├── pubsub.gleam       # supervised PubSub actor: events, filters, subscriber monitors
 │       ├── ws.gleam           # WebSocket routes in front of wisp (mist.websocket)
 │       ├── web.gleam          # context, middleware (owner authentication, origin checks), JSON helpers

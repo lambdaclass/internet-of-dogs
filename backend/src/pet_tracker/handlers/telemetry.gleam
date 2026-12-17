@@ -4,6 +4,7 @@ import gleam/option.{None, Some}
 import gleam/time/timestamp
 import pet_tracker/db
 import pet_tracker/db/telemetry as telemetry_db
+import pet_tracker/delivery_worker
 import pet_tracker/domain/alert
 import pet_tracker/domain/community
 import pet_tracker/domain/device_config
@@ -30,6 +31,7 @@ pub fn create(request: Request, context: Context) -> Response {
     point.device_id,
     [point],
     device_token.from_headers(request.headers),
+    delivery_max_attempts: context.delivery_max_attempts,
   ))
   let config = #("config", device_config.to_json(outcome.config))
   case outcome.accepted {
@@ -63,6 +65,7 @@ pub fn create_batch(request: Request, context: Context) -> Response {
     batch.device_id,
     telemetry_batch.in_chronological_order(batch.points, now:),
     device_token.from_headers(request.headers),
+    delivery_max_attempts: context.delivery_max_attempts,
   ))
   let counts = [
     #("accepted", json.int(list.length(outcome.accepted))),
@@ -120,10 +123,21 @@ pub fn create_batch(request: Request, context: Context) -> Response {
 /// to the device's owner, then, if the device's last location moved and
 /// other owners may see it, one `community_pet_updated` with its sanitized,
 /// possibly approximate, position. Devices without an owner publish nothing.
+///
+/// If the upload raised alerts, the delivery worker is woken up to send
+/// their Web Push and webhook deliveries, enqueued by the same transaction.
 fn publish(context: Context, outcome: Outcome) -> Nil {
   case outcome.owner_id {
     None -> Nil
     Some(owner_id) -> {
+      case
+        list.any(outcome.accepted, fn(ingested) {
+          ingested.alerts_triggered != []
+        })
+      {
+        True -> delivery_worker.notify(context.delivery_worker)
+        False -> Nil
+      }
       list.each(outcome.accepted, fn(ingested) {
         pubsub.publish(
           context.pubsub,

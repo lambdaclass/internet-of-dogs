@@ -132,7 +132,7 @@ The collar firmware is Rust `#![no_std]` on **`esp-hal` + `esp-rtos` with the Em
 - **Transport:** telemetry goes to `POST /api/v1/telemetry/batch` as **JSON batches over HTTPS (TLS 1.2)**, and the backend's current configuration rides back on each response. The SIM7080G shares one RF front end between GNSS and LTE, and the collar sleeps between wakes, so a persistent MQTT session would not survive a wake anyway. Request/response keeps remote mode switching free of a broker.
 - **Offline storage:** fixes are kept in the **internal SPI NOR flash with `sequential-storage`**, not on a microSD card: a drop-oldest queue and a key-value config store, both power-loss safe and wear-leveling.
 
-For the decision records, hardware safety invariants, wake cycle, and the field failure-modes matrix, see [research/firmware-architecture.md](research/firmware-architecture.md).
+For the decision records, hardware safety invariants, wake cycle, and the field failure-modes matrix, see [research/firmware-architecture.md](research/firmware-architecture.md). For why the seeded end-to-end fault simulator (V4) drives the real firmware and backend and how it stays reproducible, see [research/deterministic-fault-simulation.md](research/deterministic-fault-simulation.md).
 
 ### Backend and database
 

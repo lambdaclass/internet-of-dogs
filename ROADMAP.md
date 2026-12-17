@@ -15,6 +15,8 @@ web/companion app, and the verification infrastructure that ties them together.
   data estimate),
   [research/firmware-architecture.md](research/firmware-architecture.md)
   (firmware stack, transport, storage, and failure-mode design),
+  [research/deterministic-fault-simulation.md](research/deterministic-fault-simulation.md)
+  (V4 simulator architecture, determinism rules, and fault-model trade-offs),
   [research/COMPARISONS.md](research/COMPARISONS.md) (commercial trackers and
   the head-to-head trial protocol), and
   [research/backend-and-database.md](research/backend-and-database.md)

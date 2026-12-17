@@ -1,12 +1,15 @@
-//// Owner accounts and sessions: register, log in, log out, who am I, and
-//// the demo account list of `DEMO_MODE`.
+//// Owner accounts and sessions: register, log in, log out, who am I (and
+//// its profile update), and the demo account list of `DEMO_MODE`.
 
 import gleam/json
+import gleam/list
 import pet_tracker/db
+import pet_tracker/db/community as community_db
 import pet_tracker/db/owners
 import pet_tracker/domain/owner.{type Owner}
 import pet_tracker/domain/password
 import pet_tracker/domain/session_token
+import pet_tracker/pubsub
 import pet_tracker/web.{type Context}
 import wisp.{type Request, type Response}
 
@@ -95,6 +98,65 @@ pub fn logout(request: Request, context: Context) -> Response {
 /// `GET /api/v1/auth/me`
 pub fn me(request: Request, context: Context) -> Response {
   use found <- web.require_owner(request, context)
+  me_response(context, found)
+}
+
+/// `PATCH /api/v1/auth/me` with `{"community_handle": "..." | null}`.
+///
+/// Sets or clears the owner's optional public handle. When it changes,
+/// every pet of the owner currently on the community map is re-broadcast
+/// (`community_pet_updated`) so other owners' maps show the new handle.
+pub fn update_me(request: Request, context: Context) -> Response {
+  use current <- web.require_owner(request, context)
+  use payload <- web.require_json(request, owner.profile_patch_decoder())
+  use patch <- web.require_valid(owner.validate_profile_patch(payload))
+  case
+    owners.update_community_handle(
+      context.db,
+      current.id,
+      patch.community_handle,
+    )
+  {
+    Ok(updated) -> {
+      case updated.community_handle == current.community_handle {
+        True -> Nil
+        False -> republish_pets(context, updated)
+      }
+      me_response(context, updated)
+    }
+    Error(error) -> web.database_error(error)
+  }
+}
+
+/// Re-broadcast the owner's published pets after a handle change. The update
+/// itself has committed, so a failed lookup only skips the broadcast.
+fn republish_pets(context: Context, updated: Owner) -> Nil {
+  case community_db.list_published_for_owner(context.db, updated.id) {
+    Ok(pets) ->
+      list.each(pets, fn(pet) {
+        pubsub.publish(
+          context.pubsub,
+          pubsub.CommunityPetUpdated(owner_id: updated.id, pet:),
+        )
+      })
+    Error(error) ->
+      wisp.log_warning(
+        "Could not re-broadcast community pets after a handle change: "
+        <> describe(error),
+      )
+  }
+}
+
+fn describe(error: db.DbError) -> String {
+  case error {
+    db.NotFound -> "not found"
+    db.Conflict -> "conflict"
+    db.InvalidGeometry(message) -> "invalid geometry: " <> message
+    db.QueryFailed(_) -> "query failed"
+  }
+}
+
+fn me_response(context: Context, found: Owner) -> Response {
   json.object([
     #("owner", owner.to_json(found)),
     #("demo_mode", json.bool(context.demo_mode)),

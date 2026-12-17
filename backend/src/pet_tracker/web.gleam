@@ -300,6 +300,30 @@ pub fn require_json(
   }
 }
 
+/// Like `require_json`, for endpoints whose body is optional: an empty body
+/// (with any or no content type) continues with `empty`; a non-empty body
+/// must be JSON that decodes with `decoder`.
+pub fn optional_json(
+  request: Request,
+  decoder: Decoder(a),
+  empty: a,
+  next: fn(a) -> Response,
+) -> Response {
+  case wisp.read_body_bits(request) {
+    Error(Nil) -> error_response(413, "Request body is too large")
+    Ok(<<>>) -> next(empty)
+    Ok(body) -> {
+      use <- wisp.require_content_type(request, "application/json")
+      case json.parse_bits(body, decoder) {
+        Ok(value) -> next(value)
+        Error(json.UnableToDecode(errors)) ->
+          bad_request(describe_decode_errors(errors))
+        Error(_) -> bad_request("Request body must be valid JSON")
+      }
+    }
+  }
+}
+
 /// Turn decoder errors into a short message for API clients.
 pub fn describe_decode_errors(errors: List(decode.DecodeError)) -> String {
   case list.first(errors) {

@@ -6,9 +6,12 @@
 //// record any alerts, enqueueing one delivery per push subscription and
 //// active webhook of the device's owner for each (the `alert_deliveries`
 //// outbox). Finally the newest stored point becomes the device's
-//// `last_location` if it is newer than the current one. The telemetry rows,
-//// per-zone state, battery tier, alerts, their deliveries and the last
-//// location are committed together or not at all.
+//// `last_location` if it is newer than the current one, and the public
+//// community projection (`devices.community_*`) is recomputed from it; the
+//// projection is only rewritten when what other owners see changes (see
+//// `community.has_published_change`). The telemetry rows, per-zone state,
+//// battery tier, alerts, their deliveries, last location and projection are
+//// committed together or not at all.
 
 import gleam/json.{type Json}
 import gleam/list
@@ -23,7 +26,9 @@ import pet_tracker/db/geofence as geofence_db
 import pet_tracker/db/telemetry as telemetry_db
 import pet_tracker/domain/alert.{type Alert}
 import pet_tracker/domain/battery.{type BatteryTier}
-import pet_tracker/domain/community.{type Snapshot, LastLocation, Snapshot}
+import pet_tracker/domain/community.{
+  type CommunityDiff, CommunityUnchanged, LastLocation,
+}
 import pet_tracker/domain/device.{type Device}
 import pet_tracker/domain/device_config.{type DeviceConfig}
 import pet_tracker/domain/device_token
@@ -55,10 +60,10 @@ pub type Outcome {
     /// The device's owner, `None` for devices registered before owners
     /// existed. Live events go to this owner only.
     owner_id: Option(Uuid),
-    /// Set when the upload advanced the device's `last_location` and the
-    /// device has an owner: the device as the community map now sees it,
-    /// visible or not.
-    community: Option(Snapshot),
+    /// How the upload changed what other owners see of the device.
+    /// `CommunityUnchanged` unless it advanced the device's last location
+    /// *and* that changed the published projection.
+    community: CommunityDiff,
   )
 }
 
@@ -97,13 +102,17 @@ pub fn to_json_fields(ingested: Ingested) -> List(#(String, Json)) {
 ///
 /// `points` must all belong to `device_id` and are processed in the given
 /// order; batch uploads sort them oldest first beforehand. `token` is the
-/// collar token presented with the request, if any. Every alert's
-/// deliveries get `delivery_max_attempts` attempts.
+/// collar token presented with the request, if any. `secret_key_base` keys
+/// the approximate community positions, `now` decides whether a lost report
+/// has expired, and every alert's deliveries get `delivery_max_attempts`
+/// attempts.
 pub fn ingest(
   conn: pog.Connection,
   device_id: Uuid,
   points: List(NewTelemetry),
   token: Option(String),
+  secret_key_base secret_key_base: String,
+  now now: Timestamp,
   delivery_max_attempts delivery_max_attempts: Int,
 ) -> Result(Outcome, IngestError) {
   pog.transaction(conn, fn(tx) {
@@ -120,7 +129,7 @@ pub fn ingest(
       }),
     )
     use _ <- result.try(authorize(locked, token))
-    store_all(tx, locked, points, delivery_max_attempts)
+    store_all(tx, locked, points, secret_key_base, now, delivery_max_attempts)
     |> result.map_error(DatabaseFailure)
   })
   |> result.map_error(fn(error) {
@@ -149,6 +158,8 @@ fn store_all(
   tx: pog.Connection,
   locked: devices.Locked,
   points: List(NewTelemetry),
+  secret_key_base: String,
+  now: Timestamp,
   max_attempts: Int,
 ) -> Result(Outcome, DbError) {
   let device = locked.device
@@ -182,8 +193,9 @@ fn store_all(
   })
   // `accepted` is newest first, so its head is the newest stored point.
   use community <- result.try(case accepted {
-    [newest, ..] -> advance_last_location(tx, device, newest.telemetry)
-    [] -> Ok(None)
+    [newest, ..] ->
+      advance_last_location(tx, locked, newest.telemetry, secret_key_base, now)
+    [] -> Ok(CommunityUnchanged)
   })
   Ok(Outcome(
     accepted: list.reverse(accepted),
@@ -195,38 +207,47 @@ fn store_all(
 }
 
 /// Make `point` the device's last location unless it already has a newer
-/// one, and describe the device for the community map if it moved.
+/// one, and if it moved, refresh what other owners see of the device.
+///
+/// The projection is recomputed from the new fix and stored only when it
+/// changes what other owners see. A non-lost pet that stays in its cell
+/// therefore keeps its stored projection, including `community_recorded_at`,
+/// and the upload publishes nothing. An expired lost report counts as not
+/// lost, so the first fix after expiry also takes the exact position down.
 fn advance_last_location(
   tx: pog.Connection,
-  device: Device,
+  locked: devices.Locked,
   point: Telemetry,
-) -> Result(Option(Snapshot), DbError) {
-  use update <- result.map(devices.advance_last_location(
+  secret_key_base: String,
+  now: Timestamp,
+) -> Result(CommunityDiff, DbError) {
+  let device = locked.device
+  use update <- result.try(devices.advance_last_location(
     tx,
     device.id,
     point.latitude,
     point.longitude,
     point.recorded_at,
   ))
-  case update, device.owner_id {
-    devices.Advanced(owner_display_name: Some(owner_display_name)),
-      Some(owner_id)
-    ->
-      Some(Snapshot(
-        pet_id: device.id,
-        name: device.name,
-        owner_id:,
-        owner_display_name:,
-        map_visibility: device.map_visibility,
-        approximate_location: device.approximate_location,
-        tracking_mode: device.config.tracking_mode,
-        last_location: Some(LastLocation(
-          latitude: point.latitude,
-          longitude: point.longitude,
-          recorded_at: point.recorded_at,
-        )),
-      ))
-    _, _ -> None
+  case update {
+    devices.Unchanged -> Ok(CommunityUnchanged)
+    devices.Advanced -> {
+      let moved =
+        devices.Locked(
+          ..locked,
+          last_location: Some(LastLocation(
+            latitude: point.latitude,
+            longitude: point.longitude,
+            recorded_at: point.recorded_at,
+          )),
+        )
+      let next = devices.project(moved, device, now, secret_key_base)
+      use _ <- result.try(case community.needs_update(locked.community, next) {
+        True -> devices.save_community_projection(tx, device.id, next)
+        False -> Ok(Nil)
+      })
+      devices.diff(tx, device.id, locked.community, next)
+    }
   }
 }
 

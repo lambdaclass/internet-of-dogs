@@ -2,9 +2,12 @@ import gleam/dict
 import gleam/dynamic/decode
 import gleam/json
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/string
 import gleam/time/timestamp
-import pet_tracker/domain/owner.{DemoAccount, NewOwner, Owner, RegisterRequest}
+import pet_tracker/domain/owner.{
+  type ProfilePatch, DemoAccount, NewOwner, Owner, ProfilePatch, RegisterRequest,
+}
 import pet_tracker/domain/uuid
 
 pub fn normalize_email_test() {
@@ -105,13 +108,58 @@ pub fn to_json_never_carries_the_password_hash_test() {
       email: "ana@example.com",
       display_name: "Ana",
       created_at: timestamp.from_unix_seconds(1_767_225_600),
+      community_handle: None,
     ))
     |> json.to_string
   let assert Ok(fields) =
     json.parse(encoded, decode.dict(decode.string, decode.dynamic))
   assert list.sort(dict.keys(fields), string.compare)
-    == ["created_at", "display_name", "email", "id"]
+    == ["community_handle", "created_at", "display_name", "email", "id"]
+  assert json.parse(
+      encoded,
+      decode.at(["community_handle"], decode.optional(decode.string)),
+    )
+    == Ok(None)
   assert !string.contains(encoded, "password")
+}
+
+fn parse_profile_patch(body: String) -> Result(ProfilePatch, String) {
+  let assert Ok(request) = json.parse(body, owner.profile_patch_decoder())
+  owner.validate_profile_patch(request)
+}
+
+pub fn profile_patch_sets_and_clears_the_handle_test() {
+  assert parse_profile_patch("{\"community_handle\": \"  Ana \"}")
+    == Ok(ProfilePatch(community_handle: Some("Ana")))
+  assert parse_profile_patch("{\"community_handle\": null}")
+    == Ok(ProfilePatch(community_handle: None))
+  // Exactly 40 code points, multi-byte included.
+  let forty = string.repeat("ñ", 40)
+  assert parse_profile_patch("{\"community_handle\": \"" <> forty <> "\"}")
+    == Ok(ProfilePatch(community_handle: Some(forty)))
+}
+
+pub fn profile_patch_rejects_invalid_bodies_test() {
+  let length_error =
+    Error(
+      "community_handle must be between 1 and 40 characters long (use null to clear it)",
+    )
+  assert parse_profile_patch("{\"community_handle\": \"\"}") == length_error
+  assert parse_profile_patch("{\"community_handle\": \"   \"}") == length_error
+  assert parse_profile_patch(
+      "{\"community_handle\": \"" <> string.repeat("a", 41) <> "\"}",
+    )
+    == length_error
+  assert parse_profile_patch("{}")
+    == Error("Request body must include at least one of: community_handle")
+  assert parse_profile_patch(
+      "{\"community_handle\": \"Ana\", \"display_name\": \"X\"}",
+    )
+    == Error("Unknown field: display_name (allowed: community_handle)")
+  let assert Error(json.UnableToDecode(_)) =
+    json.parse("{\"community_handle\": 7}", owner.profile_patch_decoder())
+  let assert Error(json.UnableToDecode(_)) =
+    json.parse("[]", owner.profile_patch_decoder())
 }
 
 pub fn demo_account_to_json_lists_only_public_fields_test() {

@@ -4,14 +4,21 @@ import gleam/bit_array
 import gleam/dynamic/decode.{type Decoder}
 import gleam/json.{type Json}
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import gleam/time/timestamp.{type Timestamp}
 import pet_tracker/domain/password
 import pet_tracker/domain/time
 import pet_tracker/domain/uuid.{type Uuid}
+import pet_tracker/domain/validation
 
 pub const max_display_name_length = 60
+
+pub const max_community_handle_length = 40
+
+/// The fields `PATCH /api/v1/auth/me` may change.
+pub const profile_editable_fields = ["community_handle"]
 
 /// Accounts whose email ends with this suffix are the local demo accounts
 /// that `scripts/simulate_community.py` seeds. `GET
@@ -21,7 +28,16 @@ pub const demo_email_suffix = "@demo.local"
 const max_email_bytes = 254
 
 pub type Owner {
-  Owner(id: Uuid, email: String, display_name: String, created_at: Timestamp)
+  Owner(
+    id: Uuid,
+    email: String,
+    display_name: String,
+    created_at: Timestamp,
+    /// The optional public name shown next to the owner's pets on the
+    /// community map. `None` (the default) shows only the pet's name; the
+    /// account's `display_name` is never shown to other owners.
+    community_handle: Option(String),
+  )
 }
 
 /// A seeded demo account, as listed by `GET /api/v1/auth/demo-accounts`.
@@ -121,12 +137,74 @@ pub fn validate_display_name(raw: String) -> Result(String, String) {
   }
 }
 
+// Profile updates -----------------------------------------------------------
+
+/// The raw body of `PATCH /api/v1/auth/me`. `fields` lists every key of the
+/// JSON object, so unknown keys can be rejected. `community_handle` is
+/// `None` when absent and `Some(None)` when `null` (which clears it).
+pub type ProfilePatchRequest {
+  ProfilePatchRequest(
+    fields: List(String),
+    community_handle: Option(Option(String)),
+  )
+}
+
+/// A validated profile update. `community_handle: None` clears the handle.
+pub type ProfilePatch {
+  ProfilePatch(community_handle: Option(String))
+}
+
+pub fn profile_patch_decoder() -> Decoder(ProfilePatchRequest) {
+  use fields <- decode.then(validation.object_keys())
+  use community_handle <- decode.optional_field(
+    "community_handle",
+    None,
+    decode.map(decode.optional(decode.string), Some),
+  )
+  decode.success(ProfilePatchRequest(fields:, community_handle:))
+}
+
+/// Reject unknown keys and empty patches, and trim and check the handle.
+pub fn validate_profile_patch(
+  request: ProfilePatchRequest,
+) -> Result(ProfilePatch, String) {
+  use _ <- result.try(
+    validation.check_patch_fields(
+      request.fields,
+      editable: profile_editable_fields,
+      read_only: [],
+    ),
+  )
+  case request.community_handle {
+    Some(Some(raw)) ->
+      validate_community_handle(raw)
+      |> result.map(fn(handle) { ProfilePatch(community_handle: Some(handle)) })
+    Some(None) | None -> Ok(ProfilePatch(community_handle: None))
+  }
+}
+
+/// Trim a community handle and require 1 to 40 characters, counted in
+/// Unicode code points like PostgreSQL's `char_length`. Clearing the handle
+/// takes an explicit `null`, so a blank string is an error.
+pub fn validate_community_handle(raw: String) -> Result(String, String) {
+  let handle = string.trim(raw)
+  let length = list.length(string.to_utf_codepoints(handle))
+  case length >= 1 && length <= max_community_handle_length {
+    True -> Ok(handle)
+    False ->
+      Error(
+        "community_handle must be between 1 and 40 characters long (use null to clear it)",
+      )
+  }
+}
+
 /// The public fields of an owner. Never includes the password hash.
 pub fn to_json(owner: Owner) -> Json {
   json.object([
     #("id", uuid.to_json(owner.id)),
     #("email", json.string(owner.email)),
     #("display_name", json.string(owner.display_name)),
+    #("community_handle", json.nullable(owner.community_handle, json.string)),
     #("created_at", time.to_json(owner.created_at)),
   ])
 }

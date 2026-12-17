@@ -1,6 +1,7 @@
 //// Owner accounts and their sessions.
 
 import gleam/dynamic/decode.{type Decoder}
+import gleam/option.{type Option}
 import gleam/result
 import gleam/string
 import pet_tracker/db.{type DbError}
@@ -13,7 +14,7 @@ import pog
 
 /// The columns decoded by `decoder`, in order. Never includes the password
 /// hash.
-const columns = "id::text, email, display_name, created_at"
+const columns = "id::text, email, display_name, created_at, community_handle"
 
 /// Why `register` did not create an account.
 pub type RegisterError {
@@ -89,7 +90,7 @@ pub fn find_credentials(
   |> pog.parameter(pog.text(email))
   |> pog.returning({
     use found <- decode.then(decoder())
-    use password_hash <- decode.field(4, decode.string)
+    use password_hash <- decode.field(5, decode.string)
     decode.success(#(found, password_hash))
   })
   |> pog.execute(conn)
@@ -137,12 +138,30 @@ pub fn find_by_session(
   token_hash: String,
 ) -> Result(Owner, DbError) {
   pog.query(
-    "SELECT o.id::text, o.email, o.display_name, o.created_at
+    "SELECT o.id::text, o.email, o.display_name, o.created_at, o.community_handle
      FROM owner_sessions s
      JOIN owners o ON o.id = s.owner_id
      WHERE s.token_hash = $1 AND s.expires_at > NOW()",
   )
   |> pog.parameter(pog.text(token_hash))
+  |> pog.returning(decoder())
+  |> pog.execute(conn)
+  |> db.one(when_empty: db.NotFound)
+}
+
+/// Set (`Some`) or clear (`None`) an owner's public community handle.
+/// `handle` must already be validated by `owner.validate_community_handle`.
+pub fn update_community_handle(
+  conn: pog.Connection,
+  owner_id: Uuid,
+  handle: Option(String),
+) -> Result(Owner, DbError) {
+  pog.query(
+    "UPDATE owners SET community_handle = $2 WHERE id = $1 RETURNING "
+    <> columns,
+  )
+  |> pog.parameter(db.uuid_param(owner_id))
+  |> pog.parameter(pog.nullable(pog.text, handle))
   |> pog.returning(decoder())
   |> pog.execute(conn)
   |> db.one(when_empty: db.NotFound)
@@ -191,5 +210,12 @@ fn decoder() -> Decoder(Owner) {
   use email <- decode.field(1, decode.string)
   use display_name <- decode.field(2, decode.string)
   use created_at <- decode.field(3, db.timestamptz_decoder())
-  decode.success(Owner(id:, email:, display_name:, created_at:))
+  use community_handle <- decode.field(4, decode.optional(decode.string))
+  decode.success(Owner(
+    id:,
+    email:,
+    display_name:,
+    created_at:,
+    community_handle:,
+  ))
 }

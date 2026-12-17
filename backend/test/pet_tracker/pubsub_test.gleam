@@ -77,6 +77,9 @@ fn make_device(device_id: Uuid) -> device.Device {
     owner_id: Some(owner_of(device_id)),
     map_visibility: sharing.Community,
     approximate_location: True,
+    is_lost: False,
+    lost_since: None,
+    lost_expires_at: None,
   )
 }
 
@@ -84,7 +87,7 @@ fn make_pet(device_id: Uuid) -> community.CommunityPet {
   CommunityPet(
     pet_id: device_id,
     name: "Luna",
-    owner_display_name: "Ana",
+    owner_handle: Some("Ana"),
     status: "community",
     is_lost: False,
     latitude: -34.6012,
@@ -387,6 +390,49 @@ pub fn community_events_reach_only_other_owners_feeds_test() {
   assert process.receive(other, 1000)
     == Ok([pet_updated(device_a()), pet_removed(device_a())])
   assert_no_event(bus, own)
+}
+
+/// A write that changed nothing other owners see publishes nothing;
+/// published and removed diffs map to the two community events.
+pub fn publish_community_maps_diffs_to_events_test() {
+  let bus = start_pubsub()
+  let other = process.new_subject()
+  let ready = process.new_subject()
+  let _pid =
+    process.spawn(fn() {
+      let events = subscribe(bus, OwnerFeed(owner_b(), include_community: True))
+      process.send(ready, Nil)
+      process.send(other, receive_n(events, 2))
+    })
+  let assert Ok(Nil) = process.receive(ready, 1000)
+
+  pubsub.publish_community(
+    bus,
+    owner_a(),
+    device_a(),
+    community.CommunityUnchanged,
+  )
+  pubsub.publish_community(
+    bus,
+    owner_a(),
+    device_a(),
+    community.CommunityPublished(make_pet(device_a())),
+  )
+  pubsub.publish_community(
+    bus,
+    owner_a(),
+    device_a(),
+    community.CommunityUnchanged,
+  )
+  pubsub.publish_community(
+    bus,
+    owner_a(),
+    device_a(),
+    community.CommunityRemoved,
+  )
+
+  assert process.receive(other, 1000)
+    == Ok([pet_updated(device_a()), pet_removed(device_a())])
 }
 
 pub fn community_events_skip_device_and_private_only_feeds_test() {

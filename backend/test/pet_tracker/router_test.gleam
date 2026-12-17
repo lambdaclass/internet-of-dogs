@@ -55,6 +55,8 @@ fn owner_routes() -> List(#(Method, String)) {
     #(Get, base <> "/config"),
     #(Patch, base <> "/config"),
     #(Patch, base <> "/sharing"),
+    #(Post, base <> "/lost"),
+    #(Delete, base <> "/lost"),
     #(Post, base <> "/rotate-token"),
     #(Get, base <> "/latest"),
     #(Get, base <> "/history"),
@@ -66,6 +68,7 @@ fn owner_routes() -> List(#(Method, String)) {
     #(Get, "/api/v1/community/pets?limit=nope"),
     #(Post, "/api/v1/auth/logout"),
     #(Get, "/api/v1/auth/me"),
+    #(Patch, "/api/v1/auth/me"),
     ..delivery_routes()
   ]
 }
@@ -181,6 +184,19 @@ pub fn cookie_sessions_reject_cross_origin_writes_test() {
   let response =
     send(Post, "/api/v1/auth/logout", [cookie, #("origin", "null")])
   assert response.status == 403
+
+  // The new state-changing routes get the same protection.
+  [
+    #(Patch, "/api/v1/auth/me"),
+    #(Post, "/api/v1/devices/" <> device <> "/lost"),
+    #(Delete, "/api/v1/devices/" <> device <> "/lost"),
+  ]
+  |> list.each(fn(route) {
+    let response =
+      send(route.0, route.1, [cookie, #("origin", "https://evil.example")])
+    assert response.status == 403 as route.1
+    assert error_message(response) == "Cross-origin request rejected" as route.1
+  })
 }
 
 pub fn public_routes_need_no_session_test() {
@@ -211,11 +227,14 @@ pub fn new_routes_answer_405_for_other_methods_test() {
     #(Get, "/api/v1/auth/register", "POST"),
     #(Get, "/api/v1/auth/login", "POST"),
     #(Get, "/api/v1/auth/logout", "POST"),
-    #(Post, "/api/v1/auth/me", "GET"),
+    #(Post, "/api/v1/auth/me", "GET, PATCH"),
+    #(Put, "/api/v1/auth/me", "GET, PATCH"),
     #(Post, "/api/v1/auth/demo-accounts", "GET"),
     #(Delete, "/api/v1/auth/demo-accounts", "GET"),
     #(Post, "/api/v1/community/pets", "GET"),
     #(Put, "/api/v1/devices/" <> device <> "/sharing", "PATCH"),
+    #(Get, "/api/v1/devices/" <> device <> "/lost", "DELETE, POST"),
+    #(Patch, "/api/v1/devices/" <> device <> "/lost", "DELETE, POST"),
   ]
   |> list.each(fn(route) {
     let #(method, path, allow) = route

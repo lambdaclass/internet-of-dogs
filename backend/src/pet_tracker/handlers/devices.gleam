@@ -3,16 +3,15 @@
 //// exactly like one that does not exist.
 
 import gleam/json
-import gleam/option.{None, Some}
+import gleam/time/timestamp
 import pet_tracker/db
-import pet_tracker/db/community as community_db
 import pet_tracker/db/devices
-import pet_tracker/domain/community
-import pet_tracker/domain/device.{type Device}
+import pet_tracker/domain/device
 import pet_tracker/domain/device_config
 import pet_tracker/domain/device_token
+import pet_tracker/domain/owner.{type Owner}
 import pet_tracker/domain/sharing
-import pet_tracker/domain/uuid.{type Uuid}
+import pet_tracker/domain/uuid
 import pet_tracker/pubsub
 import pet_tracker/web.{type Context}
 import wisp.{type Request, type Response}
@@ -64,15 +63,9 @@ pub fn delete(request: Request, context: Context, raw_id: String) -> Response {
   use owner <- web.require_owner(request, context)
   use id <- web.require_uuid(raw_id, "Device id")
   case devices.delete(context.db, id, owner.id) {
-    Ok(devices.Deleted(device: deleted, had_location:)) -> {
+    Ok(devices.Deleted(was_published:, ..)) -> {
       pubsub.publish(context.pubsub, pubsub.DeviceDeleted(owner.id, id))
-      let was_visible =
-        had_location
-        && community.is_visible_on_community_map(
-          deleted.map_visibility,
-          deleted.config.tracking_mode,
-        )
-      case was_visible {
+      case was_published {
         True ->
           pubsub.publish(
             context.pubsub,
@@ -128,9 +121,10 @@ pub fn show_config(
 
 /// `PATCH /api/v1/devices/:id/config`
 ///
-/// Switching into or out of `live` (lost) mode also changes how, and for
-/// `lost_only` devices whether, other owners see the pet, so it publishes
-/// the matching community event.
+/// The configuration, including `tracking_mode`, is private: `live` is only
+/// the collar's wake cadence, so no change here ever affects or publishes
+/// anything on the community map. Reporting a pet lost is
+/// `POST /api/v1/devices/:id/lost`.
 pub fn update_config(
   request: Request,
   context: Context,
@@ -141,15 +135,11 @@ pub fn update_config(
   use payload <- web.require_json(request, device_config.patch_decoder())
   use patch <- web.require_valid(device_config.validate_patch(payload))
   case devices.update_config(context.db, id, owner.id, patch) {
-    Ok(devices.Change(before:, after:)) -> {
+    Ok(devices.Change(after:, ..)) -> {
       pubsub.publish(
         context.pubsub,
         pubsub.ConfigUpdated(owner.id, after.config),
       )
-      case before.config.tracking_mode == after.config.tracking_mode {
-        True -> Nil
-        False -> publish_community_change(context, before, id)
-      }
       web.json_response(device_config.to_json(after.config), 200)
     }
     Error(devices.InvalidConfig(message)) -> web.bad_request(message)
@@ -169,48 +159,93 @@ pub fn update_sharing(
   use id <- web.require_uuid(raw_id, "Device id")
   use payload <- web.require_json(request, sharing.patch_decoder())
   use patch <- web.require_valid(sharing.validate_patch(payload))
-  case devices.update_sharing(context.db, id, owner.id, patch) {
-    Ok(devices.Change(before:, after:)) -> {
-      pubsub.publish(context.pubsub, pubsub.DeviceUpdated(owner.id, after))
-      publish_community_change(context, before, id)
+  devices.update_sharing(
+    context.db,
+    id,
+    owner.id,
+    patch,
+    now: timestamp.system_time(),
+    secret_key_base: context.secret_key_base,
+  )
+  |> respond_updated(context, owner, always_publish: True)
+}
+
+/// `POST /api/v1/devices/:id/lost` with an optional body
+/// `{"ttl_hours": 1..168}` (default 24).
+///
+/// Reports the pet lost: other owners see it at its exact position for
+/// `ttl_hours` (unless it is `private`), and the collar switches to `live`
+/// cadence. Reporting a pet that is already lost renews the report.
+pub fn mark_lost(request: Request, context: Context, raw_id: String) -> Response {
+  use owner <- web.require_owner(request, context)
+  use id <- web.require_uuid(raw_id, "Device id")
+  use payload <- web.optional_json(
+    request,
+    device.lost_request_decoder(),
+    device.empty_lost_request,
+  )
+  use ttl_hours <- web.require_valid(device.validate_lost_request(payload))
+  devices.mark_lost(
+    context.db,
+    id,
+    owner.id,
+    now: timestamp.system_time(),
+    ttl_hours:,
+    secret_key_base: context.secret_key_base,
+  )
+  |> respond_updated(context, owner, always_publish: False)
+}
+
+/// `DELETE /api/v1/devices/:id/lost`: the pet was found. Clears the lost
+/// report, takes the exact position off the community map, and puts a pet
+/// that was reported lost back into `normal` cadence. Succeeds (and changes
+/// nothing) for a pet that is not lost.
+pub fn clear_lost(
+  request: Request,
+  context: Context,
+  raw_id: String,
+) -> Response {
+  use owner <- web.require_owner(request, context)
+  use id <- web.require_uuid(raw_id, "Device id")
+  devices.clear_lost(
+    context.db,
+    id,
+    owner.id,
+    now: timestamp.system_time(),
+    secret_key_base: context.secret_key_base,
+  )
+  |> respond_updated(context, owner, always_publish: False)
+}
+
+/// Publish a committed sharing or lost update and answer with the device:
+/// `device_updated` (always for sharing, otherwise only if the device
+/// changed), then `config_updated` if its configuration changed, both to the
+/// owner only; then the community event, if what other owners see changed.
+fn respond_updated(
+  result: Result(devices.Updated, db.DbError),
+  context: Context,
+  owner: Owner,
+  always_publish always_publish: Bool,
+) -> Response {
+  case result {
+    Ok(devices.Updated(before:, after:, community:)) -> {
+      case always_publish || before != after {
+        True ->
+          pubsub.publish(context.pubsub, pubsub.DeviceUpdated(owner.id, after))
+        False -> Nil
+      }
+      case before.config == after.config {
+        True -> Nil
+        False ->
+          pubsub.publish(
+            context.pubsub,
+            pubsub.ConfigUpdated(owner.id, after.config),
+          )
+      }
+      pubsub.publish_community(context.pubsub, owner.id, after.id, community)
       web.json_response(device.to_json(after), 200)
     }
     Error(db.NotFound) -> web.not_found("Device not found")
     Error(error) -> web.database_error(error)
-  }
-}
-
-/// Tell other owners how a device now looks on the community map, given how
-/// it was set up before a change: `community_pet_updated` if it is visible
-/// now, `community_pet_removed` if it was visible and no longer is.
-fn publish_community_change(context: Context, before: Device, id: Uuid) -> Nil {
-  case community_db.snapshot(context.db, id) {
-    Ok(snapshot) -> {
-      let was_visible =
-        option.is_some(snapshot.last_location)
-        && community.is_visible_on_community_map(
-          before.map_visibility,
-          before.config.tracking_mode,
-        )
-      case
-        community.from_device_snapshot(snapshot, context.secret_key_base),
-        was_visible
-      {
-        Some(pet), _ ->
-          pubsub.publish(
-            context.pubsub,
-            pubsub.CommunityPetUpdated(owner_id: snapshot.owner_id, pet:),
-          )
-        None, True ->
-          pubsub.publish(
-            context.pubsub,
-            pubsub.CommunityPetRemoved(owner_id: snapshot.owner_id, pet_id: id),
-          )
-        None, False -> Nil
-      }
-    }
-    // The device was deleted in the meantime (its deletion publishes the
-    // removal) or the lookup failed; the write itself has succeeded.
-    Error(_) -> Nil
   }
 }

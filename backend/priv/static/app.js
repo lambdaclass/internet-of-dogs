@@ -14,7 +14,7 @@
 
 import { api, onUnauthorized } from "./api.js";
 import { createAuth, DEMO_PASSWORD, isDemoEmail } from "./auth.js";
-import { createCommunity } from "./community.js";
+import { createCommunity, ownerHandle } from "./community.js";
 import { copyText, h, hydrateIcons, icon, randomHex } from "./dom.js";
 import * as fmt from "./format.js";
 import { createHistory } from "./history.js";
@@ -52,7 +52,8 @@ const OVERVIEW_ZOOM = 15;
 // Device colors avoid green and red, which are reserved for zone status.
 const DEVICE_COLORS = ["#2563eb", "#9333ea", "#db2777", "#ea580c", "#0891b2", "#4f46e5", "#ca8a04", "#0d9488"];
 const ZONE_COLORS = { inside: "#16a34a", outside: "#dc2626", unknown: "#64748b", paused: "#94a3b8" };
-const LIVE_COLOR = "#e11d48";
+/** Halo around your own pets while they are reported lost. */
+const LOST_COLOR = "#dc2626";
 
 const ALERT_KINDS = {
   exited_safe_zone: { label: "Left safe zone", tone: "danger", icon: "shieldX", color: "#dc2626" },
@@ -66,7 +67,9 @@ const NOTIFY_ALERT_TYPES = new Set(["exited_safe_zone", "critical_battery"]);
 const TRACKING_MODES = {
   eco: { label: "Eco", intervalKey: "eco_interval_s" },
   normal: { label: "Normal", intervalKey: "normal_interval_s" },
-  live: { label: "Live (Lost Pet)", intervalKey: "live_interval_s" },
+  // Live is private high-frequency tracking: it never reports the pet lost
+  // and never changes what other users see (that is the Lost pet control).
+  live: { label: "Live", intervalKey: "live_interval_s" },
 };
 const INTERVAL_FIELDS = [
   { key: "live_interval_s", label: "Live", min: 15, max: 300 },
@@ -96,6 +99,12 @@ const ui = {
   connectionLabel: $("connection-label"),
   notifyToggle: $("notify-toggle"),
   accountBar: $("account-bar"),
+  handleDetails: $("handle-details"),
+  handleCurrent: $("handle-current"),
+  handleForm: $("handle-form"),
+  handleInput: $("handle-input"),
+  handleSave: $("handle-save"),
+  handleError: $("handle-error"),
 
   devices: $("devices"),
   deviceCount: $("device-count"),
@@ -110,6 +119,11 @@ const ui = {
   inspectorMeta: $("inspector-meta"),
   liveBanner: $("live-banner"),
   liveBannerText: $("live-banner-text"),
+  lostControl: $("lost-control"),
+  lostTitle: $("lost-title"),
+  lostDetail: $("lost-detail"),
+  lostReport: $("lost-report"),
+  lostFound: $("lost-found"),
   modeControl: $("mode-control"),
   modeButtons: [...document.querySelectorAll("#mode-control [data-mode]")],
   modeStatus: $("mode-status"),
@@ -142,6 +156,7 @@ const ui = {
   viewLive: $("view-live"),
   viewHistory: $("view-history"),
   liveChip: $("live-chip"),
+  liveChipLabel: $("live-chip-label"),
   liveChipName: $("live-chip-name"),
   toast: $("toast"),
 
@@ -204,7 +219,7 @@ const communityLayer = L.layerGroup().addTo(map);
 // Application state ------------------------------------------------------------------
 
 const state = {
-  /** The signed-in owner ({ id, email, display_name, created_at }), or null. */
+  /** The signed-in owner ({ id, email, display_name, community_handle, created_at }), or null. */
   owner: null,
   /** Reported by `GET /api/v1/auth/me`: enables the demo user switcher. */
   demoMode: false,
@@ -236,6 +251,10 @@ const state = {
   pendingMode: null,
   /** Sharing change in flight: { deviceId, patch } */
   pendingSharing: null,
+  /** Lost report change in flight: { deviceId, action: "report" | "found" } */
+  pendingLost: null,
+  /** A community handle save is in flight. */
+  handleSaving: false,
   intervalsDirty: false,
   intervalsSaving: false,
   intervalsServerError: null,
@@ -248,7 +267,25 @@ const state = {
 
 const selectedView = () => state.views.get(state.selectedId) ?? null;
 const trackingMode = (view) => view?.device.config?.tracking_mode ?? null;
-const isLiveView = (view) => trackingMode(view) === "live";
+/** Live cadence: private high-frequency tracking. It is never shared and never means lost. */
+const isLiveCadence = (view) => trackingMode(view) === "live";
+
+/**
+ * Reported lost and the report has not expired. An expired report still has
+ * `is_lost: true`, but the server no longer shows the pet as lost.
+ */
+function isActivelyLost(device) {
+  if (device?.is_lost !== true) return false;
+  return !device.lost_expires_at || Date.parse(device.lost_expires_at) > Date.now();
+}
+
+/** "idle" (not reported lost) | "active" | "expired" */
+function lostState(device) {
+  if (device?.is_lost !== true) return "idle";
+  return isActivelyLost(device) ? "active" : "expired";
+}
+
+const isLostView = (view) => isActivelyLost(view?.device);
 const zoneActive = (zone) => zone.active !== false;
 /** Polygon zones carry a closed ring of `{ lat, lng }` vertices instead of a center and radius. */
 const isPolygonZone = (zone) => zone?.shape === "polygon" && Array.isArray(zone.vertices) && zone.vertices.length >= 4;
@@ -407,6 +444,8 @@ function createView(device) {
     halo: null,
     card: null,
     configRequested: false,
+    /** Whether the lost visuals were last rendered as actively lost. */
+    lostShown: isActivelyLost(device),
   };
   view.card = createCard(view);
   return view;
@@ -416,6 +455,12 @@ function createCard(view) {
   const select = () => selectDevice(view.device.id, { focus: true });
   const refs = {
     name: h("span", { className: "device__name" }, view.device.name),
+    lost: h(
+      "span",
+      { className: "lost-chip", hidden: true, title: "Reported lost: shown on the community map unless Private" },
+      icon("siren", { size: 11 }),
+      "LOST",
+    ),
     mode: h("span", { className: "mode-chip", hidden: true }),
     sharing: h("span", { className: "sharing-chip", hidden: true }),
     badge: h("span", { className: "badge" }),
@@ -441,7 +486,7 @@ function createCard(view) {
       },
     },
     h("span", { className: "device__color", style: { background: view.color } }),
-    h("div", { className: "device__title" }, refs.name, refs.mode, refs.sharing),
+    h("div", { className: "device__title" }, refs.name, refs.lost, refs.mode, refs.sharing),
     refs.badge,
     refs.hardware,
     h(
@@ -491,12 +536,21 @@ function renderCard(view) {
   refs.badge.textContent = status.label;
   refs.badge.className = `badge badge--${status.key}`;
 
+  // Lost state (red, pulsing) and tracking cadence (LIVE / ECO chip) are
+  // independent: Live is private high-frequency tracking, not a lost report.
+  const lost = isLostView(view);
+  refs.lost.hidden = !lost;
+  root.classList.toggle("device--lost", lost);
   const mode = trackingMode(view);
   refs.mode.hidden = mode !== "live" && mode !== "eco";
   refs.mode.className = `mode-chip mode-chip--${mode}`;
-  if (mode === "live") refs.mode.replaceChildren(h("span", { className: "mode-chip__dot" }), "LIVE");
-  else refs.mode.replaceChildren(icon("leaf", { size: 11 }), "ECO");
-  root.classList.toggle("device--live", mode === "live");
+  if (mode === "live") {
+    refs.mode.replaceChildren(h("span", { className: "mode-chip__dot" }), "LIVE");
+    refs.mode.title = "Live tracking: private high-frequency reporting";
+  } else {
+    refs.mode.replaceChildren(icon("leaf", { size: 11 }), "ECO");
+    refs.mode.title = "Eco tracking: reports less often to save battery";
+  }
   renderSharingChip(view);
 
   refs.battery.textContent = fmt.formatBattery(view.latest);
@@ -527,18 +581,21 @@ function renderCard(view) {
   root.classList.toggle("device--selected", view.device.id === state.selectedId);
 }
 
-/** Card chip for pets that are not always on the community map. */
+/**
+ * Card chip for pets that are not always on the community map. While a
+ * `lost_only` pet is reported lost the LOST chip says it all.
+ */
 function renderSharingChip(view) {
   const chip = view.card.refs.sharing;
   const visibility = view.device.map_visibility;
-  const shown = visibility === "private" || visibility === "lost_only";
+  const shown = visibility === "private" || (visibility === "lost_only" && !isLostView(view));
   chip.hidden = !shown;
   if (!shown) return;
   chip.className = `sharing-chip sharing-chip--${visibility}`;
   chip.title =
     visibility === "private"
-      ? "Private: never shown on the community map"
-      : "Lost only: shown on the community map only in Live (Lost Pet) mode";
+      ? "Private: never shown on the community map, not even when reported lost"
+      : "Lost only: shown on the community map only while reported lost";
   chip.replaceChildren(icon(visibility === "private" ? "lock" : "siren", { size: 11 }), SHARING_LABELS[visibility]);
 }
 
@@ -565,6 +622,7 @@ function buildPopup(view) {
   const rows = [
     ["Hardware ID", view.device.hardware_id],
     ["Tracking", modeSummary(view)],
+    ...(view.device.is_lost === true ? [["Lost report", lostSummary(view.device)]] : []),
     ["Coordinates", fmt.formatCoordinates(point)],
     ["Battery", fmt.formatBattery(point)],
     ["Accuracy", fmt.formatAccuracy(point)],
@@ -578,7 +636,10 @@ function buildPopup(view) {
       "div",
       { className: "popup__title" },
       view.device.name,
-      isLiveView(view) ? h("span", { className: "mode-chip mode-chip--live" }, h("span", { className: "mode-chip__dot" }), "LIVE") : null,
+      isLostView(view) ? h("span", { className: "lost-chip" }, icon("siren", { size: 11 }), "LOST") : null,
+      isLiveCadence(view)
+        ? h("span", { className: "mode-chip mode-chip--live" }, h("span", { className: "mode-chip__dot" }), "LIVE")
+        : null,
     ),
     h("dl", {}, rows.flatMap(([label, value]) => [h("dt", {}, label), h("dd", {}, value)])),
   );
@@ -765,18 +826,18 @@ function isNewerThanLatest(view, point) {
   return !view.latest || fmt.timeOf(point.recorded_at) >= fmt.timeOf(view.latest.recorded_at);
 }
 
-/** Show a pulsing halo around devices in Live (Lost Pet) mode. */
+/** Show a pulsing halo around your own pets while they are reported lost. */
 function syncHalo(view) {
-  if (isLiveView(view) && view.latest) {
+  if (isLostView(view) && view.latest) {
     const latlng = [view.latest.latitude, view.latest.longitude];
     if (!view.halo) {
       view.halo = L.circleMarker(latlng, {
         pane: "fixes",
         radius: 22,
-        className: "live-halo",
-        color: LIVE_COLOR,
+        className: "lost-halo",
+        color: LOST_COLOR,
         weight: 2,
-        fillColor: LIVE_COLOR,
+        fillColor: LOST_COLOR,
         fillOpacity: 0.2,
         interactive: false,
       }).addTo(liveLayer);
@@ -983,23 +1044,39 @@ function renderModeSwitch() {
 ui.viewLive.addEventListener("click", () => setMode("live"));
 ui.viewHistory.addEventListener("click", () => setMode("history"));
 
-/** Map badge listing devices in Live (Lost Pet) mode. */
+/**
+ * Devices for the map badge: your pets that are reported lost, or (when none
+ * is) your pets on Live tracking.
+ */
+function chipViews() {
+  const views = [...state.views.values()];
+  const lost = views.filter(isLostView);
+  return lost.length > 0 ? { lost: true, views: lost } : { lost: false, views: views.filter(isLiveCadence) };
+}
+
+/** Map badge listing your lost pets, else your pets on Live tracking. */
 function renderLiveChip() {
-  const live = [...state.views.values()].filter(isLiveView);
-  ui.liveChip.hidden = live.length === 0 || state.mode !== "live";
-  if (live.length === 0) return;
-  const selectedLive = live.find((view) => view.device.id === state.selectedId) ?? live[0];
+  const { lost, views } = chipViews();
+  ui.liveChip.hidden = views.length === 0 || state.mode !== "live";
+  if (views.length === 0) return;
+  const selected = views.find((view) => view.device.id === state.selectedId) ?? views[0];
+  ui.liveChip.classList.toggle("live-chip--lost", lost);
+  ui.liveChipLabel.replaceChildren(
+    lost ? "LOST" : "LIVE",
+    h("span", { className: "live-chip__label-rest" }, lost ? " PET" : " TRACKING"),
+  );
   ui.liveChipName.textContent =
-    live.length === 1 ? selectedLive.device.name : `${selectedLive.device.name} +${live.length - 1}`;
-  ui.liveChip.title = `Live tracking: ${live.map((view) => view.device.name).join(", ")}`;
+    views.length === 1 ? selected.device.name : `${selected.device.name} +${views.length - 1}`;
+  const names = views.map((view) => view.device.name).join(", ");
+  ui.liveChip.title = lost ? `Reported lost: ${names}` : `Live tracking (private): ${names}`;
 }
 
 ui.liveChip.addEventListener("click", () => {
-  const live = [...state.views.values()].filter(isLiveView);
-  if (live.length === 0) return;
-  // Cycle through live devices on repeated clicks.
-  const index = live.findIndex((view) => view.device.id === state.selectedId);
-  const next = live[(index + 1) % live.length];
+  const { views } = chipViews();
+  if (views.length === 0) return;
+  // Cycle through the listed devices on repeated clicks.
+  const index = views.findIndex((view) => view.device.id === state.selectedId);
+  const next = views[(index + 1) % views.length];
   selectDevice(next.device.id, { focus: true });
 });
 
@@ -1019,6 +1096,7 @@ function renderInspector() {
   ui.inspectorName.textContent = view.device.name;
   ui.inspectorHardware.textContent = view.device.hardware_id;
   renderInspectorMeta(view);
+  renderLostControl(view);
   renderModeControl(view);
   renderSharing(view);
   renderIntervals(view);
@@ -1087,8 +1165,13 @@ function announceMode(view, config) {
   if (!mode) return;
   const interval = fmt.formatInterval(config[mode.intervalKey]);
   const name = view.device.name;
-  if (config.tracking_mode === "live") {
-    showToast(`Lost Pet Mode engaged: ${name} will report every ${interval}.`, { tone: "live" });
+  if (config.tracking_mode === "live" && isLostView(view)) {
+    showToast(`${name} is reported lost: its collar now reports every ${interval}.`, { tone: "live" });
+  } else if (config.tracking_mode === "live") {
+    showToast(
+      `${name} is on Live tracking: it reports every ${interval}. Live is private: it does not report ${name} lost or share its location.`,
+      { tone: "live" },
+    );
   } else if (config.tracking_mode === "eco") {
     showToast(`${name} switched to Eco mode (every ${interval}) to save battery.`, { tone: "success" });
   } else {
@@ -1109,11 +1192,11 @@ function renderModeControl(view) {
   ui.modeControl.dataset.mode = shown ?? "";
   ui.modeControl.setAttribute("aria-busy", String(Boolean(pending)));
 
+  // Cadence only: being reported lost is shown by the Lost pet control.
   const live = mode === "live";
   ui.liveBanner.hidden = !live;
-  ui.inspector.classList.toggle("inspector--live", live);
   if (live) {
-    ui.liveBannerText.textContent = `Lost Pet Mode engaged · reporting every ${fmt.formatInterval(config.live_interval_s)}`;
+    ui.liveBannerText.textContent = `Reporting every ${fmt.formatInterval(config.live_interval_s)} · private, does not report ${view.device.name} lost`;
   }
 
   if (!config) {
@@ -1158,19 +1241,19 @@ ui.modeControl.addEventListener("click", (event) => {
 
 function sharingHelp(view, visibility, approximate) {
   const name = view.device.name;
-  const live = trackingMode(view) === "live";
+  const lost = isLostView(view);
   switch (visibility) {
     case "private":
-      return `Only you can see ${name}. It never appears on the community map, not even in Live (Lost Pet) mode.`;
+      return `Only you can see ${name}. It never appears on the community map, not even when reported lost.`;
     case "lost_only":
-      return live
-        ? `${name} is in Live (Lost Pet) mode, so other users see its exact location right now. It is hidden again when you leave Live mode.`
-        : `Hidden from other users until you switch ${name} to Live (Lost Pet) mode; then it is shared at its exact location.`;
+      return lost
+        ? `${name} is reported lost, so other users see its exact location right now. It is hidden again once you mark it as found or the report expires.`
+        : `Hidden from other users unless you report ${name} lost; then its exact location is shared until it is found or the report expires.`;
     default:
-      if (live) return `${name} is in Live (Lost Pet) mode, so other users see its exact location right now.`;
+      if (lost) return `${name} is reported lost, so other users see its exact location right now.`;
       return approximate
-        ? "Blurs position to a ~150 m area for other users. Exact coordinates are always shared in Live (Lost Pet) mode."
-        : `Other users see ${name}'s exact location. Exact coordinates are always shared in Live (Lost Pet) mode.`;
+        ? "Blurs position to a ~150 m area for other users. Exact coordinates are shared only while the pet is reported lost."
+        : `Other users always see ${name}'s exact location, including at home.`;
   }
 }
 
@@ -1178,7 +1261,7 @@ function renderSharing(view) {
   if (!view) return;
   const device = view.device;
   const pending = state.pendingSharing?.deviceId === device.id ? state.pendingSharing.patch : null;
-  const visibility = pending?.map_visibility ?? device.map_visibility ?? "community";
+  const visibility = pending?.map_visibility ?? device.map_visibility ?? "lost_only";
   const approximate = pending?.approximate_location ?? device.approximate_location ?? true;
   for (const button of ui.sharingButtons) {
     const value = button.dataset.visibility;
@@ -1197,9 +1280,9 @@ function sharingConfirmation(device) {
   const name = device.name;
   switch (device.map_visibility) {
     case "private":
-      return `${name} is now private: hidden from the community map.`;
+      return `${name} is now private: hidden from the community map, even when reported lost.`;
     case "lost_only":
-      return `${name} is now shown to other users only in Live (Lost Pet) mode.`;
+      return `${name} is now shown to other users only while reported lost.`;
     default:
       return device.approximate_location
         ? `${name} is shared with the community at a ~150 m area.`
@@ -1245,6 +1328,182 @@ ui.approximateToggle.addEventListener("change", () => {
   if (view) ui.approximateToggle.checked = view.device.approximate_location !== false;
   setSharing({ approximate_location: desired });
 });
+
+// Lost pet report ---------------------------------------------------------------------------
+//
+// Reporting a pet lost is its own action, separate from the Live tracking
+// mode: the server shares the pet's exact location on the community map
+// (unless sharing is Private) until the report expires or the pet is marked
+// as found, and switches the collar to Live cadence.
+
+/** Time left, rounded to the minute: "23 h 59 min", "45 min". */
+function formatRemaining(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "a moment";
+  if (ms < 60_000) return "less than a minute";
+  return fmt.formatDuration(Math.round(ms / 60_000) * 60_000);
+}
+
+/** Local date and time without seconds: "2026-12-18 14:05". */
+const formatClock = (iso) => fmt.formatTime(iso).slice(0, 16);
+
+/** "Expires in 23 h 59 min (2026-12-18 14:05)" or "Expired 2 h ago". */
+function lostSummary(device) {
+  const expires = device.lost_expires_at;
+  if (!expires) return isActivelyLost(device) ? "Reported lost" : "—";
+  return isActivelyLost(device)
+    ? `Expires in ${formatRemaining(Date.parse(expires) - Date.now())} (${formatClock(expires)})`
+    : `Expired ${fmt.formatAgo(expires)}`;
+}
+
+function renderLostControl(view) {
+  const device = view.device;
+  const name = device.name;
+  const status = lostState(device);
+  const pending = state.pendingLost?.deviceId === device.id ? state.pendingLost.action : null;
+  const isPrivate = device.map_visibility === "private";
+
+  ui.lostControl.dataset.state = status;
+  ui.lostControl.setAttribute("aria-busy", String(Boolean(pending)));
+  ui.inspector.classList.toggle("inspector--lost", status === "active");
+
+  ui.lostTitle.hidden = status === "idle";
+  if (status === "active") {
+    ui.lostTitle.textContent = "Reported lost";
+    ui.lostDetail.textContent = `${lostSummary(device)} · ${
+      isPrivate ? "Private: not shown on the community map" : "Exact location shown on the community map"
+    }`;
+  } else if (status === "expired") {
+    ui.lostTitle.textContent = "Lost report expired";
+    ui.lostDetail.textContent = `${lostSummary(device)}. ${name} is no longer shown as lost on the community map.`;
+  } else {
+    ui.lostTitle.textContent = "";
+    ui.lostDetail.textContent = isPrivate
+      ? `Missing? Report ${name} lost to switch its collar to Live tracking. Sharing is Private, so other users will not see it.`
+      : `Missing? Report ${name} lost to show its exact location to other users on the community map for 24 h.`;
+  }
+
+  ui.lostReport.hidden = status === "active";
+  ui.lostReport.disabled = Boolean(pending);
+  ui.lostReport.replaceChildren(
+    icon("siren", { size: 14 }),
+    pending === "report" ? "Reporting..." : status === "expired" ? "Report Lost again" : "Report Lost",
+  );
+  ui.lostFound.hidden = status === "idle";
+  ui.lostFound.disabled = Boolean(pending);
+  ui.lostFound.replaceChildren(icon("check", { size: 14 }), pending === "found" ? "Saving..." : "Mark as Found");
+}
+
+function lostConfirmation(view) {
+  const device = view.device;
+  const name = device.name;
+  const interval = device.config?.live_interval_s;
+  const every = fmt.isFiniteNumber(interval) ? ` (every ${fmt.formatInterval(interval)})` : "";
+  const cadence =
+    trackingMode(view) === "live"
+      ? `Its collar stays on Live tracking${every}.`
+      : `Its collar will switch to Live tracking${every}.`;
+  if (device.map_visibility === "private") {
+    return `${name}'s sharing is Private, so it will not appear on the community map, not even while reported lost. ${cadence} The report lasts 24 hours; you can mark ${name} as found at any time.`;
+  }
+  return `For the next 24 hours, other users will see ${name}'s exact location on the community map so they can help find it. ${cadence} You can mark ${name} as found at any time.`;
+}
+
+/** Re-render a device whose lost report changed (or was changed by a request). */
+function renderLostChange(deviceId) {
+  const view = state.views.get(deviceId);
+  if (!view) return;
+  view.lostShown = isLostView(view);
+  renderCard(view);
+  syncHalo(view);
+  renderLiveChip();
+  if (view.marker?.isPopupOpen()) view.marker.getPopup().update();
+  if (deviceId === state.selectedId) {
+    renderLostControl(view);
+    renderSharing(view);
+  }
+}
+
+async function reportLost() {
+  const view = selectedView();
+  if (!view || state.pendingLost) return;
+  const deviceId = view.device.id;
+  const name = view.device.name;
+  const again = lostState(view.device) === "expired";
+  const confirmed = await confirmAction({
+    title: again ? `Report ${name} lost again?` : `Report ${name} as lost?`,
+    message: lostConfirmation(view),
+    confirmLabel: again ? "Report Lost again" : "Report Lost",
+  });
+  if (!confirmed || state.pendingLost || !state.views.has(deviceId)) return;
+  const generation = state.sessionGeneration;
+  state.pendingLost = { deviceId, action: "report" };
+  renderLostChange(deviceId);
+  try {
+    const updated = await api.markLost(deviceId);
+    if (generation !== state.sessionGeneration) return;
+    onDeviceUpdated(updated);
+    const device = state.views.get(deviceId)?.device ?? updated ?? {};
+    const until = device.lost_expires_at ? `until ${formatClock(device.lost_expires_at)}` : "for 24 h";
+    showToast(
+      device.map_visibility === "private"
+        ? `${name} is reported lost. Sharing is Private, so it stays off the community map.`
+        : `${name} is reported lost: other users can see its exact location on the community map ${until}.`,
+      { tone: "live" },
+    );
+  } catch (error) {
+    if (generation !== state.sessionGeneration) return;
+    showToast(`Could not report ${name} as lost: ${error.message}`, { tone: "danger" });
+  } finally {
+    if (generation === state.sessionGeneration) {
+      state.pendingLost = null;
+      renderLostChange(deviceId);
+    }
+  }
+}
+
+async function markFound() {
+  const view = selectedView();
+  if (!view || state.pendingLost) return;
+  const deviceId = view.device.id;
+  const name = view.device.name;
+  const wasLive = isLiveCadence(view);
+  const generation = state.sessionGeneration;
+  state.pendingLost = { deviceId, action: "found" };
+  renderLostChange(deviceId);
+  try {
+    const updated = await api.clearLost(deviceId);
+    if (generation !== state.sessionGeneration) return;
+    onDeviceUpdated(updated);
+    const backToNormal = wasLive && trackingMode(state.views.get(deviceId)) === "normal";
+    showToast(
+      `${name} is marked as found and no longer shown as lost.${backToNormal ? " Tracking is back to Normal." : ""}`,
+      { tone: "success" },
+    );
+  } catch (error) {
+    if (generation !== state.sessionGeneration) return;
+    showToast(`Could not mark ${name} as found: ${error.message}`, { tone: "danger" });
+  } finally {
+    if (generation === state.sessionGeneration) {
+      state.pendingLost = null;
+      renderLostChange(deviceId);
+    }
+  }
+}
+
+ui.lostReport.addEventListener("click", reportLost);
+ui.lostFound.addEventListener("click", markFound);
+
+/**
+ * Lost reports expire on the server's clock without any event: re-render the
+ * pets whose report just expired, and the selected pet's countdown.
+ */
+function refreshLostStates() {
+  for (const view of state.views.values()) {
+    if (isLostView(view) !== view.lostShown) renderLostChange(view.device.id);
+  }
+  const view = selectedView();
+  if (view) renderLostControl(view);
+}
 
 // Advanced intervals ------------------------------------------------------------------------
 
@@ -2237,21 +2496,17 @@ function applyEvent(message) {
   }
 }
 
-/** Sharing settings changed (here or in another tab): `device_updated`. */
+/** Sharing settings or the lost report changed (here or in another tab): `device_updated`. */
 function onDeviceUpdated(device) {
   if (!device || typeof device.id !== "string") return;
   const view = state.views.get(device.id);
   if (!view) return;
   const { config, ...rest } = sanitizeDevice(device);
   view.device = { ...view.device, ...rest };
-  renderCard(view);
+  if (view.device.id === state.selectedId) ui.inspectorName.textContent = view.device.name;
+  renderLostChange(view.device.id);
   // Configuration changes are versioned; never roll back to an older one.
   if (config) applyConfig(withDeviceId(config, device.id));
-  if (view.device.id === state.selectedId) {
-    ui.inspectorName.textContent = view.device.name;
-    renderSharing(view);
-  }
-  if (view.marker?.isPopupOpen()) view.marker.getPopup().update();
 }
 
 function onCommunityPetUpdated(pet) {
@@ -2267,13 +2522,15 @@ function onCommunityPetUpdated(pet) {
 
 function announceLostPet(pet) {
   const show = () => community.focus(pet.pet_id);
-  showToast(`Lost pet alert: ${pet.name} (${pet.owner_display_name})`, {
+  // Owners without a community handle are shown by pet name only.
+  const handle = ownerHandle(pet);
+  showToast(handle ? `Lost pet alert: ${pet.name} (${handle})` : `Lost pet alert: ${pet.name}`, {
     tone: "live",
     action: { label: "Show", onClick: show },
   });
   notifications.alert({
     title: `Lost pet nearby: ${pet.name}`,
-    body: `Owned by ${pet.owner_display_name}. Its exact location is on the map.`,
+    body: handle ? `Owned by ${handle}. Its exact location is on the map.` : "Its exact location is on the map.",
     tag: `lost-${pet.pet_id}`,
     onClick: show,
   });
@@ -2589,6 +2846,94 @@ function showToast(text, { tone = "info", action = null } = {}) {
   toastTimer = setTimeout(() => (ui.toast.hidden = true), tone === "info" ? 4500 : 7000);
 }
 
+// Account: community handle ------------------------------------------------------------------------------------------
+//
+// Other users see an owner's pets by name only, plus this optional public
+// handle when the owner sets one. The account's display name is never shown
+// on the community map.
+
+const MAX_HANDLE_LENGTH = 40;
+
+const currentHandle = () =>
+  typeof state.owner?.community_handle === "string" ? state.owner.community_handle : "";
+
+function setHandleError(message) {
+  ui.handleError.textContent = message ?? "";
+  ui.handleError.hidden = !message;
+  if (message) ui.handleInput.setAttribute("aria-invalid", "true");
+  else ui.handleInput.removeAttribute("aria-invalid");
+}
+
+function updateHandleSave() {
+  const unchanged = ui.handleInput.value.trim() === currentHandle();
+  ui.handleSave.disabled = state.handleSaving || !state.owner || unchanged;
+  ui.handleSave.textContent = state.handleSaving ? "Saving..." : "Save";
+}
+
+/** Show the saved handle; `reset` also discards whatever is typed in the field. */
+function renderHandle({ reset = false } = {}) {
+  const handle = currentHandle();
+  ui.handleCurrent.textContent = handle || "Not set";
+  ui.handleCurrent.classList.toggle("is-empty", !handle);
+  if (reset) {
+    ui.handleInput.value = handle;
+    setHandleError(null);
+  }
+  ui.handleInput.disabled = state.handleSaving || !state.owner;
+  updateHandleSave();
+}
+
+ui.handleInput.addEventListener("input", () => {
+  setHandleError(null);
+  updateHandleSave();
+});
+
+ui.handleDetails.addEventListener("toggle", () => {
+  if (ui.handleDetails.open && !state.handleSaving) renderHandle({ reset: true });
+});
+
+ui.handleForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!state.owner || state.handleSaving) return;
+  const value = ui.handleInput.value.trim();
+  if (value === currentHandle()) return;
+  if (value.length > MAX_HANDLE_LENGTH) {
+    setHandleError(`The handle can have at most ${MAX_HANDLE_LENGTH} characters.`);
+    return;
+  }
+  const generation = state.sessionGeneration;
+  const ownerId = state.owner.id;
+  state.handleSaving = true;
+  setHandleError(null);
+  renderHandle();
+  try {
+    // A blank handle clears it: other users then see only the pets' names.
+    const result = await api.patchMe({ community_handle: value || null });
+    if (generation !== state.sessionGeneration || state.owner?.id !== ownerId) return;
+    const owner = result?.owner;
+    state.owner =
+      owner && owner.id === ownerId ? owner : { ...state.owner, community_handle: value || null };
+    auth.renderAccount(state.owner, { demoMode: state.demoMode });
+    const saved = currentHandle();
+    ui.handleInput.value = saved;
+    showToast(
+      saved
+        ? `Community handle saved: other users see "${saved}" next to your pets.`
+        : "Community handle cleared: other users see only your pets' names.",
+      { tone: "success" },
+    );
+  } catch (error) {
+    if (generation !== state.sessionGeneration) return;
+    setHandleError(error.message);
+    showToast(`Could not save the community handle: ${error.message}`, { tone: "danger" });
+  } finally {
+    if (generation === state.sessionGeneration) {
+      state.handleSaving = false;
+      renderHandle();
+    }
+  }
+});
+
 // Session ------------------------------------------------------------------------------------------------------------
 
 /** Show the sign-in screen; the app behind it is inert. */
@@ -2612,6 +2957,8 @@ async function startSession() {
   auth.hide();
   ui.app.inert = false;
   auth.renderAccount(state.owner, { demoMode: state.demoMode });
+  ui.handleDetails.open = false;
+  renderHandle({ reset: true });
   if (state.demoMode) auth.loadDemoAccounts();
   setConnection("connecting", "Connecting...");
   connect();
@@ -2648,6 +2995,8 @@ function endSession() {
   state.nextColor = 0;
   state.pendingMode = null;
   state.pendingSharing = null;
+  state.pendingLost = null;
+  state.handleSaving = false;
   state.intervalsDirty = false;
   state.intervalsSaving = false;
   state.intervalsServerError = null;
@@ -2660,6 +3009,8 @@ function endSession() {
   renderAlerts();
   renderInspector();
   renderLiveChip();
+  ui.handleDetails.open = false;
+  renderHandle({ reset: true });
   setConnection("disconnected", "Signed out");
 }
 
@@ -2757,9 +3108,10 @@ async function boot() {
 
 // Start ----------------------------------------------------------------------------------------------------------------
 
-// Keep "x s ago" labels fresh.
+// Keep "x s ago" labels and lost report countdowns fresh.
 setInterval(() => {
   for (const view of state.views.values()) renderLastFix(view);
+  refreshLostStates();
   community.refreshTimes();
 }, 5000);
 

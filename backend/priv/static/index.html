@@ -75,6 +75,33 @@
             </div>
             <button id="sign-out" class="btn btn--ghost btn--sm" type="button" data-icon="logout">Sign out</button>
           </div>
+          <details id="handle-details" class="account-handle">
+            <summary class="account-handle__summary">
+              <span class="account-handle__label">Community handle</span>
+              <span id="handle-current" class="account-handle__current">Not set</span>
+              <span class="account-handle__chevron" aria-hidden="true"></span>
+            </summary>
+            <form id="handle-form" class="account-handle__form" novalidate>
+              <div class="account-handle__row">
+                <input
+                  id="handle-input"
+                  type="text"
+                  maxlength="40"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Optional public handle (blank = pet name only)"
+                  aria-label="Community handle"
+                  aria-describedby="handle-hint"
+                />
+                <button id="handle-save" class="btn btn--primary btn--sm" type="submit" disabled>Save</button>
+              </div>
+              <small id="handle-hint" class="input-hint">
+                Other users see this handle next to your pets on the community map. Leave it blank to show only
+                your pets' names.
+              </small>
+              <p id="handle-error" class="form-error" role="alert" hidden></p>
+            </form>
+          </details>
           <label id="account-switch-wrap" class="account-switch" hidden>
             <span class="account-switch__label">Switch user</span>
             <span class="account-switch__control">
@@ -129,7 +156,24 @@
               <span class="live-banner__pulse" aria-hidden="true"></span>
               <div>
                 <strong>LIVE TRACKING</strong>
-                <span id="live-banner-text">Lost Pet Mode engaged</span>
+                <span id="live-banner-text">Private high-frequency tracking</span>
+              </div>
+            </div>
+
+            <div class="field lost">
+              <div id="lost-label" class="field__label">Lost pet</div>
+              <div id="lost-control" class="lost-control" data-state="idle" role="group" aria-labelledby="lost-label">
+                <span class="lost-control__pulse" aria-hidden="true"></span>
+                <div class="lost-control__text">
+                  <strong id="lost-title" class="lost-control__title" hidden></strong>
+                  <span id="lost-detail" class="lost-control__detail"></span>
+                </div>
+                <div class="lost-control__actions">
+                  <button id="lost-report" class="btn btn--danger btn--sm" type="button">Report Lost</button>
+                  <button id="lost-found" class="btn btn--sm lost-control__found" type="button" hidden>
+                    Mark as Found
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -138,8 +182,14 @@
               <div id="mode-control" class="segmented" role="group" aria-labelledby="mode-label">
                 <button type="button" data-mode="eco" aria-pressed="false" data-icon="leaf">Eco</button>
                 <button type="button" data-mode="normal" aria-pressed="false" data-icon="gauge">Normal</button>
-                <button type="button" data-mode="live" aria-pressed="false" data-icon="radio">
-                  Live (Lost Pet)
+                <button
+                  type="button"
+                  data-mode="live"
+                  aria-pressed="false"
+                  data-icon="radio"
+                  title="Live: private high-frequency tracking. It does not report the pet lost or share its location."
+                >
+                  Live
                 </button>
               </div>
               <div id="mode-status" class="mode-status" aria-live="polite"></div>
@@ -269,7 +319,7 @@
           </div>
           <button id="live-chip" class="live-chip" type="button" hidden>
             <span class="live-chip__pulse" aria-hidden="true"></span>
-            <span class="live-chip__label">LIVE<span class="live-chip__label-rest"> TRACKING</span></span>
+            <span id="live-chip-label" class="live-chip__label">LIVE<span class="live-chip__label-rest"> TRACKING</span></span>
             <span id="live-chip-name" class="live-chip__name"></span>
           </button>
         </div>
@@ -492,7 +542,10 @@
               aria-describedby="register-name-hint"
               required
             />
-            <small id="register-name-hint" class="input-hint">Other owners see this name on the community map.</small>
+            <small id="register-name-hint" class="input-hint">
+              Shown in your account, not on the community map: other owners see your pets' names, plus an
+              optional community handle if you set one.
+            </small>
           </label>
           <label class="input-group">
             <span>Email</span>

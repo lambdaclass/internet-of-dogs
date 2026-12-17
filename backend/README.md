@@ -8,14 +8,20 @@ serves latest position, history, and alerts over a JSON API. Each collar
 authenticates with its own device token and receives its remote configuration
 (tracking mode and intervals) in every upload response. Pet owners have
 accounts: every dashboard endpoint requires an owner session and only ever
-shows that owner's devices. Owners can also share their pets on a community
-map, at an approximate position (about 150 m) or, while a pet is lost, at its
-exact position. Changes are pushed live over WebSockets, and a built-in
+shows that owner's devices. Owners can also opt their pets in to a community
+map, where other owners see them at an approximate position (about 150 m). A
+pet the owner explicitly reports lost is shown at its exact position until it
+is found or the report expires; new pets appear only then (`lost_only` is the
+default). Changes are pushed live over WebSockets, and a built-in
 OpenStreetMap web map shows the collars in real time. Every alert is also
 delivered outside the dashboard, at least once and keyed by the alert id:
 to the owner's browsers through Web Push (VAPID, RFC 8291 encryption) and to
 the owner's webhooks as JSON signed with HMAC-SHA256, with retry backoff and
 a dead-letter state (see [Alert delivery](#alert-delivery-web-push-and-webhooks)).
+The community map's threat model and hardening plan are in
+[../research/location-privacy.md](../research/location-privacy.md); this
+backend implements its phase P0 (see
+[Sharing and the community map](#sharing-and-the-community-map)).
 
 The collar-backend wire contract (request and response formats, the
 piggybacked `config`, `DeviceConfig` bounds and rules, battery tiers, and the
@@ -75,7 +81,7 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `DB_EXTERNAL_PORT` | `5432` | Host port for PostgreSQL |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `pet_tracker` / `pet_tracker_dev` / `pet_tracker` | Database credentials, shared by `db` and `api` |
 | `DB_POOL_SIZE` | `10` | Connection pool size |
-| `SECRET_KEY_BASE` | insecure development value | Wisp signing key and the key of the community map's location fuzzing. Set a long random value outside local development |
+| `SECRET_KEY_BASE` | insecure development value | Wisp signing key, and the root of the community map's location key (`k_loc`, see [Sharing and the community map](#sharing-and-the-community-map)). Set a long random value outside local development |
 | `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, and makes `COOKIE_SECURE` default to `true` |
 | `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported by `GET /api/v1/auth/me`; enables `GET /api/v1/auth/demo-accounts` (one-click demo logins and the user switcher in the web map). Refused with `APP_ENV=production` |
 | `COOKIE_SECURE` | `true` when `APP_ENV=production`, else `false` | `true`/`1` or `false`/`0`. Adds `Secure` to the session cookie (needed behind HTTPS) |
@@ -93,7 +99,9 @@ unset. An invalid value (for example `DEMO_MODE=yes`, a VAPID key of the wrong
 size, or only one of the two VAPID keys) or a failed production check stops
 the API with exit status 1 and an `Invalid configuration: ...` message.
 Outside production an unset `SECRET_KEY_BASE` is replaced by a random key at
-every start, which also changes every approximate community position.
+every start, which also moves every approximate community position (each
+pet's stored anchor is recomputed with the new key at its next fix or sharing
+change).
 
 To create a permanent VAPID key pair with OpenSSL:
 
@@ -133,8 +141,9 @@ request and push to `main`. It also runs an end-to-end job that starts the
 Compose stack, checks the migrated schema, checks that unauthenticated
 dashboard requests get `401`, runs the collar simulator with `--verify-ws` as a
 fixed owner account, runs the multi-user community simulator with `--verify`
-(see [Community map demo](#community-map-demo)), runs
-`scripts/verify_deliveries.py` against a fake receiver on the runner (with
+(see [Community map demo](#community-map-demo)), runs the community privacy
+probe with `--verify` (see [Community privacy probe](#community-privacy-probe)),
+runs `scripts/verify_deliveries.py` against a fake receiver on the runner (with
 `DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3`, see
 [Delivery end-to-end check](#delivery-end-to-end-check)), and restarts the API. After
 the restart it confirms that migrations are idempotent and unauthenticated
@@ -160,30 +169,51 @@ stack, using only the Python standard library:
    collar's `ptk_` token is not accepted as an owner session.
 1. Checks health and registers a device as Owner A (with a unique generated
    `hardware_id`, so repeated runs work), keeping the `device_token` that the
-   API returns only once. A new device is shared with the community at an
-   approximate position.
+   API returns only once. A new device is `lost_only`, with no lost report.
 2. Token authentication: no token → `401`, a wrong token → `403` (single and
    batch uploads), an unknown device → `404`.
-3. Creates a 150 m safe zone and sends 8 GPS points (3 inside, 3 outside, 2
-   back inside) using `Authorization: Bearer`, a lowercase `bearer` scheme,
-   and `X-Device-Token`. Asserts geofence status, the `exited_safe_zone` /
+3. Creates a 150 m safe zone, checks that Owner B does not see the new
+   `lost_only` device, and opts it in with
+   `PATCH /sharing {"map_visibility": "community"}` (still not on the map
+   until its first fix).
+4. Sends 8 GPS points (3 inside, 3 outside, 2 back inside) using
+   `Authorization: Bearer`, a lowercase `bearer` scheme, and
+   `X-Device-Token`. Asserts geofence status, the `exited_safe_zone` /
    `entered_safe_zone` alerts, and the config piggybacked on every response.
    Re-sending a point returns `409` with the config.
-4. Remote configuration: invalid PATCHes (bounds, cross-field rules, wrong
+5. Remote configuration: invalid PATCHes (bounds, cross-field rules, wrong
    types, unknown fields, empty body) return `400` and change nothing; switching
    to `tracking_mode: "live"` bumps `config_version` (to `2` for a new device),
-   and the next upload piggybacks the new config.
-5. Battery: 19 % raises `low_battery`, a 22 % → 19 % wobble raises nothing
+   and the next upload piggybacks the new config. Live alone leaves
+   `is_lost: false` and changes nothing Owner B sees.
+6. Lost report: invalid `POST /lost` bodies (`ttl_hours` 0, 169, or a
+   string; an unknown field) get `400`, an unknown device `404`, and `GET`
+   `405`. `POST /lost` without a body reports the pet lost for 24 h (the
+   configuration is unchanged because it is already `live`); renewing with
+   `{"ttl_hours": 48}` keeps `lost_since` and only moves `lost_expires_at`.
+7. Battery: 19 % raises `low_battery`, a 22 % → 19 % wobble raises nothing
    (hysteresis), and 9 % raises `critical_battery`.
-6. Batch upload: 2 new points plus 1 duplicate, out of order (`201`,
+8. Batch upload: 2 new points plus 1 duplicate, out of order (`201`,
    `accepted: 2`, `duplicates: 1`, stored oldest first); the same batch again
    (`409`); a batch with one malformed point or no points (`400`, nothing
    stored).
-7. Checks the latest position, history, and alert list (newest first).
-8. Edits the safe zone (resize and rename, disable, enable) and acknowledges
-   the low battery alert twice (idempotent).
-9. Rotates the token: the old token gets `403`, the new one `201`.
-10. Polygon safe zones, on a second (private) device it deletes at the end:
+9. Checks the latest position, history, and alert list (newest first).
+10. Edits the safe zone (resize and rename, disable, enable) and acknowledges
+    the low battery alert twice (idempotent).
+11. Rotates the token: the old token gets `403`, the new one `201`.
+12. Community handle: invalid `PATCH /api/v1/auth/me` bodies (blank, 41
+    characters, not a string, unknown fields such as `display_name`, empty)
+    get `400`, a cross-origin cookie request `403`, and no session `401`.
+    Setting `"  Sim A  "` stores `"Sim A"`, and Owner B then sees
+    `owner_handle: "Sim A"` on the same pin with the same `recorded_at`.
+13. Sharing and found: invalid `PATCH /sharing` bodies get `400`. Switching
+    to `lost_only` while lost keeps the same exact pin; `DELETE /lost`
+    (found) clears the report, puts the collar back in `normal`, and removes
+    the `lost_only` pet from Owner B's map (a second `DELETE` changes
+    nothing). Back to `community`, the pet returns at its approximate anchor;
+    `private` removes it, and a `POST /lost` while `private` switches the
+    collar to `live` but publishes nothing.
+14. Polygon safe zones, on a second (private) device it deletes at the end:
     invalid rings get `400` (unclosed, fewer than 4 entries, more than 256, a
     bowtie, collinear points, a repeated vertex, 180 degrees or wider, out of
     range, larger than half the Earth according to PostGIS, `radius_m` with
@@ -199,16 +229,17 @@ stack, using only the Python standard library:
 Around those steps it checks tenant isolation and the community map:
 
 - After the walk, Owner B sees the pet in `GET /api/v1/community/pets` with
-  only the public fields, `status: "community"`, at a position within 150 m
-  of the real fix but not on it. Owner A does not see their own pet there.
-  Box and circle filters match the reported position, never the real one, and
-  invalid filters get `400`.
-- In live mode Owner B sees the exact position with `is_lost: true`.
-- Owner B gets `404` on every endpoint of Owner A's device (REST and the
-  device WebSocket), exactly as for an unknown device, never sees it in
-  `GET /api/v1/devices`, and changes nothing.
-- Sharing: invalid `PATCH /sharing` bodies get `400`. `lost_only` keeps the
-  lost pet visible, and `private` removes it from Owner B's map.
+  only the public fields, `owner_handle: null` (no handle set yet), and
+  `status: "community"`, at the static anchor of the newest fix's 150 m cell
+  (within 150 m of the fix), with the `recorded_at` of the fix that entered
+  that cell. Owner A does not see their own pet there. Box and circle
+  filters match the published position exactly (no widening), never the
+  real fix, and invalid filters get `400`.
+- Once reported lost, Owner B sees the exact position with `is_lost: true`
+  and `status: "lost"`, also with `?lost_only=true`.
+- Owner B gets `404` on every endpoint of Owner A's device (REST, including
+  `POST`/`DELETE /lost`, and the device WebSocket), exactly as for an unknown
+  device, never sees it in `GET /api/v1/devices`, and changes nothing.
 
 It exits `0` when every check passes and `1` on the first failure.
 
@@ -230,8 +261,10 @@ With `--device-id`, the simulator skips registration and token rotation, sends
 its points after the device's latest one, and only checks what it created. The
 device belongs to an owner, so pass that owner's `--session-token` (or
 `--owner-email` and `--owner-password`). Pass `--device-token` if the device
-has a token (`has_token: true`). The community checks that assume default
-sharing settings only run for a device the simulator registered itself.
+has a token (`has_token: true`). The community map, lost report, and
+community handle steps only run for a device the simulator registered
+itself, so a device created elsewhere keeps its sharing settings and lost
+state.
 
 `--verify-ws` adds WebSocket checks. The simulator uses a small RFC 6455
 client built on the Python standard library. It:
@@ -239,26 +272,30 @@ client built on the Python standard library. It:
 1. Opens `/api/v1/ws` as Owner A and as Owner B before registering the
    device, and `/api/v1/devices/:id/ws` (as Owner A) right after.
 2. Runs the scenario above.
-3. Creates a short-lived decoy device, adds a zone and a point to it, then
-   deletes both.
-4. Asserts that `/api/v1/ws` received every event for the device in order:
-   `device_created` (without the token), `safe_zone_created`, one `telemetry`
+3. Creates a short-lived decoy device (explicitly `community`), adds a zone
+   and a point to it, then deletes both.
+4. Asserts that `/api/v1/ws` received every event for the device in the
+   predicted order: `device_created` (without the token), `safe_zone_created`,
+   `device_updated` for every sharing change and lost report, one `telemetry`
    event per stored point (single and batch uploads, each identical to the
    REST response minus `config`, plus `type`, including the zone and battery
-   alerts), `config_updated`, three `safe_zone_updated`, and two
-   `alert_acknowledged`. It must also have received all five of the decoy's
-   events, and no event may contain a device token.
+   alerts), `config_updated` for the switch to `live` and each `live` ↔
+   `normal` change made by the lost endpoints, three `safe_zone_updated`, and
+   two `alert_acknowledged`. It must also have received all five of the
+   decoy's events, and no event may contain a device token.
 5. Asserts that the device-scoped socket received this device's events and none
    of the decoy's. A final `ping` → `pong` round trip marks the end of its
    stream.
 6. Asserts that Owner B's `/api/v1/ws` received only `community_pet_updated`
-   and `community_pet_removed` frames with public fields: one update per
-   upload and configuration or sharing change, approximate in normal mode
-   and exact while lost, then a removal when the pet became private. For the
-   decoy it must have received one update and one removal, and none of Owner
-   A's private events.
+   and `community_pet_removed` frames with public fields, exactly as
+   predicted: one update per change of the published state (a new cell while
+   approximate, every upload while lost, a visibility or lost change, a new
+   handle), none for uploads that stay in the same cell, none for the `live`
+   toggle or for a renewal, and one static anchor per cell. For the decoy it
+   must have received one update and one removal, and none of Owner A's
+   private events.
 
-In step 10 it also opens the polygon device's own socket and asserts that it
+In step 14 it also opens the polygon device's own socket and asserts that it
 received exactly that device's events, in order and identical to the REST
 responses: `device_updated`, every `safe_zone_created` / `safe_zone_updated`
 (carrying the `shape` and the closed `vertices` ring), `telemetry` and
@@ -284,9 +321,11 @@ The page is served by the Gleam application itself from `priv/static/`
 SRI hashes) and standard OpenStreetMap raster tiles, so the browser needs
 internet access.
 
-- **Account bar:** the signed-in owner's display name and **Sign out**. With
-  `DEMO_MODE=true` it also has a **Switch user** picker listing the
-  `@demo.local` accounts.
+- **Account bar:** the signed-in owner's display name (shown only to them),
+  an optional **Community handle** setting (saved with
+  `PATCH /api/v1/auth/me`; leave it blank to show other owners only your
+  pets' names), and **Sign out**. With `DEMO_MODE=true` it also has a
+  **Switch user** picker listing the `@demo.local` accounts.
 - **Connection indicator:** shows `Live`, `Reconnecting...` (exponential
   backoff from 0.5 s up to 10 s), `Offline` (browser offline) or `Signed out`.
 - **Devices panel:** a card per device with a status badge (`Inside`,
@@ -295,11 +334,20 @@ internet access.
   boundary), and time of the last fix; `Private` and `Lost only` pets carry a chip. Click
   a card to select the device and zoom to it. `Follow` (on by default) keeps
   the selected device centered as fixes arrive; dragging the map turns it off.
-- **Inspector** (selected device): tracking mode, intervals, **Community map
+- **Inspector** (selected device): tracking mode (`Eco`, `Normal`, `Live`;
+  **Live** is private high-frequency tracking and never reports the pet lost
+  or shares it), intervals, a separate **Lost pet** control, **Community map
   sharing** (`Community`, `Lost only`, `Private`, plus **Approximate location
-  (~150 m)**, saved with `PATCH /api/v1/devices/:id/sharing`), safe zones
-  (`150 m radius` or `Polygon · 5 vertices`), token rotation, and deletion. Sharing changes made in another tab arrive as
-  `device_updated` and update the controls live.
+  (~150 m)**, which only applies to `Community`; saved with
+  `PATCH /api/v1/devices/:id/sharing`), safe zones (`150 m radius` or
+  `Polygon · 5 vertices`), token rotation, and deletion. **Report Lost** asks
+  for confirmation (explaining that other users will see the exact location
+  for 24 hours, or that a `Private` pet stays hidden, and that the collar
+  switches to Live) and then calls `POST /api/v1/devices/:id/lost`; while the
+  report is active the control shows its expiry and **Mark as Found**
+  (`DELETE .../lost`), and after it expires it offers **Report Lost again**.
+  Sharing and lost changes made in another tab arrive as `device_updated` and
+  update the controls live.
 - **Map:** a colored marker per device with a details popup, the GPS trail,
   an accuracy ring, and safe zones: circles at their real radius and polygons
   along their vertices. A zone is green while its device is inside it and red
@@ -321,10 +369,12 @@ internet access.
   kept live by `community_pet_updated` / `community_pet_removed`. An
   approximate pet is a teal paw pin inside a dashed ~150 m circle (drawn below
   the safe zones so it never looks like one); an exact pet is a solid teal
-  pin; a lost pet is a pulsing red pin at its exact position, above your own
-  markers, and its arrival raises a "Lost pet alert" toast (and a desktop
-  notification when alerts are on). Popups are read-only: name, owner,
-  status, and "Updated ... ago", with a **Center** button. The map toolbar
+  pin; a pet its owner reported lost is a pulsing red pin at its exact
+  position, above your own markers, and its arrival raises a "Lost pet
+  alert" toast (and a desktop notification when alerts are on). Popups are
+  read-only: name, the owner's community handle (omitted when the owner set
+  none, so the pet is shown by name only), status, and "Updated ... ago",
+  with a **Center** button. The map toolbar
   has **Community** (show or hide the layer, with a count) and **Lost only**
   (with a count of lost pets) toggles, and the sidebar lists the same pets,
   lost first; clicking one turns `Follow` off and opens its popup. History
@@ -362,13 +412,17 @@ DEMO_MODE=true docker compose up --build -d --wait
 python3 scripts/simulate_community.py            # one tick every 2 s until Ctrl+C
 ```
 
-| Login | Name | Pets |
-| --- | --- | --- |
-| `sofia@demo.local` | Sofía | Luna (community, ~150 m), Milo (private) |
-| `mateo@demo.local` | Mateo | Rocky (community, exact), Nina (community, ~150 m) |
-| `valentina@demo.local` | Valentina | Coco (community, ~150 m; gets lost), Lola (lost only) |
-| `lucas@demo.local` | Lucas | Max (community, exact), Toby (community, ~150 m) |
-| `camila@demo.local` | Camila | Kira (community, ~150 m), Simón (private) |
+| Login | Name | Community handle | Pets |
+| --- | --- | --- | --- |
+| `sofia@demo.local` | Sofía | `Sofi` | Luna (community, ~150 m), Milo (private) |
+| `mateo@demo.local` | Mateo | none | Rocky (community, exact), Nina (community, ~150 m) |
+| `valentina@demo.local` | Valentina | `Vale` | Coco (community, ~150 m; gets lost), Lola (lost only) |
+| `lucas@demo.local` | Lucas | none | Max (community, exact), Toby (community, ~150 m) |
+| `camila@demo.local` | Camila | `Cami` | Kira (community, ~150 m; naps in one cell), Simón (private) |
+
+Every pet is created with an explicit `map_visibility` (the API default is
+`lost_only`). Other owners see the pets of owners without a handle by pet
+name only.
 
 Every demo account uses the **local demo password `demo-pet-tracker`**. Open
 <http://localhost:8080/>: with `DEMO_MODE=true` the sign-in screen lists the
@@ -376,28 +430,72 @@ demo accounts (one click performs a real login with that password) and the
 account bar can switch between them. Without `DEMO_MODE`, sign in with the
 email and password above.
 
-Setup is idempotent: owners are registered or logged in, existing `demo-*`
-collars are reused with a freshly rotated token, and sharing settings, one
-safe zone per pet, and `normal` tracking mode are enforced. Coco switches to
-`live` (Lost Pet) mode at tick 5 (`--lost-at`), wanders out of its safe zone,
-and is found at tick 15 (`--found-at`); the story repeats every 30 ticks
-(`--cycle`), and Lola (lost only) also goes missing at ticks 20 to 25 of each
-cycle, appearing on other owners' maps only then. Pets left in `live` mode are
-reset to `normal` on exit.
+Setup is idempotent: owners are registered or logged in and get the
+community handle above (set or cleared with `PATCH /api/v1/auth/me`),
+existing `demo-*` collars are reused with a freshly rotated token, the
+sharing settings and one safe zone per pet are enforced, any lost report
+left by an earlier run is cleared, and every pet starts in `normal` tracking
+mode. Coco is reported lost with `POST /api/v1/devices/:id/lost` (which also
+switches its collar to `live`) at tick 5 (`--lost-at`), wanders out of its
+safe zone, and is marked found with `DELETE .../lost` (back to `normal`) at
+tick 15 (`--found-at`); the story repeats every 30 ticks (`--cycle`), and
+Lola (lost only) is also reported lost at ticks 20 to 25 of each cycle,
+appearing on other owners' maps only then. Any pet still reported lost is
+marked found on exit (Ctrl+C included).
 
-`--verify` runs 8 ticks without delay and checks, as every owner: each sees
-exactly their own two devices; the community list holds other owners'
-`community` pets (and `lost_only` pets only while lost) but never their own or
-`private` ones; approximate pets are within 160 m of the real fix with
-`approximate_radius_m: 150` and exact pets at the real fix; once Coco is lost
-it is exact with `is_lost: true` and `?lost_only=true` lists only Coco among
-the demo pets; and no community pet carries a private field. It also checks
+`--verify` runs `--found-at` + 2 ticks (17 by default) without delay and
+checks, as every owner: each sees exactly their own two devices; the
+community list holds other owners' `community` pets (and `lost_only` pets
+only while reported lost) but never their own or `private` ones, with
+`owner_handle` set to the owner's handle or `null`; approximate pets sit at
+a static anchor of the real fix's 150 m cell (within 160 m of it) with
+`approximate_radius_m: 150`, exact pets at the real fix, and `recorded_at`
+is that of the fix that last changed what the map shows; once Coco is
+reported lost it is exact with `is_lost: true` and `status: "lost"`, and
+`?lost_only=true` lists only Coco among the demo pets; once found it is
+approximate again; and no community pet carries a private field. Sofía's
+`/api/v1/ws` must receive exactly one community frame per change of a pet's
+published state (no duplicates, none for Kira while it naps in one cell)
+and no other owner's private events. It also checks
 `/api/v1/auth/demo-accounts` (listed with 2 pets each in demo mode, `404`
 otherwise). It exits 0 on success and 1 on the first failure:
 
 ```sh
 python3 scripts/simulate_community.py --interval 0 --verify
 ```
+
+### Community privacy probe
+
+`scripts/privacy_probe.py` attacks the community map the way a scraper
+would (standard library only, reusing the WebSocket client and grid helpers
+of `simulate_collar.py`). It registers a victim V, a Sybil S, and an
+attacker A that owns no pets and only reads `GET /api/v1/community/pets` and
+its own `/api/v1/ws`. Each probe runs at a random remote site (printed with
+its `--seed`) so other pets never fall inside a probe area. The probes
+cover the P0 parts of the adversarial verification matrix in
+[../research/location-privacy.md](../research/location-privacy.md#52-adversarial-verification-matrix):
+
+| Probe | Checks |
+| --- | --- |
+| T1a | `LIMIT` oracle, noninterference: with S's dummy pets placed around V's approximate pet, a fixed suite of queries (anywhere, boxes, circles; `limit` 1, 2, default, 500; `lost_only` true and false) returns byte-identical bodies before and after V moves about 80 m inside the same cell, and A receives no frame. A fix in the next cell must change the answers (positive control). |
+| T1b | The active binary-search attack (bounding box with `limit=1`, then circle radii around three centres, trilaterated) converges to V's published anchor, never to the real fix, and its full transcript is identical for both real fixes. |
+| T5 | Live decoupling: `tracking_mode: "live"` without `POST /lost` sends A nothing and changes nothing A sees (a `community` pet stays approximate, a `lost_only` pet stays hidden, even after uploading). `POST /lost` shows the `lost_only` pet (one exact frame) and `DELETE /lost` removes it (one removal frame). |
+| T6 | Default visibility: a device created without `map_visibility` is `lost_only` with `approximate_location: true`, and stays invisible to A (REST and WebSocket) after uploading fixes. |
+| T7 | No duplicate frames: five fixes spread inside one cell plus a batch of three more produce exactly one `community_pet_updated`, keeping the first fix's `recorded_at`; a fix in the next cell produces exactly one more. |
+
+Throughout, every community pet A receives must carry only the public
+fields, no response may contain V's or S's email or display name, and A must
+never receive a private event. Run it against a quiescent stack, as CI does,
+because the "anywhere" probes cover the whole map:
+
+```sh
+docker compose up --build -d --wait
+python3 scripts/privacy_probe.py --verify             # exit 1 if any probe fails
+python3 scripts/privacy_probe.py --seed 42 --verify   # repeat a run's probe sites
+```
+
+Without `--verify` it prints the same report and always exits 0 (useful to
+watch the attack against another build). `--base-url` selects another stack.
 
 ## WebSockets
 
@@ -429,20 +527,24 @@ database write has committed:
 | `safe_zone_created` | `POST /api/v1/devices/:id/safe-zones` | `{"type": "safe_zone_created", "safe_zone": <safe zone>}` |
 | `safe_zone_updated` | `PATCH /api/v1/devices/:id/safe-zones/:zone_id` | `{"type": "safe_zone_updated", "safe_zone": <safe zone>}` |
 | `safe_zone_deleted` | `DELETE /api/v1/devices/:id/safe-zones/:zone_id` | `{"type": "safe_zone_deleted", "device_id": "<uuid>", "safe_zone_id": "<uuid>"}` |
-| `config_updated` | `PATCH /api/v1/devices/:id/config` | `{"type": "config_updated", "config": <device config>}` |
+| `config_updated` | `PATCH /api/v1/devices/:id/config`, or `POST`/`DELETE /api/v1/devices/:id/lost` when they switch `tracking_mode` | `{"type": "config_updated", "config": <device config>}` |
 | `telemetry` | Each point stored by `POST /api/v1/telemetry` or `POST /api/v1/telemetry/batch` | `{"type": "telemetry", "telemetry": {...}, "geofence_status": [...], "alerts_triggered": [...]}` |
 | `alert_acknowledged` | `POST /api/v1/devices/:id/alerts/:alert_id/ack` | `{"type": "alert_acknowledged", "device_id": "<uuid>", "alert": <alert>}` |
-| `device_updated` | `PATCH /api/v1/devices/:id/sharing` | `{"type": "device_updated", "device": <device>}` |
-| `community_pet_updated` | Another owner's pet is on the community map and moved, or its tracking mode or sharing changed (`/api/v1/ws` only) | `{"type": "community_pet_updated", "pet": <community pet>}` |
-| `community_pet_removed` | Another owner's pet left the community map: made private, `lost_only` and no longer lost, or deleted (`/api/v1/ws` only) | `{"type": "community_pet_removed", "pet_id": "<uuid>"}` |
+| `device_updated` | `PATCH /api/v1/devices/:id/sharing` (always), `POST`/`DELETE /api/v1/devices/:id/lost` (when the device changed) | `{"type": "device_updated", "device": <device>}` |
+| `community_pet_updated` | What other owners see of another owner's pet changed (`/api/v1/ws` only): it appeared (shared, or reported lost), its approximate position moved to a new cell, its exact position moved (lost, or `approximate_location: false`), it was reported lost or found, its accuracy setting changed, or its owner's community handle changed. Never for `tracking_mode` changes, a renewed lost report, or fixes that leave the published state unchanged | `{"type": "community_pet_updated", "pet": <community pet>}` |
+| `community_pet_removed` | Another owner's pet left the community map: made private, `lost_only` and marked found (or its expired report noticed at its next fix), or deleted (`/api/v1/ws` only) | `{"type": "community_pet_removed", "pet_id": "<uuid>"}` |
 
 `<device>`, `<safe zone>`, `<device config>`, `<alert>`, and
 `<community pet>` have the same shape as the REST responses. Only the owner
 receives the events about their devices. Other owners receive only the two
 `community_pet_*` events, and only while the pet is visible to them (or
 leaving the map); an owner never receives community events about their own
-pets. `device_created` never carries the device token, and
-token rotation is not broadcast at all.
+pets. Community events are sent only when the stored public projection
+changes (see [Sharing and the community map](#sharing-and-the-community-map)),
+so, while a pet is not lost, their timing does not reveal how often its
+collar wakes up.
+`device_created` never carries the device token, and token rotation is not
+broadcast at all.
 
 A `telemetry` event has the same `telemetry`, `geofence_status`, and
 `alerts_triggered` fields as the `POST /api/v1/telemetry` response, plus
@@ -508,6 +610,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/auth/login` | 200 (`owner`, `session_token`, cookie) | 400, 401 (wrong email or password), 415 |
 | `POST` | `/api/v1/auth/logout` | 204 (clears the cookie) | 401, 403 (cross-origin cookie request) |
 | `GET` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 401 |
+| `PATCH` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 400, 401, 403 (cross-origin cookie request), 415 |
 | `GET` | `/api/v1/auth/demo-accounts` | 200 (`demo_mode`, `accounts`), only with `DEMO_MODE=true` | 404 (demo mode off) |
 | `GET` | `/api/v1/community/pets` | 200 | 400 (invalid filter), 401 |
 | `POST` | `/api/v1/devices` | 201 (includes `device_token`) | 400, 409 (duplicate `hardware_id`), 415 |
@@ -518,6 +621,8 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/api/v1/devices/:id/config` | 200 | 400, 404 |
 | `PATCH` | `/api/v1/devices/:id/config` | 200 | 400 (invalid field or rule), 404, 415 |
 | `PATCH` | `/api/v1/devices/:id/sharing` | 200 (the device) | 400, 404, 415 |
+| `POST` | `/api/v1/devices/:id/lost` | 200 (the device) | 400, 404, 415 |
+| `DELETE` | `/api/v1/devices/:id/lost` | 200 (the device) | 400, 404 |
 | `POST` | `/api/v1/devices/:id/safe-zones` | 201 | 400, 404 |
 | `GET` | `/api/v1/devices/:id/safe-zones` | 200 | 400, 404 |
 | `PATCH` | `/api/v1/devices/:id/safe-zones/:zone_id` | 200 | 400, 404, 415 |
@@ -543,7 +648,8 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 
 A known path called with the wrong method returns `405` with an `allow` header
 (for example `allow: GET, PATCH` on `/config`). Unknown paths return `404`.
-Request bodies must be sent with `Content-Type: application/json`.
+Request bodies must be sent with `Content-Type: application/json`
+(`POST /api/v1/devices/:id/lost` also accepts no body at all).
 
 Authentication:
 
@@ -571,7 +677,7 @@ curl -X POST http://localhost:8080/api/v1/auth/register \
   -H 'Content-Type: application/json' \
   -d '{"email": "me@example.com", "password": "correct horse", "display_name": "Ana"}'
 # 201 {"owner": {"id": "...", "email": "me@example.com", "display_name": "Ana",
-#      "created_at": "..."}, "session_token": "pts_3f9a..."}
+#      "community_handle": null, "created_at": "..."}, "session_token": "pts_3f9a..."}
 
 curl -X POST http://localhost:8080/api/v1/auth/login \
   -H 'Content-Type: application/json' \
@@ -579,7 +685,12 @@ curl -X POST http://localhost:8080/api/v1/auth/login \
 # 200, same shape as register
 
 curl -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api/v1/auth/me
-# 200 {"owner": {...}, "demo_mode": false}
+# 200 {"owner": {..., "community_handle": null, ...}, "demo_mode": false}
+
+curl -X PATCH http://localhost:8080/api/v1/auth/me \
+  -H "Authorization: Bearer $SESSION_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"community_handle": "Ana B."}'          # or null to clear it
+# 200 {"owner": {..., "community_handle": "Ana B.", ...}, "demo_mode": false}
 
 curl -X POST -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api/v1/auth/logout
 # 204
@@ -592,8 +703,19 @@ curl -X POST -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api
   with 600 000 iterations and a 16-byte random salt, in the PHC string format
   `$pbkdf2-sha256$i=600000$<salt>$<hash>`, using OTP's `crypto` module (no
   extra native code).
-- `display_name` is trimmed and must be 1 to 60 characters. Other owners see it
-  on the community map.
+- `display_name` is trimmed and must be 1 to 60 characters. It is shown in
+  the owner's own account (and the demo account list), never on the
+  community map.
+- `community_handle` is the optional public name shown next to the owner's
+  pets on the community map (`owner_handle`). It is `null` for new accounts,
+  so other owners see only the pets' names. `PATCH /api/v1/auth/me` accepts
+  exactly `{"community_handle": "..." | null}`: a string is trimmed and must
+  be 1 to 40 characters (code points), and `null` clears it. A blank string,
+  another type, an unknown field (including `display_name`), and an empty
+  body return `400`. When the handle actually changes, every pet of the
+  owner currently on the community map is re-broadcast to other owners as
+  `community_pet_updated` with the new `owner_handle`; its position and
+  `recorded_at` stay the same.
 - Login answers a wrong password, an unknown email, and a password of invalid
   length with the same `401 {"error": "Invalid email or password"}`. An
   unknown email still costs one full PBKDF2 derivation, so timing does not
@@ -660,8 +782,11 @@ A device:
   "has_token": true,
   "battery_tier": "normal",
   "config": {"device_id": "6af7...", "config_version": 1, "tracking_mode": "normal", "...": "..."},
-  "map_visibility": "community",
-  "approximate_location": true
+  "map_visibility": "lost_only",
+  "approximate_location": true,
+  "is_lost": false,
+  "lost_since": null,
+  "lost_expires_at": null
 }
 ```
 
@@ -688,7 +813,13 @@ immediately. Both responses carry `Cache-Control: no-store`.
   [Device configuration](#device-configuration)).
 - `map_visibility` and `approximate_location` are the community map sharing
   settings (see [Sharing and the community map](#sharing-and-the-community-map)).
-  `POST` accepts both as optional fields (defaults `"community"` and `true`).
+  `POST` accepts both as optional fields (defaults `"lost_only"` and `true`),
+  so sharing with the community is opt-in.
+- `is_lost`, `lost_since`, and `lost_expires_at` are the owner's lost report
+  (see [Lost reports](#lost-reports)). `lost_since` and `lost_expires_at`
+  are `null` while the pet is not reported lost. A report that has expired
+  keeps `is_lost: true` until the owner renews or clears it, but no longer
+  counts as lost on the community map.
 - Deleting a device also deletes its telemetry, safe zones, zone state, and
   alerts.
 
@@ -1021,6 +1152,55 @@ unknown fields, wrong types, `null`, out-of-range values, an unknown
 read-only and ignored. A successful patch publishes `config_updated`, and the
 collar receives the new configuration in its next upload response.
 
+The configuration is private. `tracking_mode: "live"` is only private
+high-frequency tracking (the collar's wake cadence): it never marks the pet
+lost, never changes whether or how exactly other owners see it, and
+publishes nothing on the community map. Reporting a pet lost is a separate
+action, [`POST /api/v1/devices/:id/lost`](#lost-reports), which switches the
+collar to `live` itself.
+
+### Lost reports
+
+```sh
+curl -X POST http://localhost:8080/api/v1/devices/$DEVICE_ID/lost      # 24 h report
+curl -X POST http://localhost:8080/api/v1/devices/$DEVICE_ID/lost \
+  -H 'Content-Type: application/json' -d '{"ttl_hours": 72}'
+# 200 <device> with "is_lost": true, "lost_since": "...", "lost_expires_at": "..."
+
+curl -X DELETE http://localhost:8080/api/v1/devices/$DEVICE_ID/lost    # found
+# 200 <device> with "is_lost": false, "lost_since": null, "lost_expires_at": null
+```
+
+`POST /api/v1/devices/:id/lost` reports the pet lost. The body is optional:
+`{"ttl_hours": N}` with an integer `N` in `1..168` sets how long the report
+lasts (default `24`); other values, other types, and unknown fields return
+`400`. In one transaction it sets `is_lost = true`, `lost_since`, and
+`lost_expires_at = now + ttl_hours`, switches `tracking_mode` to `live`
+(bumping `config_version`) if it is not `live` already, and publishes the
+pet's exact last position (once it has a fix) to other owners unless its
+`map_visibility` is `private`. Reporting a pet that is still lost renews the report: `lost_since`
+is kept and only `lost_expires_at` moves, and other owners receive nothing
+new.
+
+`DELETE /api/v1/devices/:id/lost` marks the pet found: it clears the three
+fields and recomputes what other owners see (a `community` pet returns to its
+approximate anchor, a `lost_only` pet leaves the map). If the pet was
+reported lost and is still in `live`, it goes back to `normal` (bumping
+`config_version`); any other mode is kept. On a pet that is not reported
+lost it succeeds and changes nothing.
+
+Both answer `200` with the device and publish `device_updated` (when the
+device changed) and `config_updated` (when `tracking_mode` changed) to the
+owner, then `community_pet_updated` or `community_pet_removed` to other
+owners when what they see changed.
+
+A report stops counting at `lost_expires_at`. From then on
+`GET /api/v1/community/pets` no longer returns the pet's exact pin, and its
+next fix (or sharing change) re-publishes it as a non-lost pet (approximate
+for `community`, removed for `lost_only`, with the matching WebSocket
+event). The device keeps `is_lost: true` with the old timestamps until the
+owner reports it lost again or marks it found.
+
 ### Latest position, history, and alerts
 
 ```sh
@@ -1063,28 +1243,38 @@ Each device has two sharing settings, changed with a partial update:
 ```sh
 curl -X PATCH http://localhost:8080/api/v1/devices/$DEVICE_ID/sharing \
   -H 'Content-Type: application/json' \
-  -d '{"map_visibility": "lost_only", "approximate_location": true}'
+  -d '{"map_visibility": "community", "approximate_location": true}'
 # 200 <device>
 ```
 
 | `map_visibility` | Other owners see the pet |
 | --- | --- |
-| `community` (default) | Always |
-| `private` | Never |
-| `lost_only` | Only while it is lost (`tracking_mode: "live"`) |
+| `community` | Always, once it has a fix |
+| `lost_only` (default) | Only while it is reported lost (see [Lost reports](#lost-reports)) |
+| `private` | Never, not even while reported lost |
+
+Sharing is opt-in: a new device is `lost_only` unless `POST /api/v1/devices`
+says otherwise, and migration `007` moved every existing `community` device
+to `lost_only`. `tracking_mode` plays no part: a pet in `live` mode that is
+not reported lost is shown exactly like one in `normal` mode.
 
 The body accepts any non-empty subset of the two fields. Unknown fields, wrong
 types, `null`, and an unknown `map_visibility` return `400`. A successful
-patch publishes `device_updated` to the owner and `community_pet_updated` or
-`community_pet_removed` to other owners.
+patch publishes `device_updated` to the owner and, when what other owners see
+changed, `community_pet_updated` or `community_pet_removed` to them.
 
-`GET /api/v1/community/pets` lists the pets of other owners that are visible
-to the caller and have a known position, newest fix first. The caller's own
-pets are never listed:
+`GET /api/v1/community/pets` lists the pets of other owners that are
+currently published, most recently published first. The caller's own pets
+are never listed:
 
 ```json
 {"pets": [
-  {"pet_id": "6af7...", "name": "Luna", "owner_display_name": "Ana",
+  {"pet_id": "9c2e...", "name": "Coco", "owner_handle": null,
+   "status": "lost", "is_lost": true,
+   "latitude": -34.584215, "longitude": -58.406831,
+   "is_approximate": false, "approximate_radius_m": null,
+   "recorded_at": "2026-12-11T22:05:25Z"},
+  {"pet_id": "6af7...", "name": "Luna", "owner_handle": "Ana B.",
    "status": "community", "is_lost": false,
    "latitude": -34.603512, "longitude": -58.381977,
    "is_approximate": true, "approximate_radius_m": 150,
@@ -1093,47 +1283,104 @@ pets are never listed:
 ```
 
 These ten fields are all a community pet has: no hardware id, battery, token,
-safe zones, configuration, owner id, or email. `pet_id` is the device id.
+safe zones, configuration, owner id, email, or display name. `pet_id` is the
+device id. `owner_handle` is the owner's optional
+[community handle](#owner-accounts), or `null` when they have not set one
+(clients then show the pet by name only).
 
-- **Lost** (`tracking_mode: "live"`): `status: "lost"`, `is_lost: true`, the
-  exact last position, `is_approximate: false`, `approximate_radius_m: null`.
-  A lost pet is always shown exactly, whatever `approximate_location` says,
-  so people nearby can help find it.
-- **Not lost** with `approximate_location: true` (the default):
-  `status: "community"` and a position within about 150 m of the real one
-  (`is_approximate: true`, `approximate_radius_m: 150`).
-- **Not lost** with `approximate_location: false`: the exact position,
-  `is_approximate: false`.
+- **Reported lost** (an unexpired `POST .../lost`, and not `private`):
+  `status: "lost"`, `is_lost: true`, the exact last position,
+  `is_approximate: false`, `approximate_radius_m: null`. A lost pet is
+  always shown exactly, whatever `approximate_location` says, so people
+  nearby can help find it.
+- **Not lost**, `community`, with `approximate_location: true` (the
+  default): `status: "community"` and the static anchor of its cell, within
+  150 m of the real fix (`is_approximate: true`, `approximate_radius_m: 150`).
+- **Not lost**, `community`, with `approximate_location: false`: the exact
+  position, `is_approximate: false`.
 
-The approximate position is deterministic. The real position is snapped to a
-grid of 150 m cells, and the reported point is the center of its cell plus an
-offset of at most 40 m derived from
-`HMAC-SHA256(SECRET_KEY_BASE, device id, 15-minute time bucket, cell)`. So it
-stays the same while the pet stays in a cell and does not change on every
-request (averaging many responses reveals nothing more than the cell). It
-moves when the pet changes cell or every 15 minutes, and it is never more
-than about 146 m from the real position.
+#### Materialized public projection
+
+What other owners see is stored, not computed when it is read. Every write
+that can change it (an upload that advances the pet's last fix, a sharing
+change, a lost report or found) computes it from the real last fix
+(`devices.last_*`) in the same transaction and stores it in the
+`devices.community_*` columns: `community_lat`, `community_lng`,
+`community_location` (a `GEOGRAPHY(POINT, 4326)` with its own partial GiST
+index), `community_recorded_at`, `community_is_lost`,
+`community_is_approximate`, and `community_radius_m`. They are all `NULL`
+(and the flags at their defaults) while the pet is not published, and
+`CHECK` constraints keep a `private` device from ever having a projection and
+a `lost_only` device from having a non-lost one.
+
+`GET /api/v1/community/pets` selects, filters, orders, and limits only these
+columns, plus the pet's name and its owner's handle; its SQL never reads
+`devices.last_*`. Before P0 the database preselected candidates around the
+real positions and `LIMIT` truncated them before the API filtered the fuzzed
+positions, so a second account with one dummy pet could turn `limit=1` into a
+membership oracle on the real fix (vector V1 in
+[../research/location-privacy.md](../research/location-privacy.md#23-v1-sql-prefilter-and-limit-side-channel-oracle-critical-code)).
+Now the spatial filters run exactly on the published point (no widening
+margin), the rows are the response with no post-filter, and `LIMIT`
+truncates exactly the set the map shows, so by construction which pets come
+back never depends on more than the map shows. A lost pet whose report has
+expired is left out until its projection is recomputed.
+[`scripts/privacy_probe.py`](#community-privacy-probe) checks this end to
+end.
+
+#### Approximate positions
+
+The published point (the *anchor*) is a static function of the owner and the
+150 m cell:
+
+1. The real fix is snapped to a grid of 150 m × 150 m cells (`<row>`,
+   `<col>`).
+2. The anchor is the center of that cell plus an offset of at most 40 m
+   derived from `HMAC-SHA256(k_loc, "cell:<owner_id>:<row>:<col>")`, where
+   `k_loc = HMAC-SHA256(SECRET_KEY_BASE, "community-location-v1")`.
+
+There is no time bucket and no device id in the key, and the anchor does not
+depend on where inside the cell the pet is. So averaging any number of
+reports converges to the anchor, never to the real position, and all pets of
+one household in the same cell show the same anchor. The anchor is always
+within 150 m of the real fix (a cell half-diagonal of about 106 m plus the
+40 m offset), and it moves only when the pet enters another cell.
+
+#### Change-only updates
+
+The stored projection, and with it the REST answer and the WebSocket feed,
+changes only when what other owners see changes: an approximate pet entering
+a new cell, an exact (not lost) pet's coordinates changing, every upload of
+a lost pet that advances its last fix (one frame per upload, for its newest
+point), the pet appearing or leaving the map, a lost report or found, or a
+change of its accuracy setting. A community handle change re-broadcasts the
+owner's published pets with their stored projection unchanged.
+
+So a non-lost pet that stays in one cell keeps its stored
+`community_recorded_at` (that of the fix that entered the cell), and its
+uploads emit no WebSocket frame: neither REST nor WebSocket clients can infer
+how often its collar wakes up. Renewing a lost report or switching
+`tracking_mode` publishes nothing either.
 
 Query parameters (all optional):
 
-- `lost_only=true|false`: only lost pets.
+- `lost_only=true|false`: only pets reported lost.
 - `limit`: `1..500` (default `200`).
 - A bounding box, `min_lat`, `max_lat`, `min_lng`, `max_lng` (all four, with
   `min <= max`; split a box that crosses the antimeridian into two requests),
   **or** a circle, `lat`, `lng`, `radius_m` (`0 < radius_m <= 100000`), not
   both.
 
-Spatial filters are applied to the reported positions, never to the real
-ones, so narrowing a filter cannot reveal more than the map already shows.
-The database first selects candidates around the real positions with a margin
-larger than any offset, then the API keeps those whose reported position is
-inside the area. `limit` applies to the candidates, so a filtered response
-can hold fewer than `limit` pets even when more match.
+Spatial filters apply to the published positions only (`community_location`),
+exactly, never to the real ones, so narrowing a filter cannot reveal more
+than the map already shows. `limit` applies after the filter, so a response
+holds `limit` pets whenever at least that many match.
 
-The pet's last position (`devices.last_lat`, `last_lng`, `last_location`,
-`last_recorded_at`) is updated inside the ingestion transaction whenever a
-stored point is newer than it. Then the API publishes `community_pet_updated`
-to other owners.
+The pet's real last position (`devices.last_lat`, `last_lng`,
+`last_location`, `last_recorded_at`) is updated inside the ingestion
+transaction whenever a stored point is newer than it. It is private: it only
+feeds the projection above, which is recomputed in the same transaction and
+published to other owners only if it changed.
 
 ### Alert delivery: Web Push and webhooks
 
@@ -1352,7 +1599,8 @@ INFO Applied migration 003_device_config_auth_and_battery_alerts
 INFO Applied migration 004_owners_sessions_and_community_map
 INFO Applied migration 005_polygon_safe_zones
 INFO Applied migration 006_alert_deliveries_push_and_webhooks
-INFO Database schema is up to date: 6 migration(s) applied now, 0 already applied
+INFO Applied migration 007_community_privacy_hardening
+INFO Database schema is up to date: 7 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -1380,10 +1628,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/007_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/008_add_device_notes.sql`:
 
    ```sql
-   -- 007: free-form notes per device.
+   -- 008: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -1392,7 +1640,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 007_add_device_notes`.
+   reports `Applied migration 008_add_device_notes`.
 
 Rules for migration files:
 
@@ -1425,21 +1673,48 @@ Earlier versions created the schema with a first-boot script,
 created, and `docker-compose.yml` no longer mounts it. Its statements are now
 `001_initial_schema.sql`, unchanged and still idempotent, so no manual step is
 needed. On first startup against such a database, the API re-applies `001` as
-a no-op, applies `002` to `004`, and records them. Existing data is
-untouched.
+a no-op, applies `002` to `007`, and records them. Existing data is kept,
+apart from the sharing downgrade of migration `007` described below.
 
 Migration `003` gives existing devices the default configuration, battery tier
 `normal`, and no token (`token_hash` is `NULL`), so their collars keep
 uploading without a token until one is issued with `rotate-token`.
 
 Migration `004` adds owner accounts and sessions. Existing devices get
-`owner_id = NULL`, `map_visibility = 'community'`, and
-`approximate_location = true`, and their last position is backfilled from
+`owner_id = NULL`, `map_visibility = 'community'` (downgraded to
+`lost_only` by `007`), and `approximate_location = true`, and their last
+position is backfilled from
 their newest telemetry point. A device without an owner keeps ingesting
 telemetry, but no owner can see it (it is not listed, its endpoints return
 `404`, and it is not on the community map). There is no claim flow yet:
 assign it in SQL if needed, for example
 `UPDATE devices SET owner_id = (SELECT id FROM owners WHERE email = 'me@example.com') WHERE hardware_id = 'collar-001';`.
+
+Migration `007_community_privacy_hardening` is phase P0 of
+[../research/location-privacy.md](../research/location-privacy.md#51-phases):
+
+- **Opt-in sharing:** `devices.map_visibility` defaults to `lost_only`, and
+  every existing `community` device is downgraded to `lost_only` (the
+  project is pre-production, and those devices were created under the old
+  default). Owners opt back in with `PATCH .../sharing`. The downgrade runs
+  only while the projection columns below do not exist yet, so re-running
+  the file never revokes a later opt-in.
+- **`owners.community_handle`:** the optional public handle, `NULL` by
+  default, trimmed and 1 to 40 characters (`CHECK`).
+- **Explicit lost state:** `devices.is_lost` (default `false`),
+  `lost_since`, and `lost_expires_at`, consistent by `CHECK` (all set with
+  `lost_expires_at > lost_since`, or not lost and both `NULL`). Lost is no
+  longer derived from `tracking_mode = 'live'`; existing devices start not
+  lost.
+- **Materialized projection:** the `devices.community_*` columns (see
+  [Sharing and the community map](#materialized-public-projection)), `NULL`
+  for every existing device until its next fix or sharing change, with
+  `CHECK` constraints that keep them consistent, never set for `private`
+  devices, and only set for `lost_only` devices while lost.
+- **Index swap:** `idx_devices_published_location_gist`, a partial GiST
+  index on `community_location`, replaces
+  `idx_devices_community_location_gist` (on the real `last_location`), which
+  only served the old community prefilter.
 
 ## Schema notes
 
@@ -1453,12 +1728,23 @@ Tables:
   `config_version`, and `battery_tier` / `battery_tier_updated_at`.
   Migration `004` added `owner_id` (references `owners`, `ON DELETE
   CASCADE`; `NULL` only for devices created before `004`), `map_visibility` (`community`, `private`, or `lost_only`),
-  `approximate_location`, and the last position used by the community map
-  (`last_lat`, `last_lng`, a `GEOGRAPHY(POINT, 4326)` `last_location`, and
-  `last_recorded_at`), with an index on `owner_id` and a partial GiST index
-  on `last_location` for devices that are not private.
+  `approximate_location`, and the real last position (`last_lat`,
+  `last_lng`, a `GEOGRAPHY(POINT, 4326)` `last_location`, and
+  `last_recorded_at`), with an index on `owner_id`. Migration `007` made
+  `lost_only` the `map_visibility` default and added the lost report
+  (`is_lost`, `lost_since`, `lost_expires_at`) and the materialized public
+  projection (`community_lat`, `community_lng`, `community_location`,
+  `community_recorded_at`, `community_is_lost`, `community_is_approximate`,
+  `community_radius_m`) with the `CHECK` constraints `devices_lost_state`,
+  `devices_private_never_published`, `devices_lost_only_guard`, and
+  `devices_community_projection_consistent`. It replaced `004`'s partial GiST
+  index on `last_location` (`idx_devices_community_location_gist`) with
+  `idx_devices_published_location_gist`, a partial GiST index on
+  `community_location` for published devices.
 - **`owners`**: owner accounts. `email` is unique and stored lowercased;
-  `password_hash` is the PBKDF2 PHC string.
+  `password_hash` is the PBKDF2 PHC string. Migration `007` added the
+  optional public `community_handle` (`NULL`, or trimmed and 1 to 40
+  characters).
 - **`owner_sessions`**: the SHA-256 of each session token (primary key), its
   owner (`ON DELETE CASCADE`), `created_at`, and `expires_at`, with indexes on
   `owner_id` and `expires_at`.
@@ -1519,6 +1805,8 @@ backend/
 │                              # (+ --verify-ws WebSocket checks)
 ├── scripts/simulate_community.py # five demo owners and ten live pets for the community map
 │                              # (+ --verify multi-user checks)
+├── scripts/privacy_probe.py   # adversarial community map probe: LIMIT oracle, live
+│                              # decoupling, default visibility, duplicate frames (--verify)
 ├── scripts/verify_deliveries.py # fake receiver: Web Push and webhook delivery end to end
 ├── priv/
 │   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
@@ -1533,7 +1821,7 @@ backend/
 │       ├── config.gleam       # environment variables
 │       ├── domain/            # pure types, validation, JSON encoding, geofence and battery
 │       │                          # state machines, device config and token rules, owners,
-│       │                          # passwords, sessions, sharing, community map fuzzing,
+│       │                          # passwords, sessions, sharing, community projection and anchors,
 │       │                          # VAPID, RFC 8291 Web Push, webhook signing, delivery retries
 │       ├── db.gleam, db/      # parameterised SQL queries per table
 │       │   └── migrations.gleam  # migration runner: discovery, statement splitter, checksums, lock

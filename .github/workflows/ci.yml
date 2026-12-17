@@ -92,7 +92,8 @@ jobs:
           expect "schema_migrations matches priv/migrations" "$actual" "$expected"
           for version in 001_initial_schema 002_drop_redundant_telemetry_index \
             003_device_config_auth_and_battery_alerts 004_owners_sessions_and_community_map \
-            005_polygon_safe_zones 006_alert_deliveries_push_and_webhooks; do
+            005_polygon_safe_zones 006_alert_deliveries_push_and_webhooks \
+            007_community_privacy_hardening; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -122,6 +123,21 @@ jobs:
           expect "alert_deliveries indexes and unique key exist" \
             "$(q "SELECT (SELECT count(*) FROM pg_indexes WHERE indexname IN ('idx_alert_deliveries_pending', 'idx_alert_deliveries_owner_created', 'idx_push_subscriptions_owner', 'idx_webhooks_owner')) + (SELECT count(*) FROM pg_constraint WHERE conrelid = 'alert_deliveries'::regclass AND contype = 'u')")" 5
 
+          # 007: community sharing is opt-in, Lost is explicit, and the
+          # community read path has its own materialized projection whose
+          # GiST index replaces the one on the real last_location.
+          expect "devices.map_visibility defaults to lost_only" \
+            "$(q "SELECT column_default FROM information_schema.columns WHERE table_name = 'devices' AND column_name = 'map_visibility'")" \
+            "'lost_only'::text"
+          expect "owners has community_handle" \
+            "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'owners' AND column_name = 'community_handle'")" 1
+          expect "devices has the lost report and community projection columns" \
+            "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'devices' AND column_name IN ('is_lost', 'lost_since', 'lost_expires_at', 'community_lat', 'community_lng', 'community_location', 'community_recorded_at', 'community_is_lost', 'community_is_approximate', 'community_radius_m')")" 10
+          expect "idx_devices_community_location_gist (on the real location) was dropped" \
+            "$(q "SELECT count(*) FROM pg_indexes WHERE indexname = 'idx_devices_community_location_gist'")" 0
+          expect "idx_devices_published_location_gist exists" \
+            "$(q "SELECT count(*) FROM pg_indexes WHERE tablename = 'devices' AND indexname = 'idx_devices_published_location_gist'")" 1
+
       - name: Dashboard endpoints require an owner session
         run: |
           for path in /api/v1/devices /api/v1/community/pets /api/v1/auth/me; do
@@ -149,6 +165,15 @@ jobs:
       # rules, ~150 m approximation and the Lost Pet transition.
       - name: Run the multi-user community simulator
         run: python3 scripts/simulate_community.py --interval 0 --verify
+
+      # A victim, a Sybil and an attacker account (research/location-privacy.md
+      # section 5.2): the SQL LIMIT oracle must not depend on the real fix
+      # (T1a byte-identical responses, T1b binary-search attack converges to
+      # the published anchor), tracking_mode=live publishes nothing (T5), new
+      # devices are lost_only (T6), and a pet resting in one cell sends one
+      # frame (T7).
+      - name: Run the community privacy probe
+        run: python3 scripts/privacy_probe.py --verify
 
       # A fake receiver on the runner (reached from the API container as
       # host.docker.internal) checks webhook HMAC-SHA256 signatures, VAPID

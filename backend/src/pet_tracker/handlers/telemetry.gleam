@@ -6,7 +6,6 @@ import pet_tracker/db
 import pet_tracker/db/telemetry as telemetry_db
 import pet_tracker/delivery_worker
 import pet_tracker/domain/alert
-import pet_tracker/domain/community
 import pet_tracker/domain/device_config
 import pet_tracker/domain/device_token
 import pet_tracker/domain/geofence
@@ -22,22 +21,22 @@ import wisp.{type Request, type Response}
 /// `POST /api/v1/telemetry`
 pub fn create(request: Request, context: Context) -> Response {
   use payload <- web.require_json(request, telemetry.request_decoder())
-  use point <- web.require_valid(telemetry.validate(
-    payload,
-    now: timestamp.system_time(),
-  ))
+  let now = timestamp.system_time()
+  use point <- web.require_valid(telemetry.validate(payload, now:))
   use outcome <- require_ingested(ingest.ingest(
     context.db,
     point.device_id,
     [point],
     device_token.from_headers(request.headers),
+    secret_key_base: context.secret_key_base,
+    now:,
     delivery_max_attempts: context.delivery_max_attempts,
   ))
   let config = #("config", device_config.to_json(outcome.config))
   case outcome.accepted {
     [ingested, ..] -> {
       // The transaction has committed, so the point is safe to broadcast.
-      publish(context, outcome)
+      publish(context, outcome, point.device_id)
       json.object(list.append(ingest.to_json_fields(ingested), [config]))
       |> web.json_response(201)
     }
@@ -65,6 +64,8 @@ pub fn create_batch(request: Request, context: Context) -> Response {
     batch.device_id,
     telemetry_batch.in_chronological_order(batch.points, now:),
     device_token.from_headers(request.headers),
+    secret_key_base: context.secret_key_base,
+    now:,
     delivery_max_attempts: context.delivery_max_attempts,
   ))
   let counts = [
@@ -85,7 +86,7 @@ pub fn create_batch(request: Request, context: Context) -> Response {
       ])
       |> web.json_response(409)
     Ok(newest) -> {
-      publish(context, outcome)
+      publish(context, outcome, batch.device_id)
       json.object(
         list.flatten([
           counts,
@@ -120,13 +121,15 @@ pub fn create_batch(request: Request, context: Context) -> Response {
 
 /// Broadcast a committed upload: one private `telemetry` event per stored
 /// point (oldest first, so live clients draw the trail and alerts in order)
-/// to the device's owner, then, if the device's last location moved and
-/// other owners may see it, one `community_pet_updated` with its sanitized,
-/// possibly approximate, position. Devices without an owner publish nothing.
+/// to the device's owner, then the community event, if the upload changed
+/// what other owners see (`community_pet_updated` with the stored,
+/// sanitized projection, or `community_pet_removed`). A non-lost pet that
+/// stays in its cell publishes no community event at all. Devices without an
+/// owner publish nothing.
 ///
 /// If the upload raised alerts, the delivery worker is woken up to send
 /// their Web Push and webhook deliveries, enqueued by the same transaction.
-fn publish(context: Context, outcome: Outcome) -> Nil {
+fn publish(context: Context, outcome: Outcome, device_id: uuid.Uuid) -> Nil {
   case outcome.owner_id {
     None -> Nil
     Some(owner_id) -> {
@@ -144,19 +147,12 @@ fn publish(context: Context, outcome: Outcome) -> Nil {
           pubsub.TelemetryIngested(owner_id, ingested),
         )
       })
-      let pet = case outcome.community {
-        Some(snapshot) ->
-          community.from_device_snapshot(snapshot, context.secret_key_base)
-        None -> None
-      }
-      case pet {
-        Some(pet) ->
-          pubsub.publish(
-            context.pubsub,
-            pubsub.CommunityPetUpdated(owner_id:, pet:),
-          )
-        None -> Nil
-      }
+      pubsub.publish_community(
+        context.pubsub,
+        owner_id,
+        device_id,
+        outcome.community,
+      )
     }
   }
 }

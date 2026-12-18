@@ -1,35 +1,73 @@
 //! GNSS: the `+CGNSINF` parser, fix quality gates, and the GNSS transitions.
 //!
-//! `AT+CGNSINF` answers one comma-separated line (SIM7080 series AT manual,
-//! GNSS chapter):
+//! `AT+CGNSINF` answers one comma-separated line. SIMCom uses two layouts,
+//! and [`parse_cgnsinf`] tells them apart by the number of fields:
 //!
-//! | #  | Field                  | Unit / format          |
-//! | -- | ---------------------- | ---------------------- |
-//! | 0  | GNSS run status        | `0`/`1`                |
-//! | 1  | fix status             | `0`/`1`                |
-//! | 2  | UTC date & time        | `yyyyMMddhhmmss.sss`   |
-//! | 3  | latitude               | ± decimal degrees      |
-//! | 4  | longitude              | ± decimal degrees      |
-//! | 5  | MSL altitude           | metres                 |
-//! | 6  | speed over ground      | **km/h**               |
-//! | 7  | course over ground     | degrees                |
-//! | 8  | fix mode               | `1`/`2`/`3`            |
-//! | 9  | reserved               |                        |
-//! | 10 | HDOP                   |                        |
-//! | 11 | PDOP                   |                        |
-//! | 12 | VDOP                   |                        |
-//! | 13 | reserved               |                        |
-//! | 14 | GNSS satellites in view|                        |
-//! | 15 | GNSS satellites used   |                        |
-//! | 16 | GLONASS satellites used|                        |
-//! | 17 | reserved               |                        |
-//! | 18 | C/N0 max               | dB-Hz                  |
-//! | 19 | HPA                    | metres                 |
-//! | 20 | VPA                    | metres                 |
+//! - **Compact, 18 fields.** The response syntax of the SIM7080 Series AT
+//!   Command Manual V1.02 (section 8.2.2), and what a real SIM7080G
+//!   (`SIMCOM_SIM7080`, firmware `1951B17SIM7080`) sends.
+//! - **Full, 21 fields.** The SIM808 / SIM7000 layout. The same SIM7080
+//!   manual also lists it, in its parameter table (Table 8-1), so the
+//!   manual contradicts itself; the silicon follows the response syntax.
+//!
+//! | #  | Full layout (21 fields)  | Compact layout (18 fields) | Unit / format        |
+//! | -- | ------------------------ | -------------------------- | -------------------- |
+//! | 0  | GNSS run status          | same                       | `0`/`1`              |
+//! | 1  | fix status               | same                       | `0`/`1`              |
+//! | 2  | UTC date & time          | same                       | `yyyyMMddhhmmss.sss` |
+//! | 3  | latitude                 | same                       | ± decimal degrees    |
+//! | 4  | longitude                | same                       | ± decimal degrees    |
+//! | 5  | MSL altitude             | same                       | metres               |
+//! | 6  | speed over ground        | same                       | **km/h**             |
+//! | 7  | course over ground       | same                       | degrees              |
+//! | 8  | fix mode                 | same                       |                      |
+//! | 9  | reserved                 | same                       |                      |
+//! | 10 | HDOP                     | same                       |                      |
+//! | 11 | PDOP                     | same                       |                      |
+//! | 12 | VDOP                     | same                       |                      |
+//! | 13 | reserved                 | same                       |                      |
+//! | 14 | GNSS satellites in view  | same                       |                      |
+//! | 15 | GNSS satellites used     | **reserved**               |                      |
+//! | 16 | GLONASS satellites       | **HPA**                    | count / **metres**   |
+//! | 17 | reserved                 | **VPA**                    | - / **metres**       |
+//! | 18 | C/N0 max                 | -                          | dB-Hz                |
+//! | 19 | HPA                      | -                          | metres               |
+//! | 20 | VPA                      | -                          | metres               |
+//!
+//! Field count -> layout:
+//!
+//! - **fewer than 16:** [`GnssParseError::TooFewFields`];
+//! - **16 or 17:** no HPA. Field 16 is HPA in the compact layout but a
+//!   satellite count in the full one, and a 17-field line could be either;
+//! - **18:** compact: HPA from field 16, field 15 ignored (reserved);
+//! - **19:** no HPA: a truncated full line, whose field 16 is a satellite
+//!   count, never an accuracy;
+//! - **20 or more:** full: HPA from field 19; fields after 20 are ignored.
+//!
+//! VPA (field 17 or 20) and C/N0 max are not decoded.
+//!
+//! # Observed on a real SIM7080G (`1951B17SIM7080`)
+//!
+//! From the outdoor run in `docs/hardware-modem-diagnostic.md`:
+//!
+//! - every line has 18 fields, and field 15 is always empty, so satellites
+//!   used are never reported: [`GnssCriteria::evaluate`] gates on
+//!   satellites in view instead;
+//! - fix mode (field 8) reads `1` while searching and `0` with a fix;
+//! - course over ground can be negative (`-5.4`), outside the manual's
+//!   `[0,360]`;
+//! - before a fix, the engine reports a coarse default position
+//!   (`-38.419999,-63.580000`), HDOP `0.1`, and an HPA of about 1,004 km
+//!   (`1004447.8`) that grows with every poll, far outside the manual's HPA
+//!   range of `[0,9999.9]` m. `fix=0` rejects these samples
+//!   ([`FixRejection::NoFix`]);
+//! - over the first three fixes, HPA fell from 35.8 m to 22.3 m to 15.9 m
+//!   while HDOP stayed at `1.9`. `HDOP * HDOP_TO_METRES` would have claimed
+//!   9.5 m for all three, so HPA, when present, is the accuracy that counts.
 //!
 //! Empty fields are `None`. Every number is parsed with exact integer
-//! arithmetic ([`crate::parse::fixed_point`]); coordinates go straight to
-//! microdegrees without passing through a float.
+//! arithmetic ([`crate::parse::fixed_point`], at most 9 integer digits);
+//! coordinates go straight to microdegrees without passing through a float.
 
 use core::fmt;
 
@@ -53,8 +91,41 @@ pub const HDOP_TO_METRES: f32 = 5.0;
 /// Fields the parser needs (indices 0..=15); later ones are optional.
 const MIN_FIELDS: usize = 16;
 
-/// Fields the parser looks at; extra trailing fields are ignored.
+/// Fields in the compact layout (SIM7070/SIM7080/SIM7090 response syntax).
+const COMPACT_FIELDS: usize = 18;
+
+/// Fewest fields of a full-layout line that still carries HPA (field 19).
+const FULL_WITH_HPA_FIELDS: usize = 20;
+
+/// Fields the parser stores (the full layout); later ones are counted, then
+/// ignored.
 const MAX_FIELDS: usize = 21;
+
+/// Which of SIMCom's two `+CGNSINF` layouts a line uses (see the module
+/// documentation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    /// 18 fields: field 15 reserved, HPA in field 16, VPA in field 17.
+    Compact,
+    /// 20 or more fields: satellites used in field 15, HPA in field 19.
+    Full,
+    /// 16, 17 or 19 fields: satellites used read from field 15 as in the
+    /// full layout, but no field is trusted as HPA.
+    NoHpa,
+}
+
+impl Layout {
+    /// The layout of a line with `count` fields (`count >= MIN_FIELDS`).
+    const fn of(count: usize) -> Self {
+        if count == COMPACT_FIELDS {
+            Self::Compact
+        } else if count >= FULL_WITH_HPA_FIELDS {
+            Self::Full
+        } else {
+            Self::NoHpa
+        }
+    }
+}
 
 /// One `+CGNSINF` report.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,9 +144,12 @@ pub struct GnssSample {
     pub altitude_m: Option<f32>,
     /// Speed over ground, metres per second (converted from km/h).
     pub speed_mps: Option<f32>,
-    /// Course over ground, degrees.
+    /// Course over ground, degrees. A real SIM7080G also reports negative
+    /// courses (`-5.4`).
     pub course_deg: Option<f32>,
-    /// Fix mode (`1` none, `2` 2D, `3` 3D).
+    /// Fix mode, as reported. Informational only: the SIM7080 manual's
+    /// parameter table gives just the range `0`/`1`/`2`, and a real SIM7080G
+    /// (`1951B17SIM7080`) reports `1` while searching and `0` with a fix.
     pub fix_mode: Option<u8>,
     /// Horizontal dilution of precision.
     pub hdop: Option<f32>,
@@ -83,11 +157,13 @@ pub struct GnssSample {
     pub pdop: Option<f32>,
     /// Vertical dilution of precision.
     pub vdop: Option<f32>,
-    /// Satellites in view.
+    /// Satellites in view (field 14, both layouts).
     pub satellites_in_view: Option<u8>,
-    /// Satellites used in the solution.
+    /// Satellites used in the solution (field 15 of the full layout). Always
+    /// `None` for an 18-field line, where field 15 is reserved.
     pub satellites_used: Option<u8>,
-    /// Horizontal position accuracy, metres.
+    /// Horizontal position accuracy, metres: field 16 of an 18-field line,
+    /// field 19 of a line with 20 or more fields, otherwise `None`.
     pub hpa_m: Option<f32>,
 }
 
@@ -216,7 +292,11 @@ pub struct GnssCriteria {
     /// Largest acceptable horizontal accuracy, metres. An accuracy estimate
     /// (HPA or HDOP) is required.
     pub max_accuracy_m: f32,
-    /// Fewest satellites used (gate skipped when not reported).
+    /// Fewest satellites used. When the line reports no satellites used
+    /// (always so in the 18-field layout of a real SIM7080G), satellites in
+    /// view stand in: a receiver cannot use more satellites than it sees, so
+    /// fewer in view than this means fewer used too. Gate skipped when
+    /// neither is reported.
     pub min_satellites_used: u8,
     /// Consecutive qualifying samples required; the first fixes after a
     /// cold start often jump by hundreds of metres.
@@ -250,9 +330,12 @@ impl GnssCriteria {
         if accuracy > self.max_accuracy_m {
             return Err(FixRejection::PoorAccuracy);
         }
+        // Satellites used <= satellites in view, so the count in view is a
+        // sound stand-in when "used" is not reported (18-field layout).
         if sample
             .satellites_used
-            .is_some_and(|used| used < self.min_satellites_used)
+            .or(sample.satellites_in_view)
+            .is_some_and(|satellites| satellites < self.min_satellites_used)
         {
             return Err(FixRejection::TooFewSatellites);
         }
@@ -266,7 +349,17 @@ impl Default for GnssCriteria {
     }
 }
 
-/// Parses a `+CGNSINF: ...` line.
+/// Parses a `+CGNSINF: ...` line in either SIMCom layout: compact
+/// (18 fields, a real SIM7080G) or full (21 fields). The layout follows
+/// from the field count; see the module documentation.
+///
+/// HPA is parsed like every other number, so values up to 999,999,999.99 m
+/// are accepted. That ceiling is deliberate, wider than the manual's
+/// `[0,9999.9]` m: before a fix a real SIM7080G reports about 1,004,447.8 m
+/// (7 integer digits), and 9 digits is already 25 times the Earth's
+/// circumference. A longer value is not a distance; it fails the whole line
+/// with [`GnssParseError::InvalidField`], which [`Modem::acquire_fix`]
+/// treats as one rejected poll, not an abort.
 ///
 /// # Errors
 ///
@@ -277,15 +370,20 @@ pub fn parse_cgnsinf(line: &str) -> Result<GnssSample, GnssParseError> {
         .trim()
         .strip_prefix(CGNSINF_PREFIX)
         .ok_or(GnssParseError::MissingPrefix)?;
+    // Every field is counted, so the layout is decided on the real count;
+    // only the first `MAX_FIELDS` are kept.
     let mut fields = [""; MAX_FIELDS];
-    let mut count = 0;
-    for (slot, field) in fields.iter_mut().zip(rest.split(',')) {
-        *slot = field.trim();
-        count += 1;
+    let mut count = 0_usize;
+    for field in rest.split(',') {
+        if let Some(slot) = fields.get_mut(count) {
+            *slot = field.trim();
+        }
+        count = count.saturating_add(1);
     }
     if count < MIN_FIELDS {
         return Err(GnssParseError::TooFewFields(count));
     }
+    // Fields 15 to 20 are named after the full layout.
     let [
         run,
         fix,
@@ -302,13 +400,19 @@ pub fn parse_cgnsinf(line: &str) -> Result<GnssSample, GnssParseError> {
         vdop,
         _reserved2,
         in_view,
-        used,
-        _glonass_used,
-        _reserved3,
-        _cn0_max,
-        hpa,
-        _vpa,
+        used_full,
+        glonass_full,
+        _reserved3_full,
+        _cn0_max_full,
+        hpa_full,
+        _vpa_full,
     ] = fields;
+    let (used, hpa) = match Layout::of(count) {
+        // Field 15 is reserved; field 16 is HPA (and field 17 VPA).
+        Layout::Compact => ("", glonass_full),
+        Layout::Full => (used_full, hpa_full),
+        Layout::NoHpa => (used_full, ""),
+    };
 
     let coordinates = match (optional(lat), optional(lon)) {
         (None, None) => None,

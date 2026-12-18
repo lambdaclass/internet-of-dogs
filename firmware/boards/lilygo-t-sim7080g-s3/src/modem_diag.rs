@@ -1343,14 +1343,23 @@ impl<T: fmt::Display> fmt::Display for OptDisplay<T> {
     }
 }
 
-/// The fields of a `+CGNSINF` line worth watching live.
+/// The fields of a `+CGNSINF` line worth watching live. Satellites, HDOP
+/// and HPA come from the driver's `parse_cgnsinf`, which handles both
+/// layouts (18 fields on a real SIM7080G, 21 in the full layout).
 struct GnssSummary {
     run: bool,
     fix: bool,
     in_view: Option<u8>,
+    /// Always `-` on a real SIM7080G: its 18-field layout reserves field 15.
     used: Option<u8>,
     hdop: Option<f32>,
+    /// Horizontal position accuracy in metres, the value the fix gates use
+    /// (field 16 of an 18-field line, field 19 of a full one).
+    hpa: Option<f32>,
     /// Field 18, C/N0 max in dB-Hz (not decoded by the driver's parser).
+    /// Only lines with at least 19 fields (the full layout) have it:
+    /// `nth(18)` is `None` on the 18-field lines of a real SIM7080G, which
+    /// therefore always log `cn0_max=-`.
     cn0_max: Option<u8>,
 }
 
@@ -1371,6 +1380,7 @@ impl GnssSummary {
             in_view: sample.and_then(|sample| sample.satellites_in_view),
             used: sample.and_then(|sample| sample.satellites_used),
             hdop: sample.and_then(|sample| sample.hdop),
+            hpa: sample.and_then(|sample| sample.hpa_m),
             cn0_max,
         }
     }
@@ -1389,6 +1399,10 @@ impl fmt::Display for GnssSummary {
         match self.hdop {
             Some(hdop) => write!(f, "{hdop:.1}")?,
             None => f.write_str("-")?,
+        }
+        match self.hpa {
+            Some(hpa) => write!(f, " hpa={hpa:.1}m")?,
+            None => f.write_str(" hpa=-")?,
         }
         write!(f, " cn0_max={} dB-Hz", OptDisplay(self.cn0_max))
     }

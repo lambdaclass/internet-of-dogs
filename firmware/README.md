@@ -811,15 +811,32 @@ on partial lines.
 Every fallible transition returns `TransitionError { modem, error }`, so the
 UART and control lines are never lost and the modem is in a defined state.
 A failed `power_on` leaves it `PoweredOff` with all rails cut. A failed
-`start_gnss` leaves it `Idle` with the antenna off. A failed `attach_cellular`
+`start_gnss` leaves it `Idle` with the antenna off; if its `AT+CFUN=0`
+failed, the antenna was never switched on. A failed `attach_cellular`
 leaves it `Idle` after a best-effort `AT+CNACT=0,0`. A failed `stop_gnss` or
 `detach_cellular` returns the source state, so the caller can retry or call
 `recover_to_idle`.
 
-**GNSS.** `start_gnss` switches the antenna on, then sends `AT+CGNSPWR=1`.
-`acquire_fix` polls `AT+CGNSINF` once a second and needs two consecutive
-fixes that each pass `GnssCriteria::DEFAULT`: HDOP ≤ 2.5, accuracy ≤ 25 m
-and at least 4 satellites used. `parse_cgnsinf` handles:
+**Cellular RF (`AT+CFUN`).** LTE and GNSS share one RF front end, and the
+SIM7080G boots with cellular RF on (`+CFUN: 1`), scanning for LTE at once.
+The typestate keeps the driver from using both at the same time, but only
+`AT+CFUN=0` actually takes the radio away from LTE. On a real SIM7080G
+outdoors, ten GNSS windows of 90 s with cellular RF left on gave no usable
+fix (nine `no fix`, one `HDOP too high`). In the same place,
+`bench-modem-test`, which sends `AT+CFUN=0` first, had a fix 28 s after
+`AT+CGNSPWR=1`. So `start_gnss` sends `AT+CFUN=0` and `attach_cellular`
+sends `AT+CFUN=1`, each with a deadline of at least 10 s (the manual's
+maximum; the real modem took 425 to 529 ms for `AT+CFUN=0`). Both are
+idempotent, and `Idle` can be either: cellular RF stays off from
+`stop_gnss` until the next `attach_cellular`. `AT+CFUN=0` powers the SIM
+down, and the real modem prints `+CPIN: NOT READY` before its `OK`; the
+AT engine drops that line.
+
+**GNSS.** `start_gnss` sends `AT+CFUN=0`, then switches the antenna on,
+then sends `AT+CGNSPWR=1`. A failed `AT+CFUN=0` ends it before the antenna
+is switched on. `acquire_fix` polls `AT+CGNSINF` once a second and needs
+two consecutive fixes that each pass `GnssCriteria::DEFAULT`: HDOP ≤ 2.5,
+accuracy ≤ 25 m and at least 4 satellites used. `parse_cgnsinf` handles:
 
 - **Two layouts, picked by field count.** A real SIM7080G (firmware
   `1951B17SIM7080`) sends the compact 18-field line of the SIM7080 manual's
@@ -850,14 +867,18 @@ and at least 4 satellites used. `parse_cgnsinf` handles:
 
 **LTE-M/NB-IoT attach.**
 
-1. `AT+CPIN?` until `READY` (5 tries).
-2. `AT+CNMP=38` (LTE only).
-3. `AT+CMNB=<1|2|3>` (Cat-M, NB-IoT, or both).
-4. Poll `AT+CEREG?` every 2 s for up to 180 s. A denied registration fails
+1. `AT+CFUN=1`: cellular RF on. A failure ends the attach here.
+2. `AT+CPIN?` until `READY` (10 tries, 1 s apart). After `AT+CFUN=0` the
+   SIM has to re-initialise: `+CPIN: NOT READY`, `ERROR` and any
+   `+CME ERROR` (`10` SIM not inserted, `14` SIM busy) are retried. A
+   ready SIM answers the first try.
+3. `AT+CNMP=38` (LTE only).
+4. `AT+CMNB=<1|2|3>` (Cat-M, NB-IoT, or both).
+5. Poll `AT+CEREG?` every 2 s for up to 180 s. A denied registration fails
    at once.
-5. `AT+CSQ`, converted to dBm.
-6. `AT+CNCFG=0,1,"<apn>"`.
-7. `AT+CNACT=0,1`, then wait for `+APP PDP: 0,ACTIVE` (or query it) for up
+6. `AT+CSQ`, converted to dBm.
+7. `AT+CNCFG=0,1,"<apn>"`.
+8. `AT+CNACT=0,1`, then wait for `+APP PDP: 0,ACTIVE` (or query it) for up
    to 30 s.
 
 The APN is validated before any I/O.
@@ -973,8 +994,15 @@ with a configurable status and body. `SimBody::Image` is generated on the
 fly: the image magic first, and AT framing planted every 4 KiB to catch a
 driver that parses the body as text. It can also drop the PDP context once
 at a chosen body offset (`get_drop_pdp_at`) and corrupt one byte
-(`get_corrupt_at`). It runs the driver tests, `host-sim`, and the on-target
-self-tests.
+(`get_corrupt_at`). It models `AT+CFUN` like the real modem: it boots at
+`+CFUN: 1`; `AT+CFUN=0` prints `+CPIN: NOT READY` before `OK` and drops
+registration and any PDP context; while cellular RF is off, `AT+CPIN?`
+answers `+CME ERROR: 10` and `AT+CEREG?` stat `0`. After `AT+CFUN=1` the
+SIM can take `sim_reinit_ms` to come back (default 0). A running GNSS
+engine with its antenna powered never fixes while cellular RF is on,
+and `SimStats` counts such polls (`starved_gnss_polls`) and any `BLDO2`
+switch-on before `AT+CFUN=0` (`antenna_on_with_cellular_rf`). It runs the
+driver tests, `host-sim`, and the on-target self-tests.
 
 ## AXP2101 driver
 
@@ -1160,7 +1188,7 @@ fails, or a VOPR invariant breaks. The test suites (564 tests, 56 of them
 | `storage/tests/power_loss.rs` | Power cut at every flash write and erase (above) | 2 × 6702 replays |
 | `storage/tests/ota_power_loss.rs` | M6: the full dual-slot lifecycle (fresh `app0` → update into `app1` → `Valid` → update into `app0` → gate fails, rolled back to `app1` → update into `app0` that dies before its gate, aborted by the bootloader); rejected images (wrong SHA-256, a bit flipped in flash before the read-back, a foreign image, an oversized one) leave `otadata` byte-identical with zero writes; the running slot is never read, written or erased; a power cut at every write and erase of every `otadata` operation and of the bootloader's own writes, in all three tear modes with 1- and 4-byte reads, and during the image write: the simulated bootloader always boots a complete, verified image | 6 (84 `otadata` replays) |
 | `storage/tests/config_power_loss.rs` | M5: `DeviceConfig`, `ProvisioningData`, a chunked CA certificate (1 to 8 chunks, rotations, identical re-saves) and its sync record side by side on four 4 KiB pages; a power cut at every write and erase of every save and removal, in all three tear modes, with 1- and 4-byte reads. Each record ends up old or new, a certificate never fails its SHA-256 check, nothing needs a format, and the store keeps working | 2 × 906 replays |
-| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing in both layouts (18 fields as a real SIM7080G sends them, replayed from the outdoor capture, and 21 fields) and fix gates, including the satellites-in-view fallback and acquisition over the captured sequence; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction; M5: `ModemSession::provision_ca_cert` from off, cellular and GNSS, bad input refused with no AT traffic, soft recovery after an AT failure, a hung modem power-cycled, a dead one parked off; M6: streaming `GET` of a multi-chunk binary image past the scan cap, byte-at-a-time reads and URCs, a static body into a `SliceSink`, an oversized body refused before reading, a sink that stops early, a PDP drop and a failed read mid-download, a corrupted byte delivered as such, invalid input refused before any I/O; `ModemSession::http_get_stream` from off and from GNSS, oversized, a PDP drop recovered by the next attempt, a modem hung mid-download power-cycled back to `Idle`, a bad path with no AT traffic); 19 of them `proptest` | 182 + 7 doctests (4 `compile_fail`) |
+| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing in both layouts (18 fields as a real SIM7080G sends them, replayed from the outdoor capture, and 21 fields) and fix gates, including the satellites-in-view fallback and acquisition over the captured sequence; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction; M5: `ModemSession::provision_ca_cert` from off, cellular and GNSS, bad input refused with no AT traffic, soft recovery after an AT failure, a hung modem power-cycled, a dead one parked off; M6: streaming `GET` of a multi-chunk binary image past the scan cap, byte-at-a-time reads and URCs, a static body into a `SliceSink`, an oversized body refused before reading, a sink that stops early, a PDP drop and a failed read mid-download, a corrupted byte delivered as such, invalid input refused before any I/O; `ModemSession::http_get_stream` from off and from GNSS, oversized, a PDP drop recovered by the next attempt, a modem hung mid-download power-cycled back to `Idle`, a bad path with no AT traffic); cellular RF handover (`AT+CFUN=0` before `BLDO2` and `AT+CGNSPWR=1`, the antenna never switched on when it fails, a 10 s `AT+CFUN` deadline, `AT+CFUN=1` before `AT+CPIN?`, a SIM re-initialising after `AT+CFUN=1` or never coming back, the real `+CPIN: NOT READY` before `OK`, GNSS starved in the simulator while cellular RF is on, and the full `ModemSession` GNSS-to-upload handover); 19 of them `proptest` | 192 + 7 doctests (4 `compile_fail`) |
 | `sim7080g/tests/protocol_vectors.rs` | The shared protocol vectors: exact bytes of every single and batch request vector (and the packed count), batch constants, the empty batch; `ConfigExtractor` on every upload response (whole, 7- and 1-byte chunks) and the exact `ConfigParseError` of every refused one; `parse_device_config_json` on every config and tracking mode; out-of-range fixes the firmware cannot even construct | 11 |
 | `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, BLDO1 pinned at 1800 mV (3300 mV refused), bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; the bring-up readback (read-only, DC3 and LDO decoders against the encoders, every baseline check, the register values read from a real board); `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 53 + 1 doctest |
 | `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`), and M5 provisioning (`tests/provisioning.rs`: the `provision` and `inspect-config` binary, every argument error, a flash-provisioned collar syncing its CA once and uploading with the flash token, a full console session, and every rendering, each asserting that neither the token nor any piece of it is printed); M6 (`tests/ota.rs`): an update downloaded over the simulated modem, verified, activated, confirmed and kept, and refused while the running image is unconfirmed; a failed gate rolled back; an image that hangs before its gate aborted after the watchdog reset; bad downloads (a `404`, bad magic, wrong SHA-256, oversized, a PDP drop, a byte corrupted in transit) never touching `otadata`; a bit flipped in flash failing the read-back; watchdog and brown-out resets keeping the `RtcState`, the queue and the `ConfigStore`; a brown-out torn into a queue write | 16 + 8 + 5 + 2 + 10 + 6 + 7 |

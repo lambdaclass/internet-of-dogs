@@ -193,7 +193,7 @@ Pin and rail data come from the vendor repository [`Xinyuan-LilyGO/LilyGo-T-SIM7
 | AXP2101 PMU | I2C `0x34`: SDA 15, SCL 7, IRQ 6 (active low) | n/a | **Disable TS-pin (NTC) measurement at every boot.** The board has no NTC, and the charger refuses to charge until TS detection is off (vendor README tip 3). The battery voltage is a 13-bit ADC value read like XPowersLib's `readRegisterH5L8`: `((0x34 & 0x1F) << 8) \| 0x35`, in mV. |
 | UART level shifter | **BLDO1** | 1800 mV | **Locked on.** The vendor README warns that ESP32-S3 and SIM7080G cannot communicate if BLDO1 is off. BLDO1 feeds the SIM7080G (1.8 V I/O) side of the shifter: a real board reads `0x96 = 0x0d` (1800 mV), a value no firmware here writes ([hardware-modem-diagnostic.md](../docs/hardware-modem-diagnostic.md)); this table said 3300 mV until that readback. The driver refuses, before any I2C traffic, to disable BLDO1 or set it to any voltage but 1800 mV. See below for gating during sleep. |
 | SIM7080G | UART RX 4 / TX 5 (115200 baud), PWRKEY 41, DTR 42, RI 3; supply **DC3** | 3000 mV (window 2700–3400 mV, 100 mV grid) | DC3 is off at boot, with its voltage already set, and is on only during a modem session. `Dc3VoltageMv` rejects values outside the window or off the grid. PWRKEY goes through an inverting transistor, so asserting it drives GPIO41 high. DTR is held low during a session so the modem UART never sleeps. RI (a strapping pin) becomes a wake source in M4. |
-| Active GNSS antenna | **BLDO2** | 3300 mV | On only during the GNSS window. `start_gnss` switches it on, and `stop_gnss` sends `AT+CGNSPWR=0` and then cuts it. If a modem power-off cannot be confirmed, the board loop cuts DC3 and BLDO2 directly. |
+| Active GNSS antenna | **BLDO2** | 3300 mV | On only during the GNSS window. `start_gnss` switches it on once `AT+CFUN=0` has taken the RF front end away from LTE, and `stop_gnss` sends `AT+CGNSPWR=0` and then cuts it. If a modem power-off cannot be confirmed, the board loop cuts DC3 and BLDO2 directly. |
 | microSD | CMD 39, CLK 38, DATA 40; **ALDO3** | off | Unused. ALDO3 is switched off at every boot (§2.3). |
 | User button | GPIO 0 (BOOT, active low, strapping pin) | n/a | Read in bench mode; becomes a wake source in M4. |
 | Motion sensing | none on the board | n/a | There is no IMU. When no camera is fitted, camera-connector data pins GPIO 13 (D6) and GPIO 21 (D5) are free, and LilyGO's README uses them as its I2C example (SDA 13, SCL 21). They are the candidate bus for an external accelerometer (§7). |
@@ -202,7 +202,7 @@ Pin and rail data come from the vendor repository [`Xinyuan-LilyGO/LilyGo-T-SIM7
 
 ### 3.2 Physical constraints of the SIM7080G
 
-- **One RF front end.** GNSS and LTE cannot run at the same time (vendor README tip 1). The typestate (§3.3) and the GNSS-then-cellular wake order (§4) follow from this.
+- **One RF front end.** GNSS and LTE cannot run at the same time (vendor README tip 1). The typestate (§3.3) and the GNSS-then-cellular wake order (§4) follow from this. The modem boots with cellular RF on (`+CFUN: 1`), so `start_gnss` sends `AT+CFUN=0` before powering GNSS, and `attach_cellular` sends `AT+CFUN=1` before checking the SIM. With cellular RF left on, a real SIM7080G gave no usable fix in ten outdoor GNSS windows.
 - **LTE Cat-M1 and NB-IoT only.** There is no 2G, 3G, or standard LTE (Cat-1/Cat-4) fallback. The driver selects LTE only (`AT+CNMP=38`) and Cat-M, NB-IoT, or both (`AT+CMNB`). LTE-M/NB-IoT roaming in Latin America is fragmented ([hardware-research.md](hardware-research.md#regional-coverage-caveat-latin-america-vs-useu)); H1 measures it, and Cat-1 bis is the fallback.
 - **A small HTTP stack.** Request bodies are capped at 1024 B by `AT+SHBOD`, headers at 350 B, POST is method code `3` in `AT+SHREQ`, and the response is read back in chunks with `AT+SHREAD` (§2.2).
 - **About 360 µA deep-sleep current, a vendor reference.**
@@ -218,9 +218,9 @@ Pin and rail data come from the vendor repository [`Xinyuan-LilyGO/LilyGo-T-SIM7
 stateDiagram-v2
     [*] --> PoweredOff
     PoweredOff --> Idle: power_on
-    Idle --> GnssActive: start_gnss (BLDO2 on)
+    Idle --> GnssActive: start_gnss (AT+CFUN=0, BLDO2 on)
     GnssActive --> Idle: stop_gnss (BLDO2 off)
-    Idle --> CellularActive: attach_cellular
+    Idle --> CellularActive: attach_cellular (AT+CFUN=1)
     CellularActive --> Idle: detach_cellular
     Idle --> PoweredOff: power_off
 ```

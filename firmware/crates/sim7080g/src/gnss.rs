@@ -553,12 +553,27 @@ fn civil_fields(digits: &str) -> Option<CivilDateTime> {
 // ---------------------------------------------------------------------------
 
 impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
-    /// Hands the RF front end to the GNSS engine: active antenna (`BLDO2`)
-    /// on, then `AT+CGNSPWR=1`.
+    /// Hands the RF front end to the GNSS engine:
+    ///
+    /// 1. `AT+CFUN=0` (deadline at least 10 s): cellular RF off. LTE and
+    ///    GNSS share one RF front end, and the SIM7080G boots with cellular
+    ///    RF on (`+CFUN: 1`) and scans for LTE at once;
+    /// 2. active antenna (`BLDO2`) on;
+    /// 3. `AT+CGNSPWR=1`.
+    ///
+    /// Cellular RF stays off after [`Modem::stop_gnss`];
+    /// [`Modem::attach_cellular`] switches it back on.
+    ///
+    /// Outdoors on a real SIM7080G with cellular RF left on, ten 90 s GNSS
+    /// windows in a row gave no usable fix (nine `no fix`, one
+    /// `HDOP too high`). In the same place, `bench-modem-test`, which sends
+    /// `AT+CFUN=0` first, had a fix 28 s after `AT+CGNSPWR=1`.
     ///
     /// # Errors
     ///
-    /// `BLDO2` is switched off again and the modem is returned [`Idle`].
+    /// The modem is returned [`Idle`]. If `AT+CFUN=0` fails, `BLDO2` is
+    /// never switched on (and GNSS is not tried with cellular RF possibly
+    /// still on). If a later step fails, `BLDO2` is switched off again.
     #[allow(
         clippy::result_large_err,
         reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
@@ -566,6 +581,9 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     pub async fn start_gnss(
         mut self,
     ) -> Result<Modem<T, C, GnssActive>, TransitionError<T, C, Idle>> {
+        if let Err(error) = self.set_cellular_rf(false).await {
+            return Err(self.fail(error));
+        }
         let result = match self.control.set_gnss_antenna_power(true).await {
             Ok(()) => self.exec_ok(b"AT+CGNSPWR=1").await,
             Err(_) => Err(ModemError::Control),
@@ -582,6 +600,8 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
 
 impl<T: Transport, C: ModemControl> Modem<T, C, GnssActive> {
     /// Stops the GNSS engine (`AT+CGNSPWR=0`) and frees the RF front end.
+    /// Cellular RF stays off (`AT+CFUN=0`, sent by [`Modem::start_gnss`])
+    /// until [`Modem::attach_cellular`] switches it back on.
     ///
     /// The active antenna (`BLDO2`) is switched off **unconditionally**, even
     /// if the modem does not answer, so it can never keep drawing ~20 mA.

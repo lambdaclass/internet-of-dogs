@@ -2,10 +2,12 @@
 //! escalating recovery, cellular attach, HTTPS and fault injection.
 
 use std::string::String;
+use std::vec::Vec;
 
 use embassy_futures::block_on;
 use tracker_core::UploadOutcome;
 
+use crate::at::Info;
 use crate::cellular::{CellularConfig, NetworkMode};
 use crate::error::ModemError;
 use crate::http::{
@@ -18,7 +20,7 @@ use crate::sim::{
     sim_image_byte,
 };
 use crate::state::{CellularActive, Idle, PoweredOff, StateKind};
-use crate::urc::RegistrationStatus;
+use crate::urc::{RegistrationStatus, parse_cereg_query};
 
 type SimHandle<'a, S> = Modem<SimUart<'a>, SimControl<'a>, S>;
 
@@ -315,6 +317,12 @@ fn full_duty_cycle_with_urcs_interleaved_everywhere() {
     let idle = block_on(cellular.detach_cellular()).unwrap();
     let (_off, report) = block_on(idle.power_off());
     assert!(report.graceful && report.rails_off);
+    let stats = sim.stats();
+    assert_eq!(
+        (stats.starved_gnss_polls, stats.antenna_on_with_cellular_rf),
+        (0, 0),
+        "GNSS never shared the RF front end with cellular"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -337,8 +345,10 @@ fn attach_registers_reads_signal_and_activates_pdp() {
     assert_eq!(info.registration, RegistrationStatus::Home);
     assert!(!modem.pdp_dropped());
     assert!(sim.snapshot().pdp_active);
+    assert_eq!(sim.snapshot().cfun, 1);
     let log = transcript(&sim);
     for command in [
+        "AT+CFUN=1",
         "AT+CPIN?",
         "AT+CNMP=38",
         "AT+CMNB=1",
@@ -449,6 +459,192 @@ fn detach_closes_the_context_and_tolerates_an_already_dropped_one() {
     assert_eq!(failed.modem.state(), StateKind::CellularActive);
     sim.configure(|config| config.faults = &[]);
     assert!(block_on(failed.modem.detach_cellular()).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// Cellular RF (`AT+CFUN`): one RF front end for LTE and GNSS.
+// ---------------------------------------------------------------------------
+
+fn cfun<S: crate::state::ModemState>(modem: &mut SimHandle<'_, S>) -> Result<u8, ModemError> {
+    block_on(modem.query(b"AT+CFUN?", "+CFUN:", crate::parse::u8_dec))
+}
+
+/// Information lines (not URCs) a command printed before its final result.
+fn info_lines<S: crate::state::ModemState>(
+    modem: &mut SimHandle<'_, S>,
+    command: &[u8],
+) -> (Result<(), ModemError>, Vec<String>) {
+    let mut lines = Vec::new();
+    let result = block_on(modem.exec(command, 10_000, Info::Any, &mut |line| {
+        lines.push(String::from(line));
+    }));
+    (result, lines)
+}
+
+#[test]
+fn simulated_cfun_behaves_like_the_real_modem() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut modem = idle(&sim);
+    assert_eq!(cfun(&mut modem), Ok(1), "boots with cellular RF on");
+
+    // `AT+CFUN=0` powers the SIM down: `+CPIN: NOT READY`, then `OK`.
+    assert_eq!(
+        info_lines(&mut modem, b"AT+CFUN=0"),
+        (Ok(()), std::vec![String::from("+CPIN: NOT READY")])
+    );
+    assert_eq!(cfun(&mut modem), Ok(0));
+    assert_eq!(sim.snapshot().cfun, 0);
+    assert_eq!(
+        block_on(modem.query(b"AT+CPIN?", "+CPIN:", |rest| Some(String::from(rest)))),
+        Err(ModemError::CmeError(10)),
+        "SIM powered down"
+    );
+    assert_eq!(
+        block_on(modem.query(b"AT+CEREG?", "+CEREG:", parse_cereg_query)),
+        Ok(RegistrationStatus::NotSearching)
+    );
+    // Already off: `OK` alone.
+    assert_eq!(info_lines(&mut modem, b"AT+CFUN=0"), (Ok(()), Vec::new()));
+
+    assert_eq!(info_lines(&mut modem, b"AT+CFUN=1"), (Ok(()), Vec::new()));
+    assert_eq!(cfun(&mut modem), Ok(1));
+    // Idempotent.
+    assert_eq!(info_lines(&mut modem, b"AT+CFUN=1"), (Ok(()), Vec::new()));
+    assert_eq!(
+        block_on(modem.query(b"AT+CPIN?", "+CPIN:", |rest| Some(String::from(rest)))),
+        Ok(String::from("READY"))
+    );
+}
+
+#[test]
+fn cellular_rf_off_drops_registration_and_the_data_session() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let modem = cellular(&sim);
+    assert!(sim.snapshot().pdp_active);
+    // Only reachable by bypassing the typestate (`Idle` has no PDP context).
+    let mut modem: SimHandle<'_, Idle> = modem.into_state();
+    let (result, _) = info_lines(&mut modem, b"AT+CFUN=0");
+    assert_eq!(result, Ok(()));
+    let snapshot = sim.snapshot();
+    assert!(!snapshot.pdp_active && !snapshot.http_connected);
+    // `+APP PDP: 0,DEACTIVE` followed the `OK`: the next command records it.
+    assert_eq!(cfun(&mut modem), Ok(0));
+    assert!(modem.urcs().pdp_deactivated);
+
+    // Back on, the modem registers from scratch and attaches again.
+    sim.clear_transcript();
+    let (_modem, info) = block_on(modem.attach_cellular(&CellularConfig::new("iot.test"))).unwrap();
+    assert_eq!(info.registration, RegistrationStatus::Home);
+    assert_eq!(
+        transcript(&sim).matches("AT+CEREG?").count(),
+        2,
+        "searching, then home"
+    );
+}
+
+#[test]
+fn attach_turns_cellular_rf_back_on_after_gnss_before_the_sim_check() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let gnss = block_on(idle(&sim).start_gnss()).unwrap();
+    let idle = block_on(gnss.stop_gnss()).unwrap();
+    assert_eq!(sim.snapshot().cfun, 0, "cellular RF stays off after GNSS");
+    sim.clear_transcript();
+
+    let (modem, info) = block_on(idle.attach_cellular(&CellularConfig::new("iot.test"))).unwrap();
+    assert_eq!(modem.state(), StateKind::CellularActive);
+    assert_eq!(info.registration, RegistrationStatus::Home);
+    assert_eq!(sim.snapshot().cfun, 1);
+    let log = transcript(&sim);
+    assert!(
+        log.starts_with("AT+CFUN=1\nAT+CPIN?\nAT+CNMP=38\n"),
+        "{log}"
+    );
+    assert_eq!(log.matches("AT+CPIN?").count(), 1, "SIM ready at once");
+}
+
+#[test]
+fn attach_waits_for_the_sim_to_reinitialise_after_cellular_rf_on() {
+    let sim = SimModem::new(SimConfig {
+        sim_reinit_ms: 2_500,
+        ..SimConfig::DEFAULT
+    });
+    // Fresh from boot the SIM is ready: one `AT+CPIN?`, no wait.
+    let modem = cellular(&sim);
+    assert_eq!(transcript(&sim).matches("AT+CPIN?").count(), 1);
+
+    let idle = block_on(modem.detach_cellular()).unwrap();
+    let gnss = block_on(idle.start_gnss()).unwrap();
+    let idle = block_on(gnss.stop_gnss()).unwrap();
+    sim.clear_transcript();
+    let before = sim.snapshot().now_ms;
+    let (modem, _) = block_on(idle.attach_cellular(&CellularConfig::new("iot.test"))).unwrap();
+    assert_eq!(modem.state(), StateKind::CellularActive);
+    // `+CME ERROR: 14` (busy), `+CPIN: NOT READY`, `+CME ERROR: 10`, 1 s
+    // apart, then `READY`.
+    let log = transcript(&sim);
+    assert_eq!(log.matches("AT+CPIN?").count(), 4, "{log}");
+    assert!(sim.snapshot().now_ms - before >= 3_000);
+}
+
+#[test]
+fn a_sim_that_never_comes_back_fails_the_attach_after_the_configured_attempts() {
+    let sim = SimModem::new(SimConfig {
+        sim_reinit_ms: 60_000,
+        ..SimConfig::DEFAULT
+    });
+    let gnss = block_on(idle(&sim).start_gnss()).unwrap();
+    let idle = block_on(gnss.stop_gnss()).unwrap();
+    sim.clear_transcript();
+    let config = CellularConfig::new("iot.test");
+    let failed = block_on(idle.attach_cellular(&config)).unwrap_err();
+    assert_eq!(failed.error, ModemError::SimNotReady);
+    assert_eq!(failed.modem.state(), StateKind::Idle);
+    let log = transcript(&sim);
+    assert_eq!(
+        log.matches("AT+CPIN?").count(),
+        usize::from(config.sim_ready_attempts),
+        "{log}"
+    );
+    assert!(!log.contains("AT+CEREG?"), "{log}");
+}
+
+#[test]
+fn failed_cellular_rf_on_ends_the_attach_before_the_sim_check() {
+    const CASES: [(&[(&str, SimReply)], ModemError); 2] = [
+        (&[("AT+CFUN=1", SimReply::Error)], ModemError::CommandFailed),
+        (&[("AT+CFUN=1", SimReply::Silent)], ModemError::Timeout),
+    ];
+    for (faults, expected) in CASES {
+        let sim = SimModem::new(SimConfig {
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let gnss = block_on(idle(&sim).start_gnss()).unwrap();
+        let idle = block_on(gnss.stop_gnss()).unwrap();
+        let before = sim.snapshot().now_ms;
+        let failed = block_on(idle.attach_cellular(&CellularConfig::new("iot.test"))).unwrap_err();
+        assert_eq!(failed.error, expected);
+        assert_eq!(failed.modem.state(), StateKind::Idle);
+        assert!(!sim.transcript_contains("AT+CPIN?"), "{expected:?}");
+        assert_eq!(sim.snapshot().cfun, 0, "{expected:?}");
+        if expected == ModemError::Timeout {
+            assert_eq!(
+                sim.snapshot().now_ms - before,
+                u64::from(crate::modem::CFUN_TIMEOUT_MS)
+            );
+        }
+
+        // The returned `Idle` modem attaches once the modem cooperates.
+        sim.configure(|config| config.faults = &[]);
+        let (modem, _) = block_on(
+            failed
+                .modem
+                .attach_cellular(&CellularConfig::new("iot.test")),
+        )
+        .unwrap();
+        assert_eq!(modem.state(), StateKind::CellularActive);
+        assert_eq!(sim.snapshot().cfun, 1);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -43,6 +43,8 @@ No collar needed: a simulator drives the real backend and web map with several o
 
 For a quick bounded check instead, `python3 scripts/simulate_community.py --interval 0 --verify` runs 17 ticks, checks every owner's view through the API and the community WebSocket frames, and exits 0 on success. Stop the stack with `docker compose down -v`, which also deletes the demo database. The demo account table and the lost-report timing flags are in [backend/README.md](backend/README.md#community-map-demo) (`--help` lists every flag), and the single-collar simulator is in [Collar simulator](backend/README.md#collar-simulator).
 
+For a full walkthrough, the demo account table, custom ports, and troubleshooting, see [docs/live-demo.md](docs/live-demo.md).
+
 ## Architecture
 
 The system has four parts: the collar hardware, its firmware, a backend telemetry service, and a companion app. The diagram below describes responsibilities; the table links each part to its current implementation. The prototype's choices (dev kit, firmware stack, backend stack, web client) are made, while the production radio, custom PCB, and app platform are still open (see [Open design questions](#open-design-questions)).

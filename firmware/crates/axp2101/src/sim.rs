@@ -91,7 +91,7 @@ impl SimPmu {
     /// | `0x84` DC3 V    | `0xEA`         | 3400 mV, reserved bit 7 set                     |
     /// | `0x90` LDO en   | `0x24`         | ALDO3 + BLDO2 on, BLDO1 **off**                 |
     /// | `0x94` ALDO3 V  | `0xBC`         | 3300 mV, reserved bits 7:5 = `101`              |
-    /// | `0x96` BLDO1 V  | `0x1C`         | 3300 mV                                         |
+    /// | `0x96` BLDO1 V  | `0x0D`         | 1800 mV, as read back from real silicon         |
     /// | `0x97` BLDO2 V  | `0xED`         | 1800 mV, reserved bits 7:5 = `111`              |
     /// | `0xA4` percent  | `87`           | fuel gauge                                      |
     #[must_use]
@@ -117,7 +117,7 @@ impl SimPmu {
             (Register::Dc3Voltage.addr(), 0xEA),
             (Register::LdoEnable0.addr(), 0x24),
             (Register::Aldo3Voltage.addr(), 0xBC),
-            (Register::Bldo1Voltage.addr(), 0x1C),
+            (Register::Bldo1Voltage.addr(), 0x0D),
             (Register::Bldo2Voltage.addr(), 0xED),
             (Register::BatteryPercent.addr(), 87),
         ];

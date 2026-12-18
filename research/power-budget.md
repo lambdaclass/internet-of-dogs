@@ -110,7 +110,7 @@ Phase charges are the model's inputs, rounded to 1 mC. The currents shown are ro
 
 | Platform | Sleep current | Power | Charge per day | Breakdown |
 | --- | --- | --- | --- | --- |
-| Dev kit | **360 µA** `[Vendor ref]` | 1.33 mW | 8.64 mAh/day | LilyGO `MinimalDeepSleepExample`: DC3 and BLDO2 off, BLDO1 left on at 3.3 V, ALDO3 off |
+| Dev kit | **360 µA** `[Vendor ref]` | 1.33 mW | 8.64 mAh/day | LilyGO `MinimalDeepSleepExample`: DC3 and BLDO2 off, BLDO1 left on (the example never sets its voltage; this board holds 1.8 V, [hardware-modem-diagnostic.md](../docs/hardware-modem-diagnostic.md)), ALDO3 off |
 | Rev 1 Path A | **15 µA** | 0.056 mW | 0.36 mAh/day | 2.7 µA nRF9151 PSM `[Datasheet]` + 2.0 µA nPM1300 quiescent with slow fuel-gauge sampling `[Datasheet/Estimate]` + 1.0 µA LIS2DW12 at 12.5 Hz in low-power mode 1, 12-bit `[Datasheet]` (low-power mode 2 draws 1.6 µA) + 1.7 µA nRF7002 `I_OFF` `[Datasheet]` + 7.6 µA board leakage margin `[Estimate]` |
 | Rev 1 Path B | **38 µA** | 0.141 mW | 0.91 mAh/day | 28 µA MAX-M10S `I_BCKP` at 3.3 V `[Datasheet]` + 1.5 µA nRF52840 System ON with RTC wake and no RAM retention `[Datasheet]` (3.16 µA with all 256 KB retained) + 2.0 µA nPM1300 + 1.0 µA LIS2DW12 + 5.5 µA load switch and board `[Estimate]`. The Cat-1 bis modem is switched off. |
 | LoRaWAN baseline | **35 µA** | 0.130 mW | 0.84 mAh/day | 28 µA MAX-M10S `I_BCKP` + 1.5 µA nRF52840 + 0.6 µA SX1262 sleep `[Datasheet]` + 4.9 µA for the PMIC, IMU, and board `[Estimate]` |

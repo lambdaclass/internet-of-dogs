@@ -71,6 +71,9 @@
 //!       press, to exercise the panic handler and the breaker;
 //!       `bench-wdt-test` hangs on a button press, to exercise the phase
 //!       watchdog. `bench-ota-rollback-test` fails the OTA gate on purpose.
+//!     - Feature `bench-modem-test` (any provisioning, PMU present): the live
+//!       AXP2101 + SIM7080G diagnostic ([`modem_diag`]) instead of either,
+//!       then bench mode (never a wake, never a deep sleep).
 
 #![no_std]
 #![no_main]
@@ -79,6 +82,8 @@ mod board;
 mod ca_sync;
 mod console_io;
 mod flash;
+#[cfg(feature = "bench-modem-test")]
+mod modem_diag;
 mod modem_hw;
 mod ota;
 mod panic;
@@ -269,6 +274,40 @@ async fn main(_spawner: Spawner) -> ! {
     let mut console = ConsoleIo::new(peripherals.USB_DEVICE);
 
     let firmware = firmware.as_str();
+
+    // `bench-modem-test`: the live modem diagnostic on every boot, whatever
+    // the provisioning, then bench mode: never a wake, never a deep sleep.
+    // Without a PMU nothing can power the modem: the boot carries on below,
+    // where no wake runs without the PMU either.
+    #[cfg(feature = "bench-modem-test")]
+    if let Some(pmu) = pmu.as_ref() {
+        let mut attended = AttendedWatchdogs::new(&watchdogs, &mut rtc_timer.rwdt);
+        modem_diag::run(modem_diag::Diag {
+            pmu,
+            pmu_ready,
+            modem_pins: &mut modem_pins,
+            watchdogs: &watchdogs,
+            attended: &mut attended,
+            apn: modem_diag::DiagApn::from_provisioning(&provisioning),
+        })
+        .await;
+        // The UART and control lines were dropped with the modem off; the
+        // pins are left high-impedance, as before a deep sleep.
+        let _modem_pins = modem_pins.isolate();
+        info!("bench-modem-test: complete; entering idle bench console");
+        let store = stores.as_mut().map(|stores| &mut stores.config);
+        let bench = Bench {
+            wake_pins: &wake_pins,
+            pmu: Some(pmu),
+            io: &mut console,
+            watchdogs: attended,
+            firmware,
+        };
+        bench_mode(bench, tier, store).await
+    } else {
+        error!("bench-modem-test: no AXP2101: the diagnostic cannot power the modem");
+    }
+
     match (provisioning, pmu.as_ref(), stores) {
         (Provisioning::Provisioned(credentials), Some(pmu), Some(mut stores)) if pmu_ready => {
             if boot.woke_by_button {

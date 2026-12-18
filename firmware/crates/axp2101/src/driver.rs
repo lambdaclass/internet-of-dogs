@@ -1,8 +1,9 @@
 //! Async driver over any `embedded-hal-async` I2C bus.
 //!
-//! Reads are unrestricted. Every write except the interrupt-status clear
-//! goes through one guarded read-modify-write path ([`Axp2101::modify`])
-//! that:
+//! Reads are unrestricted ([`Axp2101::read_register`] and
+//! [`Axp2101::read_bringup_registers`] expose them read-only). Every write
+//! except the interrupt-status clear goes through one guarded
+//! read-modify-write path ([`Axp2101::modify`]) that:
 //!
 //! * can only address a [`Register`] variant, so DC1's voltage register
 //!   (`0x82`) is unreachable;
@@ -29,6 +30,7 @@ use crate::rail::{
     ControllableRail, DC1_ENABLE_MASK, Dc3VoltageMv, LdoVoltageMv, RailError, TsPinRegisters,
     rail_enable_value,
 };
+use crate::readback::BringupReadback;
 use crate::register::Register;
 use crate::{CHIP_ID, I2C_ADDR};
 
@@ -188,6 +190,31 @@ impl<I: I2c> Axp2101<I> {
         Ok(value & rail.enable_mask() != 0)
     }
 
+    /// Reads one register. Read-only: only a [`Register`] variant can be
+    /// named, so DC1's voltage register (`0x82`) stays out of reach.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if the transfer fails.
+    pub async fn read_register(&mut self, register: Register) -> Result<u8, Error<I::Error>> {
+        self.read_byte(register).await
+    }
+
+    /// Reads back every register [`Self::init_t_sim7080g_s3`] configures
+    /// ([`BringupReadback::REGISTERS`]), one plain read each. Writes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Bus`] if any transfer fails.
+    pub async fn read_bringup_registers(&mut self) -> Result<BringupReadback, Error<I::Error>> {
+        let mut values = [0_u8; BringupReadback::REGISTERS.len()];
+        for (value, register) in values.iter_mut().zip(BringupReadback::REGISTERS) {
+            *value = self.read_byte(register).await?;
+        }
+        Ok(BringupReadback::from_values(values))
+    }
+
     // ------------------------------------------------------------------
     // Guarded writes
     // ------------------------------------------------------------------
@@ -275,7 +302,8 @@ impl<I: I2c> Axp2101<I> {
     ///
     /// Rejected before any I2C traffic for [`ControllableRail::Dc3`] (not an
     /// LDO; use [`Self::set_dc3_voltage`]) and for any BLDO1 voltage other
-    /// than [`LdoVoltageMv::LEVEL_SHIFTER`].
+    /// than [`LdoVoltageMv::LEVEL_SHIFTER`] (1800 mV, the SIM7080G's I/O
+    /// voltage).
     ///
     /// # Errors
     ///
@@ -300,7 +328,9 @@ impl<I: I2c> Axp2101<I> {
     /// 1. verify the chip ID (nothing is written to an unknown device);
     /// 2. disable TS-pin measurement (no NTC on this board; otherwise the
     ///    charger refuses to charge) and enable the battery-voltage ADC;
-    /// 3. ensure BLDO1 (UART level shifter) is on;
+    /// 3. ensure BLDO1 (UART level shifter) is on; its voltage is never
+    ///    written (the PMU holds 1800 mV, `0x96 = 0x0d`, on real
+    ///    T-SIM7080G-S3 silicon);
     /// 4. switch DC3 (SIM7080G) off, then set it to 3000 mV;
     /// 5. switch BLDO2 (GNSS antenna) off, then set it to 3300 mV;
     /// 6. switch ALDO3 (microSD) off.

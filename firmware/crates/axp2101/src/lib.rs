@@ -10,7 +10,7 @@
 //! | Rail    | Load on this board                          | Policy                        |
 //! | ------- | ------------------------------------------- | ----------------------------- |
 //! | `DC1`   | ESP32-S3 core supply (3.3 V)                | **not representable**         |
-//! | `BLDO1` | ESP32-S3 ↔ SIM7080G UART level shifter      | never disabled, pinned 3.3 V  |
+//! | `BLDO1` | UART level shifter, SIM7080G side (1.8 V)   | never disabled, pinned 1.8 V  |
 //! | `DC3`   | SIM7080G main supply (3.0 V)                | voltage limited to 2.7–3.4 V  |
 //! | `BLDO2` | Active GNSS antenna (3.3 V)                 | free                          |
 //! | `ALDO3` | microSD card                                | free (off by default)         |
@@ -22,8 +22,9 @@
 //!
 //! # Driver
 //!
-//! [`driver::Axp2101`] reads chip ID, battery status and battery voltage,
-//! and performs **guarded** writes: TS-pin disable, rail enable/disable, DC3
+//! [`driver::Axp2101`] reads chip ID, battery status and battery voltage
+//! (and, read-only, any [`Register`] or the [`BringupReadback`] snapshot of
+//! the bring-up registers), and performs **guarded** writes: TS-pin disable, rail enable/disable, DC3
 //! and LDO voltages, the [`Axp2101::init_t_sim7080g_s3`] bring-up
 //! sequence, and the interrupt setup that deep sleep needs
 //! ([`Axp2101::set_irq_enable`], [`Axp2101::clear_irq_status`], over
@@ -46,6 +47,7 @@ pub mod battery;
 pub mod driver;
 pub mod irq;
 pub mod rail;
+pub mod readback;
 pub mod register;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
@@ -54,6 +56,7 @@ pub use battery::{BatteryStatus, ChargeState, decode_battery_voltage_mv};
 pub use driver::{Axp2101, Error};
 pub use irq::IrqMask;
 pub use rail::{ControllableRail, Dc3VoltageMv, LdoVoltageMv, RailError};
+pub use readback::BringupReadback;
 pub use register::Register;
 
 /// 7-bit I2C address of the AXP2101.

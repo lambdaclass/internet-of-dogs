@@ -160,6 +160,13 @@ impl RuntimeCredentials {
         self.data.apn()
     }
 
+    /// Where the credentials came from (`bench-modem-test` logs it next to
+    /// the APN it uses).
+    #[cfg(feature = "bench-modem-test")]
+    pub const fn source(&self) -> ProvisioningSource {
+        self.source
+    }
+
     /// The CA certificate file name the modem verifies the backend with
     /// (`None` for a plain `http://` development backend).
     pub fn ca_cert_name(&self) -> Option<&str> {

@@ -312,12 +312,35 @@ fn ldo_voltage_rejects_dc3_and_bldo1_changes_without_bus_traffic() {
         block_on(pmu.set_ldo_voltage(ControllableRail::Dc3, LdoVoltageMv::GNSS_ANTENNA)),
         Err(Error::Rail(RailError::NotAnLdo(ControllableRail::Dc3)))
     );
-    let low = LdoVoltageMv::new(1800).unwrap();
-    assert_eq!(
-        block_on(pmu.set_ldo_voltage(ControllableRail::Bldo1, low)),
-        Err(Error::Rail(RailError::Protected(ControllableRail::Bldo1)))
-    );
+    // BLDO1 feeds the SIM7080G's 1.8 V I/O side: 3.3 V and any lower
+    // voltage are refused.
+    for millivolts in [3300, 1200] {
+        let voltage = LdoVoltageMv::new(millivolts).unwrap();
+        assert_eq!(
+            block_on(pmu.set_ldo_voltage(ControllableRail::Bldo1, voltage)),
+            Err(Error::Rail(RailError::Protected(ControllableRail::Bldo1))),
+            "{millivolts} mV"
+        );
+    }
     assert_eq!(pmu.release().transactions(), 0);
+}
+
+#[test]
+fn bldo1_accepts_only_the_level_shifter_voltage() {
+    // Already at 1800 mV (the real board's value): nothing to write.
+    let mut pmu = pmu();
+    block_on(pmu.set_ldo_voltage(ControllableRail::Bldo1, LdoVoltageMv::LEVEL_SHIFTER)).unwrap();
+    let mut bus = pmu.release();
+    assert_eq!(bus.write_count(), 0);
+    assert_eq!(bus.register(Register::Bldo1Voltage.addr()), 0x0D);
+
+    // Elsewhere: retuned to 1800 mV, reserved bits 7:5 kept.
+    bus.set_register(Register::Bldo1Voltage.addr(), 0xA0 | 28);
+    let mut pmu = Axp2101::new(bus);
+    block_on(pmu.set_ldo_voltage(ControllableRail::Bldo1, LdoVoltageMv::LEVEL_SHIFTER)).unwrap();
+    let bus = pmu.release();
+    assert_eq!(bus.register(Register::Bldo1Voltage.addr()), 0xA0 | 13);
+    assert_eq!(bus.write_count(), 1);
 }
 
 #[test]
@@ -510,9 +533,9 @@ fn board_init_reaches_the_documented_state() {
     assert_eq!(bus.register(LDO_EN), 0x10);
     assert_eq!(bus.register(Register::Dc3Voltage.addr()), 0x80 | 102);
     assert_eq!(bus.register(Register::Bldo2Voltage.addr()), 0xE0 | 28);
-    // Untouched.
+    // Untouched: BLDO1 keeps the 1800 mV the PMU holds (`0x96 = 0x0d`).
     assert_eq!(bus.register(Register::Aldo3Voltage.addr()), 0xBC);
-    assert_eq!(bus.register(Register::Bldo1Voltage.addr()), 0x1C);
+    assert_eq!(bus.register(Register::Bldo1Voltage.addr()), 0x0D);
 
     // Order: TS first (charger), rails switched off before retuning.
     let order: Vec<(u8, u8)> = bus.writes().iter().map(|w| (w.addr, w.after)).collect();
@@ -540,6 +563,156 @@ fn board_init_is_idempotent() {
     bus.clear_log();
     let mut pmu = Axp2101::new(bus);
     block_on(pmu.init_t_sim7080g_s3()).unwrap();
+    assert_eq!(pmu.release().write_count(), 0);
+}
+
+#[test]
+fn bringup_readback_after_board_init_is_read_only_and_decodes_the_baseline() {
+    let initial = SimPmu::new();
+    let mut pmu = Axp2101::new(initial.clone());
+    block_on(pmu.init_t_sim7080g_s3()).unwrap();
+    let mut bus = pmu.release();
+    bus.clear_log();
+    let after_init = bus.clone();
+
+    let mut pmu = Axp2101::new(bus);
+    let readback = block_on(pmu.read_bringup_registers()).unwrap();
+    let bus = pmu.release();
+
+    // Read-only: one read per register, no write, nothing changed.
+    assert_eq!(bus.write_count(), 0);
+    assert_eq!(bus.transactions(), BringupReadback::REGISTERS.len());
+    assert!(!bus.dc1_violated());
+    for addr in 0..=u8::MAX {
+        assert_eq!(bus.register(addr), after_init.register(addr), "{addr:#04x}");
+    }
+    assert_power_safety(&bus, &initial);
+
+    // The raw values are the register file's.
+    for (register, value) in readback.values() {
+        assert_eq!(value, bus.register(register.addr()), "{register:?}");
+        assert_ne!(register.addr(), DC1_VOLTAGE_ADDR);
+    }
+    assert_eq!(
+        readback,
+        BringupReadback {
+            adc_channel_ctrl: 0x01,
+            ts_pin_ctrl: 0xB0,
+            dcdc_enable: 0x01,
+            dc3_voltage: 0x80 | 102,
+            ldo_enable0: 0x10,
+            aldo3_voltage: 0xBC,
+            bldo1_voltage: 0x0D,
+            bldo2_voltage: 0xE0 | 28,
+        }
+    );
+
+    // Decoded: the documented bring-up state.
+    assert!(readback.dc1_enabled());
+    assert!(!readback.rail_enabled(ControllableRail::Dc3));
+    assert!(readback.rail_enabled(ControllableRail::Bldo1));
+    assert!(!readback.rail_enabled(ControllableRail::Bldo2));
+    assert!(!readback.rail_enabled(ControllableRail::Aldo3));
+    assert_eq!(readback.rail_millivolts(ControllableRail::Dc3), Some(3000));
+    assert_eq!(
+        readback.rail_millivolts(ControllableRail::Bldo1),
+        Some(1800)
+    );
+    assert_eq!(
+        readback.rail_millivolts(ControllableRail::Bldo2),
+        Some(3300)
+    );
+    assert_eq!(
+        readback.rail_millivolts(ControllableRail::Aldo3),
+        Some(3300)
+    );
+    assert!(!readback.ts_measurement_enabled());
+    assert!(readback.battery_voltage_measurement_enabled());
+    assert!(
+        readback.matches_baseline(),
+        "{:?}",
+        readback.baseline_checks()
+    );
+}
+
+#[test]
+fn bringup_readback_reports_the_untidy_power_on_state() {
+    let mut pmu = pmu();
+    let readback = block_on(pmu.read_bringup_registers()).unwrap();
+    assert_eq!(pmu.release().write_count(), 0);
+    assert!(readback.dc1_enabled());
+    // Modem left powered at 3400 mV, level shifter off, GNSS antenna on at
+    // 1800 mV, TS measurement on: every one is a baseline deviation.
+    assert!(readback.rail_enabled(ControllableRail::Dc3));
+    assert_eq!(readback.rail_millivolts(ControllableRail::Dc3), Some(3400));
+    assert!(!readback.rail_enabled(ControllableRail::Bldo1));
+    assert!(readback.rail_enabled(ControllableRail::Bldo2));
+    assert_eq!(
+        readback.rail_millivolts(ControllableRail::Bldo2),
+        Some(1800)
+    );
+    assert!(readback.ts_measurement_enabled());
+    assert!(!readback.battery_voltage_measurement_enabled());
+    assert!(!readback.matches_baseline());
+    let failed: Vec<&str> = readback
+        .baseline_checks()
+        .into_iter()
+        .filter(|&(_, holds)| !holds)
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            "BLDO1 on",
+            "DC3 off",
+            "DC3 = 3000 mV",
+            "BLDO2 off",
+            "BLDO2 = 3300 mV",
+            "ALDO3 off",
+            "TS ADC off",
+            "TS pin = external input",
+            "VBAT ADC on",
+        ]
+    );
+}
+
+#[test]
+fn bringup_readback_follows_rail_switching() {
+    let mut pmu = pmu();
+    block_on(pmu.init_t_sim7080g_s3()).unwrap();
+    block_on(pmu.set_rail_enabled(ControllableRail::Dc3, true)).unwrap();
+    block_on(pmu.set_rail_enabled(ControllableRail::Bldo2, true)).unwrap();
+    let readback = block_on(pmu.read_bringup_registers()).unwrap();
+    assert!(readback.rail_enabled(ControllableRail::Dc3));
+    assert!(readback.rail_enabled(ControllableRail::Bldo2));
+    assert!(readback.dc1_enabled());
+    assert!(!readback.matches_baseline());
+}
+
+#[test]
+fn read_register_reads_without_writing() {
+    let mut pmu = pmu();
+    for register in BringupReadback::REGISTERS {
+        let expected = SimPmu::new().register(register.addr());
+        assert_eq!(block_on(pmu.read_register(register)), Ok(expected));
+    }
+    assert_eq!(
+        block_on(pmu.read_register(Register::ChipId)),
+        Ok(crate::CHIP_ID)
+    );
+    let mut bus = pmu.release();
+    assert_eq!(bus.write_count(), 0);
+
+    bus.set_bus_failure(true);
+    let mut pmu = Axp2101::new(bus);
+    assert_eq!(
+        block_on(pmu.read_register(Register::DcdcEnable)),
+        Err(Error::Bus(ErrorKind::Other))
+    );
+    assert_eq!(
+        block_on(pmu.read_bringup_registers()),
+        Err(Error::Bus(ErrorKind::Other))
+    );
     assert_eq!(pmu.release().write_count(), 0);
 }
 

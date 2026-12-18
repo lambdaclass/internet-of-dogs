@@ -18,7 +18,8 @@ pub const DC1_ENABLE_MASK: u8 = 1 << 0;
 pub enum ControllableRail {
     /// SIM7080G main supply.
     Dc3,
-    /// ESP32-S3 ↔ SIM7080G UART level shifter. Must stay on.
+    /// SIM7080G (1.8 V) side of the ESP32-S3 ↔ SIM7080G UART level shifter.
+    /// Must stay on, at [`LdoVoltageMv::LEVEL_SHIFTER`].
     Bldo1,
     /// Active GNSS antenna supply.
     Bldo2,
@@ -85,9 +86,11 @@ impl ControllableRail {
     }
 
     /// Checks that `voltage` may be applied to this rail: it must be an LDO,
-    /// and BLDO1 (the level shifter, which must match the ESP32-S3's 3.3 V
-    /// I/O) is pinned at [`LdoVoltageMv::LEVEL_SHIFTER`], since a low voltage
-    /// would disable it as surely as switching it off.
+    /// and BLDO1 is pinned at [`LdoVoltageMv::LEVEL_SHIFTER`] (1800 mV).
+    /// BLDO1 feeds the modem side of the UART level shifter, which must
+    /// match the SIM7080G's 1.8 V I/O domain: a lower voltage would disable
+    /// the shifter as surely as switching it off, and 3.3 V would put the
+    /// modem-side UART lines outside that domain.
     ///
     /// # Errors
     ///
@@ -208,8 +211,12 @@ impl LdoVoltageMv {
     pub const GNSS_ANTENNA: Self = Self(3300);
     /// microSD supply (ALDO3).
     pub const SD_CARD: Self = Self(3300);
-    /// UART level shifter supply (BLDO1): the ESP32-S3 I/O voltage.
-    pub const LEVEL_SHIFTER: Self = Self(3300);
+    /// UART level shifter supply (BLDO1): the SIM7080G's 1.8 V I/O voltage,
+    /// on the modem side of the shifter (the ESP32-S3 side runs at 3.3 V).
+    /// Confirmed on a LILYGO T-SIM7080G-S3 by register readback
+    /// (`0x96 = 0x0d`, LDO code 13): firmware never writes `0x96`, so this
+    /// is the value the PMU holds at power-on.
+    pub const LEVEL_SHIFTER: Self = Self(1800);
 
     /// Validates `millivolts` against the LDO range and 100 mV grid.
     ///
@@ -406,6 +413,10 @@ mod tests {
     #[test]
     fn ldo_voltage_codes() {
         assert_eq!(LdoVoltageMv::GNSS_ANTENNA.code(), 28);
+        // Real AXP2101 readback on the T-SIM7080G-S3: `0x96 = 0x0d`.
+        assert_eq!(LdoVoltageMv::LEVEL_SHIFTER.millivolts(), 1800);
+        assert_eq!(LdoVoltageMv::LEVEL_SHIFTER.code(), 0x0D);
+        assert_eq!(LdoVoltageMv::LEVEL_SHIFTER.register_value(0x00), 0x0D);
         assert_eq!(LdoVoltageMv::new(500).map(LdoVoltageMv::code), Ok(0));
         assert_eq!(LdoVoltageMv::new(3500).map(LdoVoltageMv::code), Ok(30));
         assert!(LdoVoltageMv::new(400).is_err());
@@ -422,13 +433,29 @@ mod tests {
             ControllableRail::Dc3.check_ldo_voltage(v3300),
             Err(RailError::NotAnLdo(ControllableRail::Dc3))
         );
-        assert_eq!(ControllableRail::Bldo1.check_ldo_voltage(v3300), Ok(()));
+        // BLDO1 is pinned at the SIM7080G's 1.8 V I/O voltage: 3.3 V (the
+        // old, wrong assumption) and every other voltage are refused.
+        assert_eq!(ControllableRail::Bldo1.check_ldo_voltage(v1800), Ok(()));
         assert_eq!(
-            ControllableRail::Bldo1.check_ldo_voltage(v1800),
+            ControllableRail::Bldo1.check_ldo_voltage(LdoVoltageMv::LEVEL_SHIFTER),
+            Ok(())
+        );
+        assert_eq!(
+            ControllableRail::Bldo1.check_ldo_voltage(v3300),
             Err(RailError::Protected(ControllableRail::Bldo1))
         );
+        for mv in (LdoVoltageMv::MIN_MV..=LdoVoltageMv::MAX_MV).step_by(100) {
+            let voltage = LdoVoltageMv::new(mv).unwrap();
+            assert_eq!(
+                ControllableRail::Bldo1.check_ldo_voltage(voltage).is_ok(),
+                mv == 1800,
+                "{mv} mV"
+            );
+        }
         assert_eq!(ControllableRail::Bldo2.check_ldo_voltage(v1800), Ok(()));
+        assert_eq!(ControllableRail::Bldo2.check_ldo_voltage(v3300), Ok(()));
         assert_eq!(ControllableRail::Aldo3.check_ldo_voltage(v1800), Ok(()));
+        assert_eq!(ControllableRail::Aldo3.check_ldo_voltage(v3300), Ok(()));
     }
 
     #[test]

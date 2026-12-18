@@ -440,6 +440,7 @@ At boot the pending set is logged and cleared again.
 | `bench-panic-test` | A press-and-release of the user button panics, so the handler, the RTC record and the breaker can be watched. With `bench-deep-sleep`, a button wake panics once the button is released (GPIO0 is a strapping pin, so the chip never resets while it is held). Three presses within two minutes trip the breaker. Only this feature allows `clippy::panic`, on that one function. |
 | `bench-wdt-test` (M6) | In bench mode, a press-and-release of the user button hangs the main task in a spin loop that feeds nothing (log: `bench-wdt-test: inducing hang to test hardware watchdog`). The phase watchdog resets the chip within 45 s. The next boot reports a `CoreMwdt0` reset and counts it as `WDT_RESET`, with the `RtcState` intact. The hang starts only after the release (strapping pin); a button held for 10 s cancels it. |
 | `bench-ota-rollback-test` (M6) | **Any build, provisioned or not.** The OTA boot gate always fails: the running image is marked `Invalid` and the chip resets into the other slot, if `otadata` holds a bootable entry for it (see [OTA](#dual-slot-ota-with-automatic-rollback)). Never ship it: it rejects every image it runs on. |
+| `bench-modem-test` | **Any build, provisioned or not** (PMU required). Once per boot, after the OTA gate, a live hardware diagnostic (`src/modem_diag.rs`). **PMU:** the eight registers `init_t_sim7080g_s3` configures (`0x30`, `0x50`, `0x80`, `0x84`, `0x90`, `0x94`, `0x96`, `0x97`) are read back (plain reads, `Axp2101::read_bringup_registers`), logged raw and decoded, and checked against `BringupReadback::baseline_checks`: DC1 on, BLDO1 on at 1800 mV, DC3 off and preset to 3000 mV, BLDO2 off and preset to 3300 mV, ALDO3 off, TS ADC off with the TS pin in external-input mode, VBAT ADC on. This runs after bring-up and again after the modem is powered off. **Cellular and SIM:** the SIM7080G is powered with the driver's own timing (`ModemConfig::DEFAULT`), and the time until `AT` answers is logged. Then come model and firmware (`AT+CGMM`, `AT+CGMR`), `AT+CFUN?`, `AT+CPIN?` (up to 5 attempts), LTE-M + NB-IoT (`AT+CNMP=38`, `AT+CMNB=3`), `AT+CEREG=2` and the bands (`AT+CBANDCFG?`). Registration is polled every 3 s for up to 60 s (`AT+CEREG?`, `AT+CSQ`, `AT+CPSI?`), followed by the operator and network APN (`AT+COPS?`, `AT+CGNAPN`). Once registered, a PDP round trip uses the provisioned APN, or the network's without provisioning (`AT+CNCFG`, `AT+CNACT=0,1`, `+APP PDP: 0,ACTIVE`, `AT+CNACT?`, `AT+CNACT=0,0`). **GNSS, RF-exclusive:** every PDP context is closed and cellular RF is switched off (`AT+CFUN=0`). GNSS starts only after `AT+CFUN?` confirms it: `BLDO2` on, then `AT+CGNSPWR=1`. `AT+CGNSINF` is polled every 2 s for up to 120 s (TTFF, satellites in view, C/N0), plus two confirming samples after a first fix, then `AT+CGNSPWR=0` and `BLDO2` off. **Power-off:** `AT+CPOWD=1`, then the rails off. Every AT command is logged with its elapsed time. It never logs the token, IMEI, ICCID or IMSI. Then bench mode, never a wake or a deep sleep. Both watchdog layers are fed throughout. First hardware run: [docs/hardware-modem-diagnostic.md](../docs/hardware-modem-diagnostic.md). |
 
 ```sh
 # inside the toolchain container (see below), from the board directory
@@ -447,6 +448,7 @@ cargo build --release --locked --features bench-deep-sleep
 cargo build --release --locked --features bench-deep-sleep,bench-panic-test
 cargo build --release --locked --features bench-wdt-test
 cargo build --release --locked --features bench-ota-rollback-test
+cargo build --release --locked --features bench-modem-test
 ```
 
 The USB-Serial-JTAG console disconnects during deep sleep. A monitor that
@@ -962,7 +964,9 @@ through one private read-modify-write function. It can only address a
 `Register` variant, so DC1's voltage register `0x82` is unreachable. It refuses a `0x80` value whose DC1 bit differs from
 the value just read, and it skips writes that would not change anything.
 Policy checks run before any I2C traffic: BLDO1 cannot be disabled, DC3
-takes no LDO voltage, and BLDO1 stays at 3.3 V.
+takes no LDO voltage, and BLDO1 stays at 1.8 V (`LdoVoltageMv::LEVEL_SHIFTER`,
+the SIM7080G's I/O voltage; a real board reads `0x96 = 0x0d`, see
+[docs/hardware-modem-diagnostic.md](../docs/hardware-modem-diagnostic.md)).
 
 | Method | Effect |
 | --- | --- |
@@ -972,6 +976,7 @@ takes no LDO voltage, and BLDO1 stays at 3.3 V.
 | `set_rail_enabled` | Flip exactly one enable bit |
 | `set_dc3_voltage` | `0x84` code `88 + (mV − 1600) / 100`, preserving reserved bit 7 |
 | `set_ldo_voltage` | ALDO3/BLDO1/BLDO2 code `(mV − 500) / 100`, preserving bits 7:5 |
+| `read_register` / `read_bringup_registers` | Read-only: one `Register`, or a `BringupReadback` of the eight registers `init_t_sim7080g_s3` configures, decoded (rail enables and millivolts, TS and VBAT ADC) and checked by `baseline_checks` |
 | `init_t_sim7080g_s3` (alias `init_board_defaults`) | See the steps below |
 | `set_irq_enable(IrqMask)` | Writes INTEN1..3 (`0x40`–`0x42`) to exactly the mask, through the guarded path (unchanged registers are not rewritten) |
 | `irq_enabled` / `irq_status` | One 3-byte read of INTEN1..3 / INTSTS1..3 (`0x48`–`0x4A`); reading does not clear |
@@ -981,7 +986,8 @@ takes no LDO voltage, and BLDO1 stays at 3.3 V.
 
 1. Verify the chip ID. An unknown device gets no writes at all.
 2. Disable TS-pin measurement and enable the VBAT ADC.
-3. Turn BLDO1 on.
+3. Turn BLDO1 on. Its voltage is not written: the PMU holds 1800 mV
+   (`0x96 = 0x0d` on a real board).
 4. Turn DC3 off, then set it to 3000 mV.
 5. Turn BLDO2 off, then set it to 3300 mV.
 6. Turn ALDO3 off.
@@ -1057,7 +1063,7 @@ checks that the peripherals it claims match the map.
 | Rail | Load | Setting | Firmware policy |
 | --- | --- | --- | --- |
 | DC1 | ESP32-S3 core | 3.3 V | **Never modify or disable.** Not representable in `axp2101::ControllableRail`. Shares enable register `0x80` with DC3; RMW helpers change exactly one bit (tested exhaustively). |
-| BLDO1 | ESP32-S3 ↔ SIM7080G UART level shifter | 3.3 V | Must stay on: disabling, or setting any other voltage, returns `RailError::Protected` without I2C traffic. |
+| BLDO1 | ESP32-S3 ↔ SIM7080G UART level shifter, SIM7080G (1.8 V I/O) side | 1.8 V (`0x96 = 0x0d`, read back from a real board; the firmware never writes it) | Must stay on: disabling, or setting any other voltage (3.3 V included), returns `RailError::Protected` without I2C traffic. |
 | DC3 | SIM7080G main supply | 3000 mV (range 2700–3400 mV) | `Dc3VoltageMv` rejects anything outside the window or off the 100 mV grid. |
 | BLDO2 | Active GNSS antenna | 3300 mV | Required for GNSS fixes. |
 | ALDO3 | microSD card | off | Off by default. |
@@ -1137,7 +1143,7 @@ fails, or a VOPR invariant breaks. The test suites (552 tests, 55 of them
 | `storage/tests/config_power_loss.rs` | M5: `DeviceConfig`, `ProvisioningData`, a chunked CA certificate (1 to 8 chunks, rotations, identical re-saves) and its sync record side by side on four 4 KiB pages; a power cut at every write and erase of every save and removal, in all three tear modes, with 1- and 4-byte reads. Each record ends up old or new, a certificate never fails its SHA-256 check, nothing needs a format, and the store keeps working | 2 × 906 replays |
 | `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing and fix gates; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction; M5: `ModemSession::provision_ca_cert` from off, cellular and GNSS, bad input refused with no AT traffic, soft recovery after an AT failure, a hung modem power-cycled, a dead one parked off; M6: streaming `GET` of a multi-chunk binary image past the scan cap, byte-at-a-time reads and URCs, a static body into a `SliceSink`, an oversized body refused before reading, a sink that stops early, a PDP drop and a failed read mid-download, a corrupted byte delivered as such, invalid input refused before any I/O; `ModemSession::http_get_stream` from off and from GNSS, oversized, a PDP drop recovered by the next attempt, a modem hung mid-download power-cycled back to `Idle`, a bad path with no AT traffic); 18 of them `proptest` | 170 + 7 doctests (4 `compile_fail`) |
 | `sim7080g/tests/protocol_vectors.rs` | The shared protocol vectors: exact bytes of every single and batch request vector (and the packed count), batch constants, the empty batch; `ConfigExtractor` on every upload response (whole, 7- and 1-byte chunks) and the exact `ConfigParseError` of every refused one; `parse_device_config_json` on every config and tracking mode; out-of-range fixes the firmware cannot even construct | 11 |
-| `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 42 + 1 doctest |
+| `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, BLDO1 pinned at 1800 mV (3300 mV refused), bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; the bring-up readback (read-only, DC3 and LDO decoders against the encoders, every baseline check, the register values read from a real board); `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 53 + 1 doctest |
 | `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`), and M5 provisioning (`tests/provisioning.rs`: the `provision` and `inspect-config` binary, every argument error, a flash-provisioned collar syncing its CA once and uploading with the flash token, a full console session, and every rendering, each asserting that neither the token nor any piece of it is printed); M6 (`tests/ota.rs`): an update downloaded over the simulated modem, verified, activated, confirmed and kept, and refused while the running image is unconfirmed; a failed gate rolled back; an image that hangs before its gate aborted after the watchdog reset; bad downloads (a `404`, bad magic, wrong SHA-256, oversized, a PDP drop, a byte corrupted in transit) never touching `otadata`; a bit flipped in flash failing the read-back; watchdog and brown-out resets keeping the `RtcState`, the queue and the `ConfigStore`; a brown-out torn into a queue write | 16 + 8 + 5 + 2 + 10 + 6 + 7 |
 | `host-sim` VOPR (`src/vopr/`, `tests/vopr_mock.rs`) | Library units (cargo reports them together with the 16 above, 34 in all): SHA-256 against the NIST vectors (empty, `abc`, 448-bit, one million `a`), xoshiro256** determinism and ranges, schedule determinism, geofence clearance, battery threshold crossings, patch validity, the proxy's batch parsing and passthrough, storm and drop actions over a real socket, oracle rules (stale points raise no alert, every transition one alert, unexplained disappearance and config regressions caught), CLI parsing. Integration (`tests/vopr_mock.rs`): all five profiles pass against the mock with their fault classes exercised; same seed, same trace hash; different seeds, different hashes; the oracle rejects injected violations (missing, fabricated and duplicate rows, a changed payload, a stored malformed fix, a regressed `config_version`, missing, duplicate and retyped alerts); the concurrency smoke; a failure prints its seed and replay command | 18 + 6 |
 
@@ -1613,8 +1619,8 @@ The bench feature images (see
 the same toolchain, with
 `cargo clippy --release --locked --features bench-deep-sleep -- -D warnings`
 and `cargo build --release --locked --features bench-deep-sleep` (likewise
-`bench-deep-sleep,bench-panic-test`, `bench-wdt-test` and
-`bench-ota-rollback-test`).
+`bench-deep-sleep,bench-panic-test`, `bench-wdt-test`,
+`bench-ota-rollback-test` and `bench-modem-test`).
 
 M6 sizes (`espflash save-image`, `app0` is 3,145,728 B):
 

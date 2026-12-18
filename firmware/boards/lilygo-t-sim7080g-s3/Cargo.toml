@@ -77,6 +77,13 @@ bench-wdt-test = []
 # running image `Invalid` and resets into the previous slot, to demonstrate
 # automatic rollback on hardware. Never ship it: it rolls back every image.
 bench-ota-rollback-test = []
+# Any build, provisioned or not: once per boot, a live diagnostic of the real
+# hardware (`src/modem_diag.rs`): AXP2101 register readback, SIM7080G
+# power-on, SIM / LTE-M registration / PDP with the provisioned APN, then
+# (cellular RF off first) a GNSS fix attempt, and a graceful modem power-off.
+# The board then stays in bench mode (heartbeat + USB console, no wake, no
+# deep sleep). Logs no token, IMEI, ICCID or IMSI. Never ship it.
+bench-modem-test = []
 
 [profile.dev]
 # Unoptimised Xtensa code is too slow and too large to be useful on target.

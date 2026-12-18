@@ -10,6 +10,14 @@
 //! with a PDP drop part-way through the download or a corrupted byte on
 //! demand.
 //!
+//! Cellular RF (`AT+CFUN`) is modelled like a real SIM7080G
+//! (`1951B17SIM7080`): the modem boots at `+CFUN: 1`; `AT+CFUN=0` powers
+//! the SIM down (`+CPIN: NOT READY` before `OK`) and drops registration and
+//! any PDP context; `AT+CFUN=1` powers it up again, after an optional
+//! re-initialisation delay ([`SimConfig::sim_reinit_ms`]). LTE and GNSS
+//! share one RF front end, so while cellular RF is on, a running GNSS engine
+//! never gets a fix ([`SimStats::starved_gnss_polls`]).
+//!
 //! It powers the driver's host tests, `tools/host-sim`, and the on-target
 //! self-test (which proves that the whole driver links and runs on the
 //! Xtensa target without touching the real modem). It is `no_std`,
@@ -177,6 +185,11 @@ pub struct SimConfig {
     pub interleave_urc: Option<&'static str>,
     /// `AT+CPIN?` answers `READY` (otherwise `+CME ERROR: 10`).
     pub sim_ready: bool,
+    /// After `AT+CFUN=1` switches cellular RF back on from `+CFUN: 0`, the
+    /// SIM re-initialises for this many virtual milliseconds. Meanwhile
+    /// `AT+CPIN?` answers, in turn, `+CME ERROR: 14` (SIM busy),
+    /// `+CPIN: NOT READY` and `+CME ERROR: 10`. `0`: ready at once.
+    pub sim_reinit_ms: u32,
     /// `AT+CEREG?` polls answering "searching" before registration.
     pub registration_polls: u32,
     /// Final `+CEREG` stat (1 home, 5 roaming, 3 denied).
@@ -184,7 +197,7 @@ pub struct SimConfig {
     /// `+CSQ` rssi code.
     pub csq: u8,
     /// `+CGNSINF` bodies returned in turn once GNSS runs with the antenna
-    /// powered; the last one repeats.
+    /// powered and cellular RF off (`AT+CFUN=0`); the last one repeats.
     pub gnss_reports: &'static [&'static str],
     /// Status of every HTTP request (unless [`SimModem::set_http_response`]
     /// overrides it).
@@ -221,6 +234,7 @@ impl SimConfig {
         faults: &[],
         interleave_urc: None,
         sim_ready: true,
+        sim_reinit_ms: 0,
         registration_polls: 1,
         registration_stat: 1,
         csq: 20,
@@ -259,6 +273,13 @@ pub struct SimStats {
     pub dc3_off_events: u32,
     /// `BLDO2` off -> on transitions.
     pub antenna_on_events: u32,
+    /// `BLDO2` off -> on transitions while cellular RF was on
+    /// (`+CFUN: 1`), i.e. before `AT+CFUN=0`.
+    pub antenna_on_with_cellular_rf: u32,
+    /// `AT+CGNSINF` polls of a running engine with a powered antenna that
+    /// answered "no fix" only because cellular RF was on: the shared RF
+    /// front end starved the GNSS receiver.
+    pub starved_gnss_polls: u32,
     /// Command lines received.
     pub commands: u32,
     /// HTTP requests issued (`AT+SHREQ`).
@@ -290,6 +311,9 @@ pub struct SimSnapshot {
     pub hung: bool,
     /// GNSS engine on.
     pub gnss_on: bool,
+    /// Cellular functionality (`+CFUN: <fun>`): `1` cellular RF on (the
+    /// state after boot), `0` off.
+    pub cfun: u8,
     /// PDP context 0 active.
     pub pdp_active: bool,
     /// HTTP session open.
@@ -376,6 +400,13 @@ struct SimCore {
     hung: bool,
     echo: bool,
     gnss_on: bool,
+    /// `+CFUN: <fun>`.
+    cfun: u8,
+    /// Virtual time from which `AT+CPIN?` answers `READY` again after
+    /// `AT+CFUN=1`.
+    sim_ready_at_ms: u64,
+    /// `AT+CPIN?` polls answered "not ready" since the last `AT+CFUN=1`.
+    sim_busy_polls: u32,
     pdp_active: bool,
     http_connected: bool,
     /// Method of the last answered `AT+SHREQ`.
@@ -414,6 +445,9 @@ impl SimCore {
             hung: config.start_running && !matches!(config.hang, Hang::None),
             echo: true,
             gnss_on: false,
+            cfun: 1,
+            sim_ready_at_ms: 0,
+            sim_busy_polls: 0,
             pdp_active: false,
             http_connected: false,
             http_method: None,
@@ -439,6 +473,8 @@ impl SimCore {
                 dc3_on_events: 0,
                 dc3_off_events: 0,
                 antenna_on_events: 0,
+                antenna_on_with_cellular_rf: 0,
+                starved_gnss_polls: 0,
                 commands: 0,
                 http_requests: 0,
                 cert_bytes: 0,
@@ -458,6 +494,7 @@ impl SimCore {
             running: self.running,
             hung: self.hung,
             gnss_on: self.gnss_on,
+            cfun: self.cfun,
             pdp_active: self.pdp_active,
             http_connected: self.http_connected,
             now_ms: self.now_ms,
@@ -474,6 +511,9 @@ impl SimCore {
     const fn reset_volatile(&mut self) {
         self.echo = true;
         self.gnss_on = false;
+        self.cfun = 1;
+        self.sim_ready_at_ms = 0;
+        self.sim_busy_polls = 0;
         self.pdp_active = false;
         self.http_connected = false;
         self.cereg_polls = 0;
@@ -545,6 +585,9 @@ impl SimCore {
         }
         if enabled && !self.antenna {
             self.stats.antenna_on_events += 1;
+            if self.running && self.cfun != 0 {
+                self.stats.antenna_on_with_cellular_rf += 1;
+            }
         }
         self.antenna = enabled;
         Ok(())
@@ -701,13 +744,27 @@ impl SimCore {
                 self.ok();
             }
             "AT+CGNSINF" => self.cgnsinf(),
-            "AT+CPIN?" => {
-                if self.config.sim_ready {
-                    self.info(format_args!("+CPIN: READY"));
-                    self.ok();
-                } else {
-                    self.info(format_args!("+CME ERROR: 10"));
+            "AT+CFUN=0" => self.cellular_rf_off(),
+            "AT+CFUN=1" => {
+                if self.cfun == 0 {
+                    self.cfun = 1;
+                    self.sim_ready_at_ms = self
+                        .now_ms
+                        .saturating_add(u64::from(self.config.sim_reinit_ms));
+                    self.sim_busy_polls = 0;
                 }
+                self.ok();
+            }
+            "AT+CFUN?" => {
+                let cfun = self.cfun;
+                self.info(format_args!("+CFUN: {cfun}"));
+                self.ok();
+            }
+            "AT+CPIN?" => self.cpin(),
+            "AT+CEREG?" if self.cfun == 0 => {
+                // No cellular RF: not registered, not searching.
+                self.info(format_args!("+CEREG: 0,0"));
+                self.ok();
             }
             "AT+CEREG?" => {
                 let stat = if self.cereg_polls < self.config.registration_polls {
@@ -735,7 +792,8 @@ impl SimCore {
                 self.ok();
             }
             "AT+CNACT=0,1" => {
-                let registered = self.cereg_polls > self.config.registration_polls
+                let registered = self.cfun != 0
+                    && self.cereg_polls > self.config.registration_polls
                     && matches!(self.config.registration_stat, 1 | 5);
                 if self.pdp_active || !registered {
                     self.error();
@@ -826,12 +884,60 @@ impl SimCore {
         }
     }
 
+    /// `AT+CFUN=0`: cellular RF off. The SIM is powered down (a real
+    /// SIM7080G prints `+CPIN: NOT READY` before `OK`), registration is
+    /// lost and an active PDP context is dropped. Already off: `OK` alone.
+    fn cellular_rf_off(&mut self) {
+        if self.cfun == 0 {
+            self.ok();
+            return;
+        }
+        self.cfun = 0;
+        self.cereg_polls = 0;
+        self.http_connected = false;
+        let pdp_was_active = core::mem::replace(&mut self.pdp_active, false);
+        self.info(format_args!("+CPIN: NOT READY"));
+        self.ok();
+        if pdp_was_active {
+            self.info(format_args!("+APP PDP: 0,DEACTIVE"));
+        }
+    }
+
+    /// `AT+CPIN?`: `+CME ERROR: 10` without a SIM or with cellular RF off,
+    /// a SIM still re-initialising after `AT+CFUN=1` (see
+    /// [`SimConfig::sim_reinit_ms`]), otherwise `READY`.
+    fn cpin(&mut self) {
+        if !self.config.sim_ready || self.cfun == 0 {
+            self.info(format_args!("+CME ERROR: 10"));
+        } else if self.now_ms < self.sim_ready_at_ms {
+            let poll = self.sim_busy_polls;
+            self.sim_busy_polls = poll.saturating_add(1);
+            match poll % 3 {
+                0 => self.info(format_args!("+CME ERROR: 14")),
+                1 => {
+                    self.info(format_args!("+CPIN: NOT READY"));
+                    self.ok();
+                }
+                _ => self.info(format_args!("+CME ERROR: 10")),
+            }
+        } else {
+            self.info(format_args!("+CPIN: READY"));
+            self.ok();
+        }
+    }
+
     fn cgnsinf(&mut self) {
         let reports = self.config.gnss_reports;
         let mut report = [0_u8; SIM_GNSS_REPORT_CAPACITY];
+        let starved = self.gnss_on && self.antenna && self.cfun != 0;
+        if starved {
+            self.stats.starved_gnss_polls += 1;
+        }
         let body = if !self.gnss_on {
             "0,,,,,,,,,,,,,,,,,,,,"
-        } else if !self.antenna {
+        } else if !self.antenna || starved {
+            // No antenna, or cellular RF holding the shared RF front end:
+            // the engine runs but never fixes.
             NO_FIX_CGNSINF
         } else if let Some(len) = self.gnss_report {
             let src = self.gnss_buf.get(..len).unwrap_or(&[]);
@@ -1043,6 +1149,7 @@ impl SimModem {
                 running: false,
                 hung: false,
                 gnss_on: false,
+                cfun: 0,
                 pdp_active: false,
                 http_connected: false,
                 now_ms: 0,
@@ -1095,9 +1202,10 @@ impl SimModem {
     }
 
     /// Makes `AT+CGNSINF` answer `report` (the text after `+CGNSINF: `)
-    /// while the engine runs with the antenna powered, instead of
-    /// [`SimConfig::gnss_reports`]. Returns `false`, changing nothing, if it
-    /// exceeds [`SIM_GNSS_REPORT_CAPACITY`] or contains a line break.
+    /// while the engine runs with the antenna powered and cellular RF off,
+    /// instead of [`SimConfig::gnss_reports`]. Returns `false`, changing
+    /// nothing, if it exceeds [`SIM_GNSS_REPORT_CAPACITY`] or contains a
+    /// line break.
     pub fn set_gnss_report(&self, report: &str) -> bool {
         if report.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
             return false;

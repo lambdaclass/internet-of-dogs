@@ -21,6 +21,12 @@ const SOFT_PROBES: u8 = 3;
 /// Upper bound on late lines drained after a cancelled command.
 const MAX_DRAIN_LINES: u8 = 32;
 
+/// Smallest deadline given to `AT+CFUN=<fun>`: the SIM7080 manual allows up
+/// to 10 s, which covers an LTE detach over a weak signal. A real SIM7080G
+/// (`1951B17SIM7080`) answered `AT+CFUN=0` in 425 ms and 529 ms
+/// (`docs/hardware-modem-diagnostic.md`).
+pub(crate) const CFUN_TIMEOUT_MS: u32 = 10_000;
+
 /// Timing and behaviour of the modem driver. All durations in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ModemConfig {
@@ -518,7 +524,9 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     /// The RF is then normalised to the [`Idle`] invariants: GNSS engine off
     /// (`AT+CGNSPWR=0`) when coming from [`GnssActive`], HTTP and PDP closed
     /// when coming from [`CellularActive`] (both best effort after a soft
-    /// recovery; implied by a reboot), and the GNSS antenna rail off.
+    /// recovery; implied by a reboot), and the GNSS antenna rail off. The
+    /// cellular RF setting (`AT+CFUN`) is left as it is (a reboot restores
+    /// `+CFUN: 1`): the next RF transition sets it anyway.
     ///
     /// # Errors
     ///
@@ -620,6 +628,26 @@ impl<T: Transport, C: ModemControl> Modem<T, C, PoweredOff> {
 }
 
 impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
+    /// Switches the cellular RF on (`AT+CFUN=1`) or off (`AT+CFUN=0`), with
+    /// a deadline of at least [`CFUN_TIMEOUT_MS`].
+    ///
+    /// The SIM7080G has one RF front end for LTE and GNSS. It boots with
+    /// cellular RF on (`+CFUN: 1`) and starts scanning for LTE at once,
+    /// which starves the GNSS receiver. [`Modem::start_gnss`] therefore
+    /// turns cellular RF off first, and [`Modem::attach_cellular`] turns it
+    /// back on. `Idle` does not fix the setting, so each of the two
+    /// transitions sets it explicitly; both commands are idempotent.
+    ///
+    /// `AT+CFUN=0` powers the SIM down: a real SIM7080G (`1951B17SIM7080`)
+    /// prints `+CPIN: NOT READY` before its `OK`. The line is neither the
+    /// final result nor a recognised URC, so the AT engine drops it.
+    pub(crate) async fn set_cellular_rf(&mut self, on: bool) -> Result<(), ModemError> {
+        let command: &[u8] = if on { b"AT+CFUN=1" } else { b"AT+CFUN=0" };
+        let timeout_ms = self.config.command_timeout_ms.max(CFUN_TIMEOUT_MS);
+        self.exec(command, timeout_ms, Info::Ignore, &mut |_| {})
+            .await
+    }
+
     /// Shuts the modem down: `AT+CPOWD=1`, a bounded wait for
     /// `NORMAL POWER DOWN`, then `BLDO2`, PWRKEY and `DC3` off.
     ///

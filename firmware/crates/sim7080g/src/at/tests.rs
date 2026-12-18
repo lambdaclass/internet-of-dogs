@@ -181,6 +181,33 @@ fn info_any_passes_unprefixed_lines_but_not_urcs() {
 }
 
 #[test]
+fn cfun0_sim_power_down_line_before_ok_is_dropped() {
+    // A real SIM7080G (`1951B17SIM7080`) answering `AT+CFUN=0`, then the
+    // `+CEREG: 0` URC that followed it, and the next command's `OK`.
+    for chunk in [1, 3, 64] {
+        let mut engine = AtEngine::new();
+        let mut script = Script::new(
+            b"\r\n+CPIN: NOT READY\r\n\r\nOK\r\n\r\n+CEREG: 0\r\n\r\nOK\r\n",
+            chunk,
+        );
+        let (result, lines) = run(&mut engine, &mut script, "AT+CFUN=0", Info::Ignore);
+        assert_eq!(result, Ok(()), "chunk {chunk}");
+        assert!(lines.is_empty(), "chunk {chunk}");
+        assert_eq!(engine.urcs().count, 0, "neither an error nor a URC");
+        assert!(!engine.is_stale());
+
+        // The late URC is recorded by the next command without disturbing it.
+        let (result, _) = run(&mut engine, &mut script, "AT+CGNSPWR=1", Info::Ignore);
+        assert_eq!(result, Ok(()), "chunk {chunk}");
+        let urcs = engine.urcs();
+        assert_eq!(urcs.registration, Some(RegistrationStatus::NotSearching));
+        assert_eq!(urcs.count, 1);
+    }
+    // Not to be mistaken for the `+CPIN: READY` URC.
+    assert_eq!(Urc::parse("+CPIN: NOT READY"), None);
+}
+
+#[test]
 fn echo_and_boot_garbage_are_dropped() {
     let mut engine = AtEngine::new();
     let mut script = Script::new(

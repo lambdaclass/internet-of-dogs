@@ -71,7 +71,7 @@ Worked conversions used throughout:
 | `RtcState` (`rtc_state.rs`) | `ENCODED_LEN` 59 B plus CRC32; 3 panics within 120 s cause a 900 s sleep | Boot-path work; the boot-loop guard |
 | `run_wake_cycle` (`cycle.rs`) | The warm timeout applies whenever `RtcState::last_fix` is set. The queue is flushed only if the backoff has expired and the queue is not empty. Critical tier: one last-gasp fix on entry, then GNSS is skipped and at most 1 request is sent per wake. `MAX_BATCH_FIXES` 8. | Which phases run on each wake |
 | `GnssCriteria::DEFAULT` (`sim7080g`, `gnss.rs`) | HDOP ≤ 2.5, accuracy ≤ 25 m, ≥ 4 satellites used, **2 consecutive** qualifying reports, polled every 1000 ms | The minimum GNSS-on time per fix |
-| `CellularConfig::new` (`cellular.rs`) | `AT+CPIN?` up to 5 times, 1 s apart; `AT+CEREG?` every 2000 ms for up to 180,000 ms; PDP activation wait 30,000 ms | The worst-case attach window |
+| `CellularConfig::new` (`cellular.rs`) | `AT+CFUN=1` (deadline 10,000 ms); `AT+CPIN?` up to 10 times, 1 s apart (the SIM re-initialises after the GNSS window's `AT+CFUN=0`); `AT+CEREG?` every 2000 ms for up to 180,000 ms; PDP activation wait 30,000 ms | The worst-case attach window |
 | `ModemConfig::DEFAULT` (`modem.rs`) | Supply settle 100 ms, PWRKEY pulse 1000 ms, `boot_sync_attempts` 20, `AT+CPOWD=1` wait up to 5000 ms then a 1500 ms settle, `AT+SHCONN` and request timeouts 60,000 ms each | Modem boot and shutdown time |
 | HTTP and JSON (`http.rs`, `json.rs`) | `MAX_HTTP_BODY_BYTES` 1024, `SAFE_BATCH_BODY_BYTES` 960, `HTTP_HEADER_LEN` 350, `SHREAD_CHUNK_BYTES` 512, `MAX_RESPONSE_SCAN_BYTES` 16 KiB, `BATCH_ENVELOPE_LEN` 64, `MAX_POINT_JSON_LEN` 195, `GUARANTEED_BATCH_FIXES` 4, `MAX_BATCH_FIXES` 11 | Request size and fixes per TLS session (§2.4, §6.2) |
 | Storage (`storage`: `codec.rs`, `queue.rs`, `config_store.rs`; board `partitions.csv`) | A full fix record is 34 B, or 44 B of flash, so 92 fixes fit a 4 KiB sector and about 23,500 fit the 1 MiB `telemetry` partition. `config` is 64 KiB. `sequential-storage` 8.0.2 runs with `Cache::new_uncached()`. | Flash work at boot and per fix |
@@ -182,7 +182,7 @@ Where the charge goes:
 **Code sequence on the dev kit** `[Code]` (`sim7080g/src/cellular.rs`, `http.rs`, `json.rs`, `modem.rs`):
 
 1. **Attach:**
-   - `AT+CPIN?` (up to 5 tries, 1 s apart), `AT+CNMP=38`, `AT+CMNB=3`;
+   - `AT+CFUN=1` (cellular RF back on after GNSS), `AT+CPIN?` (up to 10 tries, 1 s apart), `AT+CNMP=38`, `AT+CMNB=3`;
    - `AT+CEREG?` every 2 s for up to 180 s, then `AT+CSQ`;
    - `AT+CNCFG`, then `AT+CNACT=0,1`, waiting up to 30 s for the PDP context.
 2. **Each request:**

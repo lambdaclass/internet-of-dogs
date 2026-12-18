@@ -689,6 +689,12 @@ fn idle(
     block_on(Modem::new(sim.uart(), sim.control()).power_on()).unwrap()
 }
 
+fn transcript(sim: &SimModem) -> String {
+    let mut buf = [0_u8; crate::sim::SIM_TRANSCRIPT_CAPACITY];
+    let len = sim.transcript(&mut buf);
+    String::from_utf8_lossy(&buf[..len]).into_owned()
+}
+
 const POOR_HDOP: &str =
     "1,1,20261214143001.000,-34.600000,-58.300000,25.000,0.000,0.0,1,,4.5,5.0,3.0,,12,9,,,38,,";
 const GOOD_1: &str =
@@ -697,12 +703,26 @@ const GOOD_2: &str =
     "1,1,20261214143003.000,-34.603702,-58.381601,25.400,4.500,0.0,1,,1.0,1.6,1.2,,12,9,,,38,,";
 
 #[test]
-fn start_gnss_powers_the_antenna_and_the_engine() {
+fn start_gnss_turns_cellular_rf_off_then_powers_the_antenna_and_the_engine() {
     let sim = SimModem::new(SimConfig::DEFAULT);
-    let gnss = block_on(idle(&sim).start_gnss()).unwrap();
+    let modem = idle(&sim);
+    assert_eq!(sim.snapshot().cfun, 1, "boots with cellular RF on");
+    sim.clear_transcript();
+
+    // The simulated `AT+CFUN=0` prints `+CPIN: NOT READY` before `OK`, like
+    // a real SIM7080G; the transition must not take it for an error.
+    let gnss = block_on(modem.start_gnss()).unwrap();
     assert_eq!(gnss.state(), StateKind::GnssActive);
     let snapshot = sim.snapshot();
     assert!(snapshot.antenna && snapshot.gnss_on);
+    assert_eq!(snapshot.cfun, 0, "cellular RF off");
+    assert_eq!(transcript(&sim), "AT+CFUN=0\nAT+CGNSPWR=1\n");
+    let stats = sim.stats();
+    assert_eq!(stats.antenna_on_events, 1);
+    assert_eq!(
+        stats.antenna_on_with_cellular_rf, 0,
+        "BLDO2 switched on only after AT+CFUN=0"
+    );
 }
 
 #[test]
@@ -716,6 +736,77 @@ fn failed_start_gnss_switches_the_antenna_back_off() {
     assert_eq!(failed.modem.state(), StateKind::Idle);
     assert!(!sim.snapshot().antenna);
     assert_eq!(sim.stats().antenna_on_events, 1);
+    assert_eq!(
+        sim.snapshot().cfun,
+        0,
+        "cellular RF stays off until the next attach"
+    );
+}
+
+#[test]
+fn failed_cellular_rf_off_never_powers_the_antenna() {
+    const CASES: [(&[(&str, SimReply)], ModemError); 3] = [
+        (&[("AT+CFUN=0", SimReply::Error)], ModemError::CommandFailed),
+        (&[("AT+CFUN=0", SimReply::Cme(4))], ModemError::CmeError(4)),
+        (&[("AT+CFUN=0", SimReply::Silent)], ModemError::Timeout),
+    ];
+    for (faults, expected) in CASES {
+        let sim = SimModem::new(SimConfig {
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let modem = idle(&sim);
+        let before = sim.snapshot().now_ms;
+        let failed = block_on(modem.start_gnss()).unwrap_err();
+        assert_eq!(failed.error, expected);
+        assert_eq!(failed.modem.state(), StateKind::Idle);
+        let snapshot = sim.snapshot();
+        assert!(!snapshot.antenna && !snapshot.gnss_on, "{expected:?}");
+        assert_eq!(snapshot.cfun, 1, "{expected:?}");
+        assert_eq!(sim.stats().antenna_on_events, 0, "{expected:?}");
+        assert!(!sim.transcript_contains("AT+CGNSPWR=1"), "{expected:?}");
+        if expected == ModemError::Timeout {
+            assert_eq!(
+                snapshot.now_ms - before,
+                u64::from(crate::modem::CFUN_TIMEOUT_MS),
+                "AT+CFUN gets the manual's 10 s, not the 5 s command deadline"
+            );
+        }
+
+        // The modem came back `Idle` and usable: a retry works.
+        sim.configure(|config| config.faults = &[]);
+        let gnss = block_on(failed.modem.start_gnss()).unwrap();
+        assert_eq!(gnss.state(), StateKind::GnssActive);
+        assert_eq!(sim.snapshot().cfun, 0);
+        assert_eq!(sim.stats().antenna_on_with_cellular_rf, 0);
+    }
+}
+
+#[test]
+fn cellular_rf_starves_the_simulated_gnss_receiver() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut gnss = block_on(idle(&sim).start_gnss()).unwrap();
+    assert!(block_on(gnss.read_gnss()).unwrap().fix);
+
+    // Cellular RF back on during the GNSS window: what the driver did
+    // before it sent `AT+CFUN=0`.
+    block_on(gnss.exec_ok(b"AT+CFUN=1")).unwrap();
+    let snapshot = sim.snapshot();
+    assert!(snapshot.gnss_on && snapshot.antenna && snapshot.cfun == 1);
+    assert!(sim.set_gnss_report(SAMPLE_CGNSINF));
+    let sample = block_on(gnss.read_gnss()).unwrap();
+    assert!(sample.running && !sample.fix, "engine runs, never fixes");
+    assert_eq!(
+        block_on(gnss.acquire_fix(&GnssCriteria::DEFAULT, 5_000)),
+        Err(ModemError::NoFix {
+            last_rejection: Some(FixRejection::NoFix)
+        })
+    );
+    assert_eq!(sim.stats().starved_gnss_polls, 1 + 5);
+
+    block_on(gnss.exec_ok(b"AT+CFUN=0")).unwrap();
+    assert!(block_on(gnss.acquire_fix(&GnssCriteria::DEFAULT, 5_000)).is_ok());
+    assert_eq!(sim.stats().starved_gnss_polls, 6, "no starvation once off");
 }
 
 #[test]

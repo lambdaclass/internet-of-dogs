@@ -148,6 +148,62 @@ fn fix_then_upload_then_graceful_power_off() {
 }
 
 #[test]
+fn gnss_then_upload_hands_the_rf_front_end_over_with_cfun() {
+    let sim = SimModem::new(SimConfig {
+        // A SIM that takes 1.5 s to come back after `AT+CFUN=1`.
+        sim_reinit_ms: 1_500,
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let (mut gnss, mut uplink) = (session.position_source(), session.uplink());
+    assert!(sim.set_http_response(201, created(1, &config_json(2, "live")).as_bytes()));
+
+    let fix = block_on(gnss.acquire_fix(30)).unwrap();
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    assert_eq!(sim.snapshot().cfun, 0, "cellular RF stays off until needed");
+
+    let response = block_on(uplink.upload(&[fix])).unwrap();
+    assert_eq!(response.outcome, UploadOutcome::Accepted);
+    assert_eq!(session.stats().last_status, Some(201));
+    assert_eq!(state(&slot), Some(StateKind::CellularActive));
+    assert_eq!(sim.snapshot().cfun, 1);
+    let stats = sim.stats();
+    assert_eq!(stats.starved_gnss_polls, 0, "GNSS never ran beside LTE");
+    assert_eq!(stats.antenna_on_with_cellular_rf, 0);
+
+    // The whole handover, in order.
+    let log = transcript(&sim);
+    let mut from = 0;
+    for command in [
+        "AT+CFUN=0",
+        "AT+CGNSPWR=1",
+        "AT+CGNSINF",
+        "AT+CGNSPWR=0",
+        "AT+CFUN=1",
+        "AT+CPIN?",
+        "AT+CEREG?",
+        "AT+CNACT=0,1",
+        "AT+SHCONN",
+        "AT+SHREQ=\"/api/v1/telemetry/batch\",3",
+    ] {
+        let at = log[from..]
+            .find(command)
+            .unwrap_or_else(|| panic!("{command} missing after byte {from} of\n{log}"));
+        from += at + command.len();
+    }
+    assert_eq!(log.matches("AT+CFUN=").count(), 2, "{log}");
+    assert_eq!(
+        log.matches("AT+CPIN?").count(),
+        3,
+        "busy, not ready, ready:\n{log}"
+    );
+
+    let report = block_on(session.power_off()).unwrap();
+    assert!(report.graceful && report.rails_off);
+}
+
+#[test]
 fn multi_kilobyte_responses_are_read_in_chunks() {
     let sim = SimModem::new(SimConfig {
         max_read_chunk: 7,

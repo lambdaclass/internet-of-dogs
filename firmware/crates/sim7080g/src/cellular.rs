@@ -2,11 +2,19 @@
 //!
 //! Attach sequence ([`Modem::attach_cellular`]):
 //!
-//! 1. `AT+CPIN?` until `+CPIN: READY` (the SIM needs a moment after boot);
-//! 2. `AT+CNMP=38` (LTE only) and `AT+CMNB=<1|2|3>` (Cat-M, NB-IoT, both);
-//! 3. `AT+CEREG?` until registered at home (`1`) or roaming (`5`);
-//! 4. `AT+CSQ` for the signal strength reported with each fix;
-//! 5. `AT+CNCFG=0,1,"<apn>"` and `AT+CNACT=0,1`, confirmed by
+//! 1. `AT+CFUN=1` (deadline at least 10 s): cellular RF on.
+//!    [`Modem::start_gnss`] sends `AT+CFUN=0`, because LTE and GNSS share
+//!    one RF front end. A modem already at `+CFUN: 1` (fresh from boot)
+//!    just answers `OK`;
+//! 2. `AT+CPIN?` until `+CPIN: READY`, up to
+//!    [`CellularConfig::sim_ready_attempts`] times, 1 s apart. The SIM needs
+//!    a moment after boot, and `AT+CFUN=0` powered it down: while it
+//!    re-initialises, `AT+CPIN?` answers `+CPIN: NOT READY` or a
+//!    `+CME ERROR` (`10` SIM not inserted, `14` SIM busy), all retried;
+//! 3. `AT+CNMP=38` (LTE only) and `AT+CMNB=<1|2|3>` (Cat-M, NB-IoT, both);
+//! 4. `AT+CEREG?` until registered at home (`1`) or roaming (`5`);
+//! 5. `AT+CSQ` for the signal strength reported with each fix;
+//! 6. `AT+CNCFG=0,1,"<apn>"` and `AT+CNACT=0,1`, confirmed by
 //!    `+APP PDP: 0,ACTIVE` (or `AT+CNACT?`).
 
 use crate::at::check_quoted_arg;
@@ -55,7 +63,9 @@ pub struct CellularConfig<'a> {
     pub attach_timeout_ms: u32,
     /// Pause between `AT+CEREG?` polls, milliseconds.
     pub registration_poll_ms: u32,
-    /// `AT+CPIN?` attempts, one second apart.
+    /// `AT+CPIN?` attempts, one second apart. A ready SIM answers the
+    /// first one; the rest cover a SIM still re-initialising after
+    /// `AT+CFUN=0` -> `AT+CFUN=1`.
     pub sim_ready_attempts: u8,
     /// Wait for `+APP PDP: 0,ACTIVE`, milliseconds.
     pub pdp_timeout_ms: u32,
@@ -63,7 +73,9 @@ pub struct CellularConfig<'a> {
 
 impl<'a> CellularConfig<'a> {
     /// Defaults for `apn`: Cat-M and NB-IoT, 3 minutes to register (cold
-    /// LTE-M scans are slow), polled every 2 s, 5 SIM checks, 30 s for PDP.
+    /// LTE-M scans are slow), polled every 2 s, 10 SIM checks (a 9 s window
+    /// for the SIM to re-initialise after the GNSS window's `AT+CFUN=0`),
+    /// 30 s for PDP.
     #[must_use]
     pub const fn new(apn: &'a str) -> Self {
         Self {
@@ -71,7 +83,7 @@ impl<'a> CellularConfig<'a> {
             mode: NetworkMode::CatMAndNbIot,
             attach_timeout_ms: 180_000,
             registration_poll_ms: 2_000,
-            sim_ready_attempts: 5,
+            sim_ready_attempts: 10,
             pdp_timeout_ms: 30_000,
         }
     }
@@ -154,14 +166,16 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
 }
 
 impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
-    /// Hands the RF front end to LTE and opens a data session (see the
-    /// module docs for the sequence).
+    /// Hands the RF front end to LTE (`AT+CFUN=1`) and opens a data session
+    /// (see the module docs for the sequence).
     ///
     /// # Errors
     ///
     /// Any failed step: a PDP context that may have been requested is
-    /// deactivated (best effort) and the modem is returned [`Idle`]. The
-    /// APN is validated before any byte is sent.
+    /// deactivated (best effort) and the modem is returned [`Idle`]. A
+    /// failed `AT+CFUN=1` ends the attach before `AT+CPIN?`: with cellular
+    /// RF possibly still off, registration could only time out. The APN is
+    /// validated before any byte is sent.
     #[allow(
         clippy::result_large_err,
         reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
@@ -193,6 +207,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
         config: &CellularConfig<'_>,
         pdp_requested: &mut bool,
     ) -> Result<AttachInfo, ModemError> {
+        self.set_cellular_rf(true).await?;
         self.wait_sim_ready(config.sim_ready_attempts).await?;
         self.exec_ok(b"AT+CNMP=38").await?;
         let timeout_ms = self.config.command_timeout_ms;
@@ -225,6 +240,11 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
         })
     }
 
+    /// Polls `AT+CPIN?` until `+CPIN: READY`. Every other answer is retried
+    /// 1 s later: `+CPIN: NOT READY` or another state, `ERROR`, any
+    /// `+CME ERROR` (`10` while the SIM is powered down by `AT+CFUN=0`,
+    /// `14` while it re-initialises), a timeout or a garbled line. Only a
+    /// transport failure or a power-down ends the wait early.
     async fn wait_sim_ready(&mut self, attempts: u8) -> Result<(), ModemError> {
         let mut last = ModemError::SimNotReady;
         for attempt in 0..attempts.max(1) {

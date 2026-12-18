@@ -16,7 +16,7 @@ which.
 
 ## [Unreleased]
 
-Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
+Everything on `main` from `08fe8f9` to `5524664` (2026-12-11 to 2026-12-18).
 
 ### Added
 
@@ -82,9 +82,10 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
   location-privacy designs and proposes four layers (an owner-scoped home
   privacy zone, Lost mode decoupled from Live, an owner-keyed secret-origin
   hexagonal grid, and a materialized community projection), with a phased
-  rollout and an adversarial test plan. Nothing it proposes is implemented,
-  and the community code it audits is unchanged on `main` through
-  `7627491` ([#31]).
+  rollout and an adversarial test plan. Nothing it proposed was implemented
+  when it merged; its phase P0 landed in [#34] (see "Backend and web app,
+  location privacy phase P0" below), and [#36] recorded that in the
+  document, with the confirmed product decisions for P1 and P2 ([#31]).
 - [research/deterministic-fault-simulation.md](research/deterministic-fault-simulation.md):
   the design rationale for V4's `host-sim vopr`: why it drives the real
   firmware and the real backend through a fault proxy, with an oracle
@@ -97,6 +98,47 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
   from this changelog. Linked from [README.md](README.md),
   [ROADMAP.md](ROADMAP.md), and [firmware/README.md](firmware/README.md)
   ([#33]).
+- [docs/hardware-bringup-boot-log.md](docs/hardware-bringup-boot-log.md):
+  the first boot log from a physical LILYGO T-SIM7080G-S3 (ESP32-S3
+  revision `v0.2`, 16 MB flash, AXP2101 chip id `0x4a`), from the
+  unprovisioned bench build of `ec0a009` without cargo features, with the
+  toolchain, `espflash` versions, `app0` fit, and image hashes. Capture 1 is
+  a full boot after a console `reboot` on USB-C power: both watchdogs armed,
+  `RtcState` restored across the software reset, the real SPI flash
+  partitions mounted, every M1-M6 on-target self-test passing (over
+  `SimModem`, `SimPmu`, and RAM flash), the real AXP2101 brought up, and the
+  wake-cycle dry run. Capture 2 shows a Samsung 18650 at 3498 mV charging
+  from USB ([#37]).
+- [docs/hardware-bench-tests.md](docs/hardware-bench-tests.md): verbatim
+  captures of three bench feature builds of `ec0a009` on the same board.
+  `bench-wdt-test`: an induced hang reset by the `TIMG0` MWDT
+  (`TG0WDT_SYS_RST`, classified `CoreMwdt0`), `RtcState` restored, and the
+  reset counted as `0x0002`. `bench-panic-test`: 120 s of bench mode past
+  the 45 s phase watchdog, then three button panics within 120 s recorded
+  as `0x371b` and the 900 s boot-loop sleep entered (stack high-water mark
+  192 B). `bench-deep-sleep`: seven consecutive wakes, six from 5 s deep
+  sleeps, with `RtcState` kept, timer wakes and one early `GPIO0` wake
+  reconciled against the RTC timer, and a stack high-water mark of
+  42,192 B. It lists what the runs did not show ([#38]).
+- [docs/live-demo.md](docs/live-demo.md): a walkthrough of the community
+  map demo: prerequisites and commands, the simulator's flags, the 5 demo
+  owners and 10 pets, a six-step guided tour (sign-in and **Switch user**,
+  tenant isolation and the P0 privacy rules, **Report Lost** and **Mark as
+  Found**, circle and polygon safe zones, history and live alerts, and a
+  single collar), pre-demo checks with `simulate_community.py --verify` and
+  `privacy_probe.py --verify`, reset steps, and troubleshooting. Linked from
+  [README.md](README.md#try-the-live-simulation) ([#40]).
+- [research/jepa-behavior-intelligence.md](research/jepa-behavior-intelligence.md):
+  an exploratory proposal for temporal JEPA models over windowed IMU and
+  GNSS data (activity representation, personal routines, and behavior
+  change detection), after the MVP, compared against conventional
+  baselines, trained and run on the backend only, and framed as behavior
+  change, not veterinary diagnosis. It is not a milestone. Linked from
+  [README.md](README.md), [ROADMAP.md](ROADMAP.md),
+  [research/hardware-research.md](research/hardware-research.md),
+  [research/firmware-architecture.md](research/firmware-architecture.md),
+  and [research/backend-and-database.md](research/backend-and-database.md)
+  ([#42]).
 
 **Firmware, Milestone M0** ([#4]; details in [firmware/README.md](firmware/README.md))
 
@@ -288,7 +330,8 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
     traffic, and skips no-op writes.
   - `battery_voltage_mv`, `disable_ts_pin_measure`,
     `enable_battery_voltage_measure`, `set_rail_enabled`, `set_dc3_voltage`,
-    `set_ldo_voltage` (BLDO1 locked at 3300 mV), the `init_t_sim7080g_s3`
+    `set_ldo_voltage` (BLDO1 locked at 3300 mV; 1800 mV since [#39], see
+    Fixed), the `init_t_sim7080g_s3`
     bring-up sequence, and `SimPmu`.
 - Board crate: a compile-time proof that esp-hal's async UART implements
   `sim7080g::Transport`; on-target self-tests for `+CGNSINF` to JSON, a full
@@ -340,7 +383,11 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
 - Verified on the host, locally against the Dockerized backend
   (`host-sim e2e --backend-url`), and by a Docker Xtensa cross-compile only.
   Not yet run on physical ESP32-S3 hardware or a cellular network. Deep
-  sleep and RTC memory persistence came later, in M4 ([#18]).
+  sleep and RTC memory persistence came later, in M4 ([#18]). Since [#37]
+  and [#39], this firmware has booted on one physical board and its modem
+  has registered on a live network, but through a diagnostic's own AT
+  loop, not this code's `ModemSession` path (see "Verification and size
+  history").
 
 **Protocol, Milestone V2** ([#16]; details in [protocol/README.md](protocol/README.md))
 
@@ -430,7 +477,10 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
 - Verified on the host and by a Docker Xtensa cross-compile only. Not yet
   run on physical ESP32-S3 hardware: RTC memory retention across deep sleep,
   the wake sources, the boot-loop sleep after real panics, and sleep current
-  are all unverified.
+  are all unverified. Since [#38], one bench board has kept `RtcState`
+  across six deep sleeps, woken on the timer and on `GPIO0`, and entered
+  the boot-loop sleep after three real panics; the `GPIO6` and `GPIO3`
+  wakes, the 1,000-wake soak, and sleep current are still unverified.
 
 **Backend, owner authentication, tenant isolation, and community pet map API** ([#20], [#21]; details in [backend/README.md](backend/README.md))
 
@@ -474,6 +524,8 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
   `is_lost: true`. Bounding-box and radius filters apply to the reported
   positions, never the real ones. The `community_pet_updated` and
   `community_pet_removed` WebSocket events keep other owners' maps current.
+  [#34] replaced the fuzzing, the link between Lost and `live`, and the
+  `owner_display_name` field (see Changed).
 - `PATCH /api/v1/devices/:id/sharing` changes `map_visibility` and
   `approximate_location` and publishes `device_updated` to the owner.
 - `GET /api/v1/auth/demo-accounts` ([#21]): with `DEMO_MODE=true`, the
@@ -613,7 +665,9 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
 - Verified on the host and by a Docker Xtensa cross-compile only. Not yet
   run on physical ESP32-S3 hardware or a cellular network: console
   provisioning over USB, the CA upload into a real SIM7080G, and mode
-  switching against a live backend are all unverified.
+  switching against a live backend are all unverified. Since [#39], bench
+  builds on one board have read their provisioning record from the `config`
+  partition; those three items are still unverified.
 
 **Firmware, Milestone M6 (software half; hardware bring-up and 72 h soak pending)** ([#27]; details in [firmware/README.md](firmware/README.md#watchdogs-brown-out-and-ota-m6))
 
@@ -706,7 +760,10 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
 - Verified on the host and by a Docker Xtensa cross-compile only. Not yet
   run on physical ESP32-S3 hardware: a watchdog or brown-out reset, an OTA
   update or rollback, and the stack high-water marks are all unverified.
-  Rolling back an image that hangs or panics before its boot gate needs a
+  Since [#38], one bench board has shown an MWDT reset of an induced hang
+  and two bench-path stack high-water marks; a brown-out reset, the 300 s
+  RWDT ceiling firing, an OTA update or rollback, and stack marks from
+  provisioned wakes are still unverified. Rolling back an image that hangs or panics before its boot gate needs a
   bootloader built with `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, which
   ESP-IDF leaves off by default; whether the one espflash bundles has it is
   unconfirmed. The backend has no firmware endpoint yet, and flash
@@ -860,6 +917,110 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
   `fake_receiver.gleam`; more `config_test` cases; and the 10 new routes in
   `router_test`.
 
+**Backend and web app, location privacy phase P0** ([#34]; details in [backend/README.md](backend/README.md#sharing-and-the-community-map) and [research/location-privacy.md](research/location-privacy.md))
+
+- Migration `007_community_privacy_hardening.sql`: `owners.community_handle`
+  (`NULL`, or 1 to 40 trimmed characters); `devices.map_visibility`
+  defaulting to `lost_only`; an explicit lost report (`is_lost`,
+  `lost_since`, `lost_expires_at`, kept consistent by `devices_lost_state`);
+  and the materialized public projection (`community_lat`, `community_lng`,
+  `community_location`, `community_recorded_at`, `community_is_lost`,
+  `community_is_approximate`, `community_radius_m`), with range checks and
+  three `CHECK` constraints: `devices_community_projection_consistent`
+  (all set or all empty), `devices_private_never_published`, and
+  `devices_lost_only_guard` (a `lost_only` device is published only while
+  lost). The partial GiST index `idx_devices_published_location_gist` on
+  `community_location` replaces `idx_devices_community_location_gist` on
+  the real `last_location`.
+- A materialized community read path: every write that can change what
+  other owners see (an upload that advances the last fix, a sharing
+  change, a lost report, a found) recomputes the projection in its
+  transaction, and `GET /api/v1/community/pets` selects, filters, orders,
+  and limits only the `community_*` columns, with exact spatial predicates
+  and no post-filter. The SQL `LIMIT` oracle on the real position (V1 in
+  the research document) is closed by construction.
+- Lost reports: `POST /api/v1/devices/:id/lost` (optional
+  `{"ttl_hours": N}`, `N` in 1 to 168, default 24) reports a pet lost,
+  switches the collar to `live`, and publishes its exact position unless it
+  is `private`; a second report renews it. `DELETE /api/v1/devices/:id/lost`
+  marks it found and returns a pet still in `live` to `normal`. A report
+  stops counting at `lost_expires_at`.
+- Approximate positions are static anchors: one per owner and ~150 m cell,
+  derived with the domain-separated key
+  `HMAC-SHA256(SECRET_KEY_BASE, "community-location-v1")`, within 150 m of
+  the fix and with no time bucket, so repeated reports from one cell all
+  show the same point.
+- Change-only community updates: ingestion leaves `community_recorded_at`
+  unchanged and sends no WebSocket frame when a pet that is not lost stays
+  in the same projected cell.
+- `PATCH /api/v1/auth/me` sets or clears the owner's community handle. A
+  community pet carries a nullable `owner_handle` instead of
+  `owner_display_name`, and changing the handle re-publishes the owner's
+  pets.
+- Web app: in the inspector, **Report Lost** (with a confirmation) and
+  **Mark as Found**, separate from the private `Live` tracking mode; an
+  optional **Community handle** form in the account bar; and another
+  owner's pet labeled by its name alone when `owner_handle` is `null`.
+  Rendering stays DOM-only.
+- [scripts/privacy_probe.py](backend/scripts/privacy_probe.py) `--verify`: a
+  victim, a Sybil, and an attacker account run five adversarial checks from
+  the research document: T1a, community responses byte-identical whatever
+  the victim's real fix; T1b, a `limit=1` binary search over boxes and
+  circles that converges only to the published anchor; T5, `live` tracking
+  that publishes nothing; T6, new devices `lost_only`; and T7, one frame
+  for a pet resting in one cell. [#34] reports that it caught each of 5
+  deliberately broken server builds (a real-location filter, ordering by
+  the real timestamp, Live coupled to Lost, a `community` default, and a
+  frame per upload); those builds are not in the repository or in CI.
+- Tests: `community_test` rewritten around the anchors (keyed by owner,
+  different per cell, within 150 m, repeated fixes converging to one
+  anchor), change detection, lost reports and their expiry, and Live
+  decoupled from Lost, with new cases in `device_test`, `owner_test`,
+  `pubsub_test`, `router_test`, and `migrations_test`: 409 backend tests,
+  4 more than before.
+
+**Firmware, hardware bring-up diagnostics** ([#39], [#41]; details in [firmware/README.md](firmware/README.md#bench-features-unprovisioned-builds) and [docs/hardware-modem-diagnostic.md](docs/hardware-modem-diagnostic.md))
+
+- `axp2101` ([#39]): read-only `Axp2101::read_register` and
+  `read_bringup_registers`, which fill a `BringupReadback` (`readback.rs`)
+  with one plain read of each of the eight registers that
+  `init_t_sim7080g_s3` configures, with no write path and no way to name
+  DC1's voltage register. Pure decoders give each rail's state and voltage
+  and the TS and battery ADC channels, and `baseline_checks` and
+  `matches_baseline` compare them with the expected bring-up state.
+  `real_t_sim7080g_s3_readback_matches_the_baseline` pins the eight bytes
+  read from the real PMU.
+- Board crate ([#39]): the `bench-modem-test` feature
+  (`src/modem_diag.rs`), one live diagnostic per boot before bench mode:
+  the PMU readback; SIM7080G power-on through PWRKEY; `AT+CPIN?`,
+  `AT+CEREG?`, `AT+CSQ`, `AT+CPSI?`, `AT+COPS?`, and a PDP context
+  (`AT+CNACT`) with the provisioned APN; cellular RF off (`AT+CFUN=0`,
+  checked with `AT+CFUN?`), then BLDO2 and the GNSS engine, polled with
+  `+CGNSINF` every 2 s; a graceful `AT+CPOWD=1`; and a second readback.
+  It logs millisecond timings, redacts identifiers of 14 or more digits,
+  and drives the modem with its own AT loop, not `ModemSession`. [#41] adds
+  the parsed HPA (`hpa=`) to its GNSS summary.
+- [docs/hardware-modem-diagnostic.md](docs/hardware-modem-diagnostic.md):
+  two redacted runs on the board of [#37] and [#38], with a consumer
+  Movistar Argentina SIM.
+  - Run 1 ([#39]; indoors, 2026-12-18T03:47Z, a build of [#39]'s branch
+    before the BLDO1 fix): BLDO1 read 1800 mV (see Fixed) and every other
+    value matched. The SIM7080G (`SIMCOM_SIM7080`, revision
+    `1951B17SIM7080`) booted 2,183 ms after the PWRKEY pulse, registered
+    Home on LTE Cat-M1 (`722-07`, band 28, `-51 dBm`) in 36.6 s, activated
+    a PDP context in 369 ms, started GNSS with cellular RF off (0
+    satellites indoors in 120 s), and powered down gracefully. A table
+    compares the measured AT timings with the driver's budgets and
+    `SimModem`'s defaults.
+  - Run 2 ([#41]; outdoors, 2026-12-18T14:08Z, `a575dc1`):
+    `bring-up baseline PASS (DC1 never written)` before and after the
+    modem session, registration in 1,726 ms, a PDP context in 442 ms, and
+    the first real GNSS fix 28.0 s (28,035 ms) after `AT+CGNSPWR=1`, with 6
+    satellites in view and HPA 35.8 m, then 22.3 m and 15.9 m. It also
+    showed the 18-field `+CGNSINF` layout (see Fixed).
+- Verified by hand on one board, not in CI: these runs exercised no
+  `ModemSession`, no data over the PDP context, and no HTTP/TLS upload.
+
 ### Changed
 
 - Backend schema management: the first-boot init script was replaced by
@@ -997,6 +1158,73 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
 - [README.md](README.md), [ROADMAP.md](ROADMAP.md), and
   [firmware/README.md](firmware/README.md) link to the new V4 design
   rationale ([#33]).
+- Community map behavior ([#34]): sharing is opt-in. A new device is
+  `lost_only` unless its creation request says otherwise, and migration
+  `007` moved every existing `community` device to `lost_only`. Lost is no
+  longer `tracking_mode`: `PATCH /api/v1/devices/:id/config` to `live` is
+  now private high-frequency tracking and changes nothing on the community
+  map, where before a `live` pet was shown to other owners at its exact
+  position as lost. An approximate pet no longer moves every 15 minutes,
+  `GET /api/v1/community/pets` returns `owner_handle` instead of
+  `owner_display_name`, and `idx_devices_published_location_gist` replaces
+  `idx_devices_community_location_gist`.
+- [scripts/simulate_collar.py](backend/scripts/simulate_collar.py)
+  `--verify-ws` checks the P0 rules (a new device hidden until its owner
+  opts in, a lost report publishing the exact position and its renewal,
+  found, `private` never published, and the lost routes isolated across
+  owners), and
+  [scripts/simulate_community.py](backend/scripts/simulate_community.py)
+  reports pets lost and found through the new routes; its `--verify` now
+  runs 17 ticks and also checks the community WebSocket frames. CI
+  `backend-e2e` checks migration `007` (applied, the `lost_only` default,
+  `community_handle`, the ten new `devices` columns, the dropped and the
+  new GiST index) and runs `privacy_probe.py --verify` after the community
+  simulator ([#34]).
+- Root [README.md](README.md): the status line, the live simulation guide,
+  and the backend architecture row describe P0, and a new "Location
+  privacy" subsection of "Research" summarizes it;
+  [backend/README.md](backend/README.md) documents sharing, lost reports,
+  the materialized projection, the community handle, and the privacy probe
+  ([#34]).
+- [ROADMAP.md](ROADMAP.md) and this changelog were synced through `7627491`
+  ([#33]): B3 is `Done (#29, #32)`, and the rest of F2 is recorded as paused
+  ([#35]).
+- [ROADMAP.md](ROADMAP.md) records P0 and adds milestone B5 for location
+  privacy P1 and P2, both paused, with their scope and adversarial tests;
+  [research/location-privacy.md](research/location-privacy.md) updates its
+  status, migration numbers, phase table, verification status, and the
+  confirmed product decisions ([#36]).
+- [ROADMAP.md](ROADMAP.md): M3's board bring-up criterion is satisfied by
+  the first boot log, which the trust model and gap 1 also cite ([#37]).
+- [ROADMAP.md](ROADMAP.md): M4's panic-capture criterion is satisfied by
+  the bench feature runs, and M4, M6, the trust model, and gap 1 record what
+  they showed on hardware and what they did not ([#38]).
+- [firmware/README.md](firmware/README.md),
+  [research/firmware-architecture.md](research/firmware-architecture.md),
+  and [research/power-budget.md](research/power-budget.md) give BLDO1 as
+  1800 mV, read back from a real board (see Fixed), and
+  [firmware/README.md](firmware/README.md) documents `bench-modem-test` and
+  the readback API. [ROADMAP.md](ROADMAP.md): M3's PMU register readback
+  criterion is satisfied, and M3, the trust model, and gap 1 record the
+  modem evidence ([#39]).
+- Root [README.md](README.md) links [docs/live-demo.md](docs/live-demo.md)
+  ([#40]).
+- `bench-modem-test` prints the parsed HPA (`hpa=`) next to HDOP.
+  [firmware/README.md](firmware/README.md) describes both `+CGNSINF`
+  layouts and the satellite gate's fallback, and
+  [ROADMAP.md](ROADMAP.md) records the outdoor run and the first real GNSS
+  fix under M3 ([#41]).
+- [ROADMAP.md](ROADMAP.md) lists the JEPA proposal with the design
+  documents, and notes under H2 that the rev 1 motion sensor choice bears on
+  it without adding a criterion ([#42]).
+- Root [README.md](README.md) refreshed through [#42]: a status line with
+  five bullets (firmware M0-M6 and the bench bring-up, backend and web app,
+  verification, research and CAD, and what is still pending), the
+  architecture table, a new "Hardware bring-up progress" section that links
+  the three hardware logs and says what has not run on silicon, a new
+  "Repository layout" table, the firmware and backend research summaries,
+  and "Planned features" replaced by a "Features" table with a status per
+  feature ([#43]).
 
 ### Removed
 
@@ -1035,6 +1263,28 @@ Everything on `main` from `08fe8f9` to `7627491` (2026-12-11 to 2026-12-17).
   `GET /api/v1/auth/demo-accounts`. `config_test` gains
   `production_refuses_demo_mode_test` and
   `other_environments_allow_demo_mode_test` ([#25]).
+- `axp2101`: BLDO1, the level-shifter rail, is pinned at 1800 mV (`0x0D`,
+  `LdoVoltageMv::LEVEL_SHIFTER`) instead of 3300 mV, in the voltage guard,
+  in the readback baseline, and in `SimPmu`'s reset value; any other
+  voltage, 3300 mV included, returns `RailError::Protected(Bldo1)` before
+  any I2C traffic. The first register readback from a real LILYGO
+  T-SIM7080G-S3 read `0x96 = 0x0d` (1800 mV, the SIM7080G's 1.8 V I/O
+  side). `init_t_sim7080g_s3` never wrote that register, so the board was
+  not misconfigured, but the crate and its simulator modelled a voltage the
+  silicon does not have. 11 new `axp2101` tests, with the readback ([#39]).
+- `sim7080g`: `parse_cgnsinf` picks the `+CGNSINF` layout by field count.
+  It read only the 21-field full layout (HPA in field 19), but a real
+  SIM7080G (`1951B17SIM7080`) sends the 18-field compact one, with field 15
+  reserved and HPA in field 16, so on hardware the parser never saw HPA,
+  scored every fix as `HDOP x 5`, and skipped the satellite gate. Now an
+  18-field line gives HPA from field 16, a line of 20 or more fields from
+  field 19, and a 16-, 17-, or 19-field line no HPA, so a satellite count is
+  never read as an accuracy. `GnssCriteria::evaluate` counts satellites in
+  view when satellites used is absent, so the `>= 4` gate runs on real
+  output. 11 unit tests and 1 property test replay the captured outdoor
+  lines (with synthetic coordinates): the first fix, HPA 35.8 m, is
+  rejected with `PoorAccuracy`, and `acquire_fix` returns the 15.9 m one
+  ([#41]).
 
 ### Verification and size history
 
@@ -1045,11 +1295,16 @@ merged between `ce4866b` and `1ea5c7f`, [#11] between `1ea5c7f` and
 (`c3b55e1`) and [#19] (`301354a`) between `b18b977` and `7e6d565`, in that
 order, [#24] (`cf0e034`) between `4aaaf5d` and `6edd88a`, [#30]
 (`0f9bf2d`) and [#31] (`35048d7`) between `6edd88a` and `03568b5`, in that
-order, and [#33] (`7627491`) after `b9a42f6`. They change only
-documentation (and, in [#19], CAD files and an image), with no tests, image
-size, or CI jobs, so they have no rows. All three CI jobs are green on
-`c3b55e1` and `301354a`, all four on `cf0e034`, `0f9bf2d`, and `35048d7`,
-and all five on `7627491`. From `5f8f646` ([#23]) on, CI has four jobs, and
+order, [#33] (`7627491`) between `b9a42f6` and `e1baadb`, [#35]
+(`ec0a009`), [#36] (`ac84791`), [#37] (`65ceba9`), and [#38] (`1ce51b9`)
+between `e1baadb` and `a575dc1`, [#40] (`2ededdb`) between `a575dc1` and
+`e4d228c`, and [#42] (`73fa06e`) and [#43] (`5524664`) after `e4d228c`, in
+that order. They change only documentation (and, in [#19], CAD files and an
+image), with no tests, image size, or CI jobs, so they have no rows. All
+three CI jobs are green on `c3b55e1` and `301354a`, all four on `cf0e034`,
+`0f9bf2d`, and `35048d7`, and all five on `7627491`, `ec0a009`, `ac84791`,
+`65ceba9`, `1ce51b9`, `2ededdb`, `73fa06e`, and `5524664`. From `5f8f646`
+([#23]) on, CI has four jobs, and
 from `03568b5` ([#28]) on, five; the last column gives the red ones by name.
 V5 ([#28]) changes no firmware or backend code; its TLC counts are listed
 below the table.
@@ -1075,6 +1330,9 @@ below the table.
 | `03568b5` | [#28] V5 TLA+ model | unchanged | unchanged | unchanged | unchanged | 303 | 5, green |
 | `345ec91` | [#29] B3 polygon safe zones + F2 polygon editor | unchanged | unchanged | unchanged | unchanged | 335 | 5, green |
 | `b9a42f6` | [#32] B3 Web Push + webhook delivery | unchanged | unchanged | unchanged | unchanged | 405 | 5, green |
+| `e1baadb` | [#34] location privacy P0 | unchanged | unchanged | unchanged | unchanged | 409 | 5, green |
+| `a575dc1` | [#39] BLDO1 1800 mV fix + `bench-modem-test` | 570 + 10 doctests | 55 (none added) | unchanged | 706,144 B (22.45 %, unchanged) | 409 | 5, green |
+| `e4d228c` | [#41] 18- and 21-field `+CGNSINF` fix + outdoor log | 582 + 10 doctests | 56 (29 `tracker-core`, 19 `sim7080g`, 7 `storage`, 1 `axp2101`) | unchanged | 706,272 B (22.45 %) | 409 | 5, green |
 
 Deltas: from M0 to M1, firmware gained 121 tests and the image grew by
 41,248 B (+1.31 percentage points of `app0`). From M1 to M2, firmware gained
@@ -1098,13 +1356,18 @@ added 7 `host-sim` tests. M6 ([#27]) added 51 firmware tests (27 in
 no property tests to the 508 + 9 doctests at `4aaaf5d`, and the image grew
 by 24,496 B (+0.78 percentage points of `app0`) over the M5 image
 (681,648 B), which [#26] and [#25] left unchanged. V5 ([#28]) adds no
-firmware or backend test; it adds the CI job `formal-tla`. From the backend
-prototype to migrations, the
+firmware or backend test; it adds the CI job `formal-tla`. [#39] added 11
+firmware tests (all in `axp2101`), no doctests, and no property tests to
+the 559 + 10 doctests at `1ce51b9`, and left the default image at
+706,144 B. [#41] added 12 (all in `sim7080g`, 1 of them a property test),
+no doctests, and grew the default image by 128 B (+0.00 percentage points
+of `app0`) to 706,272 B. From the backend prototype to migrations, the
 backend gained 43 tests; B1 added 78 more, V2 21, owner auth and the
 community API ([#20]) 69, the community map UI and demo accounts ([#21]) 3,
 the `DEMO_MODE` production guard ([#25]) 2, polygon safe zones ([#29]) 32,
-and external alert delivery ([#32]) 70. Percentage-point deltas are
-computed from the byte counts, not from the rounded percentages.
+external alert delivery ([#32]) 70, and location privacy P0 ([#34]) 4.
+Percentage-point deltas are computed from the byte counts, not from the
+rounded percentages.
 
 Where each number comes from:
 
@@ -1154,11 +1417,59 @@ Where each number comes from:
   (`no_config_on_409` at 36), and 156,276 distinct states at depth 24 for
   the gap configuration; it took 408.4 s in all (78.3 s for the main
   model). The job is also green on `345ec91` (229.2 s), `b9a42f6`
-  (320.8 s), and `7627491` (343.6 s), each reporting 189,295 distinct
-  states for the main model, 8/8 variants rejected, and the gap reproduced.
+  (320.8 s), `7627491` (343.6 s), `e1baadb` (344.3 s), `ec0a009`
+  (434.4 s), `ac84791` (303.8 s), `65ceba9` (315.5 s), `1ce51b9`
+  (221.1 s), `a575dc1` (214.9 s), `2ededdb` (351.8 s), `e4d228c`
+  (232.2 s), `73fa06e` (432.5 s), and `5524664` (421.0 s), each reporting
+  189,295 distinct states for the main model, 8/8 variants rejected, and
+  the gap reproduced. No PR after [#28] changes `formal/`.
+- **Backend tests at `5524664` and `e1baadb` ([#34]):** measured for this
+  changelog with `docker build --no-cache --output type=cacheonly -f
+  backend/Dockerfile --target test .` in this sync's working tree, which is
+  identical to `5524664`: 409 passed, no failures. The `backend/` and
+  `protocol/` trees of `e1baadb` are identical to those of `5524664`, so it
+  has the same 409. This matches [#34]'s "409 tests passed, 0 failed":
+  405 + 4 = 409. The tree has 409 `gleeunit` test functions at both
+  commits and 405 at `7627491`; [#34] adds 15 and removes 11, mostly in
+  `community_test.gleam`, whose fuzzing tests gave way to anchor tests.
+  Quoted from [#34], not reproduced for this changelog: 23/23 migration and
+  schema checks and every simulator passing in a local run of the
+  `backend-e2e` sequence, and the 5 deliberately broken server builds each
+  caught by `privacy_probe.py --verify`. The probe's 5 checks (T1a, T1b,
+  T5, T6, T7) pass in CI `backend-e2e` on every merge commit from
+  `e1baadb` through `5524664` (read from the job logs).
+- **Firmware tests at `5524664` ([#41], [#43]) and `a575dc1` ([#39]):**
+  measured for this changelog by running `cargo test --workspace --locked`
+  on the host (rustc 1.99.1) in `git archive` exports of both commits, each
+  with its own target directory.
+  - `5524664`: 592 passed (582 tests plus 10 doctests), 0 failed, 0
+    ignored. By crate: `tracker-core` 155 (82 unit, plus `properties` 29,
+    `protocol_vectors` 11, `wake_cycle` 33), `sim7080g` 193 (182 unit, plus
+    `protocol_vectors` 11), `storage` 96 (79 unit, plus
+    `config_power_loss` 2, `ota_power_loss` 6, `power_loss` 2, `properties`
+    7), `axp2101` 53 (unit), `host-sim` 85 (40 library units, plus
+    integration tests: `deep_sleep` 10, `e2e_mock` 2, `ota` 7,
+    `provisioning` 6, `scenario` 8, `smoke` 5, `vopr_mock` 7). The doctests
+    are 7 in `sim7080g` (4 of them `compile_fail`), 1 in `axp2101`, and 2
+    in `storage`. The `firmware/` and `protocol/` trees of `e4d228c` and
+    `73fa06e` are identical to those of `5524664`. This matches [#41]'s
+    "582 tests + 10 doctests".
+  - `a575dc1`: 580 passed (570 tests plus 10 doctests), 0 failed, 0
+    ignored, with the per-crate counts of `6edd88a` except `axp2101`, 53
+    (42 before), and the same 10 doctests. `2ededdb` has the same
+    `firmware/` and `protocol/` trees. This matches [#39]'s "53 `axp2101`
+    tests". From `a575dc1` to `5524664`, only `sim7080g` changed, from 181
+    (170 unit) to 193 (182 unit).
+  - The `firmware/` and `protocol/` trees of `e1baadb` through `1ce51b9`
+    are identical to those of `7627491`, so they have the 559 + 10
+    doctests measured at `6edd88a` below.
+  - [firmware/README.md](firmware/README.md) at `5524664` says "564 tests,
+    56 of them `proptest` properties, and 10 doctests": [#27]'s branch
+    count of 552 plus [#41]'s 12, without [#26]'s 7 and [#39]'s 11
+    (552 + 7 + 11 + 12 = 582).
 - **Backend tests at `345ec91` ([#29]) and `7627491`:** measured for this
   changelog with `docker build -f backend/Dockerfile --target test .`, built
-  with `--no-cache`: at `7627491`, in this sync's working tree, 405 passed,
+  with `--no-cache`: at `7627491`, in [#35]'s working tree, 405 passed,
   no failures; at `345ec91`, from a `git archive` of that commit, 335
   passed, no failures. The `backend/` and `protocol/` trees of `b9a42f6`
   ([#32]) are identical to those of `7627491`, so it has the same 405. Both
@@ -1167,7 +1478,7 @@ Where each number comes from:
   335 + 70 = 405.
 - **Firmware tests at `6edd88a` ([#27]):** measured for this changelog by
   running `cargo test --workspace --locked` on the host (rustc 1.99.1) in
-  this sync's working tree, whose `firmware/` and `protocol/` trees are
+  [#30]'s working tree, whose `firmware/` and `protocol/` trees are
   identical to `6edd88a`: 569 passed (559 tests plus 10 doctests), 0 failed,
   0 ignored. By crate: `tracker-core` 155 (82 unit, plus `properties` 29,
   `protocol_vectors` 11, `wake_cycle` 33; unchanged), `sim7080g` 181 (170
@@ -1191,7 +1502,7 @@ Where each number comes from:
 - **Firmware tests at `4aaaf5d`, `178098a` ([#26]), `a73fef9` ([#22]), and
   `5f8f646` ([#23]):** measured for this changelog by running
   `cargo test --workspace --locked` on the host (rustc 1.99.1), at
-  `4aaaf5d` in this merge's working tree (its `firmware/` and `protocol/`
+  `4aaaf5d` in [#24]'s working tree (its `firmware/` and `protocol/`
   trees are identical to `4aaaf5d`) and at the other three in `git archive`
   exports of the merge commits, each with its own target directory:
   - `4aaaf5d` and `178098a`, whose `firmware/` and `protocol/` trees are
@@ -1265,8 +1576,8 @@ Where each number comes from:
   where every request's TCP connection left a socket in `TIME_WAIT`). After
   the last code change, 100 random seeds x 60 wakes passed in 1.4 s, using
   at most 70 % of any run's convergence bound.
-- **VOPR curated seeds on `main` ([#22], [#26], [#27]):** measured for this
-  changelog with
+- **VOPR curated seeds on `main` ([#22], [#26], [#27], [#39], [#41]):**
+  measured for this changelog with
   `host-sim vopr --mock --wakes 50 --check-determinism --concurrency-check`.
   At `5f8f646` and at [#26]'s branch commit `3f82945`, the five seeds give
   the V4 branch's trace hashes (listed under the live Compose run above), so
@@ -1301,12 +1612,22 @@ Where each number comes from:
   the same five hashes (read from the job logs), and each time `psql` found
   383 rows, 383 distinct keys, 7 devices, 97 alerts, and no future-dated
   row. [#29] and [#32] change the backend's geofence query and alert path,
-  and the traces are unchanged by them.
-- **VOPR nightly on GitHub Actions:** the first scheduled
-  `vopr-nightly.yml` run (run `49972325475`, 2026-12-17 at 04:01 UTC, at
-  `0f9bf2d`) passed: 30 random seeds x 60 wakes, after which `psql` found
-  2,215 telemetry rows (2,215 distinct `(device_id, recorded_at)`), 32
-  devices, 554 alerts, and no future-dated row (read from the job log).
+  and the traces are unchanged by them. So do the CI `vopr-e2e` runs on all
+  ten merge commits from `e1baadb` through `5524664` (read from the job
+  logs, each time with the same `psql` counts), and so does a local mock
+  run at `5524664` (measured; its determinism re-run and concurrency smoke
+  test pass too). [#34] changes the backend's community path, [#39]
+  `axp2101`'s BLDO1 constant and `SimPmu`'s reset value, and [#41] the
+  `+CGNSINF` parser and the satellite gate; `SimModem` still answers
+  21-field lines, and the five traces are unchanged by all three.
+- **VOPR nightly on GitHub Actions:** the first two scheduled
+  `vopr-nightly.yml` runs passed, each 30 random seeds x 60 wakes, after
+  which `psql` found no duplicate `(device_id, recorded_at)` and no
+  future-dated row (read from the job logs):
+  - run `49972325475` (2026-12-17 at 04:01 UTC, at `0f9bf2d`): 2,215
+    telemetry rows (2,215 distinct), 32 devices, 554 alerts;
+  - run `50221508759` (2026-12-18 at 04:01 UTC, at `1ce51b9`): 2,247
+    telemetry rows (2,247 distinct), 32 devices, 584 alerts.
 - **Firmware tests at `7e6d565` ([#18]):** measured for this changelog by
   running `cargo test --workspace --locked` on the host (rustc 1.99.1) at
   `9dcf0b4`, whose `firmware/` and `protocol/` trees are identical to
@@ -1360,8 +1681,12 @@ Where each number comes from:
   none, and neither do [#23], [#22], [#26], and [#27]: the count is 55, by
   crate as at `7e6d565`, at `5f8f646`, `a73fef9`, `178098a` (and `4aaaf5d`,
   whose firmware tree is identical), and `6edd88a`, matching the "55
-  `proptest` suites" reported in [#22] and [#27]. They run as part of the
-  measured totals above.
+  `proptest` suites" reported in [#22] and [#27]. [#39] adds none either
+  (55 at `a575dc1`), and [#41] adds 1 in `sim7080g`: 56 at `e4d228c` and
+  `5524664` (29 `tracker-core`, 19 `sim7080g`, 7 `storage`, 1 `axp2101`),
+  matching [#41]'s "1 property test". These two counts were taken for
+  this changelog with the same rule, checked first against `7e6d565` (55).
+  They run as part of the measured totals above.
 - **Power-loss replays:** `storage/tests/power_loss.rs` runs a 690-operation
   workload and cuts power at each of its 2,234 flash writes and erases, in
   three tear modes (6,702 replays). It does this once with 1-byte and once with
@@ -1388,7 +1713,9 @@ Where each number comes from:
   one copy, an erase and a write, so it has 2 cut points, each replayed in
   three tear modes: 7 x 2 x 3 = 42 replays, once with 1-byte and once with
   4-byte reads, so 2 x 42 = 84. The test asserts that total and passes in
-  the 569 above (measured).
+  the 569 above (measured). Neither [#39] nor [#41] touches `storage`, so
+  all three figures are unchanged at `a575dc1` and `e4d228c`; the three
+  power-loss tests pass in the 580 and 592 above (measured).
 - **Backend tests:** the number of `gleeunit` test functions in the tree at
   each commit, matching the passing counts reported in [#2] (87), [#5]
   (130), and [#7] (208). Not re-run for this changelog. Neither [#8] nor
@@ -1401,7 +1728,9 @@ Where each number comes from:
   on `6edd88a`, see CI jobs). Nor do [#30], [#31], and [#28]: the
   `backend/` and `protocol/` trees of `0f9bf2d`, `35048d7`, and `03568b5`
   are identical to those of `4aaaf5d`, so `03568b5` has the same 303 (not
-  re-run; CI `backend-unit` is green on all three).
+  re-run; CI `backend-unit` is green on all three). Nor do [#39] and [#41],
+  so `a575dc1` and `e4d228c` have the 409 of `e1baadb` (measured at
+  `5524664`, above).
 - **Backend tests at `9379c1d`, `b18b977` ([#16]), `47cf946` ([#20]), `9dcf0b4`
   ([#21]), and `4aaaf5d` ([#25]):** at `9379c1d`, `gleam test` in the pinned
   Gleam image (source bind-mounted) reported 208 passed, no failures
@@ -1489,6 +1818,12 @@ Where each number comes from:
     scheduled `vopr-nightly.yml` run, at `0f9bf2d`, is green too.
   - `03568b5` ([#28]), `345ec91` ([#29]), `b9a42f6` ([#32]), and `7627491`
     ([#33]): all five green, `formal-tla` included.
+  - `e1baadb` ([#34]), `ec0a009` ([#35]), `ac84791` ([#36]), `65ceba9`
+    ([#37]), `1ce51b9` ([#38]), `a575dc1` ([#39]), `2ededdb` ([#40]),
+    `e4d228c` ([#41]), `73fa06e` ([#42]), and `5524664` ([#43], run
+    `50354256648`): all five green, each in the first attempt of its run.
+    The second scheduled `vopr-nightly.yml` run, at `1ce51b9`, is green
+    too.
 - **Xtensa image sizes:** quoted from [#4], [#6], [#8], [#13] (463,856 B,
   14.75 % of `app0`), and [#18] (498,272 B, 15.84 % of `app0`, with 80 B of
   `.rtc_slow.persistent`), which ran `espflash save-image` in local Docker
@@ -1510,9 +1845,33 @@ Where each number comes from:
   `--features bench-deep-sleep,bench-panic-test`, 706,672 B (22.46 %). Its
   branch is based on `a73fef9`, and its merge brought in no change under
   `firmware/crates/` or `firmware/boards/` (only [#26]'s `host-sim`
-  changes), so the figure holds at `6edd88a`. [#28], [#29], and [#32]
-  change no file under `firmware/`, so their rows say "unchanged". CI does
-  not build the Xtensa image yet (ROADMAP gap 3, milestone V1).
+  changes), so the figure holds at `6edd88a`. [#28], [#29], [#32], and
+  [#34] change no file under `firmware/`, so their rows say "unchanged".
+  [#39] reports 706,144 B (22.45 % of `app0`) for the default image, the
+  same as [#27], and 751,024 B (23.87 %) for
+  `--features bench-modem-test`; [#41] reports 706,272 B (22.45 %) and
+  751,152 B (23.88 %). Both are quoted the same way, from the pinned
+  image; [#39]'s branch is based on `1ce51b9` and [#41]'s on `a575dc1`, so
+  neither merge brought in other firmware changes. Two committed captures
+  agree: [docs/hardware-bringup-boot-log.md](docs/hardware-bringup-boot-log.md)
+  records 706,144 B (22.45 %) for the default build of `ec0a009`, and
+  [docs/hardware-modem-diagnostic.md](docs/hardware-modem-diagnostic.md)
+  records 751,024 B (23.87 %) for the `bench-modem-test` image flashed
+  from `a575dc1`. CI does not build the Xtensa image yet (ROADMAP gap 3,
+  milestone V1).
+- **Physical hardware bench runs ([#37], [#38], [#39], [#41]):** quoted from
+  the verbatim serial captures committed in
+  [docs/hardware-bringup-boot-log.md](docs/hardware-bringup-boot-log.md),
+  [docs/hardware-bench-tests.md](docs/hardware-bench-tests.md), and
+  [docs/hardware-modem-diagnostic.md](docs/hardware-modem-diagnostic.md),
+  each with its build provenance (commit, image, `espflash` versions, and
+  image hashes) and the redactions it made. All of them come from one
+  LILYGO T-SIM7080G-S3, run by hand on 2026-12-17 and 2026-12-18 (UTC), and
+  were not reproduced for this changelog. None is in CI. The boot log and
+  the three bench feature builds ran `ec0a009` unprovisioned, with the
+  radio off; the two `bench-modem-test` runs used one Movistar Argentina
+  SIM at one site (indoors, then outdoors), and their own AT loop, not
+  `ModemSession`.
 - **Browser checks:** the 82 headless Chromium checks for F1 are quoted from
   [#7], and the 22 headless browser assertions for the sign-in and community
   map UI (0 JavaScript, console, or CSP errors) from [#21]. The 31 fixtures
@@ -1521,17 +1880,37 @@ Where each number comes from:
   from [#29]; neither the fixtures nor the browser script is in the
   repository. All of them ran locally. Not reproduced for this changelog,
   and not in CI (ROADMAP milestone F2, whose browser suite is paused for
-  later).
+  later). [#34] reports no browser check of its UI changes.
+- **Observed only on one bench board, by hand (the captures above):** the
+  M1-M6 on-target self-tests on the ESP32-S3; the real AXP2101 brought up,
+  read back, and charging an 18650; the SPI flash partitions mounted;
+  `RtcState` kept across a software reset, a watchdog reset, and six 5 s
+  deep sleeps; an MWDT reset of an induced hang; the boot-loop breaker
+  after three real panics; timer and `GPIO0` wakes; two bench-path stack
+  high-water marks; LTE Cat-M1 registration and a PDP context on one
+  Movistar Argentina SIM; the AT timings of boot, SIM, registration, PDP,
+  and GNSS power; and one outdoor GNSS fix (TTFF 28.0 s). Each is a single
+  sample, not a measurement campaign.
 - **Not verified at any commit:**
-  - physical ESP32-S3 hardware, including everything M4, M5, and M6 need
-    from it (RTC memory retention across deep sleep, the wake sources, the
-    boot-loop sleep after real panics, sleep current, console provisioning
-    over USB, the CA upload into a real SIM7080G, hardware watchdog resets,
-    brown-out resets under a bench supply sag, a dual-slot OTA update and a
-    bootloader rollback on silicon, production flash encryption, the 72 h
-    soak, and real stack high-water marks);
-  - a live cellular network;
-  - field power or TTFF measurements;
+  - on hardware: the provisioned wake loop; the production modem path
+    (`ModemSession` and the `sim7080g::Modem` typestate on the real
+    SIM7080G), so any data over the PDP context, a TLS session, or an HTTP
+    `201` upload over cellular; a fix taken by the production
+    `acquire_fix`; console provisioning beyond `reboot`, and the CA upload
+    into a real SIM7080G; physical power cuts during flash writes; the
+    1,000-wake and 72 h soaks; `GPIO6` (PMU IRQ) and `GPIO3` (modem RI)
+    wakes; the end of the 900 s boot-loop sleep and the recovery after it;
+    the queue and config across a watchdog reset (both were empty); the
+    300 s RWDT ceiling firing; a brown-out reset under a bench supply sag;
+    an OTA update and a bootloader rollback on silicon; production flash
+    encryption; and stack high-water marks from provisioned wakes;
+  - power: deep-sleep current, charge per wake, and any power profile or
+    battery-life measurement;
+  - field: attach and TTFF distributions, cellular coverage, and roaming
+    beyond one SIM at one site, and any field trial;
+  - location privacy P1 and P2 (ROADMAP B5): home privacy zones, the Home
+    Guard, the hexagonal grid, the publication delay, the neighborhood
+    roster, viewport scoping, and community rate limits;
   - automated browser tests in CI, a service worker, and a browser that
     subscribes to Web Push (ROADMAP F2, paused for later);
   - Web Push delivery through a real push service (only fake receivers);
@@ -1575,3 +1954,13 @@ Where each number comes from:
 [#31]: https://github.com/lambdaclass/pet-tracker/pull/31
 [#32]: https://github.com/lambdaclass/pet-tracker/pull/32
 [#33]: https://github.com/lambdaclass/pet-tracker/pull/33
+[#34]: https://github.com/lambdaclass/pet-tracker/pull/34
+[#35]: https://github.com/lambdaclass/pet-tracker/pull/35
+[#36]: https://github.com/lambdaclass/pet-tracker/pull/36
+[#37]: https://github.com/lambdaclass/pet-tracker/pull/37
+[#38]: https://github.com/lambdaclass/pet-tracker/pull/38
+[#39]: https://github.com/lambdaclass/pet-tracker/pull/39
+[#40]: https://github.com/lambdaclass/pet-tracker/pull/40
+[#41]: https://github.com/lambdaclass/pet-tracker/pull/41
+[#42]: https://github.com/lambdaclass/pet-tracker/pull/42
+[#43]: https://github.com/lambdaclass/pet-tracker/pull/43

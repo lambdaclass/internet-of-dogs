@@ -20,11 +20,15 @@ web/companion app, and the verification infrastructure that ties them together.
   [research/COMPARISONS.md](research/COMPARISONS.md) (commercial trackers and
   the head-to-head trial protocol),
   [research/backend-and-database.md](research/backend-and-database.md)
-  (database and runtime choice), and
+  (database and runtime choice),
   [research/location-privacy.md](research/location-privacy.md) (community
   map threat model, home-address protection architecture, and adversarial
   verification matrix; its phase P0 landed in [#34], and P1 and P2 are B5's
-  open work).
+  open work), and
+  [research/jepa-behavior-intelligence.md](research/jepa-behavior-intelligence.md)
+  (exploratory proposal for temporal JEPA behavior, routine, and anomaly
+  modeling over IMU + GNSS windows; not a milestone, and deferred until after
+  reliable tracking and IMU data collection).
 - **What CI runs:** [.github/workflows/ci.yml](.github/workflows/ci.yml).
 
 Snapshot: `main` at `7627491` (2026-12-17), after [#16] through [#33]
@@ -1288,6 +1292,12 @@ Acceptance criteria:
 [hardware/enclosure/prototype/](hardware/enclosure/prototype/README.md) from
 [#19], comes before H2. It is not the H2 enclosure and meets none of the
 criteria below.)
+
+(The rev 1 motion sensor choice, a 3-axis wake-on-motion accelerometer
+(`LIS2DW12` / `ADXL362`) or a low-power 6-axis IMU, also bears on the
+exploratory behavioral-modeling proposal in
+[research/jepa-behavior-intelligence.md](research/jepa-behavior-intelligence.md).
+That proposal adds no criterion to H2.)
 
 Acceptance criteria:
 

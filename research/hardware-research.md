@@ -83,7 +83,7 @@ Pets typically rest or sleep 16–20 hours per day. Achieving multi-week battery
 
 ### Supporting silicon
 
-- **Ultra-low-power 3-axis accelerometer (`ST LIS2DW12` or `ADXL362`):** ~1 uA in wake-on-motion mode; keeps the MCU, GNSS, and cellular modem in deep sleep and wakes the system via hardware interrupt only when sustained motion occurs.
+- **Ultra-low-power 3-axis accelerometer (`ST LIS2DW12` or `ADXL362`):** ~1 uA in wake-on-motion mode; keeps the MCU, GNSS, and cellular modem in deep sleep and wakes the system via hardware interrupt only when sustained motion occurs. If the exploratory behavioral and routine modeling in [jepa-behavior-intelligence.md](jepa-behavior-intelligence.md) is pursued, a low-power 6-axis IMU (accelerometer + gyroscope) is worth evaluating against this part's power and BOM cost before the rev 1 freeze.
 - **PMIC + fuel gauge (`Nordic nPM1300` or equivalent):** handles LiPo charging with NTC temperature protection, buck regulation, ultra-low-drain ship mode, and accurate state-of-charge reporting (more reliable than raw battery voltage under cellular TX sag).
 - **Recovery aids (optional, low cost):** piezo buzzer and high-visibility LED triggered remotely during lost-pet recovery.
 

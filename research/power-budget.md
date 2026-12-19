@@ -70,7 +70,7 @@ Worked conversions used throughout:
 | `BackoffPolicy::DEFAULT` (`backoff.rs`) | 120 s × 2^(n−1), capped at 1800 s; 3600 s after an auth rejection; ±15 % jitter | Bounds retry storms when attach or upload keeps failing |
 | `RtcState` (`rtc_state.rs`) | `ENCODED_LEN` 59 B plus CRC32; 3 panics within 120 s cause a 900 s sleep | Boot-path work; the boot-loop guard |
 | `run_wake_cycle` (`cycle.rs`) | The warm timeout applies whenever `RtcState::last_fix` is set. The queue is flushed only if the backoff has expired and the queue is not empty. Critical tier: one last-gasp fix on entry, then GNSS is skipped and at most 1 request is sent per wake. `MAX_BATCH_FIXES` 8. | Which phases run on each wake |
-| `GnssCriteria::DEFAULT` (`sim7080g`, `gnss.rs`) | HDOP ≤ 2.5, accuracy ≤ 25 m, ≥ 4 satellites used, **2 consecutive** qualifying reports, polled every 1000 ms | The minimum GNSS-on time per fix |
+| `GnssCriteria::DEFAULT` (`sim7080g`, `gnss.rs`) | HDOP ≤ 3.5, accuracy ≤ 50 m, ≥ 4 satellites used, **2 consecutive** qualifying reports, polled every 1000 ms; then up to 5 settle polls unless a fix is already ≤ 12 m (`target_accuracy_m`, `settle_polls`) | The minimum GNSS-on time per fix, plus up to 5 s while HPA converges |
 | `CellularConfig::new` (`cellular.rs`) | `AT+CFUN=1` (deadline 10,000 ms); `AT+CPIN?` up to 10 times, 1 s apart (the SIM re-initialises after the GNSS window's `AT+CFUN=0`); `AT+CEREG?` every 2000 ms for up to 180,000 ms; PDP activation wait 30,000 ms | The worst-case attach window |
 | `ModemConfig::DEFAULT` (`modem.rs`) | Supply settle 100 ms, PWRKEY pulse 1000 ms, `boot_sync_attempts` 20, `AT+CPOWD=1` wait up to 5000 ms then a 1500 ms settle, `AT+SHCONN` and request timeouts 60,000 ms each | Modem boot and shutdown time |
 | HTTP and JSON (`http.rs`, `json.rs`) | `MAX_HTTP_BODY_BYTES` 1024, `SAFE_BATCH_BODY_BYTES` 960, `HTTP_HEADER_LEN` 350, `SHREAD_CHUNK_BYTES` 512, `MAX_RESPONSE_SCAN_BYTES` 16 KiB, `BATCH_ENVELOPE_LEN` 64, `MAX_POINT_JSON_LEN` 195, `GUARANTEED_BATCH_FIXES` 4, `MAX_BATCH_FIXES` 11 | Request size and fixes per TLS session (§2.4, §6.2) |
@@ -150,7 +150,8 @@ Where the charge goes:
 **Firmware gates** `[Code]` (`sim7080g/src/gnss.rs`, `tracker-core/src/config.rs`):
 
 - Timeouts: `gnss_timeout_warm_s = 45`, `gnss_timeout_cold_s = 90`.
-- `GnssCriteria::DEFAULT` accepts a fix after **2 consecutive** qualifying reports polled at 1 Hz (`poll_interval_ms = 1000`), each with `HDOP <= 2.5`, accuracy `<= 25 m`, and `satellites_used >= 4`.
+- `GnssCriteria::DEFAULT` accepts a fix after **2 consecutive** qualifying reports polled at 1 Hz (`poll_interval_ms = 1000`), each with `HDOP <= 3.5`, accuracy `<= 50 m`, and `satellites_used >= 4`. The ceilings were widened from HDOP 2.5 and 25 m so that 4-satellite geometry on the bench's ceramic patch qualifies: [hardware-research.md §5](hardware-research.md#bench-hardware-and-antenna-observations-lilygo-t-sim7080g-s3), Run 5. Unless one of the two fixes is already `<= 12 m`, up to 5 more polls (`settle_polls`) look for a more accurate fix, so a fix can keep GNSS on up to 5 s longer. The phase charges in this document were not recomputed for that.
+- `start_gnss` first sends `AT+CFUN=0` (cellular RF off; 425 ms and 529 ms on the bench) and then reads `AT+CGNSXTRA` once per wake. Only on the stalled `+CGNSXTRA: -2` does it send `AT+CGNSCOLD` (accepted in 1107 ms on the bench), which also forces a cold start. None of these commands is in the phase charges.
 - `stop_gnss` sends `AT+CGNSPWR=0` and cuts BLDO2 unconditionally, so a hung modem can never keep drawing the antenna's ~20 mA (code comment, `gnss.rs`).
 
 **Antenna:**

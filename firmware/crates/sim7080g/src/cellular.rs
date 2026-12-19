@@ -16,17 +16,45 @@
 //! 5. `AT+CSQ` for the signal strength reported with each fix;
 //! 6. `AT+CNCFG=0,1,"<apn>"` and `AT+CNACT=0,1`, confirmed by
 //!    `+APP PDP: 0,ACTIVE` (or `AT+CNACT?`).
+//!
+//! With the data session up, [`Modem::refresh_xtra`] downloads Qualcomm's
+//! XTRA assistance file into the modem and loads it into the GNSS engine.
+//! It is opt-in: nothing in the driver or the wake cycle calls it. On
+//! firmware `1951B17SIM7080` it broke GNSS on the bench (see its docs and
+//! [`crate::gnss`]).
 
-use crate::at::check_quoted_arg;
+use crate::at::{Info, check_quoted_arg};
 use crate::error::ModemError;
 use crate::modem::{Modem, TransitionError};
 use crate::parse;
 use crate::platform::{ModemControl, Transport};
 use crate::state::{Booted, CellularActive, Idle};
-use crate::urc::{RegistrationStatus, Urc, parse_cereg_query};
+use crate::urc::{HttpResult, RegistrationStatus, Urc, parse_cereg_query};
 
 /// Longest APN accepted.
 pub const MAX_APN_LEN: usize = 63;
+
+/// Where `AT+HTTPTOFS` stores the XTRA file: the file `AT+CGNSCPY` copies
+/// into the GNSS engine, per SIMCom's GNSS application note. The SIM7080
+/// manual V1.02 does not name it.
+pub const XTRA_FILE_PATH: &str = "/customer/Xtra3.bin";
+
+/// The XTRA file [`Modem::refresh_xtra`] is meant to fetch. By Qualcomm's
+/// naming, `xtra3gr.bin` carries predicted orbits for GPS and GLONASS,
+/// while `xtra3grc.bin` adds BeiDou. GPS + GLONASS (`AT+CGNSMOD`
+/// `1,1,0,0,0`) is what the engine tracks: firmware `1951B17SIM7080`
+/// enables at most one constellation besides GPS and refuses `1,1,1,1,1`
+/// and `1,1,1,1,0` (see [`crate::gnss::GnssConstellations::PREFERENCE`]),
+/// so BeiDou orbits would be dead weight. Plain HTTP, as Qualcomm serves
+/// it (34,335 bytes in December 2026; `xtra3grc.bin` also downloaded as
+/// 34,335 bytes on the bench).
+pub const DEFAULT_XTRA_URL: &str = "http://xtrapath3.izatcloud.net/xtra3gr.bin";
+
+/// Longest XTRA URL accepted (`AT+HTTPTOFS=?`: 1-255 bytes).
+pub const MAX_XTRA_URL_LEN: usize = 255;
+
+/// `<timeout>` range of `AT+HTTPTOFS`, seconds (manual: 10-1000).
+const HTTPTOFS_TIMEOUT_S: (u32, u32) = (10, 1_000);
 
 /// Radio access technology preference (`AT+CMNB`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,6 +155,64 @@ fn parse_cnact(rest: &str) -> Option<(u8, bool)> {
     Some((context, status == 1))
 }
 
+/// Checks an XTRA download URL before it is embedded in `AT+HTTPTOFS`:
+/// `http://` or `https://` followed by a host, printable ASCII without `"`,
+/// `\` or spaces, at most [`MAX_XTRA_URL_LEN`] bytes. CR and LF are not
+/// printable, so they are refused too.
+///
+/// # Errors
+///
+/// [`ModemError::InvalidArgument`]`("xtra_url")`.
+pub fn check_xtra_url(url: &str) -> Result<(), ModemError> {
+    check_token("xtra_url", url, MAX_XTRA_URL_LEN)?;
+    let host = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
+    if host.is_empty() {
+        return Err(ModemError::InvalidArgument("xtra_url"));
+    }
+    Ok(())
+}
+
+/// What [`Modem::refresh_xtra`] achieved, when the modem answered every
+/// step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum XtraRefresh {
+    /// Downloaded, copied into the GNSS engine (`+CGNSCPY: 0`, or a bare
+    /// `OK`) and enabled (`AT+CGNSXTRA=1`).
+    Loaded {
+        /// Bytes downloaded.
+        bytes: u32,
+    },
+    /// The download did not end in `200` with a body: an HTTP status from
+    /// the server, or one of the modem's own failures (`601` network error,
+    /// `603` DNS error, `65535` other). Nothing was copied.
+    DownloadFailed {
+        /// The `+HTTPTOFS` status.
+        status: u16,
+        /// Bytes the modem reported.
+        bytes: u32,
+    },
+    /// Downloaded, but `AT+CGNSCPY` reported a failure (`1`: file does not
+    /// exist).
+    CopyFailed {
+        /// Bytes downloaded.
+        bytes: u32,
+        /// The `+CGNSCPY` code.
+        code: u8,
+    },
+}
+
+impl XtraRefresh {
+    /// Whether the GNSS engine now holds the new file.
+    #[must_use]
+    pub const fn is_loaded(self) -> bool {
+        matches!(self, Self::Loaded { .. })
+    }
+}
+
 /// Checks an APN-like argument: printable ASCII without `"`, `\` or spaces.
 fn check_token(name: &'static str, value: &str, max_len: usize) -> Result<(), ModemError> {
     check_quoted_arg(name, value, max_len)?;
@@ -153,7 +239,7 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
         self.exec(
             b"AT+CNACT?",
             timeout_ms,
-            crate::at::Info::Prefixed("+CNACT:"),
+            Info::Prefixed("+CNACT:"),
             &mut |line| {
                 if let Some((0, true)) = line.strip_prefix("+CNACT:").and_then(parse_cnact) {
                     active = true;
@@ -364,6 +450,137 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
             Err(error) => Err(self.fail(error)),
         }
     }
+
+    /// Downloads the XTRA file at `url` (normally [`DEFAULT_XTRA_URL`])
+    /// into the modem, loads it into the GNSS engine and enables it:
+    ///
+    /// 1. `AT+HTTPTOFS="<url>","/customer/Xtra3.bin",<s>`, where `<s>` is
+    ///    `timeout_ms` in seconds, clamped to the modem's 10-1000 s. The
+    ///    modem answers `OK` at once and downloads on its own.
+    /// 2. Its `+HTTPTOFS: <status>,<len>` result, awaited up to `timeout_ms`.
+    /// 3. `AT+CGNSCPY`, which copies [`XTRA_FILE_PATH`] into the GNSS
+    ///    engine. Per SIMCom's GNSS application note it reports
+    ///    `+CGNSCPY: <code>` before `OK` (`0`: copied). Firmware
+    ///    `1951B17SIM7080` has answered both `+CGNSCPY: 0` and a bare `OK`.
+    ///    A bare `OK` counts as `0`; any other code is
+    ///    [`XtraRefresh::CopyFailed`].
+    /// 4. `AT+CGNSXTRA=1`.
+    ///
+    /// [`Modem::query_xtra_status`] reports the file's validity.
+    /// [`Modem::start_gnss`] does not send `AT+CGNSXTRA=1` itself. The file
+    /// is public and fetched over plain HTTP. An `https://` URL is
+    /// accepted, but depends on the modem's TLS set-up and has not been
+    /// tried. The data session stays up.
+    ///
+    /// # Opt-in: do not call it on firmware `1951B17SIM7080`
+    ///
+    /// Nothing in the driver or the wake cycle calls this. On the bench
+    /// (LILYGO T-SIM7080G-S3, `1951B17SIM7080`, December 2026), steps 1 to
+    /// 3 succeeded twice: `+HTTPTOFS: 200,34335`, then `AT+CGNSCPY`
+    /// answered `OK` or `+CGNSCPY: 0`. `AT+CGNSXTRA` then reported
+    /// `+CGNSXTRA: -2`, even with the modem clock set by network time
+    /// (`AT+CLTS=1`). Step 4 was refused with `+CME ERROR: operation not
+    /// allowed`, with the engine off and with it on, so here it would
+    /// return `Err(ModemError::CmeError(_))` after the file was already
+    /// loaded. Outdoors, the engine then saw 0 satellites for 120 s. A
+    /// later run without XTRA, with `AT+CGNSCOLD` after `AT+CGNSPWR=1`,
+    /// fixed in 24.0 s. [`Modem::start_gnss`] now makes that cold start
+    /// itself whenever it reads the stalled `+CGNSXTRA: -2`. Use this only
+    /// on a firmware shown to accept `AT+CGNSXTRA=1`.
+    ///
+    /// # Errors
+    ///
+    /// - [`ModemError::InvalidArgument`] for a URL [`check_xtra_url`]
+    ///   refuses, before any AT traffic;
+    /// - [`ModemError::PdpDeactivated`] if the network dropped the PDP
+    ///   context, before or during the download;
+    /// - [`ModemError::Timeout`] if no `+HTTPTOFS` result arrives in time
+    ///   (the modem may still be downloading);
+    /// - [`ModemError::UnexpectedResponse`] for a `+CGNSCPY:` line without
+    ///   a code;
+    /// - any AT error of the four steps.
+    pub async fn refresh_xtra(
+        &mut self,
+        url: &str,
+        timeout_ms: u32,
+    ) -> Result<XtraRefresh, ModemError> {
+        check_xtra_url(url)?;
+        if self.pdp_dropped() {
+            return Err(ModemError::PdpDeactivated);
+        }
+        let (min_s, max_s) = HTTPTOFS_TIMEOUT_S;
+        let modem_timeout_s = (timeout_ms / 1_000).clamp(min_s, max_s);
+        let command_timeout_ms = self.config.command_timeout_ms;
+        self.at.urcs_mut().file_download = None;
+        self.exec_fmt(
+            command_timeout_ms,
+            format_args!("AT+HTTPTOFS=\"{url}\",\"{XTRA_FILE_PATH}\",{modem_timeout_s}"),
+        )
+        .await?;
+        let HttpResult { status, data_len } = self.await_file_download(timeout_ms).await?;
+        if status != 200 || data_len == 0 {
+            return Ok(XtraRefresh::DownloadFailed {
+                status,
+                bytes: data_len,
+            });
+        }
+        match self.copy_xtra_file().await? {
+            0 => {}
+            code => {
+                return Ok(XtraRefresh::CopyFailed {
+                    bytes: data_len,
+                    code,
+                });
+            }
+        }
+        self.exec_ok(b"AT+CGNSXTRA=1").await?;
+        Ok(XtraRefresh::Loaded { bytes: data_len })
+    }
+
+    /// `AT+CGNSCPY`: the `+CGNSCPY` code, `0` for a bare `OK`
+    /// (`1951B17SIM7080` has answered both `+CGNSCPY: 0` and a bare `OK`).
+    async fn copy_xtra_file(&mut self) -> Result<u8, ModemError> {
+        const PREFIX: &str = "+CGNSCPY:";
+        let timeout_ms = self.config.command_timeout_ms;
+        // `None`: no `+CGNSCPY:` line; `Some(None)`: one without a code.
+        let mut reported: Option<Option<u8>> = None;
+        self.exec(
+            b"AT+CGNSCPY",
+            timeout_ms,
+            Info::Prefixed(PREFIX),
+            &mut |line| {
+                if reported.is_none() {
+                    reported = Some(
+                        line.strip_prefix(PREFIX)
+                            .and_then(|rest| parse::u8_dec(rest.trim())),
+                    );
+                }
+            },
+        )
+        .await?;
+        reported
+            .unwrap_or(Some(0))
+            .ok_or(ModemError::UnexpectedResponse)
+    }
+
+    /// The `+HTTPTOFS` result of the download just requested, or a PDP drop.
+    async fn await_file_download(&mut self, timeout_ms: u32) -> Result<HttpResult, ModemError> {
+        if let Some(result) = self.at.urcs().file_download {
+            return Ok(result);
+        }
+        if self.pdp_dropped() {
+            return Err(ModemError::PdpDeactivated);
+        }
+        let urc = self
+            .wait_urc(timeout_ms, &mut |urc| {
+                matches!(urc, Urc::FileDownload(_)) || *urc == Urc::PdpDeactive { context: 0 }
+            })
+            .await?;
+        match urc {
+            Urc::FileDownload(result) => Ok(result),
+            _ => Err(ModemError::PdpDeactivated),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +622,40 @@ mod tests {
         }
         let long = "a".repeat(MAX_APN_LEN + 1);
         assert!(check_token("apn", &long, MAX_APN_LEN).is_err());
+    }
+
+    #[test]
+    fn xtra_url_validation() {
+        assert_eq!(check_xtra_url(DEFAULT_XTRA_URL), Ok(()));
+        assert_eq!(check_xtra_url("https://example.test/xtra3gr.bin"), Ok(()));
+        assert_eq!(check_xtra_url("http://10.0.0.1:8080"), Ok(()));
+        let long = format!("http://example.test/{}", "a".repeat(MAX_XTRA_URL_LEN));
+        for bad in [
+            "",
+            "http://",
+            "https:///xtra.bin",
+            "ftp://example.test/xtra.bin",
+            "example.test/xtra.bin",
+            "http://example.test/a\"b",
+            "http://example.test/a\rb",
+            "http://example.test/a\nb",
+            "http://example.test/a b",
+            "http://example.test/a\\b",
+            "http://example.test/ñ",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                check_xtra_url(bad),
+                Err(ModemError::InvalidArgument("xtra_url")),
+                "{bad:?}"
+            );
+        }
+        let longest = format!(
+            "http://example.test/{}",
+            "a".repeat(MAX_XTRA_URL_LEN - "http://example.test/".len())
+        );
+        assert_eq!(longest.len(), MAX_XTRA_URL_LEN);
+        assert_eq!(check_xtra_url(&longest), Ok(()));
     }
 
     #[test]

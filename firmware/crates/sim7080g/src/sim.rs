@@ -4,7 +4,12 @@
 //! `DC3`, `BLDO2` and PWRKEY timing on a virtual clock, and injects faults:
 //! hung firmware, per-command `ERROR` / `+CME ERROR` / silence / overlong
 //! lines, byte-at-a-time reads, boot garbage, interleaved URCs, slow network
-//! registration, a missing SIM and a PDP drop mid-request. `GET` requests
+//! registration, a missing SIM and a PDP drop mid-request. It keeps the GNSS
+//! engine's constellation setting (`AT+CGNSMOD`, refusing more extra
+//! constellations than configured), its XTRA state (`AT+CGNSXTRA`,
+//! `AT+CGNSCPY`, the stalled `+CGNSXTRA: -2` of firmware `1951B17SIM7080`,
+//! and the `AT+CGNSCOLD` that purges it) and `AT+HTTPTOFS` downloads to its
+//! file system. `GET` requests
 //! serve a configurable status and body ([`SimBody`]: fixed bytes, or a
 //! generated binary ESP app image of any length that never sits in RAM),
 //! with a PDP drop part-way through the download or a corrupted byte on
@@ -37,6 +42,8 @@ use core::task::Poll;
 
 use embedded_io_async::{ErrorKind, ErrorType, Read, Write};
 
+use crate::cellular::XTRA_FILE_PATH;
+use crate::gnss::{GnssConstellations, cgnsmod_fields};
 use crate::http::HttpMethod;
 use crate::platform::{AsyncTimeout, ModemControl, TimedOut};
 
@@ -66,6 +73,21 @@ pub const SAMPLE_CGNSINF: &str =
 /// A `+CGNSINF` body of a running engine without a fix (cold start; the
 /// UTC is the 1980 GPS epoch).
 pub const NO_FIX_CGNSINF: &str = "1,0,19800106000050.000,,,,,,,,,,,,0,0,,,,,";
+
+/// Validity, hours, of the XTRA file `AT+CGNSCPY` loads into the simulated
+/// engine (a simulator choice: Qualcomm publishes files of several
+/// lifetimes).
+pub const SIM_XTRA_VALIDITY_HOURS: u32 = 168;
+
+/// An XTRA file in the simulated GNSS engine, as `AT+CGNSXTRA` reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SimXtraFile {
+    /// `<validDiffHours>`: hours since the download; `-1` when the time is
+    /// unknown.
+    pub age_hours: i32,
+    /// `<validDurationHours>`.
+    pub validity_hours: u32,
+}
 
 /// First byte of every generated [`SimBody::Image`] (the ESP app image
 /// magic).
@@ -153,6 +175,8 @@ pub enum SimReply {
     Silent,
     /// A 600-byte line, then `OK`.
     LongLine,
+    /// This information line, then `OK` (e.g. `+CGNSCPY: 1`).
+    Answer(&'static str),
 }
 
 /// Hung-firmware fault.
@@ -204,7 +228,9 @@ pub struct SimConfig {
     pub http_status: u16,
     /// Body of every HTTP response (unless overridden likewise).
     pub http_body: &'static [u8],
-    /// `AT+SHREQ` drops the PDP context instead of answering.
+    /// `AT+SHREQ` drops the PDP context instead of answering, and
+    /// `AT+HTTPTOFS` answers `OK`, then drops it instead of ending the
+    /// download.
     pub drop_pdp_on_request: bool,
     /// Status of every `GET` request.
     pub http_get_status: u16,
@@ -221,6 +247,35 @@ pub struct SimConfig {
     pub shread_before_ok: bool,
     /// Switching the GNSS antenna rail fails (PMU I2C error).
     pub antenna_control_fails: bool,
+    /// The constellations `AT+CGNSMOD?` reports at first. The setting then
+    /// survives reboots and power cycles, like the modem's NVRAM.
+    pub gnss_constellations: GnssConstellations,
+    /// The most of GLONASS, BeiDou, Galileo and QZSS that `AT+CGNSMOD=`
+    /// accepts at once; a write with more answers `+CME ERROR: 3`
+    /// (operation not allowed). The SIM7080 manual V1.02 allows 1, and so
+    /// does firmware `1951B17SIM7080`.
+    pub gnss_max_extra_constellations: u8,
+    /// The XTRA file the GNSS engine holds at first; without one,
+    /// `AT+CGNSXTRA` answers `ERROR`.
+    pub xtra_file: Option<SimXtraFile>,
+    /// The GNSS engine starts in the state firmware `1951B17SIM7080`
+    /// reached after `AT+CGNSCPY`: `AT+CGNSXTRA` answers a lone
+    /// `+CGNSXTRA: -2` instead of a validity line or `ERROR`. The state
+    /// persists across reboots and power cycles until `AT+CGNSCOLD` purges
+    /// it. Both are simulator choices: the bench has shown neither whether
+    /// the state survives a power cycle nor whether a cold start clears it.
+    pub xtra_stalled: bool,
+    /// The `+HTTPTOFS` status every `AT+HTTPTOFS` download ends with, after
+    /// its `OK`; `None`: the download never ends (no result line). Without
+    /// an active PDP context the result is `601` (network error) instead.
+    pub file_download_status: Option<u16>,
+    /// Bytes a download that ends in `200` reports.
+    pub file_download_len: u32,
+    /// A successful `AT+CGNSCPY` reports `+CGNSCPY: 0` before `OK`, as
+    /// SIMCom's GNSS application note shows. `false`: a bare `OK`.
+    /// Firmware `1951B17SIM7080` has answered both ways. A failed copy
+    /// reports its code either way.
+    pub cgnscpy_reports_success: bool,
 }
 
 impl SimConfig {
@@ -251,6 +306,13 @@ impl SimConfig {
         get_corrupt_at: None,
         shread_before_ok: false,
         antenna_control_fails: false,
+        gnss_constellations: GnssConstellations::GPS_GLONASS,
+        gnss_max_extra_constellations: 1,
+        xtra_file: None,
+        xtra_stalled: false,
+        file_download_status: Some(200),
+        file_download_len: 34_335,
+        cgnscpy_reports_success: true,
     };
 }
 
@@ -292,6 +354,17 @@ pub struct SimStats {
     pub http_get_requests: u32,
     /// `GET` body bytes sent through `AT+SHREAD`.
     pub http_get_bytes: usize,
+    /// `AT+CGNSMOD=` writes accepted (each one an NVRAM write on a real
+    /// modem).
+    pub gnss_mode_writes: u32,
+    /// `AT+CGNSXTRA=1` commands accepted.
+    pub xtra_enables: u32,
+    /// `AT+HTTPTOFS` downloads that ended in `200`.
+    pub file_downloads: u32,
+    /// `AT+CGNSCPY` copies that loaded an XTRA file (`+CGNSCPY: 0`).
+    pub xtra_copies: u32,
+    /// `AT+CGNSCOLD` cold starts accepted.
+    pub gnss_cold_starts: u32,
     /// The modem-to-host queue overflowed (a test bug).
     pub rx_overflow: bool,
 }
@@ -318,6 +391,15 @@ pub struct SimSnapshot {
     pub pdp_active: bool,
     /// HTTP session open.
     pub http_connected: bool,
+    /// The GNSS engine's constellation setting (`AT+CGNSMOD`).
+    pub gnss_constellations: GnssConstellations,
+    /// XTRA enabled (`AT+CGNSXTRA=1`) since the last boot.
+    pub xtra_enabled: bool,
+    /// The XTRA file in the GNSS engine.
+    pub xtra_file: Option<SimXtraFile>,
+    /// `AT+CGNSXTRA` answers the stalled `+CGNSXTRA: -2`
+    /// ([`SimConfig::xtra_stalled`]).
+    pub xtra_stalled: bool,
     /// Virtual time, milliseconds.
     pub now_ms: u64,
 }
@@ -409,6 +491,16 @@ struct SimCore {
     sim_busy_polls: u32,
     pdp_active: bool,
     http_connected: bool,
+    /// `AT+CGNSMOD` setting (persistent).
+    gnss_mode: GnssConstellations,
+    /// `AT+CGNSXTRA=<enable>` (volatile: `NO_SAVE`).
+    xtra_enabled: bool,
+    /// The XTRA file in the GNSS engine (persistent).
+    xtra_file: Option<SimXtraFile>,
+    /// The stalled `+CGNSXTRA: -2` state (persistent until `AT+CGNSCOLD`).
+    xtra_stalled: bool,
+    /// [`XTRA_FILE_PATH`] was downloaded (persistent).
+    xtra_downloaded: bool,
     /// Method of the last answered `AT+SHREQ`.
     http_method: Option<HttpMethod>,
     cereg_polls: u32,
@@ -450,6 +542,11 @@ impl SimCore {
             sim_busy_polls: 0,
             pdp_active: false,
             http_connected: false,
+            gnss_mode: config.gnss_constellations,
+            xtra_enabled: false,
+            xtra_file: config.xtra_file,
+            xtra_stalled: config.xtra_stalled,
+            xtra_downloaded: false,
             http_method: None,
             cereg_polls: 0,
             gnss_index: 0,
@@ -481,6 +578,11 @@ impl SimCore {
                 http_reads: 0,
                 http_get_requests: 0,
                 http_get_bytes: 0,
+                gnss_mode_writes: 0,
+                xtra_enables: 0,
+                file_downloads: 0,
+                xtra_copies: 0,
+                gnss_cold_starts: 0,
                 rx_overflow: false,
             },
         }
@@ -497,6 +599,10 @@ impl SimCore {
             cfun: self.cfun,
             pdp_active: self.pdp_active,
             http_connected: self.http_connected,
+            gnss_constellations: self.gnss_mode,
+            xtra_enabled: self.xtra_enabled,
+            xtra_file: self.xtra_file,
+            xtra_stalled: self.xtra_stalled,
             now_ms: self.now_ms,
         }
     }
@@ -514,6 +620,7 @@ impl SimCore {
         self.cfun = 1;
         self.sim_ready_at_ms = 0;
         self.sim_busy_polls = 0;
+        self.xtra_enabled = false;
         self.pdp_active = false;
         self.http_connected = false;
         self.cereg_polls = 0;
@@ -715,6 +822,10 @@ impl SimCore {
                     self.rx.push(b"\r\n");
                     self.ok();
                 }
+                SimReply::Answer(line) => {
+                    self.info(format_args!("{line}"));
+                    self.ok();
+                }
             }
             return;
         }
@@ -744,6 +855,82 @@ impl SimCore {
                 self.ok();
             }
             "AT+CGNSINF" => self.cgnsinf(),
+            "AT+CGNSMOD?" => {
+                let mode = self.gnss_mode;
+                self.info(format_args!("+CGNSMOD: {mode}"));
+                self.ok();
+            }
+            "AT+CGNSMOD=?" => {
+                // As `1951B17SIM7080` answers.
+                self.info(format_args!("+CGNSMOD: 1,(0-1),(0-1),(0-1),(0-1)"));
+                self.ok();
+            }
+            "AT+CGNSXTRA=?" => {
+                self.info(format_args!("+CGNSXTRA: (0-1)"));
+                self.ok();
+            }
+            "AT+CGNSXTRA?" => {
+                let enabled = u8::from(self.xtra_enabled);
+                self.info(format_args!("+CGNSXTRA: {enabled}"));
+                self.ok();
+            }
+            "AT+CGNSXTRA=0" | "AT+CGNSXTRA=1" => {
+                self.xtra_enabled = command.ends_with('1');
+                if self.xtra_enabled {
+                    self.stats.xtra_enables += 1;
+                }
+                self.ok();
+            }
+            "AT+CGNSXTRA" if self.xtra_stalled => {
+                // As `1951B17SIM7080` answered after `AT+CGNSCPY`.
+                self.info(format_args!("+CGNSXTRA: -2"));
+                self.ok();
+            }
+            "AT+CGNSXTRA" => match self.xtra_file {
+                Some(SimXtraFile {
+                    age_hours,
+                    validity_hours,
+                }) => {
+                    // The manual leaves the download time's format open;
+                    // this one has a comma inside on purpose.
+                    self.info(format_args!(
+                        "+CGNSXTRA: {age_hours},{validity_hours},\"2026/12/18,12:00:00\""
+                    ));
+                    self.ok();
+                }
+                None => self.error(),
+            },
+            "AT+CGNSCOLD" => {
+                // Accepted only with the engine on (a simulator choice that
+                // pins the order the bench used: right after
+                // `AT+CGNSPWR=1`). It purges the engine's assistance data:
+                // the XTRA file in the engine and the stalled state. The
+                // downloaded file stays in the file system.
+                if self.gnss_on {
+                    self.xtra_file = None;
+                    self.xtra_stalled = false;
+                    self.stats.gnss_cold_starts += 1;
+                    self.ok();
+                } else {
+                    self.error();
+                }
+            }
+            "AT+CGNSCPY" => {
+                let code = if self.xtra_downloaded {
+                    self.xtra_file = Some(SimXtraFile {
+                        age_hours: 0,
+                        validity_hours: SIM_XTRA_VALIDITY_HOURS,
+                    });
+                    self.stats.xtra_copies += 1;
+                    0
+                } else {
+                    1
+                };
+                if code != 0 || self.config.cgnscpy_reports_success {
+                    self.info(format_args!("+CGNSCPY: {code}"));
+                }
+                self.ok();
+            }
             "AT+CFUN=0" => self.cellular_rf_off(),
             "AT+CFUN=1" => {
                 if self.cfun == 0 {
@@ -862,6 +1049,10 @@ impl SimCore {
                 }
                 _ => self.error(),
             }
+        } else if let Some(args) = command.strip_prefix("AT+CGNSMOD=") {
+            self.cgnsmod(args);
+        } else if let Some(args) = command.strip_prefix("AT+HTTPTOFS=") {
+            self.httptofs(args);
         } else if let Some(args) = command.strip_prefix("AT+SHREQ=") {
             self.shreq(args);
         } else if let Some(args) = command.strip_prefix("AT+SHREAD=") {
@@ -951,6 +1142,71 @@ impl SimCore {
         };
         self.info(format_args!("+CGNSINF: {body}"));
         self.ok();
+    }
+
+    /// `AT+CGNSMOD=1,<glonass>,<beidou>,<galileo>,<qzss>`: accepted (and
+    /// kept) unless it enables more extra constellations than
+    /// [`SimConfig::gnss_max_extra_constellations`].
+    fn cgnsmod(&mut self, args: &str) {
+        match cgnsmod_fields(args) {
+            Some(mode)
+                if mode.count().saturating_sub(1) <= self.config.gnss_max_extra_constellations =>
+            {
+                self.gnss_mode = mode;
+                self.stats.gnss_mode_writes += 1;
+                self.ok();
+            }
+            // What `1951B17SIM7080` answers to `1,1,1,1,1` and `1,1,1,1,0`.
+            Some(_) => self.info(format_args!("+CME ERROR: 3")),
+            None => self.error(),
+        }
+    }
+
+    /// `AT+HTTPTOFS="<url>","<path>"[,<timeout>[,<retrycnt>]]`: `OK`, then
+    /// the `+HTTPTOFS: <status>,<len>` result (see
+    /// [`SimConfig::file_download_status`]).
+    fn httptofs(&mut self, args: &str) {
+        fn quoted(field: Option<&str>) -> Option<&str> {
+            field
+                .and_then(|field| field.strip_prefix('"'))
+                .and_then(|field| field.strip_suffix('"'))
+                .filter(|inner| !inner.is_empty() && !inner.contains('"'))
+        }
+        let mut fields = args.split(',');
+        let (url, path) = (quoted(fields.next()), quoted(fields.next()));
+        let numbers_ok = fields.all(|field| field.parse::<u32>().is_ok());
+        let (Some(url), Some(path)) = (url, path) else {
+            self.error();
+            return;
+        };
+        if !numbers_ok || url.len() > 255 || path.len() > 127 {
+            self.error();
+            return;
+        }
+        self.ok();
+        if self.pdp_active && self.config.drop_pdp_on_request {
+            self.pdp_active = false;
+            self.http_connected = false;
+            self.info(format_args!("+APP PDP: 0,DEACTIVE"));
+            return;
+        }
+        let status = if self.pdp_active {
+            self.config.file_download_status
+        } else {
+            Some(601)
+        };
+        match status {
+            Some(200) => {
+                let len = self.config.file_download_len;
+                if path == XTRA_FILE_PATH {
+                    self.xtra_downloaded = true;
+                }
+                self.stats.file_downloads += 1;
+                self.info(format_args!("+HTTPTOFS: 200,{len}"));
+            }
+            Some(status) => self.info(format_args!("+HTTPTOFS: {status},0")),
+            None => {}
+        }
     }
 
     /// `AT+SHREQ="<path>",<type>`: `GET` (1) and `POST` (3).
@@ -1152,6 +1408,10 @@ impl SimModem {
                 cfun: 0,
                 pdp_active: false,
                 http_connected: false,
+                gnss_constellations: GnssConstellations::GPS_ONLY,
+                xtra_enabled: false,
+                xtra_file: None,
+                xtra_stalled: false,
                 now_ms: 0,
             },
             |core| core.snapshot(),
@@ -1370,5 +1630,83 @@ impl ModemControl for SimControl<'_> {
 
     async fn delay_ms(&mut self, ms: u32) {
         self.0.advance(ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The simulator's own behaviour where the driver relies on it.
+
+    use embassy_futures::block_on;
+
+    use super::*;
+    use crate::error::ModemError;
+    use crate::gnss::{CGNSXTRA_PREFIX, XtraStatus};
+    use crate::modem::Modem;
+
+    #[test]
+    fn a_stalled_xtra_engine_answers_minus_two_until_a_cold_start() {
+        let sim = SimModem::new(SimConfig {
+            xtra_file: Some(SimXtraFile {
+                age_hours: 2,
+                validity_hours: 168,
+            }),
+            xtra_stalled: true,
+            ..SimConfig::DEFAULT
+        });
+        let mut modem = block_on(Modem::new(sim.uart(), sim.control()).power_on()).unwrap();
+        // The lone `-2`, as `1951B17SIM7080` answered, not the file's
+        // validity line.
+        assert_eq!(
+            block_on(modem.query(b"AT+CGNSXTRA", CGNSXTRA_PREFIX, |rest| {
+                (rest == "-2").then_some(())
+            })),
+            Ok(())
+        );
+        assert_eq!(block_on(modem.query_xtra_stalled()), Ok(true));
+        assert_eq!(
+            block_on(modem.query_xtra_status()),
+            Err(ModemError::UnexpectedResponse)
+        );
+
+        // Refused while the engine is off; the state survives a power cycle.
+        assert_eq!(
+            block_on(modem.exec_ok(b"AT+CGNSCOLD")),
+            Err(ModemError::CommandFailed)
+        );
+        let (off, _) = block_on(modem.power_off());
+        let mut modem = block_on(off.power_on()).unwrap();
+        assert!(sim.snapshot().xtra_stalled);
+        assert_eq!(sim.stats().gnss_cold_starts, 0);
+
+        // With the engine on, the cold start purges the stalled state and the
+        // file in the engine.
+        assert_eq!(block_on(modem.exec_ok(b"AT+CGNSPWR=1")), Ok(()));
+        assert_eq!(block_on(modem.exec_ok(b"AT+CGNSCOLD")), Ok(()));
+        assert_eq!(sim.stats().gnss_cold_starts, 1);
+        let snapshot = sim.snapshot();
+        assert!(!snapshot.xtra_stalled && snapshot.gnss_on);
+        assert_eq!(snapshot.xtra_file, None);
+        assert_eq!(block_on(modem.query_xtra_stalled()), Ok(false));
+        assert_eq!(block_on(modem.query_xtra_status()), Ok(XtraStatus::Missing));
+    }
+
+    #[test]
+    fn a_cold_start_without_the_stall_purges_the_xtra_file() {
+        let file = SimXtraFile {
+            age_hours: 2,
+            validity_hours: 168,
+        };
+        let sim = SimModem::new(SimConfig {
+            xtra_file: Some(file),
+            ..SimConfig::DEFAULT
+        });
+        let mut modem = block_on(Modem::new(sim.uart(), sim.control()).power_on()).unwrap();
+        assert_eq!(block_on(modem.query_xtra_stalled()), Ok(false));
+        assert_eq!(block_on(modem.exec_ok(b"AT+CGNSPWR=1")), Ok(()));
+        assert_eq!(sim.snapshot().xtra_file, Some(file));
+        assert_eq!(block_on(modem.exec_ok(b"AT+CGNSCOLD")), Ok(()));
+        assert_eq!(sim.snapshot().xtra_file, None, "assistance data purged");
+        assert_eq!(sim.stats().gnss_cold_starts, 1);
     }
 }

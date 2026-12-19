@@ -1,6 +1,7 @@
 //! Modem driver tests against the simulated SIM7080G: power sequencing,
 //! escalating recovery, cellular attach, HTTPS and fault injection.
 
+use std::boxed::Box;
 use std::string::String;
 use std::vec::Vec;
 
@@ -8,16 +9,19 @@ use embassy_futures::block_on;
 use tracker_core::UploadOutcome;
 
 use crate::at::Info;
-use crate::cellular::{CellularConfig, NetworkMode};
+use crate::cellular::{
+    CellularConfig, DEFAULT_XTRA_URL, MAX_XTRA_URL_LEN, NetworkMode, XTRA_FILE_PATH, XtraRefresh,
+};
 use crate::error::ModemError;
+use crate::gnss::XtraStatus;
 use crate::http::{
     DownloadSink, HttpEndpoint, MAX_HTTP_BODY_BYTES, MAX_RESPONSE_SCAN_BYTES, SHREAD_CHUNK_BYTES,
     SliceSink, TlsConfig,
 };
 use crate::modem::{Modem, RecoveryLevel};
 use crate::sim::{
-    Hang, SIM_IMAGE_MAGIC, SimBody, SimConfig, SimControl, SimModem, SimReply, SimUart,
-    sim_image_byte,
+    Hang, SIM_IMAGE_MAGIC, SIM_XTRA_VALIDITY_HOURS, SimBody, SimConfig, SimControl, SimModem,
+    SimReply, SimUart, sim_image_byte,
 };
 use crate::state::{CellularActive, Idle, PoweredOff, StateKind};
 use crate::urc::{RegistrationStatus, parse_cereg_query};
@@ -1181,4 +1185,322 @@ fn invalid_gets_are_rejected_before_any_io() {
     };
     assert!(block_on(modem.http_get_with(&evil, "/fw", 1, &mut sink)).is_err());
     assert_eq!(sim.stats().commands, commands, "nothing was sent");
+}
+
+// ---------------------------------------------------------------------------
+// A-GNSS: XTRA download (`AT+HTTPTOFS`, `AT+CGNSCPY`, `AT+CGNSXTRA=1`), the
+// opt-in `refresh_xtra`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn xtra_refresh_downloads_copies_and_enables() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut modem = cellular(&sim);
+    assert_eq!(block_on(modem.query_xtra_status()), Ok(XtraStatus::Missing));
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+        Ok(XtraRefresh::Loaded { bytes: 34_335 })
+    );
+    let log = transcript(&sim);
+    assert_eq!(
+        log,
+        format!(
+            "AT+HTTPTOFS=\"{DEFAULT_XTRA_URL}\",\"{XTRA_FILE_PATH}\",60\nAT+CGNSCPY\nAT+CGNSXTRA=1\n"
+        )
+    );
+    let stats = sim.stats();
+    assert_eq!(
+        (stats.file_downloads, stats.xtra_copies, stats.xtra_enables),
+        (1, 1, 1)
+    );
+    assert!(sim.snapshot().pdp_active, "the data session stays up");
+    assert_eq!(
+        block_on(modem.query_xtra_status()),
+        Ok(XtraStatus::Valid {
+            age_hours: 0,
+            validity_hours: SIM_XTRA_VALIDITY_HOURS
+        })
+    );
+    assert!(XtraRefresh::Loaded { bytes: 1 }.is_loaded());
+
+    // The loaded file survives the detach and is still there for GNSS.
+    // XTRA stays enabled by `refresh_xtra`: `start_gnss` sends no
+    // `AT+CGNSXTRA=1` of its own.
+    let idle = block_on(modem.detach_cellular()).unwrap();
+    let mut gnss = block_on(idle.start_gnss()).unwrap();
+    assert!(block_on(gnss.query_xtra_status()).is_ok_and(|status| !status.needs_refresh()));
+    assert!(sim.snapshot().xtra_enabled);
+    assert_eq!(sim.stats().xtra_enables, 1);
+}
+
+#[test]
+fn xtra_refresh_on_1951b17_fails_at_the_enable_after_loading() {
+    // What `1951B17SIM7080` did on the bench: download and copy succeed,
+    // then `AT+CGNSXTRA=1` is refused (`+CME ERROR: operation not
+    // allowed`, `3` with `AT+CMEE=1`) and `AT+CGNSXTRA` reports a lone
+    // `-2`. The error comes after the file is already in the engine.
+    let sim = SimModem::new(SimConfig {
+        faults: &[
+            ("AT+CGNSXTRA=1", SimReply::Cme(3)),
+            ("AT+CGNSXTRA", SimReply::Answer("+CGNSXTRA: -2")),
+        ],
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+        Err(ModemError::CmeError(3))
+    );
+    assert!(
+        transcript(&sim).ends_with("\nAT+CGNSCPY\nAT+CGNSXTRA=1\n"),
+        "{}",
+        transcript(&sim)
+    );
+    let stats = sim.stats();
+    assert_eq!(
+        (stats.file_downloads, stats.xtra_copies, stats.xtra_enables),
+        (1, 1, 0),
+        "loaded, never enabled"
+    );
+    assert_eq!(
+        block_on(modem.query_xtra_status()),
+        Err(ModemError::UnexpectedResponse),
+        "+CGNSXTRA: -2 is no status"
+    );
+}
+
+#[test]
+fn xtra_refresh_accepts_a_bare_ok_from_cgnscpy() {
+    // `1951B17SIM7080` answered one successful copy with `OK` alone, no
+    // `+CGNSCPY: 0` (and another with `+CGNSCPY: 0`).
+    let sim = SimModem::new(SimConfig {
+        cgnscpy_reports_success: false,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    // Before any download the copy fails, and says so.
+    assert_eq!(
+        block_on(modem.query(b"AT+CGNSCPY", "+CGNSCPY:", crate::parse::u8_dec)),
+        Ok(1)
+    );
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+        Ok(XtraRefresh::Loaded { bytes: 34_335 })
+    );
+    assert!(
+        transcript(&sim).ends_with("\nAT+CGNSCPY\nAT+CGNSXTRA=1\n"),
+        "{}",
+        transcript(&sim)
+    );
+    let stats = sim.stats();
+    assert_eq!((stats.xtra_copies, stats.xtra_enables), (1, 1));
+    assert_eq!(
+        block_on(modem.query_xtra_status()),
+        Ok(XtraStatus::Valid {
+            age_hours: 0,
+            validity_hours: SIM_XTRA_VALIDITY_HOURS
+        })
+    );
+
+    // A `+CGNSCPY:` line without a code is not taken for a copy.
+    for line in ["+CGNSCPY:", "+CGNSCPY: x", "+CGNSCPY: 256"] {
+        let faults: &'static [(&'static str, SimReply)] =
+            Box::leak(vec![("AT+CGNSCPY", SimReply::Answer(line))].into_boxed_slice());
+        let sim = SimModem::new(SimConfig {
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let mut modem = cellular(&sim);
+        sim.clear_transcript();
+        assert_eq!(
+            block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+            Err(ModemError::UnexpectedResponse),
+            "{line}"
+        );
+        assert!(!transcript(&sim).contains("AT+CGNSXTRA=1"), "{line}");
+    }
+}
+
+#[test]
+fn xtra_refresh_passes_a_clamped_timeout_to_the_modem() {
+    for (timeout_ms, argument) in [
+        (0, ",10\n"),
+        (9_999, ",10\n"),
+        (120_000, ",120\n"),
+        (u32::MAX, ",1000\n"),
+    ] {
+        let sim = SimModem::new(SimConfig::DEFAULT);
+        let mut modem = cellular(&sim);
+        sim.clear_transcript();
+        assert!(block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, timeout_ms)).is_ok());
+        let log = transcript(&sim);
+        let first = log.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("AT+HTTPTOFS=") && format!("{first}\n").ends_with(argument),
+            "{timeout_ms}: {log}"
+        );
+    }
+    // The longest URL still fits the command buffer.
+    let longest = format!(
+        "http://example.test/{}",
+        "a".repeat(MAX_XTRA_URL_LEN - "http://example.test/".len())
+    );
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut modem = cellular(&sim);
+    assert!(block_on(modem.refresh_xtra(&longest, 60_000)).is_ok());
+}
+
+#[test]
+fn xtra_refresh_failures() {
+    // A bad URL never reaches the modem.
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut modem = cellular(&sim);
+    let commands = sim.stats().commands;
+    for bad in [
+        "",
+        "ftp://x/y",
+        "http://x/\"y",
+        "http://x/y\r\nAT+CPOWD=1",
+        "http://x/a b",
+    ] {
+        assert_eq!(
+            block_on(modem.refresh_xtra(bad, 60_000)),
+            Err(ModemError::InvalidArgument("xtra_url")),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(sim.stats().commands, commands, "nothing was sent");
+
+    // HTTP and modem-side download failures: nothing is copied.
+    for status in [404, 601, 603, 65_535] {
+        let sim = SimModem::new(SimConfig {
+            file_download_status: Some(status),
+            ..SimConfig::DEFAULT
+        });
+        let mut modem = cellular(&sim);
+        sim.clear_transcript();
+        assert_eq!(
+            block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+            Ok(XtraRefresh::DownloadFailed { status, bytes: 0 })
+        );
+        assert!(!transcript(&sim).contains("AT+CGNSCPY"), "{status}");
+        assert_eq!(sim.stats().file_downloads, 0);
+        assert!(!XtraRefresh::DownloadFailed { status, bytes: 0 }.is_loaded());
+    }
+
+    // `200` with an empty body is no file either.
+    let sim = SimModem::new(SimConfig {
+        file_download_len: 0,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    assert_eq!(
+        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+        Ok(XtraRefresh::DownloadFailed {
+            status: 200,
+            bytes: 0
+        })
+    );
+
+    // The copy fails.
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+CGNSCPY", SimReply::Answer("+CGNSCPY: 1"))],
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+        Ok(XtraRefresh::CopyFailed {
+            bytes: 34_335,
+            code: 1
+        })
+    );
+    assert!(!transcript(&sim).contains("AT+CGNSXTRA=1"));
+
+    // AT errors and a download that never reports back.
+    for (faults, expected) in [
+        (
+            &[("AT+HTTPTOFS", SimReply::Error)][..],
+            ModemError::CommandFailed,
+        ),
+        (
+            &[("AT+HTTPTOFS", SimReply::Cme(50))][..],
+            ModemError::CmeError(50),
+        ),
+        (
+            &[("AT+CGNSCPY", SimReply::Error)][..],
+            ModemError::CommandFailed,
+        ),
+        (
+            &[("AT+CGNSXTRA=1", SimReply::Silent)][..],
+            ModemError::Timeout,
+        ),
+    ] {
+        let sim = SimModem::new(SimConfig {
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let mut modem = cellular(&sim);
+        assert_eq!(
+            block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+            Err(expected),
+            "{faults:?}"
+        );
+    }
+    let sim = SimModem::new(SimConfig {
+        file_download_status: None,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    let started = sim.snapshot().now_ms;
+    assert_eq!(
+        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 30_000)),
+        Err(ModemError::Timeout)
+    );
+    assert!(
+        sim.snapshot().now_ms - started >= 30_000,
+        "waited the whole budget"
+    );
+}
+
+#[test]
+fn xtra_refresh_detects_a_dropped_pdp_context() {
+    // Dropped before the call: nothing is sent.
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut modem = cellular(&sim);
+    sim.inject(b"\r\n+APP PDP: 0,DEACTIVE\r\n");
+    let _ = block_on(modem.signal_quality());
+    assert!(modem.pdp_dropped());
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+        Err(ModemError::PdpDeactivated)
+    );
+    assert_eq!(transcript(&sim), "");
+
+    // Dropped while the command is answered.
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut modem = cellular(&sim);
+    sim.inject(b"\r\n+APP PDP: 0,DEACTIVE\r\n");
+    assert_eq!(
+        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+        Err(ModemError::PdpDeactivated)
+    );
+
+    // Dropped during the download, after `OK`.
+    let sim = SimModem::new(SimConfig {
+        drop_pdp_on_request: true,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    assert_eq!(
+        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
+        Err(ModemError::PdpDeactivated)
+    );
+    assert!(modem.pdp_dropped());
+    assert_eq!(sim.stats().xtra_copies, 0);
 }

@@ -22,12 +22,33 @@
 //! 4. **RF handover:** every PDP context closed and `AT+CFUN=0`, confirmed
 //!    by `AT+CFUN?`. GNSS is skipped unless cellular RF is confirmed off:
 //!    the SIM7080G has one RF front end (see `sim7080g`'s RF exclusivity).
-//! 5. **GNSS:** `BLDO2` on, `AT+CGNSPWR=1`, `AT+CGNSINF` every
+//! 5. **GNSS:** a read-only engine status first: the modem's clock
+//!    (`AT+CCLK?`) and network time sync (`AT+CLTS?`), `AT+CGNSMOD=?`,
+//!    `AT+CGNSMOD?`, `AT+CGNSXTRA?` and the XTRA file's status
+//!    (`AT+CGNSXTRA`). Then the driver's constellation preference as
+//!    `start_gnss` applies it (`AT+CGNSMOD=1,1,0,0,0`, only if the modem
+//!    tracks fewer constellations) and the resulting `AT+CGNSMOD?`. Then
+//!    `BLDO2` on and `AT+CGNSPWR=1`. If the XTRA status was the stalled
+//!    `+CGNSXTRA: -2`, `AT+CGNSCOLD` follows at once, the automatic
+//!    recovery `start_gnss` also makes. Then `AT+CGNSINF` every
 //!    [`GNSS_POLL`] for up to [`GNSS_WINDOW`], each line logged with its
-//!    elapsed time; after the first fix, [`GNSS_CONFIRM_SAMPLES`] more
-//!    samples, then `AT+CGNSPWR=0` and `BLDO2` off.
+//!    elapsed time. After the first fix come [`GNSS_CONFIRM_SAMPLES`] more
+//!    samples, then `AT+CGNSPWR=0`, `BLDO2` off, and the XTRA file's status
+//!    again, which shows whether a cold start cleared the stall.
 //! 6. **Power-off:** `AT+CPOWD=1`, a bounded wait for `NORMAL POWER DOWN`,
 //!    then `BLDO2`, PWRKEY and `DC3` off, and a final PMU readback.
+//!
+//! XTRA is otherwise only read. The diagnostic sends no XTRA download or
+//! load (`AT+HTTPTOFS`, `AT+CGNSCPY`), no `AT+CGNSXTRA=1`, and no
+//! `AT+CLTS=1`. On firmware `1951B17SIM7080`, a download and `AT+CGNSCPY`
+//! left the engine at `+CGNSXTRA: -2` with 0 satellites in view outdoors,
+//! and `AT+CGNSXTRA=1` was always refused (see
+//! `research/hardware-research.md`, section 5). A diagnostic run must not
+//! put the engine in that state. A board already in it gets the same
+//! automatic recovery as the driver: `AT+CGNSCOLD` right after
+//! `AT+CGNSPWR=1`, sent only when `AT+CGNSXTRA` answered the lone `-2`
+//! before GNSS. Any other answer (no file, a valid, expired or undated
+//! file) sends no `AT+CGNSCOLD`.
 //!
 //! Every AT exchange is logged: `AT> <command>`, one `AT< <line>` per
 //! response line, then `AT> <command> (<ms> ms): <result>`. Lines that
@@ -51,6 +72,9 @@ use embassy_time::{Duration, Instant, Timer, with_timeout};
 use log::{error, info, warn};
 use sim7080g::at::{FinalResult, check_quoted_arg};
 use sim7080g::cellular::{MAX_APN_LEN, parse_csq};
+use sim7080g::gnss::{
+    GnssConstellations, XtraStatus, is_cgnsxtra_stalled, parse_cgnsmod, parse_cgnsxtra,
+};
 use sim7080g::{ModemConfig, ModemControl, RegistrationStatus, parse_cgnsinf};
 
 use crate::RailName;
@@ -136,8 +160,10 @@ const GNSS_WINDOW: Duration = Duration::from_secs(120);
 /// Interval between two `AT+CGNSINF` polls.
 const GNSS_POLL: Duration = Duration::from_secs(2);
 
-/// Samples taken after the first fix, to see whether it holds.
-const GNSS_CONFIRM_SAMPLES: u8 = 2;
+/// Samples taken after the first fix, to see whether it holds and how far
+/// HPA converges. They span 10 s at [`GNSS_POLL`], longer than the
+/// driver's settle window (`GnssCriteria::DEFAULT`: 5 polls, 1 s apart).
+const GNSS_CONFIRM_SAMPLES: u8 = 5;
 
 /// Wait for `NORMAL POWER DOWN` after `AT+CPOWD=1`.
 const POWER_DOWN_TIMEOUT: Duration = millis(DRIVER.power_down_timeout_ms);
@@ -528,6 +554,168 @@ async fn pdp_round_trip(link: &mut Link<'_, '_, '_>, apn: &DiagApn<'_>) {
     close_pdp(link).await;
 }
 
+/// `AT+CCLK?` and `AT+CLTS?`, read and logged before the XTRA status: a
+/// negative XTRA age (the manual's `-1`) can mean the modem's clock is not
+/// set. Read-only: network time sync is reported but never switched on
+/// (`AT+CLTS=1` would change a modem setting).
+async fn modem_clock(link: &mut Link<'_, '_, '_>) {
+    let mut year = None;
+    link.exec_with("AT+CCLK?", COMMAND_TIMEOUT, &mut |line| {
+        year = year.or_else(|| cclk_year(line));
+    })
+    .await;
+    let mut clts = None;
+    link.exec_with("AT+CLTS?", COMMAND_TIMEOUT, &mut |line| {
+        clts = clts.or_else(|| first_field(line, "+CLTS:"));
+    })
+    .await;
+    // Two-digit years: `80` and later are the 1980s and 1990s (the GPS
+    // epoch is a common power-on default).
+    let year = year.map(|yy| u16::from(yy) + if yy >= 80 { 1900 } else { 2000 });
+    info!(
+        "bench-modem-test: modem clock: year {} ({}), network time sync CLTS={}",
+        OptDisplay(year),
+        match year {
+            Some(year) if year >= 2024 => "plausibly set",
+            Some(_) => "not set: before 2024",
+            None => "unreadable",
+        },
+        OptDisplay(clts)
+    );
+    if clts == Some(0) {
+        warn!(
+            "bench-modem-test: network time sync is off (CLTS=0): the modem clock does not \
+             follow the network; left as is (read-only diagnostic)"
+        );
+    }
+}
+
+/// `AT+CGNSXTRA` (read-only): the XTRA file's age and validity, logged.
+/// `ERROR` (or `+CME ERROR`) is the manual's "XTRA file is not exist".
+/// Returns whether the answer was the stalled `+CGNSXTRA: -2`
+/// (`is_cgnsxtra_stalled`), the state `start_gnss` answers with
+/// `AT+CGNSCOLD`.
+async fn xtra_status(link: &mut Link<'_, '_, '_>, when: &str) -> bool {
+    let mut parsed = None;
+    // The first field of a `+CGNSXTRA:` line `parse_cgnsxtra` refuses
+    // (`1951B17SIM7080` answered `+CGNSXTRA: -2` after `AT+CGNSCPY`).
+    let mut lone = None;
+    let mut stalled = false;
+    let status = link
+        .exec_with("AT+CGNSXTRA", COMMAND_TIMEOUT, &mut |line| {
+            if parsed.is_none() && lone.is_none() {
+                parsed = parse_cgnsxtra(line);
+                if parsed.is_none() {
+                    lone = signed_first_field(line, "+CGNSXTRA:");
+                    stalled = is_cgnsxtra_stalled(line);
+                }
+            }
+        })
+        .await;
+    let stalled = stalled && status == Status::Ok;
+    let xtra = match status {
+        Status::Ok => parsed,
+        Status::Error | Status::CmeError => Some(XtraStatus::Missing),
+        Status::CmsError | Status::Timeout | Status::Transport => None,
+    };
+    match (xtra, lone) {
+        (Some(XtraStatus::AgeUnknown { validity_hours }), _) => warn!(
+            "bench-modem-test: XTRA file {when}: age unknown (negative), valid for \
+             {validity_hours} h: is the modem clock set? (AT+CCLK? / AT+CLTS? above)"
+        ),
+        (Some(xtra), _) => info!(
+            "bench-modem-test: XTRA file {when}: {xtra:?} (remaining {} h)",
+            OptDisplay(xtra.remaining_hours())
+        ),
+        (None, Some(_)) if stalled => warn!(
+            "bench-modem-test: XTRA file {when}: STALLED: +CGNSXTRA: -2 without a validity (not \
+             the manual's <validDiffHours>,<validDurationHours>,<time>). On 1951B17SIM7080 a \
+             lone -2 followed AT+CGNSCPY even with the clock synced, and the engine then saw 0 \
+             satellites outdoors; a later run with AT+CGNSCOLD fixed in 24 s"
+        ),
+        (None, Some(value)) => warn!(
+            "bench-modem-test: XTRA file {when}: unrecognised answer +CGNSXTRA: {value} \
+             ({status})"
+        ),
+        (None, None) => warn!("bench-modem-test: XTRA file {when}: unreadable ({status})"),
+    }
+    stalled
+}
+
+/// The automatic recovery from the stalled `+CGNSXTRA: -2`, as
+/// `Modem::start_gnss` makes it: `AT+CGNSCOLD` right after `AT+CGNSPWR=1`,
+/// which purges the engine's assistance data. Best effort: its result is
+/// logged and returned, and tracking goes ahead either way.
+async fn xtra_recovery(link: &mut Link<'_, '_, '_>) -> Status {
+    warn!(
+        "bench-modem-test: automatic recovery triggered: AT+CGNSXTRA answered the stalled -2 \
+         before GNSS, so AT+CGNSCOLD now (as start_gnss does) to purge the engine's assistance \
+         data; the TTFF below includes the cold start"
+    );
+    let status = link.exec("AT+CGNSCOLD", COMMAND_TIMEOUT).await;
+    if status != Status::Ok {
+        warn!("bench-modem-test: AT+CGNSCOLD {status}: tracking goes ahead without the cold start");
+    }
+    status
+}
+
+/// `AT+CGNSMOD?`, logged and parsed.
+async fn constellations(link: &mut Link<'_, '_, '_>) -> Option<GnssConstellations> {
+    let mut mode = None;
+    link.exec_with("AT+CGNSMOD?", COMMAND_TIMEOUT, &mut |line| {
+        if mode.is_none() {
+            mode = parse_cgnsmod(line);
+        }
+    })
+    .await;
+    mode
+}
+
+/// Before `AT+CGNSPWR=1`: the modem clock, what the engine supports and is
+/// set to, and the XTRA state, all read-only. Then the driver's
+/// constellation preference, as `Modem::configure_constellations` applies
+/// it (no write when the modem already tracks as many). XTRA is never
+/// changed here: no `AT+CGNSXTRA=1`, no `AT+CGNSCPY` (see the module docs).
+/// Nothing here stops GNSS from starting. Returns whether the XTRA status
+/// was the stalled `+CGNSXTRA: -2`.
+async fn gnss_engine_setup(link: &mut Link<'_, '_, '_>) -> bool {
+    section("GNSS engine status (read-only) and constellations");
+    modem_clock(link).await;
+    link.exec("AT+CGNSMOD=?", COMMAND_TIMEOUT).await;
+    let before = constellations(link).await;
+    link.exec("AT+CGNSXTRA?", COMMAND_TIMEOUT).await;
+    let xtra_stalled = xtra_status(link, "before GNSS").await;
+    let mut accepted = None;
+    for wanted in GnssConstellations::PREFERENCE {
+        if let Some(current) = before.filter(|current| current.count() >= wanted.count()) {
+            info!(
+                "bench-modem-test: AT+CGNSMOD {current} already tracks {} constellation(s): no \
+                 write",
+                current.count()
+            );
+            break;
+        }
+        let mut command = CommandBuf::new();
+        if write!(command, "AT+CGNSMOD={wanted}").is_ok()
+            && link.exec(command.as_str(), COMMAND_TIMEOUT).await == Status::Ok
+        {
+            accepted = Some(wanted);
+            break;
+        }
+    }
+    let after = constellations(link).await;
+    info!(
+        "bench-modem-test: AT+CGNSMOD before={} written={} now={} ({} constellation(s)); the \
+         SIM7080 manual saves it in NVRAM and applies it after a reboot, so this run may still \
+         track the previous set",
+        OptDisplay(before),
+        OptDisplay(accepted),
+        OptDisplay(after),
+        OptDisplay(after.map(GnssConstellations::count))
+    );
+    xtra_stalled
+}
+
 /// Cellular RF off before GNSS: open PDP contexts closed, `AT+CFUN=0`,
 /// confirmed by `AT+CFUN?`. Returns whether GNSS may start.
 async fn rf_handover(link: &mut Link<'_, '_, '_>) -> bool {
@@ -557,9 +745,11 @@ async fn rf_handover(link: &mut Link<'_, '_, '_>) -> bool {
     }
 }
 
-/// `BLDO2` on, `AT+CGNSPWR=1`, the `AT+CGNSINF` polls, `AT+CGNSPWR=0`,
-/// `BLDO2` off.
+/// The engine status and constellations, `BLDO2` on, `AT+CGNSPWR=1`,
+/// `AT+CGNSCOLD` if the XTRA status was stalled, the `AT+CGNSINF` polls,
+/// `AT+CGNSPWR=0`, `BLDO2` off, and the XTRA status again.
 async fn gnss(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<'_>, pmu: &SharedPmu) {
+    let xtra_stalled = gnss_engine_setup(link).await;
     section("GNSS");
     if control.set_gnss_antenna_power(true).await.is_err() {
         error!("bench-modem-test: BLDO2 (GNSS antenna) on failed: GNSS skipped");
@@ -570,8 +760,15 @@ async fn gnss(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<'_>, 
         board::power::GNSS_ANTENNA_VOLTAGE.millivolts()
     );
     log_rail(pmu, board::power::GNSS_ANTENNA_RAIL).await;
+    // The result of the automatic `AT+CGNSCOLD`, when one was sent.
+    let mut recovery = None;
     if link.exec("AT+CGNSPWR=1", COMMAND_TIMEOUT).await == Status::Ok {
-        track(link).await;
+        // TTFF counts from `AT+CGNSPWR=1`, the cold start included.
+        let engine_on = Instant::now();
+        if xtra_stalled {
+            recovery = Some(xtra_recovery(link).await);
+        }
+        track(link, engine_on).await;
     } else {
         error!("bench-modem-test: the GNSS engine did not start");
     }
@@ -580,17 +777,34 @@ async fn gnss(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<'_>, 
         info!("bench-modem-test: BLDO2 (GNSS antenna) disabled");
     }
     log_rail(pmu, board::power::GNSS_ANTENNA_RAIL).await;
+    let still_stalled = xtra_status(link, "after GNSS").await;
+    match recovery {
+        Some(Status::Ok) if still_stalled => warn!(
+            "bench-modem-test: automatic recovery: +CGNSXTRA: -2 survived AT+CGNSCOLD, so \
+             start_gnss will cold-start on every wake while it lasts"
+        ),
+        Some(Status::Ok) => {
+            info!("bench-modem-test: automatic recovery: +CGNSXTRA: -2 is gone after AT+CGNSCOLD")
+        }
+        Some(status) => warn!(
+            "bench-modem-test: automatic recovery: AT+CGNSCOLD {status}; XTRA still stalled: \
+             {still_stalled}"
+        ),
+        None => {}
+    }
 }
 
 /// Polls `AT+CGNSINF` every [`GNSS_POLL`] until a fix (plus
-/// [`GNSS_CONFIRM_SAMPLES`]) or [`GNSS_WINDOW`].
-async fn track(link: &mut Link<'_, '_, '_>) {
-    let started = Instant::now();
+/// [`GNSS_CONFIRM_SAMPLES`]) or [`GNSS_WINDOW`], both counted from
+/// `started` (when `AT+CGNSPWR=1` was accepted).
+async fn track(link: &mut Link<'_, '_, '_>, started: Instant) {
     let deadline = started + GNSS_WINDOW;
     let mut next_poll = started;
     let mut first_fix_ms: Option<u64> = None;
     let mut confirmations: u8 = 0;
     let mut max_in_view: u8 = 0;
+    // Lowest HPA among the samples with a fix.
+    let mut best_hpa: Option<f32> = None;
     info!(
         "bench-modem-test: polling AT+CGNSINF every {} s for up to {} s",
         GNSS_POLL.as_secs(),
@@ -605,6 +819,9 @@ async fn track(link: &mut Link<'_, '_, '_>) {
                     let summary = GnssSummary::of(line);
                     fix = summary.fix;
                     max_in_view = max_in_view.max(summary.in_view.unwrap_or(0));
+                    if let Some(hpa) = summary.hpa.filter(|_| summary.fix) {
+                        best_hpa = Some(best_hpa.map_or(hpa, |best| best.min(hpa)));
+                    }
                     info!("gnss t={t}s: {} [{summary}]", Shown::new(line, false));
                 } else {
                     info!("AT< {}", Shown::new(line, false));
@@ -645,7 +862,8 @@ async fn track(link: &mut Link<'_, '_, '_>) {
     match first_fix_ms {
         Some(ttff) => info!(
             "bench-modem-test: GNSS PASS: first fix after {ttff} ms, up to {max_in_view} \
-             satellite(s) in view"
+             satellite(s) in view, best HPA {} m",
+            OptDisplay(best_hpa)
         ),
         None => warn!(
             "bench-modem-test: GNSS: no fix within {} s (up to {max_in_view} satellite(s) in \
@@ -1198,6 +1416,19 @@ fn pdp_urc(line: &str) -> Option<bool> {
 fn first_field(line: &str, prefix: &str) -> Option<u8> {
     let rest = line.trim().strip_prefix(prefix)?;
     rest.split(',').next()?.trim().parse().ok()
+}
+
+/// [`first_field`], signed (`+CGNSXTRA: -2`).
+fn signed_first_field(line: &str, prefix: &str) -> Option<i32> {
+    let rest = line.trim().strip_prefix(prefix)?;
+    rest.split(',').next()?.trim().parse().ok()
+}
+
+/// The two-digit year of `+CCLK: "yy/MM/dd,hh:mm:ss±zz"`.
+fn cclk_year(line: &str) -> Option<u8> {
+    let rest = line.trim().strip_prefix("+CCLK:")?.trim();
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    rest.get(..2)?.parse().ok()
 }
 
 // ---------------------------------------------------------------------------

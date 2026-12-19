@@ -592,6 +592,7 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
         urcs.pdp_active = Some(false);
         urcs.pdp_deactivated = false;
         urcs.http_response = None;
+        urcs.file_download = None;
     }
 }
 

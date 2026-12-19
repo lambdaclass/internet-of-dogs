@@ -440,7 +440,7 @@ At boot the pending set is logged and cleared again.
 | `bench-panic-test` | A press-and-release of the user button panics, so the handler, the RTC record and the breaker can be watched. With `bench-deep-sleep`, a button wake panics once the button is released (GPIO0 is a strapping pin, so the chip never resets while it is held). Three presses within two minutes trip the breaker. Only this feature allows `clippy::panic`, on that one function. |
 | `bench-wdt-test` (M6) | In bench mode, a press-and-release of the user button hangs the main task in a spin loop that feeds nothing (log: `bench-wdt-test: inducing hang to test hardware watchdog`). The phase watchdog resets the chip within 45 s. The next boot reports a `CoreMwdt0` reset and counts it as `WDT_RESET`, with the `RtcState` intact. The hang starts only after the release (strapping pin); a button held for 10 s cancels it. |
 | `bench-ota-rollback-test` (M6) | **Any build, provisioned or not.** The OTA boot gate always fails: the running image is marked `Invalid` and the chip resets into the other slot, if `otadata` holds a bootable entry for it (see [OTA](#dual-slot-ota-with-automatic-rollback)). Never ship it: it rejects every image it runs on. |
-| `bench-modem-test` | **Any build, provisioned or not** (PMU required). Once per boot, after the OTA gate, a live hardware diagnostic (`src/modem_diag.rs`). **PMU:** the eight registers `init_t_sim7080g_s3` configures (`0x30`, `0x50`, `0x80`, `0x84`, `0x90`, `0x94`, `0x96`, `0x97`) are read back (plain reads, `Axp2101::read_bringup_registers`), logged raw and decoded, and checked against `BringupReadback::baseline_checks`: DC1 on, BLDO1 on at 1800 mV, DC3 off and preset to 3000 mV, BLDO2 off and preset to 3300 mV, ALDO3 off, TS ADC off with the TS pin in external-input mode, VBAT ADC on. This runs after bring-up and again after the modem is powered off. **Cellular and SIM:** the SIM7080G is powered with the driver's own timing (`ModemConfig::DEFAULT`), and the time until `AT` answers is logged. Then come model and firmware (`AT+CGMM`, `AT+CGMR`), `AT+CFUN?`, `AT+CPIN?` (up to 5 attempts), LTE-M + NB-IoT (`AT+CNMP=38`, `AT+CMNB=3`), `AT+CEREG=2` and the bands (`AT+CBANDCFG?`). Registration is polled every 3 s for up to 60 s (`AT+CEREG?`, `AT+CSQ`, `AT+CPSI?`), followed by the operator and network APN (`AT+COPS?`, `AT+CGNAPN`). Once registered, a PDP round trip uses the provisioned APN, or the network's without provisioning (`AT+CNCFG`, `AT+CNACT=0,1`, `+APP PDP: 0,ACTIVE`, `AT+CNACT?`, `AT+CNACT=0,0`). **GNSS, RF-exclusive:** every PDP context is closed and cellular RF is switched off (`AT+CFUN=0`). GNSS starts only after `AT+CFUN?` confirms it: `BLDO2` on, then `AT+CGNSPWR=1`. `AT+CGNSINF` is polled every 2 s for up to 120 s, plus two confirming samples after a first fix, then `AT+CGNSPWR=0` and `BLDO2` off. Each line is logged with a summary from `parse_cgnsinf` (run and fix flags, satellites in view and used, HDOP, HPA) and C/N0 max where the line has it (only the 21-field layout does), and the run reports the TTFF. **Power-off:** `AT+CPOWD=1`, then the rails off. Every AT command is logged with its elapsed time. It never logs the token, IMEI, ICCID or IMSI. Then bench mode, never a wake or a deep sleep. Both watchdog layers are fed throughout. Hardware runs, indoors and then outdoors with a first GNSS fix (TTFF 28.0 s): [docs/hardware-modem-diagnostic.md](../docs/hardware-modem-diagnostic.md). |
+| `bench-modem-test` | **Any build, provisioned or not** (PMU required). Once per boot, after the OTA gate, a live hardware diagnostic (`src/modem_diag.rs`). **PMU:** the eight registers `init_t_sim7080g_s3` configures (`0x30`, `0x50`, `0x80`, `0x84`, `0x90`, `0x94`, `0x96`, `0x97`) are read back (plain reads, `Axp2101::read_bringup_registers`), logged raw and decoded, and checked against `BringupReadback::baseline_checks`: DC1 on, BLDO1 on at 1800 mV, DC3 off and preset to 3000 mV, BLDO2 off and preset to 3300 mV, ALDO3 off, TS ADC off with the TS pin in external-input mode, VBAT ADC on. This runs after bring-up and again after the modem is powered off. **Cellular and SIM:** the SIM7080G is powered with the driver's own timing (`ModemConfig::DEFAULT`), and the time until `AT` answers is logged. Then come model and firmware (`AT+CGMM`, `AT+CGMR`), `AT+CFUN?`, `AT+CPIN?` (up to 5 attempts), LTE-M + NB-IoT (`AT+CNMP=38`, `AT+CMNB=3`), `AT+CEREG=2` and the bands (`AT+CBANDCFG?`). Registration is polled every 3 s for up to 60 s (`AT+CEREG?`, `AT+CSQ`, `AT+CPSI?`), followed by the operator and network APN (`AT+COPS?`, `AT+CGNAPN`). Once registered, a PDP round trip uses the provisioned APN, or the network's without provisioning (`AT+CNCFG`, `AT+CNACT=0,1`, `+APP PDP: 0,ACTIVE`, `AT+CNACT?`, `AT+CNACT=0,0`). **GNSS, RF-exclusive:** every PDP context is closed and cellular RF is switched off (`AT+CFUN=0`). GNSS starts only after `AT+CFUN?` confirms it. First a read-only engine status is logged: the modem's clock (`AT+CCLK?`) and network time sync (`AT+CLTS?`), `AT+CGNSMOD=?`, `AT+CGNSMOD?`, `AT+CGNSXTRA?` and the XTRA file's status (`AT+CGNSXTRA`). Then come the driver's constellation preference as `start_gnss` applies it (`AT+CGNSMOD=1,1,0,0,0` only if the modem tracks fewer constellations) and the resulting `AT+CGNSMOD?`. Then `BLDO2` on and `AT+CGNSPWR=1`. If `AT+CGNSXTRA` answered the stalled `+CGNSXTRA: -2`, `AT+CGNSCOLD` follows at once, the same automatic recovery `start_gnss` makes (logged as such; the TTFF counts from `AT+CGNSPWR=1`, the cold start included). `AT+CGNSINF` is polled every 2 s for up to 120 s, plus five confirming samples after a first fix, then `AT+CGNSPWR=0`, `BLDO2` off, and the XTRA status again, which shows whether the cold start cleared the stall. Each line is logged with a summary from `parse_cgnsinf` (run and fix flags, satellites in view and used, HDOP, HPA) and C/N0 max where the line has it (only the 21-field layout does), and the run reports the TTFF, the most satellites in view, and the best HPA. **XTRA is otherwise only read:** no download or load (`AT+HTTPTOFS`, `AT+CGNSCPY`), no `AT+CGNSXTRA=1`, no `AT+CLTS=1`, and `AT+CGNSCOLD` only as the recovery from `-2`. On `1951B17SIM7080`, a download and `AT+CGNSCPY` left the GNSS engine at `+CGNSXTRA: -2` with no satellites in view outdoors, and `AT+CGNSXTRA=1` was always refused (see [research/hardware-research.md §5](../research/hardware-research.md#bench-hardware-and-antenna-observations-lilygo-t-sim7080g-s3)). **Power-off:** `AT+CPOWD=1`, then the rails off. Every AT command is logged with its elapsed time. It never logs the token, IMEI, ICCID or IMSI. Then bench mode, never a wake or a deep sleep. Both watchdog layers are fed throughout. Hardware runs, indoors and then outdoors with a first GNSS fix (TTFF 28.0 s): [docs/hardware-modem-diagnostic.md](../docs/hardware-modem-diagnostic.md). |
 
 ```sh
 # inside the toolchain container (see below), from the board directory
@@ -792,7 +792,7 @@ because it can hold the bearer token.
 until a final result: `OK`, `ERROR`, `+CME ERROR: <n>` or `+CMS ERROR: <n>`,
 each a typed `ModemError`. Unsolicited result codes can arrive between any
 two lines. They are recognised (`RDY`, `NORMAL POWER DOWN`, under/over-voltage,
-`+CPIN`, `SMS Ready`, `+CFUN`, `+APP PDP`, `+CEREG`, `+SHREQ`), recorded in
+`+CPIN`, `SMS Ready`, `+CFUN`, `+APP PDP`, `+CEREG`, `+SHREQ`, `+HTTPTOFS`), recorded in
 `UrcState` and never mistaken for a response. Non-printable bytes are
 dropped. An overlong line is discarded and reported, and the engine resyncs
 on the next command, so a timeout never leaves a late `OK` to be read as the
@@ -832,11 +832,83 @@ idempotent, and `Idle` can be either: cellular RF stays off from
 down, and the real modem prints `+CPIN: NOT READY` before its `OK`; the
 AT engine drops that line.
 
-**GNSS.** `start_gnss` sends `AT+CFUN=0`, then switches the antenna on,
-then sends `AT+CGNSPWR=1`. A failed `AT+CFUN=0` ends it before the antenna
-is switched on. `acquire_fix` polls `AT+CGNSINF` once a second and needs
-two consecutive fixes that each pass `GnssCriteria::DEFAULT`: HDOP ≤ 2.5,
-accuracy ≤ 25 m and at least 4 satellites used. `parse_cgnsinf` handles:
+**GNSS.** `start_gnss` first sends `AT+CFUN=0` (see above). A failed
+`AT+CFUN=0` ends it at once: no engine set-up, and the antenna is never
+switched on. It then makes two best-effort requests. Neither fails it,
+unless the link is dead (`Transport`, `PoweredDown`), and then it fails
+before the antenna is powered. `configure_constellations` reads
+`AT+CGNSMOD?` and writes GPS + GLONASS
+(`AT+CGNSMOD=1,1,0,0,0`) only if the modem tracks fewer constellations. The
+SIM7080 manual V1.02 allows only one constellation besides GPS. On the
+bench, firmware `1951B17SIM7080` answers `AT+CGNSMOD=?` with
+`1,(0-1),(0-1),(0-1),(0-1)` and `AT+CGNSMOD?` with `1,1,0,0,0`, and refuses
+`1,1,1,1,1` and `1,1,1,1,0` (`+CME ERROR: operation not allowed`). GPS +
+GLONASS is its maximum, so richer sets are not tried. The setting lives in
+NVRAM: a modem already on `1,1,0,0,0` costs one read and no write per wake.
+Then `query_xtra_stalled` reads `AT+CGNSXTRA` (see the automatic recovery
+below). `start_gnss` never enables or loads XTRA (no `AT+CGNSXTRA=1`, no
+`AT+CGNSCPY`; see below).
+
+It then switches the antenna on and sends `AT+CGNSPWR=1`, followed by
+`AT+CGNSCOLD` only if the XTRA check found the stalled state. `acquire_fix`
+polls `AT+CGNSINF` once a second and needs two consecutive fixes that each
+pass `GnssCriteria::DEFAULT`: HDOP ≤ 3.5, accuracy ≤ 50 m and at least 4
+satellites used. Unless one of them is already 12 m or better
+(`target_accuracy_m`), it polls up to 5 more times (`settle_polls`, within
+the same timeout) and returns the most accurate qualifying fix. On a real
+SIM7080G with 6 satellites in view, HPA fell from 35.8 m to 15.9 m in the
+4 s after the first fix. In a later terrace run, after `AT+CGNSCOLD`, the
+first fix came in 24.0 s (24,037 ms) with only 4 satellites in view and
+HDOP 2.8, and HPA converged 46.0 → 41.2 → 37.4 → 34.7 → 32.5 → 30.9 m over
+10 s. The ceilings were widened from HDOP 2.5 and 25 m, which rejected all
+six of those samples, to tolerate that 4-satellite patch geometry. On that
+sequence the streak now ends at 41.2 m and the settle window returns
+30.9 m (`acquisition_on_the_run5_sequence_settles_to_30_9_m` in
+`crates/sim7080g/src/gnss/tests.rs`). With that geometry, antenna gain and
+placement, not the gates, remain the main lever for accuracy.
+
+**Automatic recovery from `+CGNSXTRA: -2`.** After `AT+CFUN=0` and before
+`AT+CGNSPWR=1`, `start_gnss` reads `AT+CGNSXTRA` (`query_xtra_stalled`). If the answer is
+the lone `+CGNSXTRA: -2` (`is_cgnsxtra_stalled`), the broken XTRA state
+`1951B17SIM7080` reached after `AT+CGNSCPY`, it sends `AT+CGNSCOLD` right
+after `AT+CGNSPWR=1` succeeds, to purge the stalled assistance data. Both
+steps are best-effort. A refused or timed-out XTRA read means no cold start.
+Whatever `AT+CGNSCOLD` answers, `start_gnss` succeeds, because the engine
+is already on. Only a dead link during the read fails `start_gnss`, before
+the antenna is powered. `ERROR` (no file) and any validity line (valid,
+expired, or of unknown age, including `+CGNSXTRA: -2,<hours>,...`) send no
+`AT+CGNSCOLD`, so warm and hot starts keep their assistance data.
+`bench-modem-test` makes the same recovery and reads `AT+CGNSXTRA` again
+after GNSS. The terrace run that fixed in 24.0 s skipped XTRA *and* sent
+`AT+CGNSCOLD`, so the bench has not yet shown that `AT+CGNSCOLD` alone
+clears `-2`. If `-2` survives it, every `start_gnss` cold-starts.
+
+**XTRA (A-GNSS): opt-in, and harmful on `1951B17SIM7080`.**
+`query_xtra_status` reads the XTRA file's age and validity (`AT+CGNSXTRA`).
+With a data session up, `refresh_xtra` downloads the file into the modem
+(`AT+HTTPTOFS` to `/customer/Xtra3.bin`, default
+`http://xtrapath3.izatcloud.net/xtra3gr.bin`, GPS + GLONASS orbits to match
+`1,1,0,0,0`), copies it into the engine (`AT+CGNSCPY`; `+CGNSCPY: 0` or a
+bare `OK` counts as copied) and enables it (`AT+CGNSXTRA=1`). Both are
+tested, and nothing in the driver or the wake cycle calls them. On the
+bench, firmware `1951B17SIM7080` does not support XTRA:
+
+- `xtra3grc.bin` (indoors) and `xtra3gr.bin` (outdoors) both downloaded
+  (`+HTTPTOFS: 200,34335`), and `AT+CGNSCPY` answered `OK` and
+  `+CGNSCPY: 0` respectively. `AT+CGNSXTRA` then reported `+CGNSXTRA: -2`,
+  even with the modem clock synced by network time (`AT+CLTS=1`,
+  `AT+CCLK?` `"26/12/18,17:39:04-12"`). `query_xtra_status` returns
+  `UnexpectedResponse` for that answer.
+- `AT+CGNSXTRA=1` was refused with `+CME ERROR: operation not allowed`,
+  with the engine off and with it on. `refresh_xtra` would therefore fail
+  at its last step, after the file is already loaded.
+- Outdoors, the engine then saw 0 satellites in 120 s, although it decoded
+  UTC time. A following run without XTRA and with `AT+CGNSCOLD` fixed in
+  24.0 s. `start_gnss` and `bench-modem-test` now send that `AT+CGNSCOLD`
+  automatically whenever they read `+CGNSXTRA: -2` (see above).
+
+Details: [research/hardware-research.md §5](../research/hardware-research.md#bench-hardware-and-antenna-observations-lilygo-t-sim7080g-s3).
+`parse_cgnsinf` handles:
 
 - **Two layouts, picked by field count.** A real SIM7080G (firmware
   `1951B17SIM7080`) sends the compact 18-field line of the SIM7080 manual's
@@ -1174,7 +1246,7 @@ The script runs, in order:
 
 `host-sim` exits non-zero if a driver run fails, a power-safety invariant
 breaks, the deep-sleep timeline breaks an invariant, an end-to-end check
-fails, or a VOPR invariant breaks. The test suites (564 tests, 56 of them
+fails, or a VOPR invariant breaks. The test suites (625 tests, 58 of them
 `proptest` properties, and 10 doctests in total):
 
 | Suite | Covers | Tests |
@@ -1188,7 +1260,7 @@ fails, or a VOPR invariant breaks. The test suites (564 tests, 56 of them
 | `storage/tests/power_loss.rs` | Power cut at every flash write and erase (above) | 2 × 6702 replays |
 | `storage/tests/ota_power_loss.rs` | M6: the full dual-slot lifecycle (fresh `app0` → update into `app1` → `Valid` → update into `app0` → gate fails, rolled back to `app1` → update into `app0` that dies before its gate, aborted by the bootloader); rejected images (wrong SHA-256, a bit flipped in flash before the read-back, a foreign image, an oversized one) leave `otadata` byte-identical with zero writes; the running slot is never read, written or erased; a power cut at every write and erase of every `otadata` operation and of the bootloader's own writes, in all three tear modes with 1- and 4-byte reads, and during the image write: the simulated bootloader always boots a complete, verified image | 6 (84 `otadata` replays) |
 | `storage/tests/config_power_loss.rs` | M5: `DeviceConfig`, `ProvisioningData`, a chunked CA certificate (1 to 8 chunks, rotations, identical re-saves) and its sync record side by side on four 4 KiB pages; a power cut at every write and erase of every save and removal, in all three tear modes, with 1- and 4-byte reads. Each record ends up old or new, a certificate never fails its SHA-256 check, nothing needs a format, and the store keeps working | 2 × 906 replays |
-| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing in both layouts (18 fields as a real SIM7080G sends them, replayed from the outdoor capture, and 21 fields) and fix gates, including the satellites-in-view fallback and acquisition over the captured sequence; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction; M5: `ModemSession::provision_ca_cert` from off, cellular and GNSS, bad input refused with no AT traffic, soft recovery after an AT failure, a hung modem power-cycled, a dead one parked off; M6: streaming `GET` of a multi-chunk binary image past the scan cap, byte-at-a-time reads and URCs, a static body into a `SliceSink`, an oversized body refused before reading, a sink that stops early, a PDP drop and a failed read mid-download, a corrupted byte delivered as such, invalid input refused before any I/O; `ModemSession::http_get_stream` from off and from GNSS, oversized, a PDP drop recovered by the next attempt, a modem hung mid-download power-cycled back to `Idle`, a bad path with no AT traffic); cellular RF handover (`AT+CFUN=0` before `BLDO2` and `AT+CGNSPWR=1`, the antenna never switched on when it fails, a 10 s `AT+CFUN` deadline, `AT+CFUN=1` before `AT+CPIN?`, a SIM re-initialising after `AT+CFUN=1` or never coming back, the real `+CPIN: NOT READY` before `OK`, GNSS starved in the simulator while cellular RF is on, and the full `ModemSession` GNSS-to-upload handover); 19 of them `proptest` | 192 + 7 doctests (4 `compile_fail`) |
+| `sim7080g` unit tests | AT engine over a scripted transport (finals, URC interleaving, prompts, overlong lines, byte-at-a-time reads, resync, `+SHREAD` data blocks in either order and truncated safely); power sequencing, recovery escalation, faults, attach, HTTPS sequence and chunked response reads, CA provisioning, PDP drop (against `SimModem`); `+CGNSINF` parsing in both layouts (18 fields as a real SIM7080G sends them, replayed from the outdoor capture, and 21 fields) and fix gates, including the satellites-in-view fallback and acquisition over the captured sequence; civil time; single and batch JSON vs `serde_json`; `ConfigExtractor` (decoys, escapes, any chunking) and the strict config parser; `ModemSession` adapters (fix, upload and graceful power-off; `run_wake_cycle` driving the modem; multi-KiB answers in chunks; byte-packed batches; `409` with a config; PDP re-establishment; a dead modem parked off; an unavailable slot; token redaction; M5: `ModemSession::provision_ca_cert` from off, cellular and GNSS, bad input refused with no AT traffic, soft recovery after an AT failure, a hung modem power-cycled, a dead one parked off; M6: streaming `GET` of a multi-chunk binary image past the scan cap, byte-at-a-time reads and URCs, a static body into a `SliceSink`, an oversized body refused before reading, a sink that stops early, a PDP drop and a failed read mid-download, a corrupted byte delivered as such, invalid input refused before any I/O; `ModemSession::http_get_stream` from off and from GNSS, oversized, a PDP drop recovered by the next attempt, a modem hung mid-download power-cycled back to `Idle`, a bad path with no AT traffic); cellular RF handover (`AT+CFUN=0` before `BLDO2` and `AT+CGNSPWR=1`, the antenna never switched on when it fails, a 10 s `AT+CFUN` deadline, `AT+CFUN=1` before `AT+CPIN?`, a SIM re-initialising after `AT+CFUN=1` or never coming back, the real `+CPIN: NOT READY` before `OK`, GNSS starved in the simulator while cellular RF is on, and the full `ModemSession` GNSS-to-upload handover); GNSS engine set-up after `AT+CFUN=0` (`AT+CGNSMOD` read first and GPS + GLONASS written at most once, an unreadable setting rewritten; `+CGNSMOD` / `+CGNSXTRA` parsing; the stalled `+CGNSXTRA: -2` answered by `AT+CGNSCOLD` right after `AT+CGNSPWR=1`, no cold start without it, refused or silent set-up steps and cold starts never failing `start_gnss`, a dead link stopping it before `BLDO2`); the settle window (target accuracy, most accurate and newest fix kept, the timeout and a dead modem cutting it short, Run 2 and Run 5 sequences replayed); opt-in `refresh_xtra` (`AT+HTTPTOFS`, `AT+CGNSCPY` with `+CGNSCPY: 0` or a bare `OK`, the `1951B17SIM7080` refusal of `AT+CGNSXTRA=1`, a PDP drop, a clamped timeout) and the simulator's stalled-XTRA model; 21 of them `proptest` | 225 + 7 doctests (4 `compile_fail`) |
 | `sim7080g/tests/protocol_vectors.rs` | The shared protocol vectors: exact bytes of every single and batch request vector (and the packed count), batch constants, the empty batch; `ConfigExtractor` on every upload response (whole, 7- and 1-byte chunks) and the exact `ConfigParseError` of every refused one; `parse_device_config_json` on every config and tracking mode; out-of-range fixes the firmware cannot even construct | 11 |
 | `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, BLDO1 pinned at 1800 mV (3300 mV refused), bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; the bring-up readback (read-only, DC3 and LDO decoders against the encoders, every baseline check, the register values read from a real board); `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 53 + 1 doctest |
 | `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`), and M5 provisioning (`tests/provisioning.rs`: the `provision` and `inspect-config` binary, every argument error, a flash-provisioned collar syncing its CA once and uploading with the flash token, a full console session, and every rendering, each asserting that neither the token nor any piece of it is printed); M6 (`tests/ota.rs`): an update downloaded over the simulated modem, verified, activated, confirmed and kept, and refused while the running image is unconfirmed; a failed gate rolled back; an image that hangs before its gate aborted after the watchdog reset; bad downloads (a `404`, bad magic, wrong SHA-256, oversized, a PDP drop, a byte corrupted in transit) never touching `otadata`; a bit flipped in flash failing the read-back; watchdog and brown-out resets keeping the `RtcState`, the queue and the `ConfigStore`; a brown-out torn into a queue write | 16 + 8 + 5 + 2 + 10 + 6 + 7 |

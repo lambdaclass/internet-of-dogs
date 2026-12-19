@@ -1,6 +1,8 @@
 //! `+CGNSINF` parser, quality gates and acquisition tests.
 
-use std::string::String;
+use std::boxed::Box;
+use std::string::{String, ToString};
+use std::vec::Vec;
 
 use embassy_futures::block_on;
 use proptest::prelude::*;
@@ -8,7 +10,10 @@ use tracker_core::{Coordinates, MicroDegrees, UnixTime};
 
 use super::*;
 use crate::modem::Modem;
-use crate::sim::{NO_FIX_CGNSINF, SAMPLE_CGNSINF, SimConfig, SimModem, SimReply};
+use crate::sim::{
+    NO_FIX_CGNSINF, SAMPLE_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimConfig, SimModem, SimReply,
+    SimXtraFile,
+};
 use crate::state::StateKind;
 
 fn line(body: &str) -> String {
@@ -204,19 +209,27 @@ fn quality_gates() {
     assert!(criteria.evaluate(&good).is_ok());
 
     let poor_hdop = GnssSample {
-        hdop: Some(3.0),
+        hdop: Some(3.6),
         ..good
     };
     assert_eq!(criteria.evaluate(&poor_hdop), Err(FixRejection::PoorHdop));
 
     let poor_accuracy = GnssSample {
-        hpa_m: Some(40.0),
+        hpa_m: Some(50.1),
         ..good
     };
     assert_eq!(
         criteria.evaluate(&poor_accuracy),
         Err(FixRejection::PoorAccuracy)
     );
+
+    // The ceilings themselves pass: HDOP 3.5 and 50 m.
+    let at_the_ceilings = GnssSample {
+        hdop: Some(3.5),
+        hpa_m: Some(50.0),
+        ..good
+    };
+    assert!(criteria.evaluate(&at_the_ceilings).is_ok());
 
     let few_satellites = GnssSample {
         satellites_used: Some(3),
@@ -353,7 +366,7 @@ fn real_sim7080g_before_the_fix() {
 }
 
 #[test]
-fn real_sim7080g_first_fix_is_rejected_on_its_hpa() {
+fn real_sim7080g_first_fix_is_judged_on_its_hpa() {
     let first = parse_cgnsinf(&line(REAL_FIX_28S)).unwrap();
     assert!(first.running && first.fix);
     assert_eq!(first.utc, Some(UnixTime::from_secs(REAL_FIX_TIME)));
@@ -369,20 +382,31 @@ fn real_sim7080g_first_fix_is_rejected_on_its_hpa() {
     assert_eq!(first.satellites_used, None);
     assert_eq!(first.hpa_m, Some(35.8));
     assert_eq!(first.accuracy_m(), Some(35.8));
+    let fix = GnssCriteria::DEFAULT.evaluate(&first).unwrap();
     assert_eq!(
-        GnssCriteria::DEFAULT.evaluate(&first),
+        fix.accuracy_m(),
+        Some(35.8),
+        "within 50 m, and HPA, not HDOP * 5 = 9.5 m"
+    );
+
+    // A 25 m ceiling rejects it on its HPA...
+    let strict = GnssCriteria {
+        max_accuracy_m: 25.0,
+        ..GnssCriteria::DEFAULT
+    };
+    assert_eq!(
+        strict.evaluate(&first),
         Err(FixRejection::PoorAccuracy),
         "35.8 m > 25 m"
     );
-
-    // Without HPA (the parser before the 18-field layout was known), the
-    // HDOP fallback claims 9.5 m and the cold-start jump gets through.
+    // ...but without HPA (the parser before the 18-field layout was known),
+    // the HDOP fallback claims 9.5 m and the cold-start jump gets through.
     let hdop_only = GnssSample {
         hpa_m: None,
         ..first
     };
     assert_eq!(hdop_only.accuracy_m(), Some(1.9 * HDOP_TO_METRES));
-    assert!(GnssCriteria::DEFAULT.evaluate(&hdop_only).is_ok());
+    assert!(strict.evaluate(&hdop_only).is_ok());
 }
 
 #[test]
@@ -411,22 +435,33 @@ fn acquisition_on_the_real_sim7080g_sequence() {
         REAL_FIX_30S,
         REAL_FIX_32S,
     ];
-    // Five polls end on the first good fix: the streak is 1 of 2, and the
-    // last rejection is the 35.8 m first fix.
+    // Four polls end on the first fix (35.8 m): the streak is 1 of 2, and
+    // the last rejection is the searching sample before it.
     let sim = SimModem::new(SimConfig {
         gnss_reports: &REPORTS,
         ..SimConfig::DEFAULT
     });
     let mut gnss = block_on(idle(&sim).start_gnss()).unwrap();
     assert_eq!(
-        block_on(gnss.acquire_fix(&GnssCriteria::DEFAULT, 5_000)),
+        block_on(gnss.acquire_fix(&GnssCriteria::DEFAULT, 4_000)),
         Err(ModemError::NoFix {
-            last_rejection: Some(FixRejection::PoorAccuracy)
+            last_rejection: Some(FixRejection::NoFix)
         })
     );
 
-    // Six polls: engine off, no fix twice, 35.8 m rejected, then 22.3 m and
-    // 15.9 m in a row.
+    // Five polls: 35.8 m and 22.3 m complete the streak on the last poll,
+    // so the more accurate of the two comes back without a settle poll.
+    let sim = SimModem::new(SimConfig {
+        gnss_reports: &REPORTS,
+        ..SimConfig::DEFAULT
+    });
+    let mut gnss = block_on(idle(&sim).start_gnss()).unwrap();
+    let fix = block_on(gnss.acquire_fix(&GnssCriteria::DEFAULT, 5_000)).unwrap();
+    assert_eq!(fix.recorded_at(), UnixTime::from_secs(REAL_FIX_TIME + 2));
+    assert_eq!(fix.accuracy_m(), Some(22.3));
+
+    // Ten polls: engine off, no fix twice, the 35.8 m / 22.3 m streak, then
+    // the settle window brings 15.9 m (repeated by the sim to its end).
     let sim = SimModem::new(SimConfig {
         gnss_reports: &REPORTS,
         ..SimConfig::DEFAULT
@@ -436,6 +471,117 @@ fn acquisition_on_the_real_sim7080g_sequence() {
     assert_eq!(fix.recorded_at(), UnixTime::from_secs(REAL_FIX_TIME + 4));
     assert_eq!(fix.accuracy_m(), Some(15.9));
     assert_eq!(fix.coordinates(), sample_point());
+}
+
+// `+CGNSINF` fixes from the terrace run of the same SIM7080G (Run 5 in
+// `research/hardware-research.md` §5, 2026-12-18), after `AT+CGNSCOLD`: the
+// first fix and its 5 confirming samples, 2 s apart. The capture is not in
+// the repository; the satellites in view (4), HDOP (2.8) and HPA (46.0, 41.2,
+// 37.4, 34.7, 32.5, 30.9 m) are the run's recorded values, in the 18-field
+// layout of `REAL_FIX_28S`. The UTC times are placeholders 2 s apart, the
+// position is the synthetic sample point, and the fields the run did not
+// record (altitude, course, PDOP, VDOP, VPA) are left empty.
+static RUN5_FIXES: [&str; 6] = [
+    "1,1,20261218205024.000,-34.603700,-58.381600,,0.00,,0,,2.8,,,,4,,46.0,",
+    "1,1,20261218205026.000,-34.603700,-58.381600,,0.00,,0,,2.8,,,,4,,41.2,",
+    "1,1,20261218205028.000,-34.603700,-58.381600,,0.00,,0,,2.8,,,,4,,37.4,",
+    "1,1,20261218205030.000,-34.603700,-58.381600,,0.00,,0,,2.8,,,,4,,34.7,",
+    "1,1,20261218205032.000,-34.603700,-58.381600,,0.00,,0,,2.8,,,,4,,32.5,",
+    "1,1,20261218205034.000,-34.603700,-58.381600,,0.00,,0,,2.8,,,,4,,30.9,",
+];
+
+/// The recorded Run 5 HPAs, metres, in order.
+const RUN5_HPA: [f32; 6] = [46.0, 41.2, 37.4, 34.7, 32.5, 30.9];
+
+/// 2026-12-18T20:50:24Z, the (placeholder) time of the first Run 5 fix.
+const RUN5_FIRST_FIX_TIME: u32 = 1_797_627_024;
+
+/// The gates before they were widened for 4-satellite geometry.
+const OLD_GATES: GnssCriteria = GnssCriteria {
+    max_hdop: 2.5,
+    max_accuracy_m: 25.0,
+    ..GnssCriteria::DEFAULT
+};
+
+#[test]
+fn run5_four_satellite_fixes_pass_the_default_gates() {
+    assert_eq!(
+        GnssCriteria::DEFAULT,
+        GnssCriteria {
+            max_hdop: 3.5,
+            max_accuracy_m: 50.0,
+            min_satellites_used: 4,
+            min_consecutive_fixes: 2,
+            poll_interval_ms: 1_000,
+            target_accuracy_m: 12.0,
+            settle_polls: 5,
+        }
+    );
+    for (offset, (body, hpa)) in (0_u32..).step_by(2).zip(RUN5_FIXES.iter().zip(RUN5_HPA)) {
+        assert_eq!(field_count(body), 18, "{body}");
+        let sample = parse_cgnsinf(&line(body)).unwrap();
+        assert!(sample.running && sample.fix, "{body}");
+        assert_eq!(sample.satellites_in_view, Some(4), "{body}");
+        assert_eq!(sample.satellites_used, None, "{body}");
+        assert_eq!(sample.hdop, Some(2.8), "{body}");
+        assert_eq!(sample.hpa_m, Some(hpa), "{body}");
+
+        let fix = GnssCriteria::DEFAULT.evaluate(&sample).unwrap();
+        assert_eq!(fix.accuracy_m(), Some(hpa), "{body}");
+        assert_eq!(
+            fix.recorded_at(),
+            UnixTime::from_secs(RUN5_FIRST_FIX_TIME + offset)
+        );
+        assert_eq!(fix.coordinates(), sample_point());
+
+        // The old gates rejected every one: HDOP 2.8 > 2.5, and, with HDOP
+        // let through, HPA > 25 m.
+        assert_eq!(OLD_GATES.evaluate(&sample), Err(FixRejection::PoorHdop));
+        let old_accuracy_gate = GnssCriteria {
+            max_hdop: 3.5,
+            ..OLD_GATES
+        };
+        assert_eq!(
+            old_accuracy_gate.evaluate(&sample),
+            Err(FixRejection::PoorAccuracy),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn acquisition_on_the_run5_sequence_settles_to_30_9_m() {
+    // 46.0 m and 41.2 m complete the streak; 41.2 m misses the 12 m target,
+    // so 5 settle polls follow: 37.4, 34.7, 32.5 and 30.9 m, then 30.9 m
+    // again (the sim repeats its last report). The most accurate wins.
+    let (result, polls) = acquire(&RUN5_FIXES, &GnssCriteria::DEFAULT, 30_000);
+    assert_eq!(polls, 7, "a 2-fix streak, then 5 settle polls");
+    let fix = result.unwrap();
+    assert_eq!(fix.accuracy_m(), Some(30.9));
+    assert_eq!(
+        fix.recorded_at(),
+        UnixTime::from_secs(RUN5_FIRST_FIX_TIME + 10)
+    );
+    assert_eq!(fix.coordinates(), sample_point());
+
+    // The same 7 polls with the timeout the wake cycle uses for a cold start
+    // (90 s) or a warm one (45 s): the settle window, not the timeout, ends
+    // the acquisition.
+    for timeout_ms in [45_000, 90_000] {
+        let (result, polls) = acquire(&RUN5_FIXES, &GnssCriteria::DEFAULT, timeout_ms);
+        assert_eq!(polls, 7, "{timeout_ms}");
+        assert_eq!(result.unwrap().accuracy_m(), Some(30.9), "{timeout_ms}");
+    }
+
+    // The old gates found no fix in the whole window.
+    let (result, polls) = acquire(&RUN5_FIXES, &OLD_GATES, 30_000);
+    assert_eq!(polls, 30);
+    assert_eq!(
+        result,
+        Err(ModemError::NoFix {
+            last_rejection: Some(FixRejection::PoorHdop)
+        })
+    );
 }
 
 #[test]
@@ -690,7 +836,7 @@ fn idle(
 }
 
 fn transcript(sim: &SimModem) -> String {
-    let mut buf = [0_u8; crate::sim::SIM_TRANSCRIPT_CAPACITY];
+    let mut buf = [0_u8; SIM_TRANSCRIPT_CAPACITY];
     let len = sim.transcript(&mut buf);
     String::from_utf8_lossy(&buf[..len]).into_owned()
 }
@@ -716,7 +862,12 @@ fn start_gnss_turns_cellular_rf_off_then_powers_the_antenna_and_the_engine() {
     let snapshot = sim.snapshot();
     assert!(snapshot.antenna && snapshot.gnss_on);
     assert_eq!(snapshot.cfun, 0, "cellular RF off");
-    assert_eq!(transcript(&sim), "AT+CFUN=0\nAT+CGNSPWR=1\n");
+    // Cellular RF off first, then the best-effort engine set-up
+    // (constellations, the XTRA check), as `bench-modem-test` orders it.
+    assert_eq!(
+        transcript(&sim),
+        "AT+CFUN=0\nAT+CGNSMOD?\nAT+CGNSXTRA\nAT+CGNSPWR=1\n"
+    );
     let stats = sim.stats();
     assert_eq!(stats.antenna_on_events, 1);
     assert_eq!(
@@ -765,6 +916,10 @@ fn failed_cellular_rf_off_never_powers_the_antenna() {
         assert_eq!(snapshot.cfun, 1, "{expected:?}");
         assert_eq!(sim.stats().antenna_on_events, 0, "{expected:?}");
         assert!(!sim.transcript_contains("AT+CGNSPWR=1"), "{expected:?}");
+        assert!(
+            !sim.transcript_contains("AT+CGNSMOD") && !sim.transcript_contains("AT+CGNSXTRA"),
+            "no engine set-up with cellular RF possibly on: {expected:?}"
+        );
         if expected == ModemError::Timeout {
             assert_eq!(
                 snapshot.now_ms - before,
@@ -896,4 +1051,888 @@ fn read_gnss_without_antenna_reports_no_fix() {
     .unwrap();
     let sample = block_on(gnss.read_gnss()).unwrap();
     assert!(sample.running && !sample.fix);
+}
+
+// ---------------------------------------------------------------------------
+// Constellations (`AT+CGNSMOD`) and XTRA (`AT+CGNSXTRA`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cgnsmod_lines_parse_and_format() {
+    let presets = [
+        (GnssConstellations::GPS_ONLY, "1,0,0,0,0", 1),
+        (GnssConstellations::GPS_GLONASS, "1,1,0,0,0", 2),
+        (GnssConstellations::ALL_BUT_QZSS, "1,1,1,1,0", 4),
+        (GnssConstellations::ALL, "1,1,1,1,1", 5),
+    ];
+    for (mode, text, count) in presets {
+        assert_eq!(mode.to_string(), text);
+        assert_eq!(mode.count(), count, "{text}");
+        assert_eq!(parse_cgnsmod(&format!("+CGNSMOD: {text}")), Some(mode));
+    }
+    assert_eq!(
+        parse_cgnsmod("  +CGNSMOD:1, 0 ,1,0 ,0  "),
+        Some(GnssConstellations {
+            beidou: true,
+            ..GnssConstellations::GPS_ONLY
+        })
+    );
+    // Every combination round-trips through `AT+CGNSMOD=` and back.
+    for bits in 0_u8..16 {
+        let mode = GnssConstellations {
+            glonass: bits & 1 != 0,
+            beidou: bits & 2 != 0,
+            galileo: bits & 4 != 0,
+            qzss: bits & 8 != 0,
+        };
+        assert_eq!(parse_cgnsmod(&format!("+CGNSMOD: {mode}")), Some(mode));
+        assert_eq!(mode.count(), 1 + bits.count_ones() as u8);
+    }
+    for bad in [
+        "+CGNSMOD: 0,1,0,0,0",
+        "+CGNSMOD: 1,1,0,0",
+        "+CGNSMOD: 1,1,0,0,0,0",
+        "+CGNSMOD: 1,2,0,0,0",
+        "+CGNSMOD: 1,,0,0,0",
+        "+CGNSMOD: (1),(0,1),(0,1),(0,1),(0,1)",
+        // `AT+CGNSMOD=?` on `1951B17SIM7080`.
+        "+CGNSMOD: 1,(0-1),(0-1),(0-1),(0-1)",
+        "+CGNSMOD:",
+        "1,1,0,0,0",
+        "+CGNSINF: 1,1,0,0,0",
+    ] {
+        assert_eq!(parse_cgnsmod(bad), None, "{bad}");
+    }
+    // Only what `1951B17SIM7080` accepts: it refuses `ALL` and
+    // `ALL_BUT_QZSS`, which would cost a refused write on every wake.
+    let preference = GnssConstellations::PREFERENCE;
+    assert_eq!(preference, [GnssConstellations::GPS_GLONASS]);
+    assert!(!preference.contains(&GnssConstellations::ALL));
+    assert!(!preference.contains(&GnssConstellations::ALL_BUT_QZSS));
+    // Best first, each entry strictly richer than the next.
+    assert!(
+        preference
+            .windows(2)
+            .all(|pair| pair[0].count() > pair[1].count())
+    );
+}
+
+#[test]
+fn cgnsxtra_validity_lines() {
+    let valid = parse_cgnsxtra("+CGNSXTRA: 2,168,\"2026/12/18,12:00:00\"").unwrap();
+    assert_eq!(
+        valid,
+        XtraStatus::Valid {
+            age_hours: 2,
+            validity_hours: 168
+        }
+    );
+    assert_eq!(valid.remaining_hours(), Some(166));
+    assert!(!valid.needs_refresh());
+
+    for (line, expected) in [
+        (
+            "+CGNSXTRA: 168,168,2026/12/11 12:00:00",
+            XtraStatus::Expired {
+                age_hours: 168,
+                validity_hours: 168,
+            },
+        ),
+        (
+            "+CGNSXTRA: 200,72",
+            XtraStatus::Expired {
+                age_hours: 200,
+                validity_hours: 72,
+            },
+        ),
+        (
+            "+CGNSXTRA: -1,168,\"1980/01/06,00:00:00\"",
+            XtraStatus::AgeUnknown {
+                validity_hours: 168,
+            },
+        ),
+        (
+            " +CGNSXTRA: 0 , 72 ",
+            XtraStatus::Valid {
+                age_hours: 0,
+                validity_hours: 72,
+            },
+        ),
+    ] {
+        assert_eq!(parse_cgnsxtra(line), Some(expected), "{line}");
+    }
+    let expired = parse_cgnsxtra("+CGNSXTRA: 200,72").unwrap();
+    assert_eq!(expired.remaining_hours(), None);
+    assert!(expired.needs_refresh());
+    let unknown = XtraStatus::AgeUnknown {
+        validity_hours: 168,
+    };
+    assert_eq!(unknown.remaining_hours(), None);
+    assert!(
+        !unknown.needs_refresh(),
+        "a new file would not set the clock"
+    );
+    assert!(XtraStatus::Missing.needs_refresh());
+    assert_eq!(XtraStatus::Missing.remaining_hours(), None);
+
+    for bad in [
+        "+CGNSXTRA: 1",
+        // `1951B17SIM7080` after `AT+CGNSCPY`: no validity field.
+        "+CGNSXTRA: -2",
+        "+CGNSXTRA: (0-1)",
+        "+CGNSXTRA: x,168",
+        "+CGNSXTRA: 2,-1",
+        "+CGNSXTRA: -x,168",
+        "+CGNSXTRA: 2,",
+        "+CGNSXTRA:",
+        "2,168,0",
+        "+CGNSMOD: 2,168",
+    ] {
+        assert_eq!(parse_cgnsxtra(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn start_gnss_on_gps_glonass_writes_no_constellations() {
+    // `SimConfig::DEFAULT` allows one constellation besides GPS and has
+    // GPS + GLONASS set, like `1951B17SIM7080`. Nothing richer is tried,
+    // so the constellations cost one read and not a single refused write.
+    // The XTRA check is one more read (no file: `ERROR`, no cold start).
+    // Both follow `AT+CFUN=0`.
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let idle = idle(&sim);
+    sim.clear_transcript();
+    let gnss = block_on(idle.start_gnss()).unwrap();
+    assert_eq!(gnss.state(), StateKind::GnssActive);
+    let log = transcript(&sim);
+    assert_eq!(log, "AT+CFUN=0\nAT+CGNSMOD?\nAT+CGNSXTRA\nAT+CGNSPWR=1\n");
+    assert!(!log.contains("AT+CGNSMOD="), "no NVRAM write, no refusal");
+    let stats = sim.stats();
+    assert_eq!(stats.gnss_mode_writes, 0);
+    let snapshot = sim.snapshot();
+    assert_eq!(
+        snapshot.gnss_constellations,
+        GnssConstellations::GPS_GLONASS
+    );
+    assert!(snapshot.gnss_on && snapshot.antenna);
+}
+
+#[test]
+fn start_gnss_keeps_assistance_data_without_the_stalled_answer() {
+    // `1951B17SIM7080` refuses `AT+CGNSXTRA=1` (`+CME ERROR: operation not
+    // allowed`), and loading a file (`AT+CGNSCPY`) left its engine at
+    // `+CGNSXTRA: -2` with no satellites in view. `start_gnss` only reads
+    // the XTRA status. No file (`ERROR`) and a file that is valid, expired
+    // or of unknown age send no `AT+CGNSCOLD`, so a warm or hot start
+    // keeps its assistance data; nothing else touches XTRA either.
+    for xtra_file in [
+        None,
+        Some(SimXtraFile {
+            age_hours: 2,
+            validity_hours: 168,
+        }),
+        Some(SimXtraFile {
+            age_hours: 200,
+            validity_hours: 168,
+        }),
+        Some(SimXtraFile {
+            age_hours: -1,
+            validity_hours: 72,
+        }),
+        // A negative age with a validity is the manual's "time is invalid"
+        // form, not the lone `-2`.
+        Some(SimXtraFile {
+            age_hours: -2,
+            validity_hours: 168,
+        }),
+    ] {
+        let sim = SimModem::new(SimConfig {
+            xtra_file,
+            ..SimConfig::DEFAULT
+        });
+        let idle = idle(&sim);
+        sim.clear_transcript();
+        let gnss = block_on(idle.start_gnss()).unwrap();
+        assert_eq!(gnss.state(), StateKind::GnssActive);
+        let log = transcript(&sim);
+        assert_eq!(
+            log, "AT+CFUN=0\nAT+CGNSMOD?\nAT+CGNSXTRA\nAT+CGNSPWR=1\n",
+            "{xtra_file:?}"
+        );
+        for command in ["AT+CGNSXTRA=", "AT+CGNSCPY", "AT+HTTPTOFS", "AT+CGNSCOLD"] {
+            assert!(!log.contains(command), "{command} in {log:?}");
+        }
+        let stats = sim.stats();
+        assert_eq!(
+            (
+                stats.xtra_enables,
+                stats.xtra_copies,
+                stats.gnss_cold_starts
+            ),
+            (0, 0, 0)
+        );
+        assert!(!sim.snapshot().xtra_enabled, "{xtra_file:?}");
+        assert_eq!(sim.snapshot().xtra_file, xtra_file, "the file is untouched");
+    }
+
+    // Answers that are not the lone `-2` (another lone value, the enable
+    // flag's form, garbage) do not cold-start either.
+    for answer in [
+        "+CGNSXTRA: 1",
+        "+CGNSXTRA: -1",
+        "+CGNSXTRA: -2x",
+        "+CGNSXTRA:",
+    ] {
+        let faults: &'static [(&'static str, SimReply)] =
+            Box::leak(vec![("AT+CGNSXTRA", SimReply::Answer(answer))].into_boxed_slice());
+        let sim = SimModem::new(SimConfig {
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let idle = idle(&sim);
+        sim.clear_transcript();
+        let gnss = block_on(idle.start_gnss()).unwrap();
+        assert_eq!(gnss.state(), StateKind::GnssActive);
+        assert!(!transcript(&sim).contains("AT+CGNSCOLD"), "{answer}");
+        assert_eq!(sim.stats().gnss_cold_starts, 0, "{answer}");
+    }
+}
+
+#[test]
+fn start_gnss_cold_starts_a_stalled_xtra_engine() {
+    // The stalled state, once from the sim's model and once as the raw
+    // answer `1951B17SIM7080` gave: `AT+CGNSCOLD` follows `AT+CGNSPWR=1`.
+    let raw: &'static [(&'static str, SimReply)] =
+        &[("AT+CGNSXTRA", SimReply::Answer("+CGNSXTRA: -2"))];
+    for (xtra_stalled, faults) in [(true, &[][..]), (false, raw)] {
+        let sim = SimModem::new(SimConfig {
+            xtra_stalled,
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let idle = idle(&sim);
+        sim.clear_transcript();
+        let gnss = block_on(idle.start_gnss()).unwrap();
+        assert_eq!(gnss.state(), StateKind::GnssActive);
+        assert_eq!(
+            transcript(&sim),
+            "AT+CFUN=0\nAT+CGNSMOD?\nAT+CGNSXTRA\nAT+CGNSPWR=1\nAT+CGNSCOLD\n",
+            "{faults:?}"
+        );
+        assert_eq!(
+            sim.stats().gnss_cold_starts,
+            1,
+            "accepted: the engine is on"
+        );
+        let snapshot = sim.snapshot();
+        assert!(snapshot.gnss_on && snapshot.antenna);
+        assert!(!snapshot.xtra_stalled, "purged");
+        assert_eq!(sim.stats().antenna_on_with_cellular_rf, 0);
+    }
+
+    // Recovered once, the next start finds no stall and keeps the data.
+    let sim = SimModem::new(SimConfig {
+        xtra_stalled: true,
+        ..SimConfig::DEFAULT
+    });
+    let gnss = block_on(idle(&sim).start_gnss()).unwrap();
+    let idle = block_on(gnss.stop_gnss()).unwrap();
+    sim.clear_transcript();
+    let gnss = block_on(idle.start_gnss()).unwrap();
+    assert_eq!(gnss.state(), StateKind::GnssActive);
+    assert_eq!(
+        transcript(&sim),
+        "AT+CFUN=0\nAT+CGNSMOD?\nAT+CGNSXTRA\nAT+CGNSPWR=1\n"
+    );
+    assert_eq!(sim.stats().gnss_cold_starts, 1);
+}
+
+#[test]
+fn a_refused_or_silent_cold_start_never_fails_start_gnss() {
+    for reply in [SimReply::Error, SimReply::Cme(3), SimReply::Silent] {
+        let faults: &'static [(&'static str, SimReply)] =
+            Box::leak(vec![("AT+CGNSCOLD", reply)].into_boxed_slice());
+        let sim = SimModem::new(SimConfig {
+            xtra_stalled: true,
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let mut gnss = block_on(idle(&sim).start_gnss()).unwrap();
+        assert_eq!(gnss.state(), StateKind::GnssActive, "{reply:?}");
+        assert!(transcript(&sim).ends_with("AT+CGNSPWR=1\nAT+CGNSCOLD\n"));
+        let snapshot = sim.snapshot();
+        assert!(snapshot.gnss_on && snapshot.antenna, "{reply:?}");
+        assert_eq!(sim.stats().antenna_on_events, 1);
+        // The engine runs and the acquisition proceeds as usual.
+        sim.configure(|config| config.faults = &[]);
+        assert!(block_on(gnss.acquire_fix(&GnssCriteria::DEFAULT, 5_000)).is_ok());
+    }
+}
+
+#[test]
+fn a_refused_or_silent_xtra_check_never_fails_start_gnss() {
+    for reply in [SimReply::Error, SimReply::Cme(4), SimReply::Silent] {
+        let faults: &'static [(&'static str, SimReply)] =
+            Box::leak(vec![("AT+CGNSXTRA", reply)].into_boxed_slice());
+        let sim = SimModem::new(SimConfig {
+            xtra_stalled: true,
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let idle = idle(&sim);
+        sim.clear_transcript();
+        let gnss = block_on(idle.start_gnss()).unwrap();
+        assert_eq!(gnss.state(), StateKind::GnssActive, "{reply:?}");
+        assert_eq!(
+            transcript(&sim),
+            "AT+CFUN=0\nAT+CGNSMOD?\nAT+CGNSXTRA\nAT+CGNSPWR=1\n",
+            "no stall seen, no cold start: {reply:?}"
+        );
+        assert!(sim.snapshot().gnss_on);
+    }
+}
+
+#[test]
+fn a_dead_link_during_the_xtra_check_stops_start_gnss_before_the_antenna() {
+    // `AT+CGNSMOD?` is answered, followed by a power-down notice; the XTRA
+    // check then gets no answer, which reads as `PoweredDown`.
+    let sim = SimModem::new(SimConfig {
+        xtra_stalled: true,
+        faults: &[
+            (
+                "AT+CGNSMOD?",
+                SimReply::Answer("+CGNSMOD: 1,1,0,0,0\r\nNORMAL POWER DOWN"),
+            ),
+            ("AT+CGNSXTRA", SimReply::Silent),
+        ],
+        ..SimConfig::DEFAULT
+    });
+    let idle = idle(&sim);
+    sim.clear_transcript();
+    let failed = block_on(idle.start_gnss()).unwrap_err();
+    assert_eq!(failed.error, ModemError::PoweredDown);
+    assert_eq!(failed.modem.state(), StateKind::Idle);
+    assert_eq!(sim.stats().antenna_on_events, 0, "BLDO2 never switched on");
+    let log = transcript(&sim);
+    assert!(log.starts_with("AT+CFUN=0\nAT+CGNSMOD?\n"), "{log:?}");
+    assert!(log.ends_with("AT+CGNSXTRA\n"), "{log:?}");
+    assert!(!log.contains("AT+CGNSPWR=1") && !log.contains("AT+CGNSCOLD"));
+}
+
+#[test]
+fn configure_constellations_writes_gps_glonass_at_most_once() {
+    // Even a modem that would take everything is not asked for more than
+    // GPS + GLONASS: only read, also across a power cycle.
+    let sim = SimModem::new(SimConfig {
+        gnss_max_extra_constellations: 4,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = idle(&sim);
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.configure_constellations()),
+        Ok(GnssConstellations::GPS_GLONASS)
+    );
+    let (off, _) = block_on(modem.power_off());
+    let mut modem = block_on(off.power_on()).unwrap();
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.configure_constellations()),
+        Ok(GnssConstellations::GPS_GLONASS)
+    );
+    assert_eq!(transcript(&sim), "AT+CGNSMOD?\n");
+    assert_eq!(sim.stats().gnss_mode_writes, 0);
+
+    // GPS alone on a modem that follows the manual: GLONASS is added once
+    // (it is in NVRAM), then only read.
+    let sim = SimModem::new(SimConfig {
+        gnss_constellations: GnssConstellations::GPS_ONLY,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = idle(&sim);
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.configure_constellations()),
+        Ok(GnssConstellations::GPS_GLONASS)
+    );
+    assert_eq!(transcript(&sim), "AT+CGNSMOD?\nAT+CGNSMOD=1,1,0,0,0\n");
+    assert_eq!(sim.stats().gnss_mode_writes, 1);
+    assert_eq!(
+        sim.snapshot().gnss_constellations,
+        GnssConstellations::GPS_GLONASS
+    );
+    let (off, _) = block_on(modem.power_off());
+    let mut modem = block_on(off.power_on()).unwrap();
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.configure_constellations()),
+        Ok(GnssConstellations::GPS_GLONASS)
+    );
+    assert_eq!(transcript(&sim), "AT+CGNSMOD?\n");
+    assert_eq!(sim.stats().gnss_mode_writes, 1);
+
+    // A richer set already in NVRAM (another firmware that accepts it) is
+    // kept, never narrowed.
+    let sim = SimModem::new(SimConfig {
+        gnss_constellations: GnssConstellations::ALL,
+        gnss_max_extra_constellations: 4,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = idle(&sim);
+    assert_eq!(
+        block_on(modem.configure_constellations()),
+        Ok(GnssConstellations::ALL)
+    );
+    assert_eq!(sim.stats().gnss_mode_writes, 0);
+
+    // A modem that refuses even GLONASS (`+CME ERROR: 3`, as
+    // `1951B17SIM7080` refuses `1,1,1,1,1`) stays on GPS alone.
+    let sim = SimModem::new(SimConfig {
+        gnss_constellations: GnssConstellations::GPS_ONLY,
+        gnss_max_extra_constellations: 0,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = idle(&sim);
+    assert_eq!(
+        block_on(modem.configure_constellations()),
+        Ok(GnssConstellations::GPS_ONLY)
+    );
+    assert_eq!(sim.stats().gnss_mode_writes, 0);
+    assert_eq!(
+        block_on(modem.exec_fmt(
+            1_000,
+            format_args!("AT+CGNSMOD={}", GnssConstellations::GPS_GLONASS)
+        )),
+        Err(ModemError::CmeError(3))
+    );
+
+    // A set outside the preference list that tracks as many is kept.
+    let gps_beidou = GnssConstellations {
+        beidou: true,
+        ..GnssConstellations::GPS_ONLY
+    };
+    let sim = SimModem::new(SimConfig {
+        gnss_constellations: gps_beidou,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = idle(&sim);
+    assert_eq!(block_on(modem.configure_constellations()), Ok(gps_beidou));
+    assert_eq!(sim.stats().gnss_mode_writes, 0);
+}
+
+#[test]
+fn an_unreadable_constellation_setting_is_rewritten() {
+    for reply in [
+        SimReply::Error,
+        SimReply::Cme(4),
+        SimReply::Answer("+CGNSMOD: 0,1,0,0,0"),
+    ] {
+        let faults: &'static [(&'static str, SimReply)] =
+            Box::leak(vec![("AT+CGNSMOD?", reply)].into_boxed_slice());
+        let sim = SimModem::new(SimConfig {
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let mut modem = idle(&sim);
+        assert_eq!(
+            block_on(modem.configure_constellations()),
+            Ok(GnssConstellations::GPS_GLONASS),
+            "{reply:?}"
+        );
+        assert_eq!(sim.stats().gnss_mode_writes, 1, "{reply:?}");
+    }
+}
+
+#[test]
+fn refused_or_silent_engine_set_up_never_fails_start_gnss() {
+    // Everything refused.
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+CGNSMOD", SimReply::Error)],
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = idle(&sim);
+    assert_eq!(
+        block_on(modem.configure_constellations()),
+        Err(ModemError::CommandFailed)
+    );
+    let gnss = block_on(modem.start_gnss()).unwrap();
+    assert_eq!(gnss.state(), StateKind::GnssActive);
+    assert!(sim.snapshot().gnss_on);
+    assert!(!sim.snapshot().xtra_enabled);
+
+    // A silent read stops the search: no writes into a modem that does not
+    // answer, but GNSS still starts.
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+CGNSMOD?", SimReply::Silent)],
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = idle(&sim);
+    sim.clear_transcript();
+    assert_eq!(
+        block_on(modem.configure_constellations()),
+        Err(ModemError::Timeout)
+    );
+    assert!(!transcript(&sim).contains("AT+CGNSMOD="));
+    let gnss = block_on(modem.start_gnss()).unwrap();
+    assert_eq!(gnss.state(), StateKind::GnssActive);
+    assert!(sim.snapshot().gnss_on);
+}
+
+#[test]
+fn a_dead_link_stops_start_gnss_before_the_antenna() {
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+CGNSMOD?", SimReply::Silent)],
+        ..SimConfig::DEFAULT
+    });
+    let modem = idle(&sim);
+    // The modem announces a power-down, then never answers.
+    sim.inject(b"\r\nNORMAL POWER DOWN\r\n");
+    sim.clear_transcript();
+    let failed = block_on(modem.start_gnss()).unwrap_err();
+    assert_eq!(failed.error, ModemError::PoweredDown);
+    assert_eq!(failed.modem.state(), StateKind::Idle);
+    assert_eq!(sim.stats().antenna_on_events, 0, "BLDO2 never switched on");
+    assert!(!transcript(&sim).contains("AT+CGNSPWR=1"));
+}
+
+#[test]
+fn xtra_status_queries() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let mut modem = idle(&sim);
+    assert_eq!(
+        block_on(modem.query_xtra_status()),
+        Ok(XtraStatus::Missing),
+        "ERROR: no file"
+    );
+    // The enable flag and the ranges, as the bench diagnostic reads them.
+    assert_eq!(
+        block_on(modem.query(b"AT+CGNSXTRA?", "+CGNSXTRA:", crate::parse::u8_dec)),
+        Ok(0)
+    );
+    let mut ranges = String::new();
+    block_on(modem.exec(
+        b"AT+CGNSMOD=?",
+        1_000,
+        Info::Prefixed(CGNSMOD_PREFIX),
+        &mut |line| ranges.push_str(line),
+    ))
+    .unwrap();
+    assert_eq!(ranges, "+CGNSMOD: 1,(0-1),(0-1),(0-1),(0-1)");
+    assert_eq!(parse_cgnsmod(&ranges), None);
+
+    // Also from GNSS: the file the engine holds.
+    for (file, expected) in [
+        (
+            SimXtraFile {
+                age_hours: 2,
+                validity_hours: 168,
+            },
+            XtraStatus::Valid {
+                age_hours: 2,
+                validity_hours: 168,
+            },
+        ),
+        (
+            SimXtraFile {
+                age_hours: -1,
+                validity_hours: 72,
+            },
+            XtraStatus::AgeUnknown { validity_hours: 72 },
+        ),
+        (
+            SimXtraFile {
+                age_hours: 200,
+                validity_hours: 168,
+            },
+            XtraStatus::Expired {
+                age_hours: 200,
+                validity_hours: 168,
+            },
+        ),
+    ] {
+        let sim = SimModem::new(SimConfig {
+            xtra_file: Some(file),
+            ..SimConfig::DEFAULT
+        });
+        let mut gnss = block_on(idle(&sim).start_gnss()).unwrap();
+        assert_eq!(block_on(gnss.query_xtra_status()), Ok(expected), "{file:?}");
+        assert_eq!(
+            block_on(gnss.query(b"AT+CGNSXTRA?", "+CGNSXTRA:", crate::parse::u8_dec)),
+            Ok(0),
+            "start_gnss does not enable XTRA"
+        );
+    }
+
+    // Errors other than ERROR are errors.
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+CGNSXTRA", SimReply::Silent)],
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = idle(&sim);
+    assert_eq!(
+        block_on(modem.query_xtra_status()),
+        Err(ModemError::Timeout)
+    );
+    // A lone field, including the `+CGNSXTRA: -2` of `1951B17SIM7080`
+    // after `AT+CGNSCPY`, is no status.
+    for answer in ["+CGNSXTRA: 1", "+CGNSXTRA: -2"] {
+        let faults: &'static [(&'static str, SimReply)] =
+            Box::leak(vec![("AT+CGNSXTRA", SimReply::Answer(answer))].into_boxed_slice());
+        let sim = SimModem::new(SimConfig {
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let mut modem = idle(&sim);
+        assert_eq!(
+            block_on(modem.query_xtra_status()),
+            Err(ModemError::UnexpectedResponse),
+            "{answer}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The settle window.
+// ---------------------------------------------------------------------------
+
+/// A compact (18-field) fix like the real ones, `offset` seconds after
+/// `REAL_FIX_28S`, with HPA `hpa`.
+fn fix_at(offset: u32, hpa: &str) -> &'static str {
+    let second = 46 + offset;
+    assert!(second < 60);
+    Box::leak(
+        format!(
+            "1,1,202612181408{second:02}.000,-34.603700,-58.381600,21.543,0.00,-5.4,0,,1.9,2.2,1.0,,6,,{hpa},19.3"
+        )
+        .into_boxed_str(),
+    )
+}
+
+fn reports(reports: Vec<&'static str>) -> &'static [&'static str] {
+    Box::leak(reports.into_boxed_slice())
+}
+
+/// Runs `acquire_fix` over `gnss_reports`; returns the result and the
+/// number of `AT+CGNSINF` polls it made.
+fn acquire(
+    gnss_reports: &'static [&'static str],
+    criteria: &GnssCriteria,
+    timeout_ms: u32,
+) -> (Result<TelemetryFix, ModemError>, u32) {
+    let sim = SimModem::new(SimConfig {
+        gnss_reports,
+        ..SimConfig::DEFAULT
+    });
+    let mut gnss = block_on(idle(&sim).start_gnss()).unwrap();
+    let before = sim.stats().commands;
+    let result = block_on(gnss.acquire_fix(criteria, timeout_ms));
+    (result, sim.stats().commands - before)
+}
+
+fn assert_fix(result: Result<TelemetryFix, ModemError>, offset: u32, accuracy: f32) {
+    let fix = result.unwrap();
+    assert_eq!(
+        fix.recorded_at(),
+        UnixTime::from_secs(REAL_FIX_TIME + offset)
+    );
+    assert_eq!(fix.accuracy_m(), Some(accuracy));
+    assert_eq!(fix.coordinates(), sample_point());
+}
+
+#[test]
+fn settle_picks_the_most_accurate_fix_of_the_window() {
+    // The real 35.8 -> 22.3 -> 15.9 m sequence, then more fixes.
+    let gnss_reports = reports(vec![
+        REAL_FIX_28S,
+        REAL_FIX_30S,
+        REAL_FIX_32S,
+        fix_at(6, "12.5"),
+        fix_at(7, "14.0"),
+        fix_at(8, "13.1"),
+        fix_at(9, "12.9"),
+        fix_at(10, "12.6"),
+        fix_at(11, "3.0"),
+    ]);
+    let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 30_000);
+    assert_eq!(
+        polls, 7,
+        "35.8 and 22.3 m complete the streak, 5 settle polls"
+    );
+    assert_fix(result, 6, 12.5);
+}
+
+#[test]
+fn settle_stops_at_the_target_accuracy() {
+    // 12.0 m is the target: the window ends there.
+    let gnss_reports = reports(vec![
+        REAL_FIX_28S,
+        REAL_FIX_30S,
+        REAL_FIX_32S,
+        fix_at(6, "12.5"),
+        fix_at(7, "12.0"),
+        fix_at(8, "3.0"),
+    ]);
+    let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 30_000);
+    assert_eq!(polls, 5);
+    assert_fix(result, 7, 12.0);
+
+    // A streak that already reaches the target returns without settling,
+    // with the more accurate of its two fixes.
+    let gnss_reports = reports(vec![fix_at(0, "9.0"), fix_at(1, "11.0"), fix_at(2, "3.0")]);
+    let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 30_000);
+    assert_eq!(polls, 2);
+    assert_fix(result, 0, 9.0);
+
+    // But never before the streak is complete.
+    let gnss_reports = reports(vec![fix_at(0, "5.0"), fix_at(1, "20.0"), fix_at(2, "3.0")]);
+    let (result, polls) = acquire(
+        gnss_reports,
+        &GnssCriteria {
+            min_consecutive_fixes: 3,
+            ..GnssCriteria::DEFAULT
+        },
+        30_000,
+    );
+    assert_eq!(polls, 3);
+    assert_fix(result, 2, 3.0);
+}
+
+#[test]
+fn settle_ties_go_to_the_newer_fix() {
+    let gnss_reports = reports(vec![
+        REAL_FIX_30S,
+        REAL_FIX_32S,
+        fix_at(6, "13.0"),
+        fix_at(7, "13.0"),
+        fix_at(8, "14.0"),
+        fix_at(9, "15.0"),
+        fix_at(10, "16.0"),
+    ]);
+    let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 30_000);
+    assert_eq!(polls, 7);
+    assert_fix(result, 7, 13.0);
+}
+
+#[test]
+fn settle_keeps_the_best_fix_through_bad_polls() {
+    let overlong: &'static str =
+        Box::leak(format!("1,1,{}", "9".repeat(crate::at::LINE_BUF_LEN)).into_boxed_str());
+    let poor = fix_at(9, "60.0");
+    let gnss_reports = reports(vec![
+        REAL_FIX_30S,
+        REAL_FIX_32S,
+        REAL_PRE_FIX,
+        "1,1,garbled",
+        poor,
+        overlong,
+        REAL_PRE_FIX,
+        fix_at(12, "3.0"),
+    ]);
+    let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 30_000);
+    assert_eq!(polls, 7, "the five bad polls use up the window");
+    assert_fix(result, 4, 15.9);
+}
+
+#[test]
+fn the_timeout_cuts_the_settle_window_short() {
+    let gnss_reports = reports(vec![
+        REAL_FIX_30S,
+        REAL_FIX_32S,
+        fix_at(6, "14.0"),
+        fix_at(7, "13.5"),
+        fix_at(8, "13.0"),
+    ]);
+    // Four polls: the streak, then two of the five settle polls.
+    let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 4_000);
+    assert_eq!(polls, 4);
+    assert_fix(result, 7, 13.5);
+
+    // The streak completed on the very last poll: no settle poll at all.
+    let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 2_000);
+    assert_eq!(polls, 2);
+    assert_fix(result, 4, 15.9);
+}
+
+#[test]
+fn a_settle_window_of_zero_or_a_loose_target_returns_at_once() {
+    let gnss_reports = reports(vec![REAL_FIX_30S, REAL_FIX_32S, fix_at(6, "3.0")]);
+    for criteria in [
+        GnssCriteria {
+            settle_polls: 0,
+            ..GnssCriteria::DEFAULT
+        },
+        GnssCriteria {
+            target_accuracy_m: GnssCriteria::DEFAULT.max_accuracy_m,
+            ..GnssCriteria::DEFAULT
+        },
+    ] {
+        let (result, polls) = acquire(gnss_reports, &criteria, 30_000);
+        assert_eq!(polls, 2, "{criteria:?}");
+        assert_fix(result, 4, 15.9);
+    }
+}
+
+#[test]
+fn a_dead_modem_during_the_settle_window_keeps_the_fix() {
+    // The third answer carries a fix and then a power-down notice; the next
+    // poll fails, which now reads as `PoweredDown`.
+    let dying: &'static str =
+        Box::leak(format!("{}\r\nNORMAL POWER DOWN", fix_at(6, "13.0")).into_boxed_str());
+    let overlong: &'static str =
+        Box::leak(format!("1,1,{}", "9".repeat(crate::at::LINE_BUF_LEN)).into_boxed_str());
+    let gnss_reports = reports(vec![REAL_FIX_30S, REAL_FIX_32S, dying, overlong]);
+    let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 30_000);
+    assert_eq!(polls, 4);
+    assert_fix(result, 6, 13.0);
+
+    // Before the streak is complete, the same failure is an error.
+    let dying_first: &'static str =
+        Box::leak(format!("{REAL_FIX_30S}\r\nNORMAL POWER DOWN").into_boxed_str());
+    let gnss_reports = reports(vec![dying_first, overlong]);
+    let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 30_000);
+    assert_eq!(polls, 2);
+    assert_eq!(result, Err(ModemError::PoweredDown));
+}
+
+proptest! {
+    #[test]
+    fn engine_set_up_parsers_never_panic(text in ".{0,80}") {
+        let _ = parse_cgnsmod(&text);
+        let _ = parse_cgnsmod(&format!("+CGNSMOD: {text}"));
+        let _ = parse_cgnsxtra(&text);
+        let _ = parse_cgnsxtra(&format!("+CGNSXTRA: {text}"));
+    }
+
+    #[test]
+    fn settle_returns_the_most_accurate_qualifying_fix(
+        hpas in proptest::collection::vec(0_u32..=5_000, 2..=8),
+    ) {
+        // Centimetre HPAs, all within the 50 m gate: a streak of 2, then
+        // up to 5 settle polls.
+        let lines: Vec<&'static str> = hpas
+            .iter()
+            .enumerate()
+            .map(|(offset, centi)| {
+                fix_at(u32::try_from(offset).unwrap(), &format!("{}.{:02}", centi / 100, centi % 100))
+            })
+            .collect();
+        let gnss_reports = reports(lines);
+        let (result, polls) = acquire(gnss_reports, &GnssCriteria::DEFAULT, 30_000);
+        let fix = result.unwrap();
+        let accuracy = fix.accuracy_m().unwrap();
+        let seen = usize::try_from(polls).unwrap();
+        prop_assert!(seen >= 2);
+        let observed: Vec<f32> = (0..seen)
+            .map(|index| *hpas.get(index).unwrap_or_else(|| hpas.last().unwrap()) as f32 / 100.0)
+            .collect();
+        let best = observed.iter().copied().fold(f32::INFINITY, f32::min);
+        prop_assert_eq!(accuracy, best);
+        // It stopped early only at the target, or when the window ran out.
+        let streak_best = observed[0].min(observed[1]);
+        if streak_best <= 12.0 {
+            prop_assert_eq!(seen, 2);
+        } else {
+            prop_assert!(seen == 7 || accuracy <= 12.0);
+        }
+    }
 }

@@ -216,6 +216,7 @@ impl AtEngine {
                 pdp_deactivated: false,
                 registration: None,
                 http_response: None,
+                file_download: None,
                 last: None,
                 count: 0,
             },

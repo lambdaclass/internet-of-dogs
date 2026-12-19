@@ -68,6 +68,66 @@
 //! Empty fields are `None`. Every number is parsed with exact integer
 //! arithmetic ([`crate::parse::fixed_point`], at most 9 integer digits);
 //! coordinates go straight to microdegrees without passing through a float.
+//!
+//! # Engine set-up: constellations, the stalled-XTRA recovery, and why not XTRA
+//!
+//! After `AT+CFUN=0` (cellular RF off, which must succeed) and before
+//! `AT+CGNSPWR=1`, [`Modem::start_gnss`] makes two best-effort requests.
+//! Either may be refused or time out; GNSS then runs with the modem's own
+//! settings, and `start_gnss` does not fail because of it.
+//!
+//! - **Constellations (`AT+CGNSMOD`).** [`Modem::configure_constellations`]
+//!   asks for [`GnssConstellations::PREFERENCE`]: GPS and GLONASS. The
+//!   SIM7080 manual V1.02 (section 8.2.6) says that only one of GLONASS,
+//!   BeiDou, Galileo and QZSS can be enabled at a time, and firmware
+//!   `1951B17SIM7080` confirms it on the bench: `AT+CGNSMOD=?` answers
+//!   `1,(0-1),(0-1),(0-1),(0-1)`, `AT+CGNSMOD?` answers `1,1,0,0,0`, and
+//!   both `1,1,1,1,1` and `1,1,1,1,0` are refused with `+CME ERROR:
+//!   operation not allowed`. Richer sets are not tried, so a modem already
+//!   on GPS + GLONASS costs one read and no write. The setting is saved in
+//!   the modem's NVRAM (`AUTO_SAVE_REBOOT`, which the manual says takes
+//!   effect after a reboot), so it is read first and rewritten only if it
+//!   tracks fewer constellations.
+//! - **The stalled-XTRA check (`AT+CGNSXTRA`).**
+//!   [`Modem::query_xtra_stalled`] reads the XTRA status. Only a lone
+//!   `+CGNSXTRA: -2` ([`is_cgnsxtra_stalled`]), the answer firmware
+//!   `1951B17SIM7080` gave after loading an XTRA file (see below), makes
+//!   `start_gnss` send `AT+CGNSCOLD` right after `AT+CGNSPWR=1` succeeds.
+//!   That cold start purges the engine's assistance data, and it is
+//!   best-effort too: whatever it answers, `start_gnss` succeeds. `ERROR`
+//!   (no file) and a validity line (valid, expired or of unknown age) send
+//!   no `AT+CGNSCOLD`, so warm and hot starts keep their assistance data.
+//!
+//! `start_gnss` does **not** send `AT+CGNSXTRA=1`, which would enable
+//! Qualcomm's predicted-orbit (XTRA) assistance data. On the bench,
+//! firmware `1951B17SIM7080` refused it with `+CME ERROR: operation not
+//! allowed` every time, with the engine off and with it on. Loading the
+//! file did worse. Each of two runs had a successful download
+//! (`+HTTPTOFS: 200,34335`) and `AT+CGNSCPY` (a bare `OK` in one,
+//! `+CGNSCPY: 0` in the other). After both, `AT+CGNSXTRA` reported
+//! `+CGNSXTRA: -2`, even with the modem clock set by network time
+//! (`AT+CLTS=1`). Outdoors, the engine then saw 0 satellites for 120 s,
+//! although it decoded UTC time. The next run skipped XTRA and sent
+//! `AT+CGNSCOLD`, which purges the engine's assistance data, right after
+//! `AT+CGNSPWR=1`. It had a first fix in 24.0 s. That run changed two
+//! things at once, so whether `AT+CGNSCOLD` alone clears `+CGNSXTRA: -2` is
+//! not yet shown on hardware. If the state survives it, `start_gnss` sends
+//! `AT+CGNSCOLD` on every start, and every fix is a cold start. The XTRA
+//! helpers ([`XtraStatus`], [`parse_cgnsxtra`], [`Modem::query_xtra_status`],
+//! and `Modem::refresh_xtra` in [`crate::cellular`]) stay available,
+//! tested, and **opt-in**. Nothing in the driver or the wake cycle calls
+//! them. On `1951B17SIM7080`, the sequence `refresh_xtra` runs is the one
+//! that left the engine in that state.
+//!
+//! # Settle window
+//!
+//! On a real SIM7080G, HPA drops quickly after the first fix (35.8 m, then
+//! 22.3 m, then 15.9 m over 4 s outdoors). Once
+//! [`GnssCriteria::min_consecutive_fixes`] qualifying fixes are in, a fix of
+//! [`GnssCriteria::target_accuracy_m`] or better ends the acquisition at
+//! once. Otherwise [`Modem::acquire_fix`] polls up to
+//! [`GnssCriteria::settle_polls`] more times and returns the most accurate
+//! qualifying fix it has seen.
 
 use core::fmt;
 
@@ -79,10 +139,16 @@ use crate::error::ModemError;
 use crate::modem::{Modem, TransitionError};
 use crate::parse;
 use crate::platform::{ModemControl, Transport};
-use crate::state::{GnssActive, Idle};
+use crate::state::{Booted, GnssActive, Idle};
 
 /// Prefix of the `AT+CGNSINF` information line.
 pub const CGNSINF_PREFIX: &str = "+CGNSINF:";
+
+/// Prefix of the `AT+CGNSMOD?` information line.
+pub const CGNSMOD_PREFIX: &str = "+CGNSMOD:";
+
+/// Prefix of the `AT+CGNSXTRA` information line.
+pub const CGNSXTRA_PREFIX: &str = "+CGNSXTRA:";
 
 /// Horizontal accuracy estimate per unit of HDOP when the modem reports no
 /// HPA: a typical single-frequency GNSS user equivalent range error.
@@ -303,17 +369,43 @@ pub struct GnssCriteria {
     pub min_consecutive_fixes: u8,
     /// Pause between `AT+CGNSINF` polls.
     pub poll_interval_ms: u32,
+    /// Accuracy, metres, that ends the acquisition at once once
+    /// [`Self::min_consecutive_fixes`] is met. A value at or above
+    /// [`Self::max_accuracy_m`] turns the settle window off.
+    pub target_accuracy_m: f32,
+    /// Extra polls, after [`Self::min_consecutive_fixes`] is met with no
+    /// fix at [`Self::target_accuracy_m`], that look for a more accurate
+    /// fix. They stay inside the `timeout_ms` of [`Modem::acquire_fix`].
+    /// `0` returns at once, as before the settle window existed.
+    pub settle_polls: u8,
 }
 
 impl GnssCriteria {
-    /// HDOP <= 2.5, accuracy <= 25 m, >= 4 satellites, 2 consecutive fixes,
-    /// one poll per second.
+    /// HDOP <= 3.5, accuracy <= 50 m, >= 4 satellites, 2 consecutive fixes,
+    /// one poll per second; then up to 5 more polls unless a fix is already
+    /// 12 m or better.
+    ///
+    /// The HDOP and accuracy ceilings tolerate the 4-satellite geometry of
+    /// the board's small ceramic patch. On the terrace run of a real
+    /// SIM7080G (Run 5 in `research/hardware-research.md`: 4 satellites in
+    /// view, HDOP 2.8, HPA 46.0, 41.2, 37.4, 34.7, 32.5, then 30.9 m, 2 s
+    /// apart), every fix qualifies: the 2-fix streak ends at 41.2 m, and the
+    /// settle window returns 30.9 m. The earlier ceilings (HDOP 2.5, 25 m)
+    /// rejected all six, so `acquire_fix` found no fix at all. The ceilings
+    /// only decide what counts as a fix; the settle window still returns the
+    /// most accurate one it sees.
+    ///
+    /// On the outdoor run with 6 satellites in view (Run 2: HPA 35.8 m,
+    /// 22.3 m, then 15.9 m, 2 s apart), the first fix now qualifies too, the
+    /// 2-fix streak ends at 22.3 m, and the first settle poll brings 15.9 m.
     pub const DEFAULT: Self = Self {
-        max_hdop: 2.5,
-        max_accuracy_m: 25.0,
+        max_hdop: 3.5,
+        max_accuracy_m: 50.0,
         min_satellites_used: 4,
         min_consecutive_fixes: 2,
         poll_interval_ms: 1_000,
+        target_accuracy_m: 12.0,
+        settle_polls: 5,
     };
 
     /// Applies the gates and builds the fix.
@@ -341,12 +433,239 @@ impl GnssCriteria {
         }
         Ok(fix)
     }
+
+    /// [`Self::evaluate`], plus the accuracy the fix was judged on.
+    fn qualify(&self, sample: &GnssSample) -> Result<(TelemetryFix, f32), FixRejection> {
+        let fix = self.evaluate(sample)?;
+        let accuracy = fix.accuracy_m().ok_or(FixRejection::NoAccuracy)?;
+        Ok((fix, accuracy))
+    }
 }
 
 impl Default for GnssCriteria {
     fn default() -> Self {
         Self::DEFAULT
     }
+}
+
+// ---------------------------------------------------------------------------
+// Constellations (`AT+CGNSMOD`) and XTRA (`AT+CGNSXTRA`).
+// ---------------------------------------------------------------------------
+
+/// The constellations the GNSS engine tracks (`AT+CGNSMOD`).
+///
+/// GPS is always on: the SIM7080 manual allows only `1` for `<gps mode>`.
+/// [`fmt::Display`] writes the argument list of `AT+CGNSMOD=`
+/// (`1,<glonass>,<beidou>,<galileo>,<qzss>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GnssConstellations {
+    /// GLONASS.
+    pub glonass: bool,
+    /// BeiDou.
+    pub beidou: bool,
+    /// Galileo.
+    pub galileo: bool,
+    /// QZSS.
+    pub qzss: bool,
+}
+
+impl GnssConstellations {
+    /// GPS alone.
+    pub const GPS_ONLY: Self = Self {
+        glonass: false,
+        beidou: false,
+        galileo: false,
+        qzss: false,
+    };
+
+    /// GPS and GLONASS (`1,1,0,0,0`): one constellation besides GPS, the
+    /// most the SIM7080 manual V1.02 allows. Firmware `1951B17SIM7080`
+    /// reports it as the current setting and refuses anything richer.
+    pub const GPS_GLONASS: Self = Self {
+        glonass: true,
+        ..Self::GPS_ONLY
+    };
+
+    /// GPS, GLONASS, BeiDou and Galileo (`1,1,1,1,0`). Refused by firmware
+    /// `1951B17SIM7080` (`+CME ERROR: operation not allowed`).
+    pub const ALL_BUT_QZSS: Self = Self {
+        glonass: true,
+        beidou: true,
+        galileo: true,
+        qzss: false,
+    };
+
+    /// Every L1 constellation the engine knows (`1,1,1,1,1`). Refused by
+    /// firmware `1951B17SIM7080` (`+CME ERROR: operation not allowed`).
+    pub const ALL: Self = Self {
+        qzss: true,
+        ..Self::ALL_BUT_QZSS
+    };
+
+    /// What [`Modem::configure_constellations`] asks for, best first:
+    /// only [`Self::GPS_GLONASS`]. Firmware `1951B17SIM7080` refuses
+    /// [`Self::ALL`] and [`Self::ALL_BUT_QZSS`], so trying them would cost
+    /// a refused write on every wake.
+    pub const PREFERENCE: [Self; 1] = [Self::GPS_GLONASS];
+
+    /// Constellations tracked, GPS included (1 to 5).
+    #[must_use]
+    pub const fn count(self) -> u8 {
+        1 + self.glonass as u8 + self.beidou as u8 + self.galileo as u8 + self.qzss as u8
+    }
+}
+
+impl fmt::Display for GnssConstellations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "1,{},{},{},{}",
+            u8::from(self.glonass),
+            u8::from(self.beidou),
+            u8::from(self.galileo),
+            u8::from(self.qzss)
+        )
+    }
+}
+
+/// Parses `+CGNSMOD: <gps>,<glonass>,<beidou>,<galileo>,<qzss>` (the
+/// `AT+CGNSMOD?` answer). `None` for anything else, including the
+/// `AT+CGNSMOD=?` ranges and a line with GPS off, which
+/// [`GnssConstellations`] cannot represent.
+#[must_use]
+pub fn parse_cgnsmod(line: &str) -> Option<GnssConstellations> {
+    cgnsmod_fields(line.trim().strip_prefix(CGNSMOD_PREFIX)?)
+}
+
+/// The part of a `+CGNSMOD:` line after the prefix (also the argument list
+/// of `AT+CGNSMOD=`).
+pub(crate) fn cgnsmod_fields(rest: &str) -> Option<GnssConstellations> {
+    let mut fields = rest.split(',').map(str::trim);
+    let mut next = || match fields.next()? {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    };
+    let (gps, glonass, beidou, galileo, qzss) = (next()?, next()?, next()?, next()?, next()?);
+    if !gps || fields.next().is_some() {
+        return None;
+    }
+    Some(GnssConstellations {
+        glonass,
+        beidou,
+        galileo,
+        qzss,
+    })
+}
+
+/// The XTRA (assisted GNSS) file in the GNSS engine, per `AT+CGNSXTRA`.
+///
+/// Read-only, and only for opt-in use: the driver never enables XTRA (see
+/// the module docs). Firmware `1951B17SIM7080` answered `AT+CGNSXTRA` with
+/// a lone `+CGNSXTRA: -2` after `AT+CGNSCPY`. That answer is neither of
+/// the manual's forms, so it maps to no variant here: [`parse_cgnsxtra`]
+/// returns `None` and [`Modem::query_xtra_status`] returns
+/// [`ModemError::UnexpectedResponse`]. On that modem it meant the engine
+/// was stuck, not that the file had expired. [`is_cgnsxtra_stalled`]
+/// recognises it, and [`Modem::start_gnss`] answers it with `AT+CGNSCOLD`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum XtraStatus {
+    /// No XTRA file: `AT+CGNSXTRA` answered `ERROR`. It was never
+    /// downloaded, or never copied into the engine with `AT+CGNSCPY`.
+    Missing,
+    /// A file whose age the modem cannot tell: `<validDiffHours>` is
+    /// negative (the manual's `-1`, "the time is invalid"), typically
+    /// because the modem's clock is not set.
+    AgeUnknown {
+        /// How long the file is valid after its download, hours.
+        validity_hours: u32,
+    },
+    /// A file younger than its validity.
+    Valid {
+        /// Hours since the file was downloaded.
+        age_hours: u32,
+        /// How long the file is valid after its download, hours.
+        validity_hours: u32,
+    },
+    /// A file at least as old as its validity.
+    Expired {
+        /// Hours since the file was downloaded.
+        age_hours: u32,
+        /// How long the file is valid after its download, hours.
+        validity_hours: u32,
+    },
+}
+
+impl XtraStatus {
+    /// Hours of validity left; `None` unless [`Self::Valid`].
+    #[must_use]
+    pub const fn remaining_hours(self) -> Option<u32> {
+        match self {
+            Self::Valid {
+                age_hours,
+                validity_hours,
+            } => Some(validity_hours.saturating_sub(age_hours)),
+            Self::Missing | Self::AgeUnknown { .. } | Self::Expired { .. } => None,
+        }
+    }
+
+    /// Whether a download would help: the file is missing or expired.
+    /// [`Self::AgeUnknown`] does not count. A new file would not set the
+    /// modem's clock, so downloading again would only spend data.
+    #[must_use]
+    pub const fn needs_refresh(self) -> bool {
+        matches!(self, Self::Missing | Self::Expired { .. })
+    }
+}
+
+/// Parses `+CGNSXTRA: <validDiffHours>,<validDurationHours>,<time>`, the
+/// answer to the execution command `AT+CGNSXTRA` when an XTRA file exists.
+/// Only the first two fields are read: the manual does not give the
+/// format of the download time, which may itself contain commas. `None`
+/// for anything else, including the one-field `AT+CGNSXTRA?` answer and
+/// the lone `+CGNSXTRA: -2` that `1951B17SIM7080` reported after
+/// `AT+CGNSCPY` (see [`XtraStatus`] and [`is_cgnsxtra_stalled`]).
+#[must_use]
+pub fn parse_cgnsxtra(line: &str) -> Option<XtraStatus> {
+    cgnsxtra_fields(line.trim().strip_prefix(CGNSXTRA_PREFIX)?)
+}
+
+/// Whether `line` is the lone `+CGNSXTRA: -2` that firmware
+/// `1951B17SIM7080` answered `AT+CGNSXTRA` with after `AT+CGNSCPY`. The
+/// engine then saw no satellites outdoors (see the module docs).
+///
+/// Only that exact answer counts. A validity line, including one whose
+/// age is `-2` (`+CGNSXTRA: -2,168,...`, the manual's "time is invalid"
+/// form, [`XtraStatus::AgeUnknown`]), and any other lone value are not
+/// the stalled state.
+#[must_use]
+pub fn is_cgnsxtra_stalled(line: &str) -> bool {
+    line.trim()
+        .strip_prefix(CGNSXTRA_PREFIX)
+        .is_some_and(|rest| rest.trim() == "-2")
+}
+
+/// The part of a `+CGNSXTRA:` validity line after the prefix.
+fn cgnsxtra_fields(rest: &str) -> Option<XtraStatus> {
+    let mut fields = rest.split(',').map(str::trim);
+    let age = fields.next()?;
+    let validity_hours = parse::u32_dec(fields.next()?)?;
+    if let Some(magnitude) = age.strip_prefix('-') {
+        parse::u32_dec(magnitude)?;
+        return Some(XtraStatus::AgeUnknown { validity_hours });
+    }
+    let age_hours = parse::u32_dec(age)?;
+    Some(if age_hours < validity_hours {
+        XtraStatus::Valid {
+            age_hours,
+            validity_hours,
+        }
+    } else {
+        XtraStatus::Expired {
+            age_hours,
+            validity_hours,
+        }
+    })
 }
 
 /// Parses a `+CGNSINF: ...` line in either SIMCom layout: compact
@@ -552,28 +871,117 @@ fn civil_fields(digits: &str) -> Option<CivilDateTime> {
 // Transitions and acquisition.
 // ---------------------------------------------------------------------------
 
+impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
+    /// The constellations the GNSS engine is set to track (`AT+CGNSMOD?`).
+    ///
+    /// # Errors
+    ///
+    /// The AT error, or [`ModemError::UnexpectedResponse`] for an answer
+    /// [`parse_cgnsmod`] does not accept.
+    pub async fn query_constellations(&mut self) -> Result<GnssConstellations, ModemError> {
+        self.query(b"AT+CGNSMOD?", CGNSMOD_PREFIX, cgnsmod_fields)
+            .await
+    }
+
+    /// The age and validity of the XTRA file in the GNSS engine
+    /// (`AT+CGNSXTRA`). `ERROR`, which the manual documents as "XTRA file is
+    /// not exist", reads as [`XtraStatus::Missing`].
+    ///
+    /// A read-only, opt-in helper: nothing in the driver calls it. It
+    /// changes nothing in the engine, so it is safe on any firmware.
+    ///
+    /// # Errors
+    ///
+    /// Any other AT error, or [`ModemError::UnexpectedResponse`] for an
+    /// answer [`parse_cgnsxtra`] does not accept. That includes the
+    /// `+CGNSXTRA: -2` of `1951B17SIM7080` after `AT+CGNSCPY` (see
+    /// [`XtraStatus`]), which [`Self::query_xtra_stalled`] recognises.
+    pub async fn query_xtra_status(&mut self) -> Result<XtraStatus, ModemError> {
+        match self
+            .query(b"AT+CGNSXTRA", CGNSXTRA_PREFIX, cgnsxtra_fields)
+            .await
+        {
+            Err(ModemError::CommandFailed | ModemError::CmeError(_)) => Ok(XtraStatus::Missing),
+            other => other,
+        }
+    }
+
+    /// Whether the GNSS engine is in the stalled XTRA state: `AT+CGNSXTRA`
+    /// answers the lone `+CGNSXTRA: -2` of [`is_cgnsxtra_stalled`]. `ERROR`
+    /// (no file), a validity line and any other answer are `false`.
+    ///
+    /// Read-only. [`Modem::start_gnss`] calls it before `AT+CGNSPWR=1`, and
+    /// answers `true` with `AT+CGNSCOLD`.
+    ///
+    /// # Errors
+    ///
+    /// Any error other than `ERROR` / `+CME ERROR`: a timeout, a dead link.
+    pub async fn query_xtra_stalled(&mut self) -> Result<bool, ModemError> {
+        let timeout_ms = self.config.command_timeout_ms;
+        // The first `+CGNSXTRA:` line decides, as in `query`.
+        let mut first = None;
+        match self
+            .exec(
+                b"AT+CGNSXTRA",
+                timeout_ms,
+                Info::Prefixed(CGNSXTRA_PREFIX),
+                &mut |line| {
+                    if first.is_none() {
+                        first = Some(is_cgnsxtra_stalled(line));
+                    }
+                },
+            )
+            .await
+        {
+            Ok(()) => Ok(first == Some(true)),
+            Err(ModemError::CommandFailed | ModemError::CmeError(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// Hands the RF front end to the GNSS engine:
     ///
     /// 1. `AT+CFUN=0` (deadline at least 10 s): cellular RF off. LTE and
     ///    GNSS share one RF front end, and the SIM7080G boots with cellular
     ///    RF on (`+CFUN: 1`) and scans for LTE at once;
-    /// 2. active antenna (`BLDO2`) on;
-    /// 3. `AT+CGNSPWR=1`.
+    /// 2. best-effort engine set-up: [`Self::configure_constellations`],
+    ///    then [`Self::query_xtra_stalled`] (see the module docs);
+    /// 3. active antenna (`BLDO2`) on;
+    /// 4. `AT+CGNSPWR=1`;
+    /// 5. only if the engine reported the stalled `+CGNSXTRA: -2`, a
+    ///    best-effort `AT+CGNSCOLD`.
     ///
     /// Cellular RF stays off after [`Modem::stop_gnss`];
-    /// [`Modem::attach_cellular`] switches it back on.
+    /// [`Modem::attach_cellular`] switches it back on. The order matches
+    /// `bench-modem-test`, which also sends `AT+CFUN=0` before
+    /// `AT+CGNSMOD?` and `AT+CGNSXTRA`.
     ///
     /// Outdoors on a real SIM7080G with cellular RF left on, ten 90 s GNSS
     /// windows in a row gave no usable fix (nine `no fix`, one
     /// `HDOP too high`). In the same place, `bench-modem-test`, which sends
     /// `AT+CFUN=0` first, had a fix 28 s after `AT+CGNSPWR=1`.
     ///
+    /// The set-up never fails the transition when the modem refuses it, or
+    /// when it times out. Only a dead link ([`ModemError::Transport`],
+    /// [`ModemError::PoweredDown`]) stops it, before the antenna is powered.
+    /// `AT+CGNSCOLD` never fails it, whatever the error: the engine is
+    /// already on, and a dead link shows up again on the next command.
+    ///
+    /// XTRA is otherwise left alone: no `AT+CGNSXTRA=1`, which firmware
+    /// `1951B17SIM7080` refuses (`+CME ERROR: operation not allowed`), and
+    /// no `AT+CGNSCPY`. Without the stalled answer (no file, or a file that
+    /// is valid, expired or of unknown age) there is no `AT+CGNSCOLD`
+    /// either, so warm and hot starts keep their assistance data.
+    ///
     /// # Errors
     ///
-    /// The modem is returned [`Idle`]. If `AT+CFUN=0` fails, `BLDO2` is
-    /// never switched on (and GNSS is not tried with cellular RF possibly
-    /// still on). If a later step fails, `BLDO2` is switched off again.
+    /// The modem is returned [`Idle`]. If `AT+CFUN=0` fails, neither the
+    /// engine set-up nor `BLDO2` is tried (GNSS is not started with
+    /// cellular RF possibly still on). If a later step fails (a dead link
+    /// during the set-up, the antenna rail, `AT+CGNSPWR=1`), `BLDO2` is
+    /// switched off again.
     #[allow(
         clippy::result_large_err,
         reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
@@ -584,17 +992,94 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
         if let Err(error) = self.set_cellular_rf(false).await {
             return Err(self.fail(error));
         }
-        let result = match self.control.set_gnss_antenna_power(true).await {
-            Ok(()) => self.exec_ok(b"AT+CGNSPWR=1").await,
-            Err(_) => Err(ModemError::Control),
+        let result = match self.prepare_gnss().await {
+            Ok(xtra_stalled) => match self.control.set_gnss_antenna_power(true).await {
+                Ok(()) => self.exec_ok(b"AT+CGNSPWR=1").await.map(|()| xtra_stalled),
+                Err(_) => Err(ModemError::Control),
+            },
+            Err(error) => Err(error),
         };
         match result {
-            Ok(()) => Ok(self.into_state()),
+            Ok(xtra_stalled) => {
+                if xtra_stalled {
+                    // Purges the stalled assistance data. Best effort: the
+                    // engine is on, so no error undoes the transition.
+                    let _ = self.exec_ok(b"AT+CGNSCOLD").await;
+                }
+                Ok(self.into_state())
+            }
             Err(error) => {
                 let _ = self.control.set_gnss_antenna_power(false).await;
                 Err(self.fail(error))
             }
         }
+    }
+
+    /// The best-effort set-up of [`Self::start_gnss`]: the constellations,
+    /// then the stalled-XTRA check. Returns whether the engine reported the
+    /// stalled `+CGNSXTRA: -2`. Fails only on a dead link.
+    async fn prepare_gnss(&mut self) -> Result<bool, ModemError> {
+        if let Err(error @ (ModemError::Transport | ModemError::PoweredDown)) =
+            self.configure_constellations().await
+        {
+            return Err(error);
+        }
+        match self.query_xtra_stalled().await {
+            Ok(stalled) => Ok(stalled),
+            Err(error @ (ModemError::Transport | ModemError::PoweredDown)) => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Sets the GNSS engine to track as many constellations as it accepts,
+    /// and returns the set in effect.
+    ///
+    /// The current setting is read first (`AT+CGNSMOD?`). Then each entry of
+    /// [`GnssConstellations::PREFERENCE`] that tracks more constellations
+    /// than the current one is tried (`AT+CGNSMOD=...`), best first. The
+    /// first one the modem accepts is kept. An entry that tracks no more
+    /// than the current setting ends the search without a write. The
+    /// setting lives in the modem's NVRAM, so once it is in place, later
+    /// calls only read it: on `1951B17SIM7080`, already at `1,1,0,0,0`,
+    /// that is one `AT+CGNSMOD?` and no write. Only when the setting cannot
+    /// be read (`ERROR`, or an answer [`parse_cgnsmod`] refuses) does every
+    /// call write the first set the modem accepts.
+    ///
+    /// Call it while the engine is off: [`Self::start_gnss`] does, before
+    /// `AT+CGNSPWR=1`. The manual says the setting takes effect after a
+    /// reboot, so a change may apply only from the next modem boot.
+    ///
+    /// # Errors
+    ///
+    /// [`ModemError::CommandFailed`] if every write was refused and the
+    /// current setting could not be read. Any error other than `ERROR` /
+    /// `+CME ERROR` (a timeout, a dead link) stops the search and is
+    /// returned.
+    pub async fn configure_constellations(&mut self) -> Result<GnssConstellations, ModemError> {
+        let current = match self.query_constellations().await {
+            Ok(current) => Some(current),
+            Err(
+                ModemError::CommandFailed
+                | ModemError::CmeError(_)
+                | ModemError::UnexpectedResponse,
+            ) => None,
+            Err(error) => return Err(error),
+        };
+        let timeout_ms = self.config.command_timeout_ms;
+        for wanted in GnssConstellations::PREFERENCE {
+            if let Some(current) = current.filter(|current| current.count() >= wanted.count()) {
+                return Ok(current);
+            }
+            match self
+                .exec_fmt(timeout_ms, format_args!("AT+CGNSMOD={wanted}"))
+                .await
+            {
+                Ok(()) => return Ok(wanted),
+                Err(ModemError::CommandFailed | ModemError::CmeError(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        current.ok_or(ModemError::CommandFailed)
     }
 }
 
@@ -657,17 +1142,31 @@ impl<T: Transport, C: ModemControl> Modem<T, C, GnssActive> {
 
     /// Polls `AT+CGNSINF` every [`GnssCriteria::poll_interval_ms`] until
     /// [`GnssCriteria::min_consecutive_fixes`] consecutive samples pass the
-    /// quality gates, and returns the last one.
+    /// quality gates, then settles (see the module docs), and returns the
+    /// most accurate qualifying fix seen. A tie goes to the newer fix.
     ///
-    /// `timeout_ms` bounds the polling schedule
-    /// (`timeout_ms / poll_interval_ms` polls, at least one); each poll's AT
-    /// round trip adds its own (short) time on top. A slow or garbled poll
-    /// breaks the streak but does not abort the acquisition.
+    /// - A fix of [`GnssCriteria::target_accuracy_m`] or better, once the
+    ///   streak is complete, ends the acquisition at once, and so does a
+    ///   [`GnssCriteria::settle_polls`] of `0`.
+    /// - Otherwise up to `settle_polls` more polls follow. A qualifying fix
+    ///   that is at least as accurate replaces the best one, and one at the
+    ///   target ends the window early. A rejected, garbled or timed-out
+    ///   poll uses up a settle poll but never discards the fix in hand.
+    ///
+    /// `timeout_ms` bounds the whole polling schedule, settle polls included
+    /// (`timeout_ms / poll_interval_ms` polls, at least one). Each poll's AT
+    /// round trip adds its own (short) time on top. If the schedule runs out
+    /// during the settle window, the best fix is returned. Before the streak
+    /// is complete, a slow or garbled poll breaks the streak but does not
+    /// abort the acquisition.
     ///
     /// # Errors
     ///
     /// [`ModemError::NoFix`] with the last rejection reason, or a fatal
-    /// modem error ([`ModemError::Transport`], [`ModemError::PoweredDown`]).
+    /// modem error ([`ModemError::Transport`], [`ModemError::PoweredDown`])
+    /// before the streak is complete. During the settle window a fatal
+    /// error returns the fix already confirmed; the error shows up again on
+    /// the next command ([`Self::stop_gnss`]).
     pub async fn acquire_fix(
         &mut self,
         criteria: &GnssCriteria,
@@ -678,35 +1177,78 @@ impl<T: Transport, C: ModemControl> Modem<T, C, GnssActive> {
         let needed = criteria.min_consecutive_fixes.max(1);
         let mut streak = 0_u8;
         let mut last_rejection = None;
+        // The most accurate fix of the current streak, and, once the streak
+        // is complete, of the settle window too.
+        let mut best: Option<(TelemetryFix, f32)> = None;
+        // Settle polls left; `Some` once the streak is complete.
+        let mut settle_left: Option<u8> = None;
         for poll in 0..polls {
             if poll > 0 {
                 self.control.delay_ms(interval).await;
             }
+            // `None`: the poll produced no sample (slow or garbled answer).
             let verdict = match self.poll_cgnsinf().await {
-                Ok(Ok(sample)) => criteria.evaluate(&sample),
-                Ok(Err(error)) => Err(FixRejection::Parse(error)),
+                Ok(Ok(sample)) => Some(criteria.qualify(&sample)),
+                Ok(Err(error)) => Some(Err(FixRejection::Parse(error))),
                 Err(error @ (ModemError::Transport | ModemError::PoweredDown)) => {
-                    return Err(error);
+                    return match (settle_left, best) {
+                        (Some(_), Some((fix, _))) => Ok(fix),
+                        _ => Err(error),
+                    };
                 }
-                Err(_) => {
-                    streak = 0;
-                    continue;
-                }
+                Err(_) => None,
             };
-            match verdict {
-                Ok(fix) => {
-                    streak = streak.saturating_add(1);
-                    if streak >= needed {
+            if let Some(left) = settle_left {
+                if let Some(Ok(candidate)) = verdict {
+                    keep_most_accurate(&mut best, candidate);
+                }
+                let left = left.saturating_sub(1);
+                match best {
+                    Some((fix, accuracy))
+                        if left == 0 || accuracy <= criteria.target_accuracy_m =>
+                    {
                         return Ok(fix);
                     }
+                    _ => settle_left = Some(left),
                 }
-                Err(rejection) => {
+                continue;
+            }
+            match verdict {
+                Some(Ok(candidate)) => {
+                    streak = streak.saturating_add(1);
+                    keep_most_accurate(&mut best, candidate);
+                    if streak >= needed
+                        && let Some((fix, accuracy)) = best
+                    {
+                        if criteria.settle_polls == 0 || accuracy <= criteria.target_accuracy_m {
+                            return Ok(fix);
+                        }
+                        settle_left = Some(criteria.settle_polls);
+                    }
+                }
+                Some(Err(rejection)) => {
                     streak = 0;
+                    best = None;
                     last_rejection = Some(rejection);
+                }
+                None => {
+                    streak = 0;
+                    best = None;
                 }
             }
         }
-        Err(ModemError::NoFix { last_rejection })
+        match (settle_left, best) {
+            (Some(_), Some((fix, _))) => Ok(fix),
+            _ => Err(ModemError::NoFix { last_rejection }),
+        }
+    }
+}
+
+/// Replaces `best` with `candidate` when it is at least as accurate (a tie
+/// goes to the newer fix).
+fn keep_most_accurate(best: &mut Option<(TelemetryFix, f32)>, candidate: (TelemetryFix, f32)) {
+    if best.is_none_or(|(_, accuracy)| candidate.1 <= accuracy) {
+        *best = Some(candidate);
     }
 }
 

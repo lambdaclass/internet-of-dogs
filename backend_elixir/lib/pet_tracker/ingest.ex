@@ -16,9 +16,11 @@ defmodule PetTracker.Ingest do
   per-zone state, battery tier, alerts, their deliveries, last location and
   projection are committed together or not at all.
 
-  Live events (PubSub/WebSocket) and the delivery worker are not part of
-  this backend yet; the outbox rows are written so a later worker picks
-  them up.
+  The outcome says how the upload changed what other owners see
+  (`community`), so the telemetry handler can publish exactly the live
+  events the Gleam backend does once the transaction has committed. The
+  delivery worker is not part of this backend yet; the outbox rows are
+  written so a later worker picks them up.
   """
 
   alias PetTracker.DB
@@ -37,13 +39,18 @@ defmodule PetTracker.Ingest do
   @typedoc """
   The result of a committed upload. `accepted` is oldest first;
   `duplicates` counts points skipped because the device already reported
-  that `recorded_at` (geofences and battery are not evaluated for them).
+  that `recorded_at` (geofences and battery are not evaluated for them);
+  `owner_id` is `nil` for devices registered before owners existed (live
+  events go to this owner only); `community` is `:unchanged` unless the
+  upload advanced the device's last location *and* that changed the
+  published projection.
   """
   @type outcome :: %{
           accepted: [ingested()],
           duplicates: non_neg_integer(),
           config: DeviceConfig.t(),
-          owner_id: String.t() | nil
+          owner_id: String.t() | nil,
+          community: Community.diff()
         }
 
   @type error :: :unknown_device | :missing_token | :invalid_token | {:database, DB.error()}
@@ -134,13 +141,14 @@ defmodule PetTracker.Ingest do
     # `accepted` is newest first, so its head is the newest stored point.
     with {:ok, {battery, accepted, duplicates}} <- result,
          :ok <- save_battery(device, initial, battery),
-         :ok <- advance_last_location(locked, accepted, secret_key_base, now) do
+         {:ok, community} <- advance_last_location(locked, accepted, secret_key_base, now) do
       {:ok,
        %{
          accepted: Enum.reverse(accepted),
          duplicates: duplicates,
          config: device.config,
-         owner_id: device.owner_id
+         owner_id: device.owner_id,
+         community: community
        }}
     else
       {:error, error} -> {:error, {:database, error}}
@@ -158,10 +166,10 @@ defmodule PetTracker.Ingest do
   # already has a newer one, and if it moved, refresh what other owners see
   # of the device. The projection is stored only when it changes what other
   # owners see, so a non-lost pet that stays in its cell keeps its stored
-  # projection (including `community_recorded_at`). An expired lost report
-  # counts as not lost, so the first fix after expiry also takes the exact
-  # position down.
-  defp advance_last_location(_locked, [], _secret_key_base, _now), do: :ok
+  # projection (including `community_recorded_at`) and the upload publishes
+  # nothing. An expired lost report counts as not lost, so the first fix
+  # after expiry also takes the exact position down.
+  defp advance_last_location(_locked, [], _secret_key_base, _now), do: {:ok, :unchanged}
 
   defp advance_last_location(locked, [%{telemetry: point} | _], secret_key_base, now) do
     device = locked.device
@@ -173,7 +181,7 @@ defmodule PetTracker.Ingest do
            point.recorded_at
          ) do
       {:ok, :unchanged} ->
-        :ok
+        {:ok, :unchanged}
 
       {:ok, :advanced} ->
         moved = %{
@@ -185,15 +193,20 @@ defmodule PetTracker.Ingest do
             }
         }
 
-        next = Devices.project(moved, now, secret_key_base)
+        next = Devices.project(moved, device, now, secret_key_base)
 
-        if Community.needs_update?(locked.community, next),
-          do: Devices.save_community_projection(device.id, next),
-          else: :ok
+        with :ok <- save_projection(device.id, locked.community, next),
+             do: Devices.diff(device.id, locked.community, next)
 
       {:error, _} = error ->
         error
     end
+  end
+
+  defp save_projection(device_id, before, next) do
+    if Community.needs_update?(before, next),
+      do: Devices.save_community_projection(device_id, next),
+      else: :ok
   end
 
   # Store one point and evaluate it. `{:ok, :duplicate}` for a point the

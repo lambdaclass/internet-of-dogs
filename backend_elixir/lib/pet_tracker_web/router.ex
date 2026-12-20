@@ -1,6 +1,7 @@
 defmodule PetTrackerWeb.Router do
   @moduledoc """
-  Path and method dispatch, mirroring `backend/src/pet_tracker/router.gleam`.
+  Path and method dispatch, mirroring `backend/src/pet_tracker/router.gleam`
+  (and, for the two WebSocket routes, `backend/src/pet_tracker/ws.gleam`).
 
   Every path answers its own methods; any other method gets `405` with an
   `allow` header (methods sorted, as wisp lists them) and
@@ -8,13 +9,36 @@ defmodule PetTrackerWeb.Router do
   `{"error": "Not found"}`. HEAD is answered as GET (`Plug.Head` in the
   endpoint).
 
-  PR 1 routes: the live map (`/`, `/static/*`), `/health`, and the collar
-  telemetry endpoints, which authenticate with the collar's own `ptk_` token.
+  Public routes: `/`, `/static/*`, `/health`, `/api/v1/auth/register`,
+  `/api/v1/auth/login`, `/api/v1/auth/demo-accounts` (`404` unless
+  `DEMO_MODE` is on), and the collar telemetry endpoints (authenticated by
+  the collar's own `ptk_` token). Every other `/api/v1` route requires an
+  owner session; the handlers check it with `PetTrackerWeb.Auth`. The
+  WebSocket routes take every method and run their own checks, method first
+  (`PetTrackerWeb.LiveSocketController`).
+
+  Not ported yet (PR 3, `404` until then): Web Push subscriptions, webhooks
+  and the delivery log (`/api/v1/push/*`, `/api/v1/webhooks*`,
+  `/api/v1/deliveries`).
   """
 
   use Phoenix.Router, helpers: false
 
-  alias PetTrackerWeb.{ErrorController, HealthController, StaticController, TelemetryController}
+  alias PetTrackerWeb.{
+    AlertsController,
+    AuthController,
+    CommunityController,
+    DevicesController,
+    ErrorController,
+    HealthController,
+    LiveSocketController,
+    SafeZonesController,
+    StaticController,
+    TelemetryController
+  }
+
+  # After each path's own routes, `match :*` answers every other method with
+  # `405` and the sorted `allow` list.
 
   # Live map frontend. (`as:` because Phoenix reserves the `static` helper
   # name that `StaticController` would otherwise generate.)
@@ -27,6 +51,107 @@ defmodule PetTrackerWeb.Router do
   get "/health", HealthController, :show
   match :*, "/health", ErrorController, :method_not_allowed, assigns: %{allow: "GET"}
 
+  # Owner accounts.
+  post "/api/v1/auth/register", AuthController, :register
+
+  match :*, "/api/v1/auth/register", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  post "/api/v1/auth/login", AuthController, :login
+  match :*, "/api/v1/auth/login", ErrorController, :method_not_allowed, assigns: %{allow: "POST"}
+
+  post "/api/v1/auth/logout", AuthController, :logout
+  match :*, "/api/v1/auth/logout", ErrorController, :method_not_allowed, assigns: %{allow: "POST"}
+
+  get "/api/v1/auth/me", AuthController, :me
+  patch "/api/v1/auth/me", AuthController, :update_me
+
+  match :*, "/api/v1/auth/me", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, PATCH"}
+
+  get "/api/v1/auth/demo-accounts", AuthController, :demo_accounts
+
+  match :*, "/api/v1/auth/demo-accounts", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  # Community map.
+  get "/api/v1/community/pets", CommunityController, :index
+
+  match :*, "/api/v1/community/pets", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  # Live updates (every method: the controller answers `405` itself).
+  match :*, "/api/v1/ws", LiveSocketController, :account
+  match :*, "/api/v1/devices/:id/ws", LiveSocketController, :device
+
+  # Devices.
+  get "/api/v1/devices", DevicesController, :index
+  post "/api/v1/devices", DevicesController, :create
+
+  match :*, "/api/v1/devices", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, POST"}
+
+  get "/api/v1/devices/:id", DevicesController, :show
+  delete "/api/v1/devices/:id", DevicesController, :delete
+
+  match :*, "/api/v1/devices/:id", ErrorController, :method_not_allowed,
+    assigns: %{allow: "DELETE, GET"}
+
+  get "/api/v1/devices/:id/safe-zones", SafeZonesController, :index
+  post "/api/v1/devices/:id/safe-zones", SafeZonesController, :create
+
+  match :*, "/api/v1/devices/:id/safe-zones", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, POST"}
+
+  patch "/api/v1/devices/:id/safe-zones/:zone_id", SafeZonesController, :update
+  delete "/api/v1/devices/:id/safe-zones/:zone_id", SafeZonesController, :delete
+
+  match :*, "/api/v1/devices/:id/safe-zones/:zone_id", ErrorController, :method_not_allowed,
+    assigns: %{allow: "DELETE, PATCH"}
+
+  get "/api/v1/devices/:id/config", DevicesController, :show_config
+  patch "/api/v1/devices/:id/config", DevicesController, :update_config
+
+  match :*, "/api/v1/devices/:id/config", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, PATCH"}
+
+  patch "/api/v1/devices/:id/sharing", DevicesController, :update_sharing
+
+  match :*, "/api/v1/devices/:id/sharing", ErrorController, :method_not_allowed,
+    assigns: %{allow: "PATCH"}
+
+  post "/api/v1/devices/:id/lost", DevicesController, :mark_lost
+  delete "/api/v1/devices/:id/lost", DevicesController, :clear_lost
+
+  match :*, "/api/v1/devices/:id/lost", ErrorController, :method_not_allowed,
+    assigns: %{allow: "DELETE, POST"}
+
+  post "/api/v1/devices/:id/rotate-token", DevicesController, :rotate_token
+
+  match :*, "/api/v1/devices/:id/rotate-token", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  get "/api/v1/devices/:id/latest", TelemetryController, :latest
+
+  match :*, "/api/v1/devices/:id/latest", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  get "/api/v1/devices/:id/history", TelemetryController, :history
+
+  match :*, "/api/v1/devices/:id/history", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  get "/api/v1/devices/:id/alerts", AlertsController, :index
+
+  match :*, "/api/v1/devices/:id/alerts", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  post "/api/v1/devices/:id/alerts/:alert_id/ack", AlertsController, :acknowledge
+
+  match :*, "/api/v1/devices/:id/alerts/:alert_id/ack", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  # Collar uploads.
   post "/api/v1/telemetry", TelemetryController, :create
   match :*, "/api/v1/telemetry", ErrorController, :method_not_allowed, assigns: %{allow: "POST"}
 

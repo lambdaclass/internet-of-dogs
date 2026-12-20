@@ -1,16 +1,18 @@
 defmodule PetTracker.Domain.SharingTest do
-  @moduledoc """
-  A port of the Gleam backend's `test/pet_tracker/domain/sharing_test.gleam`.
-
-  Not ported: `patch_accepts_any_non_empty_subset_test` and
-  `patch_rejects_invalid_bodies_test`, because `sharing.patch_decoder` /
-  `sharing.validate_patch` (`PATCH /api/v1/devices/:id/sharing`) are not part
-  of the port yet.
-  """
+  @moduledoc "A port of the Gleam backend's `test/pet_tracker/domain/sharing_test.gleam`."
 
   use ExUnit.Case, async: true
 
   alias PetTracker.Domain.Sharing
+
+  # `json.parse(body, sharing.patch_decoder())`, then `sharing.validate_patch`;
+  # any decoding failure becomes `"decode error"`.
+  defp parse(body) do
+    case body |> Jason.decode!() |> Sharing.decode_patch() do
+      {:ok, request} -> Sharing.validate_patch(request)
+      {:error, _} -> {:error, "decode error"}
+    end
+  end
 
   test "visibility strings" do
     assert Sharing.visibility_to_string(:community) === "community"
@@ -20,5 +22,34 @@ defmodule PetTracker.Domain.SharingTest do
 
     assert Sharing.visibility_from_string("public") ===
              {:error, "map_visibility must be one of: community, private, lost_only"}
+  end
+
+  test "patch accepts any non empty subset" do
+    assert parse(~s({"map_visibility":"private"})) ===
+             {:ok, %{map_visibility: :private, approximate_location: nil}}
+
+    assert parse(~s({"approximate_location":false})) ===
+             {:ok, %{map_visibility: nil, approximate_location: false}}
+
+    assert parse(~s({"map_visibility":"lost_only","approximate_location":true})) ===
+             {:ok, %{map_visibility: :lost_only, approximate_location: true}}
+  end
+
+  test "patch rejects invalid bodies" do
+    assert parse("{}") ===
+             {:error,
+              "Request body must include at least one of: map_visibility, approximate_location"}
+
+    assert parse(~s({"map_visibility":"private","colour":"red"})) ===
+             {:error, "Unknown field: colour (allowed: map_visibility, approximate_location)"}
+
+    assert parse(~s({"map_visibility":"public"})) ===
+             {:error, "map_visibility must be one of: community, private, lost_only"}
+
+    # null and wrong types fail decoding.
+    assert parse(~s({"map_visibility":null})) === {:error, "decode error"}
+    assert parse(~s({"approximate_location":"yes"})) === {:error, "decode error"}
+    assert parse(~s({"approximate_location":1})) === {:error, "decode error"}
+    assert parse("[]") === {:error, "decode error"}
   end
 end

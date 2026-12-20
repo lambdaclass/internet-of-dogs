@@ -39,6 +39,33 @@ defmodule PetTracker.DB.Alerts do
     with {:ok, row} <- DB.one(DB.query(sql, params), :not_found), do: {:ok, decode(row)}
   end
 
+  @doc "The most recent alerts of a device, newest first."
+  @spec list_for_device(String.t(), pos_integer()) :: {:ok, [Alert.t()]} | {:error, DB.error()}
+  def list_for_device(device_id, limit) do
+    sql =
+      "SELECT " <>
+        @columns <>
+        " FROM alerts WHERE device_id = $1" <>
+        " ORDER BY recorded_at DESC, created_at DESC LIMIT $2"
+
+    DB.all(DB.query(sql, [DB.uuid_param(device_id), limit]), &decode/1)
+  end
+
+  @doc """
+  Mark an alert as acknowledged, scoped to its device so an alert cannot be
+  acknowledged through another device's URL. Acknowledging again keeps the
+  original `acknowledged_at`. `:not_found` if no such alert exists.
+  """
+  @spec acknowledge(String.t(), String.t()) :: {:ok, Alert.t()} | {:error, DB.error()}
+  def acknowledge(device_id, alert_id) do
+    sql =
+      "UPDATE alerts SET acknowledged_at = COALESCE(acknowledged_at, NOW()) " <>
+        "WHERE id = $1 AND device_id = $2 RETURNING " <> @columns
+
+    params = [DB.uuid_param(alert_id), DB.uuid_param(device_id)]
+    with {:ok, row} <- DB.one(DB.query(sql, params), :not_found), do: {:ok, decode(row)}
+  end
+
   defp decode([
          id,
          device_id,

@@ -27,25 +27,39 @@ The collar-backend wire contract (request and response formats, the
 piggybacked `config`, `DeviceConfig` bounds and rules, battery tiers, and the
 status codes) is specified once, in
 [../protocol/README.md](../protocol/README.md). Its golden vectors
-(`protocol/vectors/*.json`) are read by this backend's `gleam test`
-(`test/pet_tracker/protocol_vectors_test.gleam`) and by the firmware's
-`cargo test`, so neither side can change the contract alone. The sections
-below describe the backend's half (see [Telemetry ingestion](#telemetry-ingestion)
-and [Device configuration](#device-configuration)).
+(`protocol/vectors/*.json`) are read by this backend's `mix test`
+([`test/pet_tracker/protocol_vectors_test.exs`](test/pet_tracker/protocol_vectors_test.exs))
+and by the firmware's `cargo test`, so neither side can change the contract
+alone. The sections below describe the backend's half (see
+[Telemetry ingestion](#telemetry-ingestion) and
+[Device configuration](#device-configuration)).
 
-- **Language/runtime:** [Gleam](https://gleam.run) on the BEAM (Erlang/OTP 28)
-- **HTTP:** `mist` + `wisp`; WebSockets via `mist`, fanned out by a supervised
-  OTP PubSub actor
+- **Language/runtime:** [Elixir](https://elixir-lang.org) 1.20 on the BEAM
+  (Erlang/OTP 28.5), shipped as a `mix release`
+- **HTTP:** [Phoenix](https://www.phoenixframework.org/) 1.8 (router and
+  controllers only: no LiveView, HTML views or asset pipeline) on
+  [Bandit](https://github.com/mtrudel/bandit); raw WebSockets via
+  `WebSockAdapter`, fanned out by `Phoenix.PubSub`; JSON via Jason
 - **Web map:** static HTML/CSS/JS served from `priv/static/`, using Leaflet
   1.9.4 and OpenStreetMap tiles (no Node.js or build step)
 - **Database:** PostgreSQL 17 + TimescaleDB + PostGIS
-  (`timescale/timescaledb-ha:pg17-all`) through `pog`
+  (`timescale/timescaledb-ha:pg17-all`) through Ecto SQL and Postgrex:
+  explicit parameterised SQL, no Ecto schemas or Ecto migrations
+- **Crypto and outgoing HTTP:** OTP's own `:crypto`, `:public_key`, `:ssl`
+  and `:httpc` (PBKDF2, P-256, AES-GCM, VAPID, Web Push, webhooks), with no
+  third-party HTTP or crypto dependency
+
+The backend was first written in [Gleam](https://gleam.run) and reimplemented
+in Elixir with the same wire protocol, JSON bytes, status codes, error
+messages, SQL, and migrations (see [Implementation notes](#implementation-notes)).
+An existing database and its `pet-tracker_timescaledb_data` volume keep
+working unchanged.
 
 ## Prerequisites
 
 - Docker with Docker Compose v2
 
-No local Gleam or Erlang installation is required: building, testing, and
+No local Elixir or Erlang installation is required: building, testing, and
 running all happen in containers. The collar simulator needs `python3`
 (standard library only).
 
@@ -81,7 +95,7 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `DB_EXTERNAL_PORT` | `5432` | Host port for PostgreSQL |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `pet_tracker` / `pet_tracker_dev` / `pet_tracker` | Database credentials, shared by `db` and `api` |
 | `DB_POOL_SIZE` | `10` | Connection pool size |
-| `SECRET_KEY_BASE` | insecure development value | Wisp signing key, and the root of the community map's location key (`k_loc`, see [Sharing and the community map](#sharing-and-the-community-map)). Set a long random value outside local development |
+| `SECRET_KEY_BASE` | insecure development value | The root of the community map's location key (`k_loc`, see [Sharing and the community map](#sharing-and-the-community-map)). Set a long random value outside local development |
 | `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, and makes `COOKIE_SECURE` default to `true` |
 | `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported by `GET /api/v1/auth/me`; enables `GET /api/v1/auth/demo-accounts` (one-click demo logins and the user switcher in the web map). Refused with `APP_ENV=production` |
 | `COOKIE_SECURE` | `true` when `APP_ENV=production`, else `false` | `true`/`1` or `false`/`0`. Adds `Secure` to the session cookie (needed behind HTTPS) |
@@ -117,24 +131,33 @@ openssl ec -in vapid.pem -pubout -outform DER 2>/dev/null | tail -c 65 \
 
 ## Unit tests
 
-The `test` stage of the Dockerfile checks formatting, compiles with
-`--warnings-as-errors`, and runs `gleam test`. The build fails if any step
-fails. `gleam test` includes the shared protocol vectors in
-`../protocol/vectors/`, so the build context is the **repository root**
-(`backend/Dockerfile.dockerignore` trims it to the backend sources and the
+The `test` stage of the Dockerfile runs `mix format --check-formatted`,
+`mix compile --warnings-as-errors`, and `mix test --warnings-as-errors`
+(ExUnit). The build fails if any step fails. The tests include the shared
+protocol vectors in `../protocol/vectors/`
+([`test/pet_tracker/protocol_vectors_test.exs`](test/pet_tracker/protocol_vectors_test.exs)),
+so the build context is the **repository root**
+(`backend/Dockerfile.dockerignore` trims it to the backend project and the
 vectors). From the repository root:
 
 ```sh
 docker build -f backend/Dockerfile --target test .
 ```
 
-To iterate faster, mount the repository root into the Gleam image (so
+The unit tests need no database: `config/test.exs` starts neither the Repo,
+nor the migrations, nor the delivery worker, nor the HTTP listener. To
+iterate faster, mount the repository root into the Elixir image (so
 `../protocol/vectors` resolves) and work in `backend/`:
 
 ```sh
-# from the repository root
-docker run --rm -v "$PWD":/repo -w /repo/backend ghcr.io/gleam-lang/gleam:v1.15.2-erlang-alpine gleam test
+# from the repository root; deps/ and _build/ land in backend/ (gitignored)
+docker run --rm -v "$PWD":/repo -w /repo/backend \
+  hexpm/elixir:1.20.5-erlang-28.5.0.10-alpine-3.25.1 \
+  sh -c 'mix local.hex --force && mix local.rebar --force && mix deps.get && mix test'
 ```
+
+With a local Elixir 1.20 / OTP 28 install, `mix deps.get && mix test` works
+from `backend/` directly.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs this build on every pull
 request and push to `main`. It also runs an end-to-end job that starts the
@@ -315,7 +338,7 @@ python3 scripts/simulate_collar.py --interval 1 \
   --owner-email me@example.com --owner-password 'correct horse'
 ```
 
-The page is served by the Gleam application itself from `priv/static/`
+The page is served by the Phoenix application itself from `priv/static/`
 (`index.html`, `styles.css`, and the ES modules `app.js`, `auth.js`,
 `community.js`, `api.js`, ...). It loads Leaflet 1.9.4 from unpkg (pinned with
 SRI hashes) and standard OpenStreetMap raster tiles, so the browser needs
@@ -580,20 +603,25 @@ not apply CORS to WebSockets. Clients that send no `Origin` header, such as
 scripts and CLI tools, are allowed. A device-scoped socket stays open after its
 device is deleted; it just receives no further events.
 
-**How it works:** `pubsub.gleam` is an OTP actor registered under a name and
-started by the application supervisor before the HTTP server. Every event
-carries the id of the owner whose device it is about. Each WebSocket process
-subscribes itself with a filter: `OwnerFeed(owner_id, include_community)`
-(the owner's devices, plus other owners' community events) or
-`OwnerDeviceOnly(owner_id, device_id)`. The owner id is never part of the
-JSON frames. The actor
-monitors every subscriber. A connection's `on_close` unsubscribes it, and the
-monitor removes subscribers whose process exits for any other reason (even
-`kill`), so dead subscribers never accumulate. Each WebSocket also monitors the
-PubSub actor. If the actor crashes, the supervisor restarts it with an empty
-subscriber list, and open sockets close so clients reconnect and subscribe
-again. HTTP handlers keep working while the actor restarts; events published
-in that window are dropped with a warning.
+**How it works:** `PetTracker.Events`
+([`lib/pet_tracker/events.ex`](lib/pet_tracker/events.ex)) publishes over
+`Phoenix.PubSub` (the server `PetTracker.PubSub`, started by the application
+supervisor before the HTTP endpoint). Every event carries the id of the
+owner whose device it is about; the owner id is never part of the JSON
+frames. Private events go to the topics `owner:<owner id>` and
+`owner:<owner id>:device:<device id>`, community events to `community`.
+Each WebSocket process (`PetTrackerWeb.LiveSocket`) subscribes itself with a
+filter: the owner's feed (the owner's devices, plus other owners' community
+events) or a single device of the owner. Topics only narrow the broadcast:
+every subscription registers its filter with `PetTracker.Events` as its
+`Phoenix.PubSub.Sender`, which checks it before delivering, so the
+`community` topic never shows an owner their own pets. `Phoenix.PubSub`
+drops the subscriptions of a process that exits for any reason (even
+`kill`), so dead subscribers never accumulate. Each WebSocket also monitors
+the PubSub server. If it crashes, the supervisor restarts it with no
+subscriptions, and open sockets close so clients reconnect and subscribe
+again. HTTP handlers keep working while it restarts; events published in
+that window are dropped with a warning.
 
 ## API reference
 
@@ -1393,9 +1421,10 @@ and active webhooks:
   alert is never stored without its deliveries (and never delivered if the
   upload rolls back). After the commit, the telemetry handler wakes the
   delivery worker.
-- **Delivery worker.** A supervised OTP actor runs a batch when woken and
-  every `DELIVERY_POLL_MS`, which also picks up retries and deliveries left
-  pending by a restart. A batch leases up to 16 due deliveries in one
+- **Delivery worker.** A supervised `GenServer`
+  ([`PetTracker.DeliveryWorker`](lib/pet_tracker/delivery_worker.ex)) runs a
+  batch when it starts, when woken, and every `DELIVERY_POLL_MS`, which also
+  picks up retries and deliveries left pending by a restart. A batch leases up to 16 due deliveries in one
   statement (`FOR UPDATE SKIP LOCKED`, moving `next_attempt_at` 60 s ahead so
   no other worker or API instance claims them meanwhile) and sends them
   concurrently with OTP's `httpc` (10 s timeout, redirects never followed,
@@ -1575,9 +1604,12 @@ repeated against the same database.
 ## Database migrations
 
 The schema is managed by versioned SQL files in `priv/migrations/`, applied by
-the API itself (`src/pet_tracker/db/migrations.gleam`) at every startup. The
-files are bundled into the release, so no separate migration tool or init
-script is needed:
+the API itself ([`lib/pet_tracker/db/migrations.ex`](lib/pet_tracker/db/migrations.ex),
+run at startup by [`lib/pet_tracker/db/migrator.ex`](lib/pet_tracker/db/migrator.ex)).
+The files are bundled into the release, so no separate migration tool or init
+script is needed. The runner keeps the semantics of the original Gleam
+backend's (same `schema_migrations` table, lock, ordering, statement splitter,
+checksums, and log lines), so databases it migrated start up unchanged:
 
 1. The API starts the connection pool, then reads `priv/migrations/*.sql` in
    file name order.
@@ -1654,9 +1686,10 @@ Rules for migration files:
   statements (they are rejected). Every run is already one transaction, so
   statements that cannot run inside a transaction block, such as
   `CREATE INDEX CONCURRENTLY` or `VACUUM`, are not supported.
-- A top-level statement must not return a column type the driver cannot
-  decode, such as `void`. Call those functions as
-  `SELECT 1 FROM set_chunk_time_interval(...)` or with `PERFORM` inside a `DO`
+- A top-level statement must not return a column type Postgrex cannot
+  decode, such as PostGIS `geometry` or `geography` (`void` is fine). Wrap
+  such calls as `SELECT 1 FROM ...` (for example
+  `SELECT 1 FROM set_chunk_time_interval(...)`) or use `PERFORM` inside a `DO`
   block. Otherwise the run fails without committing anything.
 
 Inspect the applied migrations:
@@ -1793,14 +1826,70 @@ docker compose exec -T db psql -U pet_tracker -d pet_tracker \
   -c "SELECT extname, extversion FROM pg_extension;"
 ```
 
+## Implementation notes
+
+The backend was first written in Gleam (wisp + mist + pog) and reimplemented
+in Elixir in four steps ([#47], [#49], [#51], and the cutover that replaced
+the Gleam sources). Each step was diffed against the running Gleam backend
+(response bodies and headers, WebSocket frames, database rows) before the
+cutover. The behaviour that keeps it a drop-in replacement:
+
+- **Schema and migrations.** The same `priv/migrations` files, applied by a
+  runner with the same `schema_migrations` table, advisory lock key, lexical
+  ordering, statement splitter, lowercase SHA-256 checksums (with
+  checksum-mismatch and renamed-file detection), single transaction, 30
+  one-second retries while the database starts, and log lines. The HTTP
+  listener only starts after migrations succeed, so a database the Gleam
+  backend migrated starts up with `0 migration(s) applied now`.
+- **JSON.** Response bodies are the same bytes: key order
+  (`Jason.OrderedObject`), float formatting (shortest round trip), RFC 3339
+  timestamps with fractional seconds only when non-zero,
+  `content-type: application/json; charset=utf-8`, and `{"error": "..."}` for
+  every error, including the `500` of a crash. Decode errors use the same
+  messages and field paths, for example
+  `Missing required field: points.0.longitude`.
+- **No `Plug.Parsers`.** A request body is only read by the handler that
+  takes one, after routing, so method (`405` + `allow`) and route (`404`)
+  checks come first. Then the `Content-Type` check (`415` + `accept`), the
+  8,000,000-byte limit (`413`), and the JSON parse (`400`)
+  ([`lib/pet_tracker_web/json_body.ex`](lib/pet_tracker_web/json_body.ex)).
+- **Paths and static files.** Segments are matched raw after dot-segment
+  resolution (`/api/../health` is `/health`; `/heal%74h` is unknown), HEAD is
+  answered as GET, and `/static/*` keeps the MIME table, `ETag` /
+  `If-None-Match`, ranges, and traversal protection of the Gleam backend
+  ([`lib/pet_tracker_web/plugs/normalize_path.ex`](lib/pet_tracker_web/plugs/normalize_path.ex),
+  [`lib/pet_tracker_web/static_files.ex`](lib/pet_tracker_web/static_files.ex)).
+  Responses are never compressed and carry no `vary` header.
+- **Owner auth.** The same PBKDF2-SHA256 PHC hashes and `pts_` session
+  digests, so accounts and sessions created by the Gleam backend keep
+  working.
+- **Live updates.** The same 11 event types and JSON frames. Filtering is
+  done per subscriber by a `Phoenix.PubSub.Sender`
+  (see [WebSockets](#websockets)), so an owner never receives another
+  owner's private events or community frames about their own pets.
+- **URLs and strings.** Webhook URLs, push endpoints, the VAPID `aud`, and
+  the same-origin check use OTP's `uri_string` and grapheme-aware `string`
+  functions, as the Gleam standard library did, so edge cases are judged the
+  same way. One OTP difference is undone in
+  [`lib/pet_tracker/domain/url.ex`](lib/pet_tracker/domain/url.ex): OTP 28.5
+  rejects ports of more than five digits, which OTP 28.4 (the Gleam image)
+  parsed (`https://h:000443/` is port 443).
+- **Transport errors** of deliveries are stored as OTP prints them (`~0p`),
+  so their text can differ between OTP releases (an `ssl` alert names a
+  source line of `tls_record.erl`, for example).
+
 ## Project layout
 
 ```
 backend/
-├── Dockerfile                 # builder → test (opt-in) → runtime (erlang:28.4.1-alpine, non-root);
-│                              # build context: the repository root
-├── Dockerfile.dockerignore    # context allowlist: backend sources + ../protocol/vectors
+├── Dockerfile                 # builder (hexpm/elixir, mix release) → test (opt-in) →
+│                              # runtime (alpine:3.25.1, non-root); build context: the repository root
+├── Dockerfile.dockerignore    # context allowlist: backend/ (minus build outputs, scripts) + ../protocol/vectors
 ├── docker-compose.yml         # db (TimescaleDB + PostGIS) and api services
+├── mix.exs, mix.lock          # Phoenix, Bandit, Ecto SQL, Postgrex, Phoenix.PubSub, WebSockAdapter, Jason
+├── .formatter.exs             # mix format --check-formatted (CI)
+├── config/                    # framework wiring only; runtime settings come from the environment
+│                              # (PetTracker.Config); test.exs starts no database or listener
 ├── scripts/simulate_collar.py # end-to-end simulator: owners, tenant isolation, community map
 │                              # (+ --verify-ws WebSocket checks)
 ├── scripts/simulate_community.py # five demo owners and ten live pets for the community map
@@ -1812,29 +1901,40 @@ backend/
 │   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
 │   └── static/                # live map: index.html, styles.css, app.js, auth.js (sign-in),
 │                              # community.js (community layer), api.js, ... (Leaflet + OSM)
-├── src/
-│   ├── pet_tracker.gleam      # entrypoint: config, pog pool, migrations, then PubSub,
-│   │                          # the delivery worker and mist
-│   ├── pet_tracker_crypto_ffi.erl  # OTP crypto: PBKDF2-HMAC-SHA256, P-256 (ECDH, ES256), AES-128-GCM
-│   ├── pet_tracker_http_ffi.erl    # outgoing HTTPS POSTs through OTP's httpc (no redirects)
-│   └── pet_tracker/
-│       ├── config.gleam       # environment variables
-│       ├── domain/            # pure types, validation, JSON encoding, geofence and battery
-│       │                          # state machines, device config and token rules, owners,
-│       │                          # passwords, sessions, sharing, community projection and anchors,
-│       │                          # VAPID, RFC 8291 Web Push, webhook signing, delivery retries
-│       ├── db.gleam, db/      # parameterised SQL queries per table
-│       │   └── migrations.gleam  # migration runner: discovery, statement splitter, checksums, lock
-│       ├── ingest.gleam       # transactional telemetry pipeline: auth, geofences, battery tier,
-│       │                          # alert delivery outbox
-│       ├── delivery_worker.gleam  # supervised actor: sends Web Push and webhook deliveries, retries
-│       ├── http_client.gleam  # outgoing requests (the worker takes an injectable Sender)
-│       ├── pubsub.gleam       # supervised PubSub actor: events, filters, subscriber monitors
-│       ├── ws.gleam           # WebSocket routes in front of wisp (mist.websocket)
-│       ├── web.gleam          # context, middleware (owner authentication, origin checks), JSON helpers
-│       ├── router.gleam       # path/method dispatch, live map and static files
-│       └── handlers/          # one module per resource (auth, devices, community, ...);
-│                                  # publish events after writes
-└── test/                      # gleeunit unit tests, including protocol_vectors_test.gleam
-                               # (the shared ../protocol/vectors/*.json)
+├── lib/
+│   ├── pet_tracker/
+│   │   ├── application.ex     # supervision tree: config, Repo, migrations, then PubSub,
+│   │   │                      # the delivery worker and the endpoint
+│   │   ├── config.ex          # environment variables, bounds, production checks
+│   │   ├── context.ex         # settings resolved once at startup (:persistent_term)
+│   │   ├── repo.ex            # Ecto repo (Postgrex pool)
+│   │   ├── db.ex, db/         # parameterised SQL queries per table
+│   │   │   ├── migrations.ex  # migration runner: discovery, statement splitter, checksums, lock
+│   │   │   └── migrator.ex    # startup step: runs the migrations, retried while the DB starts
+│   │   ├── domain/            # pure types, validation, JSON encoding, geofence and battery
+│   │   │                      # state machines, device config and token rules, owners,
+│   │   │                      # passwords, sessions, sharing, community projection and anchors,
+│   │   │                      # P-256, VAPID, RFC 8291 Web Push, webhook signing, delivery retries
+│   │   ├── ingest.ex          # transactional telemetry pipeline: auth, geofences, battery tier,
+│   │   │                      # alert delivery outbox
+│   │   ├── delivery_worker.ex # supervised GenServer: sends Web Push and webhook deliveries, retries
+│   │   ├── http_client.ex     # outgoing requests over :httpc (the worker takes an injectable sender)
+│   │   └── events.ex          # live events over Phoenix.PubSub: topics, per-subscriber filters
+│   └── pet_tracker_web/
+│       ├── endpoint.ex        # Bandit endpoint: plugs, no Plug.Parsers
+│       ├── router.ex          # path/method dispatch, 405 + allow, 404
+│       ├── plugs/             # raw path normalisation, request log
+│       ├── auth.ex            # owner sessions (Bearer or cookie) and the same-origin check
+│       ├── json_body.ex, guards.ex, responses.ex  # request body, checks, JSON responses
+│       ├── static_files.ex    # the live map and /static/*
+│       ├── live_socket.ex     # WebSocket connection (WebSock)
+│       └── controllers/       # one module per resource (auth, devices, community, ...),
+│                              # plus the WebSocket handshake; publish events after writes
+└── test/                      # ExUnit tests (no database), including protocol_vectors_test.exs
+                               # (the shared ../protocol/vectors/*.json); test/support/ holds
+                               # the in-memory delivery receiver
 ```
+
+[#47]: https://github.com/lambdaclass/pet-tracker/pull/47
+[#49]: https://github.com/lambdaclass/pet-tracker/pull/49
+[#51]: https://github.com/lambdaclass/pet-tracker/pull/51

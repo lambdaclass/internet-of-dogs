@@ -2,9 +2,9 @@
 
 This guide is a script for showing the pet-tracker web map live to a
 manager, a teammate, or a new contributor. No collar is needed: a simulator
-drives the real backend (Gleam, TimescaleDB + PostGIS) with five demo owners
-and ten pets in Buenos Aires, and the browser shows the same web map a real
-owner uses. The short version is in the README's
+drives the real backend (Elixir/Phoenix, TimescaleDB + PostGIS) with five
+demo owners and ten pets in Buenos Aires, and the browser shows the same web
+map a real owner uses. The short version is in the README's
 [Try the live simulation](../README.md#try-the-live-simulation); the
 reference for everything shown here is
 [backend/README.md](../backend/README.md#live-map).

@@ -15,6 +15,11 @@ defmodule PetTrackerWeb.Auth do
   rejected` otherwise). Bearer tokens are never sent automatically, so they
   need no such check.
 
+  Platform admin routes (`/api/v1/admin/*`) use `require_admin/1`: the same
+  checks, then `403 {"error": "Admin access required"}` for an owner whose
+  `role` is not `admin`. Every response it sends is `cache-control:
+  no-store`.
+
   Every check returns `{:ok, value}` or `{:halt, conn}` with the error
   response already sent, for use in `with`.
   """
@@ -30,6 +35,32 @@ defmodule PetTrackerWeb.Auth do
   @spec require_owner(Plug.Conn.t()) :: {:ok, Owner.t()} | {:halt, Plug.Conn.t()}
   def require_owner(conn) do
     with {:ok, session} <- require_session(conn), do: {:ok, session.owner}
+  end
+
+  @doc """
+  Continue with the authenticated platform admin, or halt: `401` and the
+  cross-origin `403` exactly like `require_owner/1`, then `403 Admin access
+  required` for an owner who is not an admin. Every halt is `cache-control:
+  no-store`.
+  """
+  @spec require_admin(Plug.Conn.t()) :: {:ok, Owner.t()} | {:halt, Plug.Conn.t()}
+  def require_admin(conn) do
+    conn = Responses.no_store(conn)
+    with {:ok, owner} <- require_owner(conn), do: authorize_admin(conn, owner)
+  end
+
+  @doc """
+  The role check of `require_admin/1`, for an owner already authenticated:
+  `{:ok, owner}` for an admin, else `{:halt, conn}` with `403 Admin access
+  required` (`cache-control: no-store`).
+  """
+  @spec authorize_admin(Plug.Conn.t(), Owner.t()) :: {:ok, Owner.t()} | {:halt, Plug.Conn.t()}
+  def authorize_admin(conn, owner) do
+    if Owner.admin?(owner) do
+      {:ok, owner}
+    else
+      {:halt, conn |> Responses.no_store() |> Responses.error(403, "Admin access required")}
+    end
   end
 
   @doc "Continue with the authenticated session, or halt with the error of `authenticate/3`."

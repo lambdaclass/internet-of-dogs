@@ -14,6 +14,9 @@ defmodule PetTrackerWeb.Router do
   `DEMO_MODE` is on), and the collar telemetry endpoints (authenticated by
   the collar's own `ptk_` token). Every other `/api/v1` route requires an
   owner session; the handlers check it with `PetTrackerWeb.Auth`. The
+  platform admin routes (`/api/v1/admin/*`) require an admin session and
+  answer everything, `405` and `404` included, with `cache-control:
+  no-store` (`PetTrackerWeb.AdminController`). The
   WebSocket routes take every method and run their own checks, method first
   (`PetTrackerWeb.LiveSocketController`).
   """
@@ -21,6 +24,7 @@ defmodule PetTrackerWeb.Router do
   use Phoenix.Router, helpers: false
 
   alias PetTrackerWeb.{
+    AdminController,
     AlertsController,
     AuthController,
     CommunityController,
@@ -187,6 +191,63 @@ defmodule PetTrackerWeb.Router do
   get "/api/v1/deliveries", DeliveriesController, :index
 
   match :*, "/api/v1/deliveries", ErrorController, :method_not_allowed, assigns: %{allow: "GET"}
+
+  # Platform admin (cross-tenant, admins only; every response no-store).
+  get "/api/v1/admin/overview", AdminController, :overview
+
+  match :*, "/api/v1/admin/overview", AdminController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  get "/api/v1/admin/owners", AdminController, :owners
+
+  match :*, "/api/v1/admin/owners", AdminController, :method_not_allowed, assigns: %{allow: "GET"}
+
+  get "/api/v1/admin/owners/:id", AdminController, :owner
+
+  match :*, "/api/v1/admin/owners/:id", AdminController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  patch "/api/v1/admin/owners/:id/role", AdminController, :update_owner_role
+
+  match :*, "/api/v1/admin/owners/:id/role", AdminController, :method_not_allowed,
+    assigns: %{allow: "PATCH"}
+
+  post "/api/v1/admin/owners/:id/revoke-sessions", AdminController, :revoke_owner_sessions
+
+  match :*, "/api/v1/admin/owners/:id/revoke-sessions", AdminController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  get "/api/v1/admin/devices", AdminController, :devices
+
+  match :*, "/api/v1/admin/devices", AdminController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  get "/api/v1/admin/devices/:id", AdminController, :device
+
+  match :*, "/api/v1/admin/devices/:id", AdminController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  delete "/api/v1/admin/devices/:id/lost", AdminController, :clear_device_lost
+
+  match :*, "/api/v1/admin/devices/:id/lost", AdminController, :method_not_allowed,
+    assigns: %{allow: "DELETE"}
+
+  get "/api/v1/admin/deliveries", AdminController, :deliveries
+
+  match :*, "/api/v1/admin/deliveries", AdminController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  post "/api/v1/admin/deliveries/:id/retry", AdminController, :retry_delivery
+
+  match :*, "/api/v1/admin/deliveries/:id/retry", AdminController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  get "/api/v1/admin/audit-logs", AdminController, :audit_logs
+
+  match :*, "/api/v1/admin/audit-logs", AdminController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  match :*, "/api/v1/admin/*path", AdminController, :not_found
 
   # Collar uploads.
   post "/api/v1/telemetry", TelemetryController, :create

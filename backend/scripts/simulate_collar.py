@@ -175,7 +175,7 @@ APPROXIMATE_RADIUS_M = 150
 # Coordinates are rounded to 6 decimals (about 0.1 m).
 DISTANCE_TOLERANCE_M = 1.0
 COMMUNITY_EVENTS = ("community_pet_updated", "community_pet_removed")
-OWNER_KEYS = {"id", "email", "display_name", "community_handle", "created_at"}
+OWNER_KEYS = {"id", "email", "display_name", "community_handle", "role", "created_at"}
 HANDLE_LENGTH_ERROR = "community_handle must be between 1 and 40 characters long"
 # The community map grid (domain/community.gleam): 150 m rows, each split into
 # 150 m columns at the row's centre latitude.
@@ -921,7 +921,9 @@ def register_owner(anon, label, email, password, display_name, allow_existing=Fa
     check(status == 201, f"POST /api/v1/auth/register: expected HTTP 201, got {status}: {payload}")
     token, owner = check_session_payload(anon, payload, email, display_name)
     check(owner["community_handle"] is None, f"a new owner must have no community handle: {owner}")
-    ok(f"owner {owner['id']}, session {token[:8]}..., community_handle=null")
+    # Simulator accounts are never listed in ADMIN_EMAILS.
+    check(owner["role"] == "owner", f"a new owner must have role 'owner': {owner}")
+    ok(f"owner {owner['id']}, session {token[:8]}..., community_handle=null, role=owner")
     return anon.as_owner(token), owner
 
 

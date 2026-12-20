@@ -53,6 +53,10 @@ services:
       APP_ENV: ${APP_ENV:-}
       DEMO_MODE: ${DEMO_MODE:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-}
+      # Comma-separated emails of platform admins (/api/v1/admin). Matching
+      # accounts are promoted at startup and new registrations with these
+      # emails start as admins; removing an email never demotes anyone.
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
       # Alert delivery (Web Push and webhooks). Empty means "use the API
       # default". Without VAPID keys the API generates a random pair at every
       # start outside production, and disables Web Push with

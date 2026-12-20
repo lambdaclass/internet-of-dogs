@@ -1,8 +1,10 @@
 defmodule PetTracker.Application do
   @moduledoc """
-  Loads configuration, starts the PostgreSQL pool, applies pending migrations
-  and only then starts PubSub, the alert delivery worker and the HTTP
-  endpoint, in the same order as the original Gleam backend's `main`.
+  Loads configuration, starts the PostgreSQL pool, applies pending migrations,
+  promotes the `ADMIN_EMAILS` accounts to platform admins
+  (`PetTracker.AdminBootstrap`, only when the list is not empty) and only
+  then starts PubSub, the alert delivery worker and the HTTP endpoint, in the
+  same order as the original Gleam backend's `main`.
 
   Invalid configuration (or a production check failing) prints
   `Invalid configuration: <reason>` and halts with status 1.
@@ -52,6 +54,12 @@ defmodule PetTracker.Application do
         do: [{PetTracker.Repo, PetTracker.Repo.options(config)}, PetTracker.DB.Migrator],
         else: []
 
+    # After the migrations (which add owners.role), before the endpoint.
+    admin_bootstrap =
+      if start_database and config.admin_emails != [],
+        do: [{PetTracker.AdminBootstrap, emails: config.admin_emails}],
+        else: []
+
     # The worker polls the database, so it only runs with one.
     delivery_worker =
       if start_database,
@@ -60,6 +68,7 @@ defmodule PetTracker.Application do
 
     children =
       database ++
+        admin_bootstrap ++
         [{Phoenix.PubSub, name: PetTracker.PubSub}] ++
         delivery_worker ++
         [PetTrackerWeb.Endpoint]

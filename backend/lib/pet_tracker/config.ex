@@ -2,14 +2,15 @@ defmodule PetTracker.Config do
   @moduledoc """
   Runtime configuration read from environment variables, with the same
   variables, defaults, bounds, error messages and production guards as the
-  original Gleam backend.
+  original Gleam backend, plus `ADMIN_EMAILS` (the platform admin
+  accounts, see `PetTracker.AdminBootstrap`).
 
   `from_lookup/1` is pure (it takes the variable lookup as a function), so
   every rule is unit-tested without touching the process environment.
   Variables set to an empty string count as unset.
   """
 
-  alias PetTracker.Domain.{Validation, Vapid}
+  alias PetTracker.Domain.{Owner, Validation, Vapid}
 
   @insecure_development_secret "dev-only-insecure-secret-key-base-0123456789abcdef0123456789abcdef"
   @min_production_secret_length 32
@@ -31,7 +32,8 @@ defmodule PetTracker.Config do
     :delivery_retry_base_ms,
     :delivery_max_attempts,
     :delivery_poll_ms,
-    :allow_insecure_delivery_urls
+    :allow_insecure_delivery_urls,
+    :admin_emails
   ]
   defstruct @enforce_keys
 
@@ -59,7 +61,8 @@ defmodule PetTracker.Config do
           delivery_retry_base_ms: 50..60_000,
           delivery_max_attempts: 1..20,
           delivery_poll_ms: 50..60_000,
-          allow_insecure_delivery_urls: boolean()
+          allow_insecure_delivery_urls: boolean(),
+          admin_emails: [String.t()]
         }
 
   @type lookup :: (String.t() -> {:ok, String.t()} | :error)
@@ -122,7 +125,8 @@ defmodule PetTracker.Config do
          {:ok, delivery_max_attempts} <- int_var(lookup, "DELIVERY_MAX_ATTEMPTS", 5, 1, 20),
          {:ok, delivery_poll_ms} <- int_var(lookup, "DELIVERY_POLL_MS", 1000, 50, 60_000),
          {:ok, allow_insecure_delivery_urls} <-
-           bool_var(lookup, "ALLOW_INSECURE_DELIVERY_URLS", not production) do
+           bool_var(lookup, "ALLOW_INSECURE_DELIVERY_URLS", not production),
+         {:ok, admin_emails} <- admin_emails(lookup.("ADMIN_EMAILS")) do
       {:ok,
        %__MODULE__{
          port: port,
@@ -141,8 +145,32 @@ defmodule PetTracker.Config do
          delivery_retry_base_ms: delivery_retry_base_ms,
          delivery_max_attempts: delivery_max_attempts,
          delivery_poll_ms: delivery_poll_ms,
-         allow_insecure_delivery_urls: allow_insecure_delivery_urls
+         allow_insecure_delivery_urls: allow_insecure_delivery_urls,
+         admin_emails: admin_emails
        }}
+    end
+  end
+
+  # `ADMIN_EMAILS`: a comma-separated list of the platform admin accounts.
+  # Entries are trimmed and empty ones skipped (so `", "` means no admins);
+  # each must be a valid email, which is normalised like registration does
+  # (`Owner.validate_email/1`), and duplicates are dropped, keeping the first.
+  defp admin_emails(:error), do: {:ok, []}
+
+  defp admin_emails({:ok, raw}) do
+    raw
+    |> String.split(",")
+    |> Enum.map(&Validation.trim/1)
+    |> Enum.reject(&(&1 == ""))
+    |> Enum.reduce_while({:ok, []}, fn entry, {:ok, emails} ->
+      case Owner.validate_email(entry) do
+        {:ok, email} -> {:cont, {:ok, [email | emails]}}
+        {:error, _} -> {:halt, {:error, "ADMIN_EMAILS contains an invalid email: " <> entry}}
+      end
+    end)
+    |> case do
+      {:ok, emails} -> {:ok, emails |> Enum.reverse() |> Enum.uniq()}
+      error -> error
     end
   end
 

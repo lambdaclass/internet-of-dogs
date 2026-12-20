@@ -17,17 +17,25 @@ defmodule PetTracker.Domain.Owner do
   @max_email_bytes 254
 
   @typedoc """
+  What an account may do: every account is an `:owner` of its own devices;
+  an `:admin` is also a platform operator, allowed to call
+  `/api/v1/admin/*`.
+  """
+  @type role :: :owner | :admin
+
+  @typedoc """
   An owner account. `community_handle` is the optional public name shown next
   to the owner's pets on the community map; `nil` (the default) shows only
   the pet's name, and the account's `display_name` is never shown to other
-  owners.
+  owners. `role` is `:owner` unless the account is a platform admin.
   """
   @type t :: %{
           id: String.t(),
           email: String.t(),
           display_name: String.t(),
           created_at: Time.t(),
-          community_handle: String.t() | nil
+          community_handle: String.t() | nil,
+          role: role()
         }
 
   @typedoc """
@@ -37,7 +45,8 @@ defmodule PetTracker.Domain.Owner do
   @type demo_account :: %{
           email: String.t(),
           display_name: String.t(),
-          pet_count: non_neg_integer()
+          pet_count: non_neg_integer(),
+          role: role()
         }
 
   @typedoc """
@@ -90,7 +99,31 @@ defmodule PetTracker.Domain.Owner do
   @spec demo_email_suffix() :: String.t()
   def demo_email_suffix, do: @demo_email_suffix
 
-  @doc "Decode the body of `POST /api/v1/auth/register`."
+  # Roles ---------------------------------------------------------------------
+
+  @doc "The value stored in `owners.role` and sent over the API."
+  @spec role_to_string(role()) :: String.t()
+  def role_to_string(:owner), do: "owner"
+  def role_to_string(:admin), do: "admin"
+
+  @spec role_from_string(term()) :: {:ok, role()} | {:error, String.t()}
+  def role_from_string("owner"), do: {:ok, :owner}
+  def role_from_string("admin"), do: {:ok, :admin}
+  def role_from_string(_), do: {:error, "role must be one of: owner, admin"}
+
+  @doc "Whether an owner (or a role) is a platform admin."
+  @spec admin?(t() | role()) :: boolean()
+  def admin?(%{role: role}), do: admin?(role)
+  def admin?(:admin), do: true
+  def admin?(_role), do: false
+
+  # Registration and login ----------------------------------------------------
+
+  @doc """
+  Decode the body of `POST /api/v1/auth/register`. Only `email`, `password`
+  and `display_name` are read: other keys (a `role`, say) are ignored, so a
+  caller can never choose its own role.
+  """
   @spec decode_register(term()) :: Decode.result(register_request())
   def decode_register(data) do
     with {:ok, email} <- Decode.field(data, "email", &Decode.string/1),
@@ -221,7 +254,11 @@ defmodule PetTracker.Domain.Owner do
     length >= 1 and length <= max
   end
 
-  @doc "The public fields of an owner. Never includes the password hash."
+  @doc """
+  The public fields of an owner, sent only to the owner itself (and to
+  platform admins). `role` tells the dashboard whether to offer the admin
+  console. Never includes the password hash.
+  """
   @spec to_json(t()) :: Jason.OrderedObject.t()
   def to_json(owner) do
     Jason.OrderedObject.new([
@@ -229,6 +266,7 @@ defmodule PetTracker.Domain.Owner do
       {"email", owner.email},
       {"display_name", owner.display_name},
       {"community_handle", owner.community_handle},
+      {"role", role_to_string(owner.role)},
       {"created_at", Time.to_rfc3339(owner.created_at)}
     ])
   end
@@ -238,7 +276,8 @@ defmodule PetTracker.Domain.Owner do
     Jason.OrderedObject.new([
       {"email", account.email},
       {"display_name", account.display_name},
-      {"pet_count", account.pet_count}
+      {"pet_count", account.pet_count},
+      {"role", role_to_string(account.role)}
     ])
   end
 end

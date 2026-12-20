@@ -1,0 +1,13 @@
+# Build outputs.
+/_build/
+/deps/
+/cover/
+erl_crash.dump
+*.ez
+
+# Docker copies backend/priv/migrations and backend/priv/static here at build
+# time (see Dockerfile), so the SQL and the PWA live only in backend/. Local
+# bind-mounted runs mount them at the same paths.
+/priv/migrations/
+/priv/static/
+/tmp/

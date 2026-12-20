@@ -266,6 +266,10 @@ button:disabled {
   background: var(--surface-2);
 }
 
+a.btn {
+  text-decoration: none;
+}
+
 .btn:disabled {
   opacity: 0.55;
 }
@@ -2574,6 +2578,29 @@ input:disabled {
   flex-shrink: 0;
   color: var(--muted);
   font-size: 0.76rem;
+  white-space: nowrap;
+}
+
+/* A demo platform admin: listed first, on its own row, with a role badge
+   instead of the pet count. */
+.demo-account--admin {
+  grid-column: 1 / -1;
+}
+
+.demo-account__badge {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--dark);
+  color: #fff;
+  font-size: 0.66rem;
+  font-weight: 750;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
   white-space: nowrap;
 }
 

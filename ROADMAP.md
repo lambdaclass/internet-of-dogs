@@ -8,7 +8,7 @@ web/companion app, and the verification infrastructure that ties them together.
 - **How to build, run, and use each component:** [README.md](README.md),
   [backend/README.md](backend/README.md), [firmware/README.md](firmware/README.md),
   and [docs/live-demo.md](docs/live-demo.md) (a guided walkthrough of the
-  community map demo).
+  community map demo and the platform admin console).
 - **What has run on physical hardware:** the verbatim bench captures from
   one LILYGO T-SIM7080G-S3 in
   [docs/hardware-bringup-boot-log.md](docs/hardware-bringup-boot-log.md),
@@ -1128,7 +1128,7 @@ built; both are paused while work focuses on the physical device. Their
 product decisions are confirmed in the research document's
 [§7](research/location-privacy.md#7-open-product-and-engineering-decisions).
 
-P1, core home protection (migration `008` or later), the next phase:
+P1, core home protection (migration `009` or later), the next phase:
 
 - An owner-scoped asymmetric Home Privacy Zone (`owner_privacy_zones`). Its
   centre is offset from the home by a secret vector drawn uniformly over the
@@ -1150,7 +1150,7 @@ P1, core home protection (migration `008` or later), the next phase:
   Guard hold, override, and auto-pause), and T7 (a delay queue that a
   continuous walk cannot starve, and the `date_bin` constraint).
 
-P2, community belonging and anti-scraping (migration `009` or later), after
+P2, community belonging and anti-scraping (migration `010` or later), after
 P1:
 
 - A static Neighborhood Roster (`GET /api/v1/community/roster`) for pets
@@ -1166,6 +1166,50 @@ P1:
 - Adversarial tests T8 (viewport scoping and rate limits), a roster
   k-anonymity test, and the T9 fail-closed privacy mutants `m1` to `m8`,
   added to V3's mutant list.
+
+#### B6: Platform admin portal: operator console and audited support API. `In review (#53)`
+
+Operators need to see the whole fleet and handle common support cases
+without database access, while the owner routes and the community map keep
+every privacy guarantee above.
+
+Acceptance criteria:
+
+- Admin is a role on the owner account that no request can grant itself:
+  `ADMIN_EMAILS` promotes accounts at registration and at startup, only an
+  admin promotes another one, nothing demotes automatically, and the last
+  admin cannot be demoted, even by two admins demoting each other at once.
+- A read API under `/api/v1/admin/*` (overview, owners, devices with an
+  operational status, deliveries, audit log) with search, filters, and
+  paging. Every route is admin only (`401`, `403`, cross-origin writes
+  refused) and `cache-control: no-store`, no response carries a secret, and
+  admins get no extra visibility on the owner routes.
+- Audited support actions (change a role, revoke an owner's sessions, clear
+  a lost report with the owner's own rules and live updates, retry a dead
+  letter), each writing its `admin_audit_logs` entry in the same
+  transaction; actions that change nothing leave no entry.
+- A browser console at `/admin` with the live map's Content Security
+  Policy, no HTML string sinks, and every action behind a confirmation.
+- CI `backend-e2e` checks all of the above end to end, including the
+  startup promotion.
+
+Status: [#53] (open, CI green at its head `b45bad3`) adds migration
+[008_admin_roles_and_audit.sql](backend/priv/migrations/008_admin_roles_and_audit.sql),
+the `ADMIN_EMAILS` bootstrap, the 11 `/api/v1/admin/*` routes, the audit
+log, and [`verify_admin.py`](backend/scripts/verify_admin.py) and the
+startup promotion check in CI `backend-e2e`. A follow-up stacked on it adds
+the `/admin` console (`admin.html`, `admin.css`, `admin.js`,
+`admin-api.js`), the live map's **Admin** link,
+`simulate_community.py --with-admin`, and `GET /admin` checks in
+`router_test` and `verify_admin.py` (see
+[docs/live-demo.md](docs/live-demo.md#showing-the-platform-admin-console-admin)).
+Neither is on `main`. Known gaps once they land: admin sessions are
+ordinary 7-day owner sessions, with no re-authentication or second factor
+for support actions; reads are not audited, so an admin can look at any
+pet's exact position without leaving a trace; the audit log has no
+retention policy; there is no rate limiting (B2); and the console's
+browser behaviour is checked only by a local headless-browser run, not in
+CI.
 
 ### Track 3: Web app and companion client (`backend/priv/static/`, then PWA or mobile)
 
@@ -1488,3 +1532,4 @@ Sequencing, in order:
 [#47]: https://github.com/lambdaclass/pet-tracker/pull/47
 [#49]: https://github.com/lambdaclass/pet-tracker/pull/49
 [#51]: https://github.com/lambdaclass/pet-tracker/pull/51
+[#53]: https://github.com/lambdaclass/pet-tracker/pull/53

@@ -9,7 +9,8 @@ defmodule PetTrackerWeb.Router do
   `{"error": "Not found"}`. HEAD is answered as GET (`Plug.Head` in the
   endpoint).
 
-  Public routes: `/`, `/static/*`, `/health`, `/api/v1/auth/register`,
+  Public routes: `/`, `/admin` (the admin console page; its data comes
+  from the admin routes), `/static/*`, `/health`, `/api/v1/auth/register`,
   `/api/v1/auth/login`, `/api/v1/auth/demo-accounts` (`404` unless
   `DEMO_MODE` is on), and the collar telemetry endpoints (authenticated by
   the collar's own `ptk_` token). Every other `/api/v1` route requires an
@@ -47,6 +48,10 @@ defmodule PetTrackerWeb.Router do
   # name that `StaticController` would otherwise generate.)
   get "/", StaticController, :index, as: :live_map
   match :*, "/", ErrorController, :method_not_allowed, assigns: %{allow: "GET"}
+
+  # Platform admin console (the page is public; its API is admin only).
+  get "/admin", StaticController, :admin, as: :admin_console
+  match :*, "/admin", ErrorController, :method_not_allowed, assigns: %{allow: "GET"}
 
   get "/static/*path", StaticController, :show, as: :live_map
   match :*, "/static/*path", ErrorController, :method_not_allowed, assigns: %{allow: "GET"}

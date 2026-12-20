@@ -18,6 +18,13 @@ collars reporting so the web map shows several owners' pets moving at once:
 
 Owners without a handle ("-") appear on the community map by pet name only.
 
+With --with-admin it also seeds a platform admin, admin@demo.local
+("Platform Admin", no pets), for the admin console at /admin. The API makes
+it an admin only when its email is listed in ADMIN_EMAILS (at registration,
+or when the API starts), so start the stack with
+DEMO_MODE=true ADMIN_EMAILS=admin@demo.local. Without --with-admin nothing
+changes: the five owners and ten pets above are all that is seeded.
+
 Every demo account uses the documented LOCAL DEMO password
 "demo-pet-tracker". Never reuse it anywhere real. Start the API with
 DEMO_MODE=true to get one-click demo logins and the "Switch user" picker in
@@ -62,6 +69,7 @@ Uses only the Python 3 standard library. Exits 0 when every check passes and
     python3 scripts/simulate_community.py                     # run until Ctrl+C
     python3 scripts/simulate_community.py --interval 0 --verify
     python3 scripts/simulate_community.py --base-url http://localhost:18082 --ticks 60
+    python3 scripts/simulate_community.py --with-admin   # plus admin@demo.local for /admin
 """
 
 import argparse
@@ -89,6 +97,9 @@ from simulate_collar import (  # noqa: E402
 )
 
 DEMO_PASSWORD = "demo-pet-tracker"
+# Seeded by --with-admin; an admin only while listed in the API's ADMIN_EMAILS.
+ADMIN_EMAIL = "admin@demo.local"
+ADMIN_DISPLAY_NAME = "Platform Admin"
 METRES_PER_DEGREE = 111_320.0
 APPROXIMATE_RADIUS_M = 150
 # The server's approximation stays within ~146 m; this leaves room for rounding.
@@ -538,6 +549,44 @@ def setup(base_url):
     return owners
 
 
+def ensure_admin(base_url, strict):
+    """Register (or log in to) the demo platform admin and check that the API
+    made it one. The role comes only from ADMIN_EMAILS: with `strict`
+    (--verify) a plain owner fails the run, otherwise it is a warning."""
+    anon = Api(base_url)
+    body = {"email": ADMIN_EMAIL, "password": DEMO_PASSWORD, "display_name": ADMIN_DISPLAY_NAME}
+    status, payload = anon.request("POST", "/api/v1/auth/register", body=body)
+    if status == 409:
+        status, payload = anon.request(
+            "POST", "/api/v1/auth/login", body={"email": ADMIN_EMAIL, "password": DEMO_PASSWORD}
+        )
+        check(
+            status == 200,
+            f"{ADMIN_EMAIL} exists but the demo password does not work (HTTP {status}: {payload}). "
+            "Delete that account or reset the database (docker compose down -v) to re-seed it.",
+        )
+        action = "logged in"
+    else:
+        check(status == 201, f"register {ADMIN_EMAIL}: expected HTTP 201, got {status}: {payload}")
+        action = "registered"
+    role = payload["owner"].get("role")
+    admin = Api(base_url, payload["session_token"])
+    if role != "admin":
+        message = (
+            f"{ADMIN_EMAIL} is a regular owner (role={role!r}): restart the API with "
+            f"ADMIN_EMAILS={ADMIN_EMAIL} to promote it, then open /admin"
+        )
+        check(not strict, message)
+        log(f"  warning: {message}")
+        return
+    status, overview = admin.request("GET", "/api/v1/admin/overview")
+    check(status == 200, f"GET /api/v1/admin/overview as {ADMIN_EMAIL}: expected HTTP 200, got {status}: {overview}")
+    log(
+        f"  {ADMIN_DISPLAY_NAME:<10} {action:<10} role=admin  /admin sees "
+        f"{overview['owners_total']} owners, {overview['devices_total']} collars"
+    )
+
+
 def load_published(owners):
     """Read what the community map shows for every demo pet before the
     first tick (earlier runs may have published them), checking it agrees
@@ -578,7 +627,7 @@ def sharing_label(spec):
     return f"{label}, {'~150 m' if spec.approximate_location else 'exact'}"
 
 
-def print_banner(base_url, verify):
+def print_banner(base_url, verify, with_admin=False):
     log("pet-tracker community demo")
     log("=" * 74)
     log(f"Open {base_url.rstrip('/')}/ and sign in as any demo owner.")
@@ -590,6 +639,11 @@ def print_banner(base_url, verify):
         log(f"  {spec.email:<22} {spec.display_name:<10} {spec.handle or '-':<7} {pets}")
     log("")
     log("Tip: start the API with DEMO_MODE=true for one-click demo logins and the user switcher.")
+    if with_admin:
+        log(
+            f"Admin demo login: {ADMIN_EMAIL} (start with DEMO_MODE=true ADMIN_EMAILS={ADMIN_EMAIL} "
+            f"and open {base_url.rstrip('/')}/admin)"
+        )
     if verify:
         log("Mode: --verify (bounded run with assertions)")
     log("=" * 74)
@@ -976,7 +1030,7 @@ def check_frame_projection_at(item, pet, entry, where):
         pet.last_fix = snapshot
 
 
-def verify_demo_accounts(base_url):
+def verify_demo_accounts(base_url, with_admin=False):
     anon = Api(base_url)
     status, payload = anon.request("GET", "/api/v1/auth/demo-accounts")
     if status == 404:
@@ -998,13 +1052,23 @@ def verify_demo_accounts(base_url):
             account is not None and account["display_name"] == spec.display_name and account["pet_count"] == 2,
             f"demo-accounts must list {spec.email} with 2 pets: {account}",
         )
+    if with_admin:
+        admin = accounts.get(ADMIN_EMAIL)
+        check(
+            admin is not None and admin["role"] == "admin" and admin["pet_count"] == 0,
+            f"demo-accounts must list {ADMIN_EMAIL} with role admin and no pets: {admin}",
+        )
     names = [account["display_name"] for account in payload["accounts"]]
     demo_order = [name for name in names if name in {spec.display_name for spec in OWNERS}]
     check(
         demo_order == ["Camila", "Lucas", "Mateo", "Sofía", "Valentina"],
         f"demo-accounts must be ordered by display name, got {names}",
     )
-    log(f"  ok  GET /api/v1/auth/demo-accounts (DEMO_MODE on): {', '.join(names)}, 2 pets each, no secrets")
+    others = [name for name in names if name not in demo_order]
+    also = f"; also listed: {', '.join(others)}" if others else ""
+    log(f"  ok  GET /api/v1/auth/demo-accounts (DEMO_MODE on): {', '.join(demo_order)}, 2 pets each{also}, no secrets")
+    if with_admin:
+        log(f"  ok  {ADMIN_EMAIL} is listed with role admin and no pets")
 
 
 def verify_handles(owners):
@@ -1023,15 +1087,17 @@ def verify_handles(owners):
 
 
 def run(args):
-    print_banner(args.base_url, args.verify)
+    print_banner(args.base_url, args.verify, args.with_admin)
     log("Setting up demo owners and collars...")
     owners = setup(args.base_url)
+    if args.with_admin:
+        ensure_admin(args.base_url, strict=args.verify)
     newest = last_recorded_at(owners)
     schedule = Schedule(args.lost_at, args.found_at, 0 if args.verify else args.cycle)
     ticks = args.ticks
     listener = None
     if args.verify:
-        verify_demo_accounts(args.base_url)
+        verify_demo_accounts(args.base_url, args.with_admin)
         verify_handles(owners)
         verify_devices(owners)
         observer = owners[0]
@@ -1116,6 +1182,11 @@ def main():
         type=int,
         default=30,
         help="repeat the lost/found story every N ticks, 0 to run it once (default: 30; ignored by --verify)",
+    )
+    parser.add_argument(
+        "--with-admin",
+        action="store_true",
+        help=f"also seed the platform admin {ADMIN_EMAIL} for /admin (the API must list it in ADMIN_EMAILS)",
     )
     parser.add_argument(
         "--verify",

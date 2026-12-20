@@ -63,9 +63,7 @@ services:
       # APP_ENV=production. Retries back off from DELIVERY_RETRY_BASE_MS
       # (2000), up to DELIVERY_MAX_ATTEMPTS (5) attempts, polled every
       # DELIVERY_POLL_MS (1000). ALLOW_INSECURE_DELIVERY_URLS defaults to true
-      # outside production, so local receivers can use http://. (The delivery
-      # worker itself arrives in a later PR; ingestion already fills the
-      # alert_deliveries outbox.)
+      # outside production, so local receivers can use http://.
       VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-}

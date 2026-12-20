@@ -5,28 +5,46 @@ defmodule PetTracker.Domain.Vapid do
 
   Keys are unpadded base64url (padding is tolerated): the public key is the
   65-byte uncompressed point, the private key the 32-byte big-endian scalar.
-  Signing and delivery arrive with the delivery worker in a later PR; PR 1
-  only validates the configuration exactly like the Gleam backend.
+
+  The application server signs a short-lived JWT with its private key
+  (ES256) and sends it with every push message as
+  `Authorization: vapid t=<jwt>, k=<public key>`. The browser received the
+  same public key (`applicationServerKey`) when it subscribed, so the push
+  service only accepts messages from this server for that subscription.
+
+  A port of `backend/src/pet_tracker/domain/vapid.gleam`.
   """
 
-  alias PetTracker.Domain.Validation
+  alias PetTracker.Domain.{P256, Url, Validation}
 
   @public_key_size 65
   @private_key_size 32
   @default_subject "mailto:alerts@pet-tracker.local"
-  # Order of the P-256 base point: valid private scalars are 1..n-1.
-  @p256_n 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+  # How long a signed JWT stays valid: 12 hours, half of the 24-hour maximum
+  # RFC 8292 allows push services to enforce.
+  @jwt_ttl_seconds 43_200
 
   @type keypair :: %{public_key: binary(), private_key: binary()}
+
+  @typedoc """
+  The claims of a VAPID JWT: `aud` (the push service origin), `exp` (Unix
+  seconds after which the token is invalid) and `sub` (a `mailto:` or
+  `https:` contact for the push service operator).
+  """
+  @type claims :: %{audience: String.t(), expires_at: integer(), subject: String.t()}
 
   @spec default_subject() :: String.t()
   def default_subject, do: @default_subject
 
+  @doc "How long a signed JWT stays valid, in seconds."
+  @spec jwt_ttl_seconds() :: pos_integer()
+  def jwt_ttl_seconds, do: @jwt_ttl_seconds
+
   @doc "A fresh random key pair."
   @spec generate() :: keypair()
   def generate do
-    {public, private} = :crypto.generate_key(:ecdh, :prime256v1)
-    %{public_key: public, private_key: pad32(private)}
+    {public, private} = P256.generate_keypair()
+    %{public_key: public, private_key: private}
   end
 
   @doc "Decode and check a configured key pair: sizes, encoding, and that they belong together."
@@ -34,7 +52,7 @@ defmodule PetTracker.Domain.Vapid do
   def from_env(public_key, private_key) do
     with {:ok, public} <- decode_key(public_key, "VAPID_PUBLIC_KEY", @public_key_size),
          {:ok, private} <- decode_key(private_key, "VAPID_PRIVATE_KEY", @private_key_size) do
-      case public_from_private(private) do
+      case P256.public_from_private(private) do
         :error -> {:error, "VAPID_PRIVATE_KEY is not a valid P-256 private key"}
         {:ok, ^public} -> {:ok, %{public_key: public, private_key: private}}
         {:ok, _other} -> {:error, "VAPID_PUBLIC_KEY does not match VAPID_PRIVATE_KEY"}
@@ -81,6 +99,185 @@ defmodule PetTracker.Domain.Vapid do
       else: {:error, "VAPID_SUBJECT must be a mailto: address or an https:// URL, got: " <> raw}
   end
 
+  # JWT -----------------------------------------------------------------------
+
+  @doc """
+  The `Authorization` header value for a push message to `endpoint_url`:
+  `vapid t=<ES256 JWT>, k=<public key>`, with `aud` set to the endpoint's
+  origin and `exp` to `now_unix_s + jwt_ttl_seconds()`.
+  """
+  @spec authorization_header(keypair(), String.t(), String.t(), integer()) ::
+          {:ok, String.t()} | {:error, String.t()}
+  def authorization_header(keypair, subject, endpoint_url, now_unix_s) do
+    with {:ok, audience} <- audience(endpoint_url),
+         {:ok, jwt} <-
+           sign_jwt(keypair, %{
+             audience: audience,
+             expires_at: now_unix_s + @jwt_ttl_seconds,
+             subject: subject
+           }) do
+      {:ok, "vapid t=" <> jwt <> ", k=" <> public_key_base64url(keypair)}
+    end
+  end
+
+  @doc """
+  The origin of a push endpoint, as RFC 6454 serialises it: lowercase
+  scheme and host, and the port only when it is not the scheme's default.
+  """
+  @spec audience(String.t()) :: {:ok, String.t()} | {:error, String.t()}
+  def audience(endpoint_url) do
+    case Url.parse(endpoint_url) do
+      {:ok, %{scheme: scheme, host: host, port: port}}
+      when is_binary(scheme) and is_binary(host) and host != "" ->
+        scheme = :string.lowercase(scheme)
+
+        host =
+          if :string.find(host, ":") != :nomatch,
+            # An IPv6 literal keeps its brackets in an origin.
+            do: "[" <> :string.lowercase(host) <> "]",
+            else: :string.lowercase(host)
+
+        port =
+          case {scheme, port} do
+            {"https", 443} -> ""
+            {"http", 80} -> ""
+            {_, nil} -> ""
+            {_, port} -> ":" <> Integer.to_string(port)
+          end
+
+        if scheme in ["https", "http"],
+          do: {:ok, scheme <> "://" <> host <> port},
+          else: {:error, "push endpoint must be an http(s) URL"}
+
+      _ ->
+        {:error, "push endpoint must be an absolute http(s) URL"}
+    end
+  end
+
+  @doc "Sign `claims` as a compact JWS with ES256."
+  @spec sign_jwt(keypair(), claims()) :: {:ok, String.t()} | {:error, String.t()}
+  def sign_jwt(%{private_key: private_key}, claims) do
+    header = Jason.OrderedObject.new([{"typ", "JWT"}, {"alg", "ES256"}])
+
+    payload =
+      Jason.OrderedObject.new([
+        {"aud", claims.audience},
+        {"exp", claims.expires_at},
+        {"sub", claims.subject}
+      ])
+
+    signing_input = segment(header) <> "." <> segment(payload)
+
+    case P256.ecdsa_sign_raw(signing_input, private_key) do
+      {:ok, signature} -> {:ok, signing_input <> "." <> base64url_encode(signature)}
+      :error -> {:error, "could not sign the VAPID JWT"}
+    end
+  end
+
+  @doc """
+  Check a JWT's ES256 signature with `public_key` and return its claims.
+  The expiry is not compared with the clock; callers decide.
+  """
+  @spec verify_jwt(String.t(), binary()) :: {:ok, claims()} | {:error, String.t()}
+  def verify_jwt(jwt, public_key) do
+    case :string.split(jwt, ".", :all) do
+      [header, payload, signature] ->
+        with {:ok, header_json} <- decode_segment(header, "header"),
+             {:ok, alg} <- header_alg(header_json),
+             :ok <- if(alg == "ES256", do: :ok, else: {:error, "JWT alg must be ES256"}),
+             {:ok, signature} <- signature(signature),
+             :ok <- check_signature(header <> "." <> payload, signature, public_key),
+             {:ok, payload_json} <- decode_segment(payload, "payload") do
+          claims(payload_json)
+        end
+
+      _ ->
+        {:error, "JWT must have three segments"}
+    end
+  end
+
+  @doc """
+  Split an `Authorization: vapid t=<jwt>, k=<key>` value into the JWT and the
+  decoded public key.
+  """
+  @spec parse_authorization(String.t()) :: {:ok, {String.t(), binary()}} | {:error, String.t()}
+  def parse_authorization(header) do
+    case Validation.trim(header) do
+      "vapid " <> parameters ->
+        pairs =
+          parameters
+          |> :string.split(",", :all)
+          |> Enum.flat_map(fn part ->
+            case :string.split(Validation.trim(part), "=") do
+              [key, value] -> [{key, value}]
+              _ -> []
+            end
+          end)
+
+        case {List.keyfind(pairs, "t", 0), List.keyfind(pairs, "k", 0)} do
+          {{_, jwt}, {_, key}} ->
+            case base64url_decode(key) do
+              {:ok, public_key} -> {:ok, {jwt, public_key}}
+              :error -> {:error, "k is not base64url"}
+            end
+
+          _ ->
+            {:error, "vapid authorization needs t and k"}
+        end
+
+      _ ->
+        {:error, "authorization scheme must be vapid"}
+    end
+  end
+
+  defp header_alg(header_json) do
+    case Jason.decode(header_json) do
+      {:ok, %{"alg" => alg}} when is_binary(alg) -> {:ok, alg}
+      _ -> {:error, "JWT header has no alg"}
+    end
+  end
+
+  defp signature(raw) do
+    case base64url_decode(raw) do
+      {:ok, signature} -> {:ok, signature}
+      :error -> {:error, "JWT signature is not base64url"}
+    end
+  end
+
+  defp check_signature(signing_input, signature, public_key) do
+    if P256.ecdsa_verify_raw(signing_input, signature, public_key),
+      do: :ok,
+      else: {:error, "JWT signature does not verify"}
+  end
+
+  defp claims(payload_json) do
+    case Jason.decode(payload_json) do
+      {:ok, %{"aud" => aud, "exp" => exp, "sub" => sub}}
+      when is_binary(aud) and is_integer(exp) and is_binary(sub) ->
+        {:ok, %{audience: aud, expires_at: exp, subject: sub}}
+
+      _ ->
+        {:error, "JWT claims must include aud, exp and sub"}
+    end
+  end
+
+  defp segment(value), do: value |> Jason.encode!() |> base64url_encode()
+
+  # base64url, then UTF-8 text (`bit_array.to_string`).
+  defp decode_segment(raw, name) do
+    case base64url_decode(raw) do
+      {:ok, text} ->
+        if String.valid?(text),
+          do: {:ok, text},
+          else: {:error, "JWT " <> name <> " is not base64url JSON"}
+
+      :error ->
+        {:error, "JWT " <> name <> " is not base64url JSON"}
+    end
+  end
+
+  # base64url -------------------------------------------------------------------
+
   @doc "Unpadded base64url."
   @spec base64url_encode(binary()) :: String.t()
   def base64url_encode(bytes), do: Base.url_encode64(bytes, padding: false)
@@ -105,19 +302,4 @@ defmodule PetTracker.Domain.Vapid do
   end
 
   defp strip_padding(text, _removed), do: text
-
-  defp public_from_private(<<scalar::unsigned-big-256>> = private)
-       when scalar >= 1 and scalar < @p256_n do
-    case :crypto.generate_key(:ecdh, :prime256v1, private) do
-      {<<4, _::binary-size(64)>> = public, _} -> {:ok, public}
-      _ -> :error
-    end
-  rescue
-    _ -> :error
-  end
-
-  defp public_from_private(_private), do: :error
-
-  defp pad32(bytes) when byte_size(bytes) >= 32, do: bytes
-  defp pad32(bytes), do: :binary.copy(<<0>>, 32 - byte_size(bytes)) <> bytes
 end

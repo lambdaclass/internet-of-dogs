@@ -8,7 +8,7 @@ defmodule PetTrackerWeb.TelemetryController do
 
   use Phoenix.Controller, formats: [:json]
 
-  alias PetTracker.{Context, Events, Ingest}
+  alias PetTracker.{Context, DeliveryWorker, Events, Ingest}
   alias PetTracker.DB.Telemetry, as: TelemetryDB
 
   alias PetTracker.Domain.{
@@ -110,12 +110,18 @@ defmodule PetTrackerWeb.TelemetryController do
   # what other owners see (`community_pet_updated` with the stored, sanitized
   # projection, or `community_pet_removed`). A non-lost pet that stays in its
   # cell publishes no community event at all. Devices without an owner
-  # publish nothing. (Waking the alert delivery worker arrives with it in
-  # PR 3; the deliveries are already enqueued by the same transaction.)
+  # publish nothing.
+  #
+  # If the upload raised alerts, the delivery worker is woken up to send
+  # their Web Push and webhook deliveries, enqueued by the same transaction.
   defp publish(%{owner_id: nil}, _device_id), do: :ok
 
   defp publish(outcome, device_id) do
     owner_id = outcome.owner_id
+
+    if Enum.any?(outcome.accepted, &(&1.alerts_triggered != [])),
+      do: DeliveryWorker.notify()
+
     Enum.each(outcome.accepted, &Events.publish({:telemetry_ingested, owner_id, &1}))
     Events.publish_community(owner_id, device_id, outcome.community)
   end

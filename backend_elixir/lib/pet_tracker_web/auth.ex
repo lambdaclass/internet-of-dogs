@@ -21,7 +21,7 @@ defmodule PetTrackerWeb.Auth do
   """
 
   alias PetTracker.DB.Owners
-  alias PetTracker.Domain.{Owner, SessionToken}
+  alias PetTracker.Domain.{Owner, SessionToken, Url}
   alias PetTrackerWeb.Responses
 
   @typedoc "An authenticated request: the owner and the digest of its session token."
@@ -99,13 +99,13 @@ defmodule PetTrackerWeb.Auth do
   # `host` or `host:port` of an origin, with IPv6 literals in brackets as
   # they appear in a `Host` header.
   defp origin_authority(origin) do
-    case :uri_string.parse(origin) do
-      %{host: host} = parsed when is_binary(host) ->
+    case Url.parse(origin) do
+      {:ok, %{host: host, port: port}} when is_binary(host) ->
         host = if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
 
-        case parsed do
-          %{port: port} when is_integer(port) -> {:ok, host <> ":" <> Integer.to_string(port)}
-          _ -> {:ok, host}
+        case port do
+          nil -> {:ok, host}
+          port -> {:ok, host <> ":" <> Integer.to_string(port)}
         end
 
       _ ->

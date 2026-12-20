@@ -16,10 +16,6 @@ defmodule PetTrackerWeb.Router do
   owner session; the handlers check it with `PetTrackerWeb.Auth`. The
   WebSocket routes take every method and run their own checks, method first
   (`PetTrackerWeb.LiveSocketController`).
-
-  Not ported yet (PR 3, `404` until then): Web Push subscriptions, webhooks
-  and the delivery log (`/api/v1/push/*`, `/api/v1/webhooks*`,
-  `/api/v1/deliveries`).
   """
 
   use Phoenix.Router, helpers: false
@@ -28,13 +24,16 @@ defmodule PetTrackerWeb.Router do
     AlertsController,
     AuthController,
     CommunityController,
+    DeliveriesController,
     DevicesController,
     ErrorController,
     HealthController,
     LiveSocketController,
+    PushController,
     SafeZonesController,
     StaticController,
-    TelemetryController
+    TelemetryController,
+    WebhooksController
   }
 
   # After each path's own routes, `match :*` answers every other method with
@@ -150,6 +149,44 @@ defmodule PetTrackerWeb.Router do
 
   match :*, "/api/v1/devices/:id/alerts/:alert_id/ack", ErrorController, :method_not_allowed,
     assigns: %{allow: "POST"}
+
+  # Alert delivery: Web Push, webhooks and the delivery log.
+  get "/api/v1/push/vapid-public-key", PushController, :vapid_public_key
+
+  match :*, "/api/v1/push/vapid-public-key", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  get "/api/v1/push/subscriptions", PushController, :index
+  post "/api/v1/push/subscriptions", PushController, :create
+
+  match :*, "/api/v1/push/subscriptions", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, POST"}
+
+  delete "/api/v1/push/subscriptions/:id", PushController, :delete
+
+  match :*, "/api/v1/push/subscriptions/:id", ErrorController, :method_not_allowed,
+    assigns: %{allow: "DELETE"}
+
+  get "/api/v1/webhooks", WebhooksController, :index
+  post "/api/v1/webhooks", WebhooksController, :create
+
+  match :*, "/api/v1/webhooks", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, POST"}
+
+  patch "/api/v1/webhooks/:id", WebhooksController, :update
+  delete "/api/v1/webhooks/:id", WebhooksController, :delete
+
+  match :*, "/api/v1/webhooks/:id", ErrorController, :method_not_allowed,
+    assigns: %{allow: "DELETE, PATCH"}
+
+  post "/api/v1/webhooks/:id/rotate-secret", WebhooksController, :rotate_secret
+
+  match :*, "/api/v1/webhooks/:id/rotate-secret", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  get "/api/v1/deliveries", DeliveriesController, :index
+
+  match :*, "/api/v1/deliveries", ErrorController, :method_not_allowed, assigns: %{allow: "GET"}
 
   # Collar uploads.
   post "/api/v1/telemetry", TelemetryController, :create

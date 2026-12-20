@@ -305,7 +305,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Short delivery retry settings so verify_deliveries.py sees retries,
+      # backoff and dead letters within seconds.
       - name: Start the stack
+        env:
+          DELIVERY_RETRY_BASE_MS: 150
+          DELIVERY_POLL_MS: 100
+          DELIVERY_MAX_ATTEMPTS: 3
         run: docker compose up --build -d --wait
 
       # Both backends apply the same backend/priv/migrations files.
@@ -383,8 +389,13 @@ jobs:
       - name: Run the community privacy probe
         run: python3 ../backend/scripts/privacy_probe.py --base-url "$BASE_URL" --verify
 
-      # Web Push and webhook delivery (verify_deliveries.py) arrive with the
-      # Elixir delivery worker in a later PR.
+      # The same receivers and checks as backend-e2e: signed webhooks and
+      # RFC 8291 Web Push, retries with backoff, dead letters, 410 Gone
+      # cleanup, exactly-once processing by alert id, and tenant isolation.
+      - name: Verify Web Push and webhook alert delivery
+        run: |
+          python3 ../backend/scripts/verify_deliveries.py --base-url "$BASE_URL" \
+            --receiver-host host.docker.internal
 
       - name: Restart the API and verify migrations are idempotent
         run: |

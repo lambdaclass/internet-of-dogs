@@ -18,7 +18,10 @@ defmodule PetTracker.MixProject do
   def application do
     [
       mod: {PetTracker.Application, []},
-      extra_applications: [:logger, :crypto]
+      # `:inets` (httpc), `:ssl` and `:public_key` (the OS CA store) send
+      # alert deliveries; bundled into the release with no third-party
+      # HTTP or crypto dependency.
+      extra_applications: [:logger, :crypto, :inets, :ssl, :public_key]
     ]
   end
 

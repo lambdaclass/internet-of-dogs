@@ -36,6 +36,24 @@ defmodule PetTracker.Domain.Decode do
 
   def field(data, _name, _inner), do: {:error, {"Dict", classify(data), []}}
 
+  @doc """
+  A required nested field (`decode.subfield`/`decode.at`): each key of `path`
+  must be present, in an object; the first one missing is reported
+  (`Missing required field: keys`), as is the first value that is not an
+  object (`Invalid field keys: expected object, got string`).
+  """
+  @spec subfield(term(), [String.t()], (term() -> result(v))) :: result(v) when v: var
+  def subfield(data, [], inner), do: inner.(data)
+
+  def subfield(data, [name | rest], inner) when is_map(data) do
+    case Map.fetch(data, name) do
+      {:ok, value} -> value |> subfield(rest, inner) |> prefix(name)
+      :error -> {:error, {"Field", "Nothing", [name]}}
+    end
+  end
+
+  def subfield(data, _path, _inner), do: {:error, {"Dict", classify(data), []}}
+
   @doc "A field that may be absent (`default`); when present it must decode."
   @spec optional_field(term(), String.t(), v, (term() -> result(v))) :: result(v) when v: var
   def optional_field(data, name, default, inner) when is_map(data) do

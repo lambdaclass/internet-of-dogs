@@ -66,6 +66,31 @@ defmodule PetTracker.DB.Alerts do
     with {:ok, row} <- DB.one(DB.query(sql, params), :not_found), do: {:ok, decode(row)}
   end
 
+  @doc """
+  The alert columns qualified with a table alias, in the order
+  `decode_row/1` reads them back (for queries that join alerts).
+  """
+  @spec qualified_columns(String.t()) :: String.t()
+  def qualified_columns(alias) do
+    [
+      "id::text",
+      "device_id::text",
+      "safe_zone_id::text",
+      "alert_type",
+      "message",
+      "latitude",
+      "longitude",
+      "recorded_at",
+      "created_at",
+      "acknowledged_at"
+    ]
+    |> Enum.map_join(", ", &(alias <> "." <> &1))
+  end
+
+  @doc "Decode the ten alert columns of a row (see `qualified_columns/1`)."
+  @spec decode_row(list()) :: Alert.t()
+  def decode_row(row), do: decode(row)
+
   defp decode([
          id,
          device_id,

@@ -1,0 +1,92 @@
+# The Elixir backend with its own TimescaleDB, side by side with the Gleam
+# stack in backend/docker-compose.yml: a different project name (so its own
+# volume) and different host ports (API 8081, database 5433) by default.
+name: pet-tracker-elixir
+
+services:
+  db:
+    image: timescale/timescaledb-ha:pg17-all
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pet_tracker}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pet_tracker_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-pet_tracker}
+      TZ: UTC
+    ports:
+      - "${DB_EXTERNAL_PORT:-5433}:5432"
+    volumes:
+      # timescaledb-ha keeps its data directory under /home/postgres.
+      - timescaledb_data:/home/postgres/pgdata/data
+    healthcheck:
+      # Probe over TCP: during first-run initialisation the entrypoint runs a
+      # temporary server that only listens on the Unix socket, so this check
+      # stays unhealthy until initialisation has finished. The schema itself is
+      # managed by the api service, which applies priv/migrations at startup.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+  api:
+    # The build context is the repository root so the image can bundle
+    # backend/priv/{migrations,static} and the `test` stage can read
+    # protocol/vectors/; backend_elixir/Dockerfile.dockerignore keeps the
+    # context down to those and the Elixir project.
+    build:
+      context: ..
+      dockerfile: backend_elixir/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PORT: 8080
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-pet_tracker}
+      DB_USER: ${POSTGRES_USER:-pet_tracker}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-pet_tracker_dev}
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+      # Development default only. Set a long random value in any shared or
+      # production environment.
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:-dev-only-insecure-secret-key-base-0123456789abcdef0123456789abcdef}
+      # Empty means "use the API default": APP_ENV=development, DEMO_MODE=false,
+      # COOKIE_SECURE=true only when APP_ENV=production. APP_ENV=production
+      # refuses to start with the development SECRET_KEY_BASE above.
+      APP_ENV: ${APP_ENV:-}
+      DEMO_MODE: ${DEMO_MODE:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-}
+      # Alert delivery (Web Push and webhooks). Empty means "use the API
+      # default". Without VAPID keys the API generates a random pair at every
+      # start outside production, and disables Web Push with
+      # APP_ENV=production. Retries back off from DELIVERY_RETRY_BASE_MS
+      # (2000), up to DELIVERY_MAX_ATTEMPTS (5) attempts, polled every
+      # DELIVERY_POLL_MS (1000). ALLOW_INSECURE_DELIVERY_URLS defaults to true
+      # outside production, so local receivers can use http://. (The delivery
+      # worker itself arrives in a later PR; ingestion already fills the
+      # alert_deliveries outbox.)
+      VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+      DELIVERY_RETRY_BASE_MS: ${DELIVERY_RETRY_BASE_MS:-}
+      DELIVERY_MAX_ATTEMPTS: ${DELIVERY_MAX_ATTEMPTS:-}
+      DELIVERY_POLL_MS: ${DELIVERY_POLL_MS:-}
+      ALLOW_INSECURE_DELIVERY_URLS: ${ALLOW_INSECURE_DELIVERY_URLS:-}
+    # Lets the API reach receivers on the Docker host as
+    # host.docker.internal, on Linux as well as Docker Desktop.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${API_PORT:-8081}:8080"
+    healthcheck:
+      # busybox wget; 127.0.0.1 avoids resolving localhost to ::1 (the server
+      # listens on IPv4 only).
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  timescaledb_data:

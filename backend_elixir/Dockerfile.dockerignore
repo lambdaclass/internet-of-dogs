@@ -1,0 +1,24 @@
+# Build-context allowlist for backend_elixir/Dockerfile, whose context is the
+# repository root (BuildKit reads <Dockerfile>.dockerignore next to the
+# Dockerfile). Everything is excluded except the Elixir project, the SQL
+# migrations and live map it bundles from backend/priv/, and the protocol
+# vectors its test stage checks.
+*
+!backend_elixir
+!backend_elixir/**
+!backend/priv/migrations
+!backend/priv/migrations/**
+!backend/priv/static
+!backend/priv/static/**
+!protocol/vectors
+!protocol/vectors/**
+
+# Local build outputs and scratch space (later rules win over the allowlist).
+backend_elixir/_build
+backend_elixir/deps
+backend_elixir/cover
+backend_elixir/tmp
+backend_elixir/erl_crash.dump
+# Local bind-mount points; the Dockerfile copies the real files from backend/.
+backend_elixir/priv/migrations
+backend_elixir/priv/static

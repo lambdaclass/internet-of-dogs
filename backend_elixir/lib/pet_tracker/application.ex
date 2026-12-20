@@ -1,22 +1,32 @@
 defmodule PetTracker.Application do
   @moduledoc """
   Loads configuration, starts the PostgreSQL pool, applies pending migrations
-  and only then starts PubSub and the HTTP endpoint, in the same order as the
-  Gleam backend's `main`.
+  and only then starts PubSub, the alert delivery worker and the HTTP
+  endpoint, in the same order as the Gleam backend's `main`.
 
   Invalid configuration (or a production check failing) prints
   `Invalid configuration: <reason>` and halts with status 1.
 
+  The VAPID key pair is resolved once here (configured, random per start, or
+  none) and shared by the request context (`GET
+  /api/v1/push/vapid-public-key`) and the delivery worker, so browsers always
+  subscribe with the key messages are signed with.
+
+  `:one_for_one`: a PubSub restart does not drop HTTP connections, and a
+  delivery worker restart loses nothing either: the outbox lives in the
+  database, and leased deliveries become due again when their lease runs
+  out.
+
   With `config :pet_tracker, start_database: false` (the test environment) the
-  pool, the migrations and the HTTP listener are skipped, so `mix test` needs
-  no database, like `gleam test`.
+  pool, the migrations, the delivery worker and the HTTP listener are
+  skipped, so `mix test` needs no database, like `gleam test`.
   """
 
   use Application
 
   require Logger
 
-  alias PetTracker.{Config, Context}
+  alias PetTracker.{Config, Context, DeliveryWorker}
   alias PetTracker.Domain.Vapid
 
   @impl true
@@ -24,7 +34,8 @@ defmodule PetTracker.Application do
     start_database = Application.get_env(:pet_tracker, :start_database, true)
     config = load_config(start_database)
 
-    Context.put(Context.new(config, secret_key_base(config), vapid_public_key(config.vapid)))
+    vapid = resolve_vapid(config.vapid)
+    Context.put(Context.new(config, secret_key_base(config), vapid))
 
     # IPv4 on PORT, like the Gleam backend. No response compression: wisp
     # never compresses (nor sends `vary: accept-encoding`).
@@ -41,12 +52,17 @@ defmodule PetTracker.Application do
         do: [{PetTracker.Repo, PetTracker.Repo.options(config)}, PetTracker.DB.Migrator],
         else: []
 
+    # The worker polls the database, so it only runs with one.
+    delivery_worker =
+      if start_database,
+        do: [{PetTracker.DeliveryWorker, settings: DeliveryWorker.settings(config, vapid)}],
+        else: []
+
     children =
       database ++
-        [
-          {Phoenix.PubSub, name: PetTracker.PubSub},
-          PetTrackerWeb.Endpoint
-        ]
+        [{Phoenix.PubSub, name: PetTracker.PubSub}] ++
+        delivery_worker ++
+        [PetTrackerWeb.Endpoint]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: PetTracker.Supervisor)
   end
@@ -85,18 +101,19 @@ defmodule PetTracker.Application do
     48 |> :crypto.strong_rand_bytes() |> Base.url_encode64(padding: false)
   end
 
-  defp vapid_public_key({:configured, keypair}), do: Vapid.public_key_base64url(keypair)
+  # The VAPID key pair Web Push messages are signed with, if any.
+  defp resolve_vapid({:configured, keypair}), do: keypair
 
-  defp vapid_public_key(:ephemeral) do
+  defp resolve_vapid(:ephemeral) do
     Logger.warning(
       "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not set; using a random VAPID key pair " <>
         "(browsers must subscribe to Web Push again after every restart)"
     )
 
-    Vapid.public_key_base64url(Vapid.generate())
+    Vapid.generate()
   end
 
-  defp vapid_public_key(:disabled) do
+  defp resolve_vapid(:disabled) do
     Logger.warning(
       "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY are not set; Web Push alert delivery is " <>
         "disabled (webhooks still work)"

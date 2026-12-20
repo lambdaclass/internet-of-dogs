@@ -18,9 +18,12 @@ defmodule PetTracker.Domain.Time do
   # Seconds from 0000-01-01T00:00:00Z (proleptic Gregorian) to the Unix epoch.
   @unix_epoch_gregorian_seconds 62_167_219_200
 
-  @doc "The current system time."
+  @doc """
+  The current system time: Erlang system time (`erlang:system_time/1`), the
+  clock `timestamp.system_time()` reads, rather than the raw OS clock.
+  """
   @spec now() :: t()
-  def now, do: System.os_time(:nanosecond)
+  def now, do: System.system_time(:nanosecond)
 
   @spec from_unix_seconds(integer()) :: t()
   def from_unix_seconds(seconds), do: seconds * @nanos_per_second

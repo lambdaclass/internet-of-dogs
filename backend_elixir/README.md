@@ -8,12 +8,12 @@ in steps:
 | PR | Scope |
 | --- | --- |
 | 1 | Mix project, Docker/Compose/CI, configuration, migrations, domain modules, `GET /health`, the live map (`/`, `/static/*`), collar telemetry ingestion (`POST /api/v1/telemetry`, `POST /api/v1/telemetry/batch`) |
-| **2 (this)** | Owner accounts and sessions (`/api/v1/auth/*`), the dashboard API (devices, config, sharing, Lost reports, token rotation, latest/history, alerts, safe zones), the community map (`GET /api/v1/community/pets`), live updates over PubSub and WebSockets (`/api/v1/ws`, `/api/v1/devices/:id/ws`), CI's `elixir-e2e` job |
-| 3-4 | Alert delivery: Web Push subscriptions and the VAPID key (`/api/v1/push/*`), webhooks (`/api/v1/webhooks*`), the delivery log (`/api/v1/deliveries`) and the worker that drains the `alert_deliveries` outbox |
+| 2 | Owner accounts and sessions (`/api/v1/auth/*`), the dashboard API (devices, config, sharing, Lost reports, token rotation, latest/history, alerts, safe zones), the community map (`GET /api/v1/community/pets`), live updates over PubSub and WebSockets (`/api/v1/ws`, `/api/v1/devices/:id/ws`), CI's `elixir-e2e` job |
+| **3 (this)** | Alert delivery: Web Push subscriptions and the VAPID key (`/api/v1/push/*`), webhooks (`/api/v1/webhooks*`), the delivery log (`/api/v1/deliveries`), and the worker that drains the `alert_deliveries` outbox (RFC 8291/8292 Web Push and HMAC-SHA256 webhooks on plain OTP `:crypto`, `:httpc` and `:ssl`) |
+| 4 | Cut-over from the Gleam backend |
 
-Routes that are not ported yet (only the alert delivery ones now) answer
-`404 {"error":"Not found"}`. Ingestion already fills the delivery outbox,
-which the Gleam backend can drain from the same database.
+With PR 3 every route of the Gleam backend is ported: this backend has full
+feature parity and can replace it on the same database.
 
 Stack: [Phoenix](https://www.phoenixframework.org/) (router and controllers
 only: no LiveView, HTML views or asset pipeline, so no Node) on
@@ -55,12 +55,13 @@ python3 backend/scripts/simulate_collar.py --base-url http://localhost:8081 --in
   --owner-email ci-owner@example.com --owner-password ci-only-password-not-a-secret
 python3 backend/scripts/simulate_community.py --base-url http://localhost:8081 --interval 0 --verify
 python3 backend/scripts/privacy_probe.py --base-url http://localhost:8081 --verify
+# Needs the short retry settings CI uses: start the stack with
+# DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3
+python3 backend/scripts/verify_deliveries.py --base-url http://localhost:8081 \
+  --receiver-host host.docker.internal
 
 docker compose -f backend_elixir/docker-compose.yml down -v   # deletes the stack's database
 ```
-
-`backend/scripts/verify_deliveries.py` needs the delivery worker, which
-arrives in a later PR.
 
 ### Configuration
 
@@ -102,8 +103,12 @@ lib/pet_tracker/db/migrations.ex  migration runner (db/migrations.gleam)
 lib/pet_tracker/db/migrator.ex    startup migration step, retried while the DB comes up
 lib/pet_tracker/db/*.ex           SQL for owners, devices, safe zones, telemetry, geofences,
                                   alerts, deliveries, the community map (db/*.gleam)
-lib/pet_tracker/domain/*.ex       pure domain logic (domain/*.gleam)
+lib/pet_tracker/domain/*.ex       pure domain logic (domain/*.gleam), including P-256, VAPID,
+                                  RFC 8291 Web Push, webhooks and delivery decisions
 lib/pet_tracker/ingest.ex         transactional telemetry ingestion (ingest.gleam)
+lib/pet_tracker/http_client.ex    outgoing delivery requests over :httpc (http_client.gleam)
+lib/pet_tracker/delivery_worker.ex
+                                  the alert delivery outbox worker (delivery_worker.gleam)
 lib/pet_tracker/events.ex         live events over Phoenix.PubSub (pubsub.gleam)
 lib/pet_tracker_web/              endpoint, router, plugs, controllers (router.gleam, web.gleam, handlers/)
 lib/pet_tracker_web/auth.ex       owner sessions and the same-origin check (web.gleam)
@@ -162,8 +167,7 @@ lib/pet_tracker_web/controllers/live_socket_controller.ex
 
   After the transaction commits, the handler publishes one
   `telemetry_ingested` event per stored point and the community map
-  change, if any. The delivery worker that drains the outbox comes in a
-  later PR.
+  change, if any, and wakes the delivery worker when an alert fired.
 * **Owner auth.** The same PBKDF2-SHA256 hashes (600,000 iterations, PHC
   strings), so accounts work with either backend. Sessions are
   `pts_` + 64 hex digits, stored as SHA-256 digests in `owner_sessions`, and
@@ -195,3 +199,51 @@ lib/pet_tracker_web/controllers/live_socket_controller.ex
   sends `{"type":"connected"}`, answers the text frame `ping` with
   `{"type":"pong"}`, has no idle timeout (like mist), and closes if the
   PubSub server restarts, so the client reconnects.
+* **Alert delivery routes.** `/api/v1/push/vapid-public-key`,
+  `/api/v1/push/subscriptions[/:id]`, `/api/v1/webhooks[/:id]`,
+  `/api/v1/webhooks/:id/rotate-secret` and `/api/v1/deliveries` keep the
+  Gleam statuses, messages, `405` `allow` headers and JSON shapes. They are
+  owner-scoped (another owner's subscription or webhook is a `404`), Web
+  Push routes answer `503` when Web Push is disabled (no VAPID keys with
+  `APP_ENV=production`), and the responses that carry a webhook secret
+  (create, rotate) are `cache-control: no-store`. Webhook URLs and push
+  endpoints go through the same checks (scheme, length, host, port, no
+  credentials, fragment, whitespace or control characters), with the
+  Erlang `uri_string` parser and grapheme functions that Gleam's `uri` and
+  `string` modules use, so edge cases are judged the same way. One OTP
+  difference is undone in `PetTracker.Domain.Url`: OTP 28.5 (this image)
+  rejects ports of more than five digits, which OTP 28.4 (the Gleam image)
+  parses (`https://h:000443/` is port 443).
+* **Cryptography.** OTP `:crypto` only, as in the Gleam FFI: ECDH and
+  ECDSA on P-256 (`prime256v1`), AES-128-GCM, HKDF over HMAC-SHA256.
+  VAPID JWTs (RFC 8292) are ES256 with raw `R || S` signatures, claims
+  `aud`, `exp` (12 hours) and `sub` in that order, sent as
+  `Authorization: vapid t=..., k=...`. Payloads are RFC 8291 `aes128gcm`,
+  one record of at most 4096 bytes (the RFC 8291 Appendix A vector is in
+  the tests). Webhooks are signed `sha256=<hex>` HMAC-SHA256 over
+  `<timestamp>.<body>`, with the same headers and JSON body.
+* **Delivery requests.** `PetTracker.HttpClient` uses a dedicated `:httpc`
+  profile with cookies off and redirects never followed (the validated URL
+  is the only place a request goes), a 10 s timeout and a connect timeout
+  of at most 5 s. HTTPS verifies the peer and host name against the OS CA
+  store (`:httpc.ssl_verify_host_options/1`), and fails rather than going
+  out unverified when there is none. No third-party HTTP or crypto
+  dependency is added.
+* **Delivery worker.** `PetTracker.DeliveryWorker` runs after the
+  migrations and before the HTTP listener, polls every `DELIVERY_POLL_MS`
+  and is woken up when ingestion raises an alert. Each batch claims up to
+  16 due deliveries with `FOR UPDATE SKIP LOCKED` and a 60 s lease (the
+  Gleam SQL), dead-letters those whose webhook or push subscription is
+  gone or inactive, and sends the rest concurrently. Responses are
+  classified as in `delivery.gleam`: `2xx` is delivered; `404`/`410` from a
+  push service dead-letters and removes the subscription; `408`, `425`,
+  `429`, `5xx` and transport errors retry with exponential backoff from
+  `DELIVERY_RETRY_BASE_MS` (at least `Retry-After`, at most five minutes),
+  up to `DELIVERY_MAX_ATTEMPTS`; other `3xx` and `4xx` are permanent.
+  Batches run one at a time; a wake-up during a batch, or a full batch,
+  runs one more right after. A crashing delivery only loses that attempt
+  (its lease expires and it is retried), and a crashing batch is logged
+  without stopping the worker. The log lines are the Gleam ones. Transport
+  errors are stored as OTP prints them (`~0p`), as in the Gleam backend, so
+  their text can differ between OTP releases (an `ssl` alert names a source
+  line of `tls_record.erl`, for example).

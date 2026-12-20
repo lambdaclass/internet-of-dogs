@@ -58,8 +58,7 @@ defmodule PetTrackerWeb.RouterTest do
     assert get_resp_header(conn, "www-authenticate") == ["Bearer"], label
   end
 
-  # Every route that requires an owner session. (The alert delivery routes
-  # of the Gleam list arrive in PR 3.)
+  # Every route that requires an owner session.
   defp owner_routes do
     [
       {:get, "/api/v1/devices"},
@@ -89,6 +88,34 @@ defmodule PetTrackerWeb.RouterTest do
       {:post, "/api/v1/auth/logout"},
       {:get, "/api/v1/auth/me"},
       {:patch, "/api/v1/auth/me"}
+    ] ++ delivery_routes()
+  end
+
+  # The alert delivery routes (Web Push, webhooks, deliveries).
+  defp delivery_routes do
+    delivery_write_routes() ++
+      [
+        {:get, "/api/v1/push/vapid-public-key"},
+        {:get, "/api/v1/push/subscriptions"},
+        {:get, "/api/v1/webhooks"},
+        {:get, "/api/v1/deliveries"},
+        # Query parameters are not validated before authentication.
+        {:get, "/api/v1/deliveries?status=nope&limit=0"}
+      ]
+  end
+
+  # The state changing alert delivery routes.
+  defp delivery_write_routes do
+    [
+      {:post, "/api/v1/push/subscriptions"},
+      {:delete, "/api/v1/push/subscriptions/" <> @other},
+      {:post, "/api/v1/webhooks"},
+      {:patch, "/api/v1/webhooks/" <> @other},
+      {:delete, "/api/v1/webhooks/" <> @other},
+      {:post, "/api/v1/webhooks/" <> @other <> "/rotate-secret"},
+      # Malformed ids are not validated before authentication either.
+      {:delete, "/api/v1/push/subscriptions/not-a-uuid"},
+      {:patch, "/api/v1/webhooks/not-a-uuid"}
     ]
   end
 
@@ -193,11 +220,48 @@ defmodule PetTrackerWeb.RouterTest do
     end
   end
 
-  test "the PR 3 delivery routes and other unknown API paths are 404" do
+  test "the delivery routes answer 405 with their allow header for other methods" do
+    webhook = "/api/v1/webhooks/" <> @other
+    subscription = "/api/v1/push/subscriptions/" <> @other
+
+    for {path, methods, allow} <- [
+          {"/api/v1/push/vapid-public-key", [:post, :put, :patch, :delete], "GET"},
+          {"/api/v1/push/subscriptions", [:put, :patch, :delete], "GET, POST"},
+          {subscription, [:get, :post, :put, :patch], "DELETE"},
+          {"/api/v1/webhooks", [:put, :patch, :delete], "GET, POST"},
+          {webhook, [:get, :post, :put], "DELETE, PATCH"},
+          {webhook <> "/rotate-secret", [:get, :put, :patch, :delete], "POST"},
+          {"/api/v1/deliveries", [:post, :put, :patch, :delete], "GET"}
+        ],
+        method <- methods,
+        headers <- [[], [@session_cookie]] do
+      label = "#{method} #{path} #{inspect(headers)}"
+      conn = send_request(method, path, headers)
+      assert conn.status == 405, label
+      assert get_resp_header(conn, "allow") == [allow], label
+      assert error_message(conn) == "Method not allowed", label
+    end
+  end
+
+  test "delivery routes reject cross-origin cookie writes" do
+    # Checked before the session is looked up, so no database is needed.
+    for {method, path} <- delivery_write_routes() do
+      label = "#{method} #{path}"
+      conn = send_request(method, path, [@session_cookie, {"origin", "https://evil.example"}])
+      assert conn.status == 403, label
+      assert error_message(conn) == "Cross-origin request rejected", label
+    end
+  end
+
+  test "unknown API paths are 404" do
     for path <- [
           "/api/v1/devices/" <> @device <> "/nope",
           "/api/v1/devices/" <> @device <> "/alerts/" <> @other,
-          "/api/v1/auth"
+          "/api/v1/auth",
+          "/api/v1/push",
+          "/api/v1/push/subscriptions/" <> @other <> "/keys",
+          "/api/v1/webhooks/" <> @other <> "/nope",
+          "/api/v1/deliveries/" <> @other
         ] do
       conn = send_request(:get, path)
       assert conn.status == 404, path

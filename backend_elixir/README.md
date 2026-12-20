@@ -7,10 +7,13 @@ in steps:
 
 | PR | Scope |
 | --- | --- |
-| **1 (this)** | Mix project, Docker/Compose/CI, configuration, migrations, domain modules, `GET /health`, the live map (`/`, `/static/*`), collar telemetry ingestion (`POST /api/v1/telemetry`, `POST /api/v1/telemetry/batch`) |
-| 2-4 | Owner accounts and sessions, the dashboard API, safe zones, the community map, WebSocket live updates, alert delivery (Web Push, webhooks) |
+| 1 | Mix project, Docker/Compose/CI, configuration, migrations, domain modules, `GET /health`, the live map (`/`, `/static/*`), collar telemetry ingestion (`POST /api/v1/telemetry`, `POST /api/v1/telemetry/batch`) |
+| **2 (this)** | Owner accounts and sessions (`/api/v1/auth/*`), the dashboard API (devices, config, sharing, Lost reports, token rotation, latest/history, alerts, safe zones), the community map (`GET /api/v1/community/pets`), live updates over PubSub and WebSockets (`/api/v1/ws`, `/api/v1/devices/:id/ws`), CI's `elixir-e2e` job |
+| 3-4 | Alert delivery: Web Push subscriptions and the VAPID key (`/api/v1/push/*`), webhooks (`/api/v1/webhooks*`), the delivery log (`/api/v1/deliveries`) and the worker that drains the `alert_deliveries` outbox |
 
-Routes that are not ported yet answer `404 {"error":"Not found"}`.
+Routes that are not ported yet (only the alert delivery ones now) answer
+`404 {"error":"Not found"}`. Ingestion already fills the delivery outbox,
+which the Gleam backend can drain from the same database.
 
 Stack: [Phoenix](https://www.phoenixframework.org/) (router and controllers
 only: no LiveView, HTML views or asset pipeline, so no Node) on
@@ -34,6 +37,33 @@ the ports with `API_PORT` and `DB_EXTERNAL_PORT`. When running more than one
 copy (for example from several git worktrees), give each its own project
 name with `-p`, because `down -v` deletes that project's database volume.
 
+### Demo and end-to-end checks
+
+The E2E scripts of the Gleam backend run unmodified against this one; point
+them at port 8081 with `--base-url`. From the repository root:
+
+```sh
+# One-click demo logins and the user switcher in the web map
+DEMO_MODE=true docker compose -f backend_elixir/docker-compose.yml up --build -d --wait
+
+# Five demo owners and ten pets (password "demo-pet-tracker", local demo
+# only), then open http://localhost:8081/ and pick an account
+python3 backend/scripts/simulate_community.py --base-url http://localhost:8081
+
+# The checks CI's elixir-e2e job runs (each exits 0 when everything passes)
+python3 backend/scripts/simulate_collar.py --base-url http://localhost:8081 --interval 0 --verify-ws \
+  --owner-email ci-owner@example.com --owner-password ci-only-password-not-a-secret
+python3 backend/scripts/simulate_community.py --base-url http://localhost:8081 --interval 0 --verify
+python3 backend/scripts/privacy_probe.py --base-url http://localhost:8081 --verify
+
+docker compose -f backend_elixir/docker-compose.yml down -v   # deletes the stack's database
+```
+
+`backend/scripts/verify_deliveries.py` needs the delivery worker, which
+arrives in a later PR.
+
+### Configuration
+
 Every environment variable of `backend/docker-compose.yml` is supported with
 the same meaning, defaults, bounds and error messages (`PORT`, `DB_*`,
 `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`, `COOKIE_SECURE`, `VAPID_*`,
@@ -49,7 +79,10 @@ with `DEMO_MODE` on.
 docker build -f backend_elixir/Dockerfile --target test .
 ```
 
-This is what CI's `elixir-unit` job runs. The unit tests need no database
+This is what CI's `elixir-unit` job runs. CI's `elixir-e2e` job starts
+this directory's Compose stack and runs the checks of the previous section,
+plus the schema checks and a restart (migrations must be idempotent, and
+sessions and devices must survive it). The unit tests need no database
 (`config/test.exs` starts neither the Repo, nor the migrations, nor the HTTP
 listener). They include ports of the Gleam unit tests and
 [`test/pet_tracker/protocol_vectors_test.exs`](test/pet_tracker/protocol_vectors_test.exs),
@@ -67,10 +100,16 @@ lib/pet_tracker/config.ex         environment configuration (config.gleam)
 lib/pet_tracker/repo.ex           Ecto repo (PostgreSQL pool)
 lib/pet_tracker/db/migrations.ex  migration runner (db/migrations.gleam)
 lib/pet_tracker/db/migrator.ex    startup migration step, retried while the DB comes up
-lib/pet_tracker/db/*.ex           SQL for devices, telemetry, geofences, alerts, deliveries
+lib/pet_tracker/db/*.ex           SQL for owners, devices, safe zones, telemetry, geofences,
+                                  alerts, deliveries, the community map (db/*.gleam)
 lib/pet_tracker/domain/*.ex       pure domain logic (domain/*.gleam)
 lib/pet_tracker/ingest.ex         transactional telemetry ingestion (ingest.gleam)
+lib/pet_tracker/events.ex         live events over Phoenix.PubSub (pubsub.gleam)
 lib/pet_tracker_web/              endpoint, router, plugs, controllers (router.gleam, web.gleam, handlers/)
+lib/pet_tracker_web/auth.ex       owner sessions and the same-origin check (web.gleam)
+lib/pet_tracker_web/live_socket.ex
+lib/pet_tracker_web/controllers/live_socket_controller.ex
+                                  WebSocket live updates (ws.gleam)
 ```
 
 ## Parity notes
@@ -121,5 +160,38 @@ lib/pet_tracker_web/              endpoint, router, plugs, controllers (router.g
   * the community map projection (`devices.community_*`), fuzzed with the
     same HMAC as the Gleam backend.
 
-  Live WebSocket events and the delivery worker that drains the outbox come
-  in later PRs.
+  After the transaction commits, the handler publishes one
+  `telemetry_ingested` event per stored point and the community map
+  change, if any. The delivery worker that drains the outbox comes in a
+  later PR.
+* **Owner auth.** The same PBKDF2-SHA256 hashes (600,000 iterations, PHC
+  strings), so accounts work with either backend. Sessions are
+  `pts_` + 64 hex digits, stored as SHA-256 digests in `owner_sessions`, and
+  accepted as `Authorization: Bearer` or the `pt_session` cookie
+  (`HttpOnly`, `SameSite=Lax`, `Secure` per `COOKIE_SECURE`). A cookie on a
+  state-changing request must be same-origin (`403 Cross-origin request
+  rejected`). A missing or unknown session is `401` +
+  `www-authenticate: Bearer` before any body or id is validated. Unknown
+  emails cost one full PBKDF2 derivation, like wrong passwords. Session
+  responses are `cache-control: no-store`.
+* **Dashboard API.** Every route, status, error message, `405` `allow`
+  header and JSON shape of the Gleam handlers. Another owner's device is a
+  `404`, exactly like a missing one. Device writes lock the row in a
+  transaction; sharing and Lost-report changes recompute the community
+  projection in the same `UPDATE`, as the Gleam SQL does. The PostGIS
+  polygon checks (`400` for invalid or oversized rings) and the community
+  queries (bounding box, radius, `lost_only`, the owner's own pets
+  excluded) are the Gleam SQL.
+* **Live updates.** `PetTracker.Events` publishes the same 11 event types
+  as `pubsub.gleam`, with the same JSON frames, to `Phoenix.PubSub` topics
+  per owner (`owner:<id>`), per device (`owner:<id>:device:<id>`) and for
+  the community map (`community`). Each subscription carries its filter to
+  a `Phoenix.PubSub.Sender`, so delivery is filtered per subscriber the way
+  the Gleam actor filters it: an owner never receives another owner's
+  private events or community frames about their own pets. The WebSocket
+  handshake runs the Gleam checks in the same order: method (`405`, also
+  for `HEAD`), same origin (`403`), session (`401`), device (`400`/`404`),
+  upgrade (`426` + `upgrade: websocket`). The socket subscribes before it
+  sends `{"type":"connected"}`, answers the text frame `ping` with
+  `{"type":"pong"}`, has no idle timeout (like mist), and closes if the
+  PubSub server restarts, so the client reconnects.

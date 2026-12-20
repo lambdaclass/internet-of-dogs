@@ -285,6 +285,180 @@ jobs:
         if: always()
         run: docker compose down -v
 
+  elixir-e2e:
+    name: Elixir backend end-to-end (Docker Compose)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend_elixir
+    env:
+      # The Elixir stack (backend_elixir/docker-compose.yml) serves the API
+      # on 8081. The same E2E scripts as backend-e2e run against it,
+      # unmodified, from backend/scripts/.
+      BASE_URL: http://localhost:8081
+      # Throwaway credentials for the simulator's owner account (Owner A),
+      # reused after the restart to read the devices back.
+      SIM_OWNER_EMAIL: ci-owner@example.com
+      SIM_OWNER_PASSWORD: ci-only-password-not-a-secret
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the stack
+        run: docker compose up --build -d --wait
+
+      # Both backends apply the same backend/priv/migrations files.
+      - name: Verify migrations and schema
+        run: |
+          q() { docker compose exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          expect() {
+            if [ "$2" != "$3" ]; then
+              printf '::error::%s\nexpected: %s\nactual:   %s\n' "$1" "$3" "$2"
+              exit 1
+            fi
+            printf 'ok: %s\n' "$1"
+          }
+
+          # Every bundled migration is recorded, with the SHA-256 of its file.
+          expected="$(cd ../backend/priv/migrations && sha256sum -- *.sql \
+            | awk '{ sub(/\.sql$/, "", $2); print $2 " " $1 }' | LC_ALL=C sort)"
+          actual="$(q "SELECT version || ' ' || checksum FROM schema_migrations ORDER BY version COLLATE \"C\"")"
+          expect "schema_migrations matches backend/priv/migrations" "$actual" "$expected"
+          for version in 001_initial_schema 002_drop_redundant_telemetry_index \
+            003_device_config_auth_and_battery_alerts 004_owners_sessions_and_community_map \
+            005_polygon_safe_zones 006_alert_deliveries_push_and_webhooks \
+            007_community_privacy_hardening; do
+            expect "$version applied" \
+              "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
+          done
+
+          expect "telemetry is a hypertable" \
+            "$(q "SELECT count(*) FROM timescaledb_information.hypertables WHERE hypertable_name = 'telemetry'")" 1
+          expect "timescaledb and postgis are installed" \
+            "$(q "SELECT string_agg(extname, ',' ORDER BY extname) FROM pg_extension WHERE extname IN ('postgis', 'timescaledb')")" \
+            "postgis,timescaledb"
+          expect "owners and owner_sessions exist" \
+            "$(q "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('owners', 'owner_sessions')")" \
+            "owner_sessions,owners"
+          expect "safe_zones has the shape and boundary columns" \
+            "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'safe_zones' AND column_name IN ('shape', 'boundary')")" 2
+          expect "push_subscriptions, webhooks and alert_deliveries exist" \
+            "$(q "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('push_subscriptions', 'webhooks', 'alert_deliveries')")" \
+            "alert_deliveries,push_subscriptions,webhooks"
+          expect "devices.map_visibility defaults to lost_only" \
+            "$(q "SELECT column_default FROM information_schema.columns WHERE table_name = 'devices' AND column_name = 'map_visibility'")" \
+            "'lost_only'::text"
+          expect "devices has the lost report and community projection columns" \
+            "$(q "SELECT count(*) FROM information_schema.columns WHERE table_name = 'devices' AND column_name IN ('is_lost', 'lost_since', 'lost_expires_at', 'community_lat', 'community_lng', 'community_location', 'community_recorded_at', 'community_is_lost', 'community_is_approximate', 'community_radius_m')")" 10
+          expect "idx_devices_published_location_gist exists" \
+            "$(q "SELECT count(*) FROM pg_indexes WHERE tablename = 'devices' AND indexname = 'idx_devices_published_location_gist'")" 1
+
+      - name: Dashboard endpoints require an owner session
+        run: |
+          for path in /api/v1/devices /api/v1/community/pets /api/v1/auth/me; do
+            status="$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL$path")"
+            if [ "$status" != 401 ]; then
+              echo "::error::unauthenticated GET $path returned $status, expected 401"
+              exit 1
+            fi
+            echo "ok: unauthenticated GET $path -> 401"
+          done
+          # The demo account list only exists with DEMO_MODE=true (unset here).
+          status="$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/v1/auth/demo-accounts")"
+          if [ "$status" != 404 ]; then
+            echo "::error::GET /api/v1/auth/demo-accounts returned $status without DEMO_MODE, expected 404"
+            exit 1
+          fi
+          echo "ok: GET /api/v1/auth/demo-accounts -> 404 without DEMO_MODE"
+
+      - name: Run the collar simulator
+        run: |
+          python3 ../backend/scripts/simulate_collar.py --base-url "$BASE_URL" --interval 0 --verify-ws \
+            --owner-email "$SIM_OWNER_EMAIL" --owner-password "$SIM_OWNER_PASSWORD"
+
+      - name: Run the multi-user community simulator
+        run: python3 ../backend/scripts/simulate_community.py --base-url "$BASE_URL" --interval 0 --verify
+
+      - name: Run the community privacy probe
+        run: python3 ../backend/scripts/privacy_probe.py --base-url "$BASE_URL" --verify
+
+      # Web Push and webhook delivery (verify_deliveries.py) arrive with the
+      # Elixir delivery worker in a later PR.
+
+      - name: Restart the API and verify migrations are idempotent
+        run: |
+          q() { docker compose exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          snapshot() { q "SELECT version || ' ' || checksum || ' ' || applied_at FROM schema_migrations ORDER BY version"; }
+
+          count_before="$(q "SELECT count(*) FROM schema_migrations")"
+          snapshot_before="$(snapshot)"
+          devices_before="$(q "SELECT count(*) FROM devices")"
+          owners_before="$(q "SELECT count(*) FROM owners")"
+          owned_before="$(q "SELECT count(*) FROM devices d JOIN owners o ON o.id = d.owner_id WHERE o.email = '$SIM_OWNER_EMAIL'")"
+
+          docker compose restart api
+          for attempt in $(seq 1 60); do
+            status="$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/health" || true)"
+            [ "$status" = 200 ] && break
+            if [ "$attempt" = 60 ]; then
+              echo "::error::/health did not return 200 after the restart (last status: $status)"
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "GET /health returned 200 after the restart"
+
+          count_after="$(q "SELECT count(*) FROM schema_migrations")"
+          if [ "$count_before" != "$count_after" ] || [ "$snapshot_before" != "$(snapshot)" ]; then
+            echo "::error::schema_migrations changed on restart ($count_before -> $count_after rows)"
+            exit 1
+          fi
+          echo "schema_migrations unchanged: $count_after rows"
+
+          total="$(find ../backend/priv/migrations -name '*.sql' | wc -l | tr -d ' ')"
+          summary="Database schema is up to date: 0 migration(s) applied now, $total already applied"
+          api_logs="$(docker compose logs --no-color api)"
+          if ! grep -qF "$summary" <<< "$api_logs"; then
+            echo "::error::the restarted API did not log: $summary"
+            exit 1
+          fi
+          echo "the restarted API applied no migrations"
+
+          status="$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/v1/devices")"
+          if [ "$status" != 401 ]; then
+            echo "::error::unauthenticated GET /api/v1/devices returned $status after the restart, expected 401"
+            exit 1
+          fi
+          echo "unauthenticated GET /api/v1/devices -> 401 after the restart"
+
+          if [ "$(q "SELECT count(*) FROM devices")" != "$devices_before" ] \
+            || [ "$(q "SELECT count(*) FROM owners")" != "$owners_before" ]; then
+            echo "::error::the restart changed the devices or owners tables"
+            exit 1
+          fi
+
+          # Sessions live in the database, so logging in again after the
+          # restart reads back the devices the simulator registered.
+          token="$(python3 -c 'import json, os; print(json.dumps({"email": os.environ["SIM_OWNER_EMAIL"], "password": os.environ["SIM_OWNER_PASSWORD"]}))' \
+            | curl -fsS -H 'Content-Type: application/json' --data-binary @- "$BASE_URL/api/v1/auth/login" \
+            | python3 -c 'import json, sys; print(json.load(sys.stdin)["session_token"])')"
+          devices_api="$(curl -fsS -H "Authorization: Bearer $token" "$BASE_URL/api/v1/devices" \
+            | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["devices"]))')"
+          if [ "$devices_api" != "$owned_before" ] || [ "$devices_api" -lt 1 ]; then
+            echo "::error::expected $owned_before device(s) from GET /api/v1/devices, got $devices_api"
+            exit 1
+          fi
+          echo "data created before the restart is still served: $devices_api device(s), $owners_before owner(s)"
+
+      - name: Dump Docker Compose logs
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
   firmware-host:
     name: Firmware host checks
     runs-on: ubuntu-latest

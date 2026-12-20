@@ -1,6 +1,6 @@
 defmodule PetTracker.DB.Telemetry do
   @moduledoc """
-  Telemetry rows. SQL identical to `backend/src/pet_tracker/db/telemetry.gleam`.
+  Telemetry rows: ingestion writes and the dashboard reads. SQL identical to `backend/src/pet_tracker/db/telemetry.gleam`.
 
   PostGIS points are built as `ST_MakePoint(longitude, latitude)`.
   """
@@ -53,6 +53,50 @@ defmodule PetTracker.DB.Telemetry do
       result ->
         with {:ok, row} <- DB.one(result, :conflict), do: {:ok, decode(row)}
     end
+  end
+
+  @doc "The newest point of a device, or `:not_found` when it has none."
+  @spec latest(String.t()) :: {:ok, Telemetry.t()} | {:error, DB.error()}
+  def latest(device_id) do
+    sql = """
+    SELECT device_id::text, recorded_at, received_at, latitude, longitude,
+                altitude_m, accuracy_m, speed_mps, battery_pct, signal_rssi
+         FROM telemetry
+         WHERE device_id = $1
+         ORDER BY recorded_at DESC
+         LIMIT 1\
+    """
+
+    with {:ok, row} <- DB.one(DB.query(sql, [DB.uuid_param(device_id)]), :not_found),
+         do: {:ok, decode(row)}
+  end
+
+  @doc """
+  Points of a device in chronological order, filtered by an inclusive
+  `[from, to]` range. Missing bounds are open-ended.
+  """
+  @spec history(String.t(), PetTracker.Domain.QueryParams.history_query()) ::
+          {:ok, [Telemetry.t()]} | {:error, DB.error()}
+  def history(device_id, query) do
+    sql = """
+    SELECT device_id::text, recorded_at, received_at, latitude, longitude,
+                altitude_m, accuracy_m, speed_mps, battery_pct, signal_rssi
+         FROM telemetry
+         WHERE device_id = $1
+           AND recorded_at >= COALESCE($2::timestamptz, '-infinity'::timestamptz)
+           AND recorded_at <= COALESCE($3::timestamptz, 'infinity'::timestamptz)
+         ORDER BY recorded_at ASC
+         LIMIT $4\
+    """
+
+    params = [
+      DB.uuid_param(device_id),
+      DB.timestamp_param(query.from),
+      DB.timestamp_param(query.to),
+      query.limit
+    ]
+
+    DB.all(DB.query(sql, params), &decode/1)
   end
 
   defp decode([

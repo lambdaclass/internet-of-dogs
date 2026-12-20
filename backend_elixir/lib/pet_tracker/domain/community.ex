@@ -1,9 +1,16 @@
 defmodule PetTracker.Domain.Community do
   @moduledoc """
-  The materialized community-map projection of a device
-  (`devices.community_*`), recomputed by telemetry ingestion. A port of the
-  projection half of `pet_tracker/domain/community.gleam`; the read path
-  (`GET /api/v1/community/pets`) arrives in a later PR.
+  The community pet map: what other owners may see of a device. A port of
+  `pet_tracker/domain/community.gleam`.
+
+  What other owners see is a *materialized projection*: telemetry ingestion
+  and the sharing and lost endpoints compute it with `project_for_storage/1`
+  and store it in `devices.community_*`. The community read path
+  (`GET /api/v1/community/pets`) selects and filters only those columns and
+  decodes them straight into a `t:pet/0`, so its spatial filters and `LIMIT`
+  can only ever reveal what the map itself shows, and private device data
+  (hardware id, battery, configuration, safe zones, history, the real
+  location) cannot leak through it by construction.
 
   | `map_visibility` | Visible to other owners |
   | --- | --- |
@@ -18,7 +25,7 @@ defmodule PetTracker.Domain.Community do
   `k_loc = HMAC-SHA256(SECRET_KEY_BASE, "community-location-v1")`.
   """
 
-  alias PetTracker.Domain.{Sharing, Time, Validation}
+  alias PetTracker.Domain.{Sharing, Time, Uuid, Validation}
 
   @approximate_radius_m 150
   @metres_per_degree 111_320.0
@@ -26,8 +33,43 @@ defmodule PetTracker.Domain.Community do
   @jitter_radius_m 40.0
   # Longitude cells stop shrinking near the poles.
   @min_cos_latitude 0.1
+  # Mean Earth radius, the same sphere PostGIS uses for
+  # `ST_DWithin(..., use_spheroid => false)`.
+  @earth_radius_m 6_371_008.8
   @location_key_label "community-location-v1"
 
+  @typedoc """
+  What another owner sees of a pet (Gleam `CommunityPet`).
+
+  - `owner_handle`: the owner's optional public handle; `nil` shows only the
+    pet name.
+  - `status`: `"lost"` while the pet is reported lost, else `"community"`
+    (`status/1`).
+  - `approximate_radius_m`: `150` for approximate positions, `nil` for exact
+    ones.
+  """
+  @type pet :: %{
+          pet_id: Uuid.t(),
+          name: String.t(),
+          owner_handle: String.t() | nil,
+          status: String.t(),
+          is_lost: boolean(),
+          latitude: float(),
+          longitude: float(),
+          is_approximate: boolean(),
+          approximate_radius_m: integer() | nil,
+          recorded_at: Time.t()
+        }
+
+  @typedoc """
+  How a write changed what other owners see of a pet (Gleam
+  `CommunityDiff`): it appeared on or changed on the community map
+  (`{:published, pet}`), it left the map (`:removed`), or nothing other
+  owners see changed and nothing is published (`:unchanged`).
+  """
+  @type diff :: {:published, pet()} | :removed | :unchanged
+
+  @typedoc "The newest stored fix of a device (`devices.last_*`); it never reaches another owner."
   @type last_location :: %{latitude: float(), longitude: float(), recorded_at: Time.t()}
 
   @type projection :: %{
@@ -186,4 +228,54 @@ defmodule PetTracker.Domain.Community do
   defp wrap_longitude(longitude) when longitude > 180.0, do: longitude - 360.0
   defp wrap_longitude(longitude) when longitude < -180.0, do: longitude + 360.0
   defp wrap_longitude(longitude), do: longitude
+
+  defp radians(degrees), do: degrees * :math.pi() / 180.0
+
+  @doc """
+  Great-circle distance in metres between two `{latitude, longitude}` points,
+  on the same sphere as `ST_DWithin(..., use_spheroid => false)`.
+  """
+  @spec distance_m({float(), float()}, {float(), float()}) :: float()
+  def distance_m({from_lat, from_lng}, {to_lat, to_lng}) do
+    lat1 = radians(from_lat)
+    lat2 = radians(to_lat)
+    dlat = lat2 - lat1
+    dlng = radians(to_lng - from_lng)
+    s1 = :math.sin(dlat / 2.0)
+    s2 = :math.sin(dlng / 2.0)
+    h = s1 * s1 + :math.cos(lat1) * :math.cos(lat2) * s2 * s2
+    # `float.min(h, 1.0)`.
+    capped = if h < 1.0, do: h, else: 1.0
+    2.0 * @earth_radius_m * :math.asin(square_root_or_zero(capped))
+  end
+
+  # `result.unwrap(float.square_root(x), 0.0)`: gleam_stdlib computes
+  # `math:pow(x, 0.5)` (not `math:sqrt/1`, which differs in the last bit) and
+  # fails for negative input.
+  defp square_root_or_zero(x) when x < 0.0, do: 0.0
+  defp square_root_or_zero(x), do: :math.pow(x, 0.5)
+
+  # JSON -------------------------------------------------------------------
+
+  @doc "`\"lost\"` or `\"community\"`, as `t:pet/0`'s `status` reports it."
+  @spec status(boolean()) :: String.t()
+  def status(true), do: "lost"
+  def status(false), do: "community"
+
+  @doc "A community pet as JSON, in the Gleam key order."
+  @spec to_json(pet()) :: Jason.OrderedObject.t()
+  def to_json(pet) do
+    Jason.OrderedObject.new([
+      {"pet_id", pet.pet_id},
+      {"name", pet.name},
+      {"owner_handle", pet.owner_handle},
+      {"status", pet.status},
+      {"is_lost", pet.is_lost},
+      {"latitude", pet.latitude},
+      {"longitude", pet.longitude},
+      {"is_approximate", pet.is_approximate},
+      {"approximate_radius_m", pet.approximate_radius_m},
+      {"recorded_at", Time.to_rfc3339(pet.recorded_at)}
+    ])
+  end
 end

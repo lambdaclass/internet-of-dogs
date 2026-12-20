@@ -34,26 +34,66 @@ defmodule PetTrackerWeb.JsonBody do
   def read(conn, decoder, opts \\ []) do
     max_body_bytes = Keyword.get(opts, :max_body_bytes, @max_body_bytes)
 
-    with :ok <- check_content_type(conn),
-         {:ok, body, conn} <- read_all(conn, max_body_bytes),
-         {:ok, json} <- parse(body),
+    with :ok <- check_content_type(conn) do
+      case read_all(conn, max_body_bytes) do
+        {:ok, body, conn} -> decode(conn, body, decoder)
+        {:too_large, _conn} = error -> {:halt, error_response(conn, error)}
+      end
+    else
+      error -> {:halt, error_response(conn, error)}
+    end
+  end
+
+  # Errors after the body was read answer with the `conn` that read it, so
+  # the adapter knows the body is consumed.
+  defp decode(conn, body, decoder) do
+    with {:ok, json} <- parse(body),
          {:ok, value} <- decoder.(json) do
       {:ok, conn, value}
     else
-      :unsupported_media_type ->
-        {:halt,
-         conn
-         |> put_resp_header("accept", @expected_content_type)
-         |> Responses.error(415, "Unsupported media type")}
+      error -> {:halt, error_response(conn, error)}
+    end
+  end
 
-      {:too_large, conn} ->
-        {:halt, Responses.error(conn, 413, "Request body is too large")}
+  defp error_response(conn, :unsupported_media_type) do
+    conn
+    |> put_resp_header("accept", @expected_content_type)
+    |> Responses.error(415, "Unsupported media type")
+  end
 
-      :invalid_json ->
-        {:halt, Responses.bad_request(conn, "Request body must be valid JSON")}
+  defp error_response(_conn, {:too_large, conn}),
+    do: Responses.error(conn, 413, "Request body is too large")
 
-      {:error, decode_error} ->
-        {:halt, Responses.bad_request(conn, Decode.describe(decode_error))}
+  defp error_response(conn, :invalid_json),
+    do: Responses.bad_request(conn, "Request body must be valid JSON")
+
+  defp error_response(conn, {:error, decode_error}),
+    do: Responses.bad_request(conn, Decode.describe(decode_error))
+
+  @doc """
+  Like `read/3`, for endpoints whose body is optional (`web.optional_json`):
+  the body is read first (`413` when too large); an empty body, with any or
+  no content type, continues with `empty`; a non-empty body must then pass
+  the `Content-Type` (`415`), JSON (`400`) and decoder (`400`) checks.
+  """
+  @spec read_optional(Plug.Conn.t(), (term() -> Decode.result(value)), value, keyword()) ::
+          {:ok, Plug.Conn.t(), value} | {:halt, Plug.Conn.t()}
+        when value: var
+  def read_optional(conn, decoder, empty, opts \\ []) do
+    max_body_bytes = Keyword.get(opts, :max_body_bytes, @max_body_bytes)
+
+    case read_all(conn, max_body_bytes) do
+      {:ok, "", conn} ->
+        {:ok, conn, empty}
+
+      {:ok, body, conn} ->
+        case check_content_type(conn) do
+          :ok -> decode(conn, body, decoder)
+          error -> {:halt, error_response(conn, error)}
+        end
+
+      {:too_large, _conn} = error ->
+        {:halt, error_response(conn, error)}
     end
   end
 

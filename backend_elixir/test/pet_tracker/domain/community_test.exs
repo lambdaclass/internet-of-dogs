@@ -5,22 +5,16 @@ defmodule PetTracker.Domain.CommunityTest do
   Gleam's `==` compiles to `=:=` and its `!=` to `/=`, so `==` assertions are
   ported as `===` and `!=` assertions as `!=`.
 
-  Not ported: `to_json_has_only_public_fields_test` (`CommunityPet`,
-  `community.status` and `community.to_json` belong to the community read
-  path, which arrives in a later PR). `community.distance_m` is not ported
-  either; the assertions that use it go through `distance_m/2` below, a copy
-  of the Gleam function.
+  Every Gleam test is ported. `to_json key order` and the tests under "Parity
+  with the Gleam implementation" are extra: they pin the key order of
+  `community.to_json` and outputs produced by the Gleam code.
   """
 
   use ExUnit.Case, async: true
 
-  alias PetTracker.Domain.{Community, Time, Uuid}
+  alias PetTracker.Domain.{Community, Decode, Time, Uuid}
 
   @secret "test-secret-key-base-0123456789abcdef0123456789"
-
-  # Mean Earth radius, the same sphere PostGIS uses for
-  # `ST_DWithin(..., use_spheroid => false)` (`community.earth_radius_m`).
-  @earth_radius_m 6_371_008.8
 
   defp id(raw) do
     {:ok, id} = Uuid.parse(raw)
@@ -30,6 +24,8 @@ defmodule PetTracker.Domain.CommunityTest do
   defp owner_a, do: id("0f8fad5b-d9cb-469f-a165-70867728950e")
 
   defp owner_b, do: id("7c9e6679-7425-40de-944b-e07fc1f90ae7")
+
+  defp device_a, do: id("16fd2706-8baf-433b-82eb-8c7fada847da")
 
   # 2026-01-01T00:00:00Z plus `seconds`.
   defp at(seconds), do: Time.from_unix_seconds(1_767_225_600 + seconds)
@@ -160,7 +156,10 @@ defmodule PetTracker.Domain.CommunityTest do
     assert projection.recorded_at === at(30)
     assert {projection.latitude, projection.longitude} != {-34.6037, -58.3816}
 
-    assert distance_m({-34.6037, -58.3816}, {projection.latitude, projection.longitude}) <=
+    assert Community.distance_m(
+             {-34.6037, -58.3816},
+             {projection.latitude, projection.longitude}
+           ) <=
              150.0
   end
 
@@ -334,7 +333,7 @@ defmodule PetTracker.Domain.CommunityTest do
 
     for {latitude, longitude} = fix <- fixes, owner_id <- [owner_a(), owner_b()] do
       projection = approximate(owner_id, latitude, longitude, 0)
-      distance = distance_m(fix, {projection.latitude, projection.longitude})
+      distance = Community.distance_m(fix, {projection.latitude, projection.longitude})
       assert distance <= 150.0, inspect({fix, distance})
       assert projection.latitude >= -90.0 and projection.latitude <= 90.0
       assert projection.longitude >= -180.0 and projection.longitude <= 180.0
@@ -400,14 +399,11 @@ defmodule PetTracker.Domain.CommunityTest do
 
   # Spatial helpers -------------------------------------------------------------------
 
-  # `community.distance_m` is not ported (only the read path needs it); this
-  # checks that the test-local copy below behaves like the Gleam function, so
-  # the 150 m bounds above mean what they mean in the Gleam suite.
   test "distance" do
     # One degree of latitude on the PostGIS sphere.
-    degree = distance_m({0.0, 0.0}, {1.0, 0.0})
+    degree = Community.distance_m({0.0, 0.0}, {1.0, 0.0})
     assert abs(degree - 111_195.08) < 0.1
-    assert distance_m({10.0, 179.9999}, {10.0, -179.9999}) < 25.0
+    assert Community.distance_m({10.0, 179.9999}, {10.0, -179.9999}) < 25.0
   end
 
   test "cell" do
@@ -416,6 +412,76 @@ defmodule PetTracker.Domain.CommunityTest do
     assert column < 0
     # About 150 m north is the next row.
     assert elem(Community.cell(-34.6037 + 150.0 / 111_320.0, -58.3816), 0) === row + 1
+  end
+
+  # JSON ----------------------------------------------------------------------------
+
+  defp pet(owner_handle) do
+    %{
+      pet_id: device_a(),
+      name: "Luna",
+      owner_handle: owner_handle,
+      status: Community.status(false),
+      is_lost: false,
+      latitude: -34.6,
+      longitude: -58.38,
+      is_approximate: true,
+      approximate_radius_m: 150,
+      recorded_at: at(0)
+    }
+  end
+
+  # `json.parse(encoded, decode.at([key], decoder))`.
+  defp parse_at(encoded, key, decoder),
+    do: encoded |> Jason.decode!() |> Decode.field(key, decoder)
+
+  test "to_json has only public fields" do
+    encoded = Jason.encode!(Community.to_json(pet("Ana")))
+    assert %{} = fields = Jason.decode!(encoded)
+
+    assert fields |> Map.keys() |> Enum.sort() === [
+             "approximate_radius_m",
+             "is_approximate",
+             "is_lost",
+             "latitude",
+             "longitude",
+             "name",
+             "owner_handle",
+             "pet_id",
+             "recorded_at",
+             "status"
+           ]
+
+    assert parse_at(encoded, "approximate_radius_m", &Decode.int/1) === {:ok, 150}
+    assert parse_at(encoded, "owner_handle", &Decode.string/1) === {:ok, "Ana"}
+    assert parse_at(encoded, "status", &Decode.string/1) === {:ok, "community"}
+
+    exact = %{
+      pet(nil)
+      | status: Community.status(true),
+        is_lost: true,
+        is_approximate: false,
+        approximate_radius_m: nil
+    }
+
+    encoded = Jason.encode!(Community.to_json(exact))
+
+    assert parse_at(encoded, "approximate_radius_m", Decode.optional(&Decode.int/1)) ===
+             {:ok, nil}
+
+    assert parse_at(encoded, "owner_handle", Decode.optional(&Decode.string/1)) === {:ok, nil}
+    assert parse_at(encoded, "status", &Decode.string/1) === {:ok, "lost"}
+    refute String.contains?(encoded, "display_name")
+  end
+
+  # Not in the Gleam suite, whose decoders ignore key order: the key order of
+  # `community.to_json`.
+  test "to_json key order" do
+    assert Jason.encode!(Community.to_json(pet("Ana"))) ===
+             ~s({"pet_id":"16fd2706-8baf-433b-82eb-8c7fada847da","name":"Luna",) <>
+               ~s("owner_handle":"Ana","status":"community","is_lost":false,"latitude":-34.6,) <>
+               ~s("longitude":-58.38,"is_approximate":true,"approximate_radius_m":150,) <>
+               ~s("recorded_at":"2026-01-01T00:00:00Z"})
   end
 
   # Parity with the Gleam implementation ----------------------------------------------
@@ -492,28 +558,4 @@ defmodule PetTracker.Domain.CommunityTest do
 
   # `gleam/float.max`.
   defp float_max(a, b), do: if(a > b, do: a, else: b)
-
-  # `gleam/float.min`.
-  defp float_min(a, b), do: if(a < b, do: a, else: b)
-
-  defp radians(degrees), do: degrees * :math.pi() / 180.0
-
-  # `result.unwrap(float.square_root(x), 0.0)`: gleam_stdlib computes
-  # `math:pow(x, 0.5)` and fails for negative input.
-  defp square_root_or_zero(x) when x < 0.0, do: 0.0
-  defp square_root_or_zero(x), do: :math.pow(x, 0.5)
-
-  # A copy of the Gleam `community.distance_m`: the great-circle distance in
-  # metres between two `{latitude, longitude}` points.
-  defp distance_m({from_lat, from_lng}, {to_lat, to_lng}) do
-    lat1 = radians(from_lat)
-    lat2 = radians(to_lat)
-    dlat = lat2 - lat1
-    dlng = radians(to_lng - from_lng)
-    s1 = :math.sin(dlat / 2.0)
-    s2 = :math.sin(dlng / 2.0)
-    h = s1 * s1 + :math.cos(lat1) * :math.cos(lat2) * s2 * s2
-    root = square_root_or_zero(float_min(h, 1.0))
-    2.0 * @earth_radius_m * :math.asin(root)
-  end
 end

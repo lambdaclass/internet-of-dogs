@@ -1,16 +1,28 @@
 defmodule PetTrackerWeb.TelemetryController do
   @moduledoc """
-  Collar uploads: `POST /api/v1/telemetry` and `POST /api/v1/telemetry/batch`
-  (sections 3.1 and 3.2 of `protocol/README.md`), a port of
-  `backend/src/pet_tracker/handlers/telemetry.gleam`.
+  Collar uploads, `POST /api/v1/telemetry` and `POST /api/v1/telemetry/batch`
+  (sections 3.1 and 3.2 of `protocol/README.md`), and the owner's reads of
+  them, `GET /api/v1/devices/:id/latest` and `GET /api/v1/devices/:id/history`.
+  A port of `backend/src/pet_tracker/handlers/telemetry.gleam`.
   """
 
   use Phoenix.Controller, formats: [:json]
 
-  alias PetTracker.{Context, Ingest}
-  alias PetTracker.Domain.{Alert, DeviceConfig, DeviceToken, Telemetry, TelemetryBatch, Time}
+  alias PetTracker.{Context, Events, Ingest}
+  alias PetTracker.DB.Telemetry, as: TelemetryDB
+
+  alias PetTracker.Domain.{
+    Alert,
+    DeviceConfig,
+    DeviceToken,
+    QueryParams,
+    Telemetry,
+    TelemetryBatch,
+    Time
+  }
+
   alias PetTracker.Domain.Geofence
-  alias PetTrackerWeb.{JsonBody, Responses}
+  alias PetTrackerWeb.{Auth, Guards, JsonBody, Responses}
 
   @doc "`POST /api/v1/telemetry`"
   def create(conn, _params) do
@@ -22,6 +34,8 @@ defmodule PetTrackerWeb.TelemetryController do
 
       case outcome.accepted do
         [ingested | _] ->
+          # The transaction has committed, so the point is safe to broadcast.
+          publish(outcome, point.device_id)
           Responses.json(conn, 201, ordered(Ingest.to_json_fields(ingested) ++ [config]))
 
         [] ->
@@ -65,6 +79,8 @@ defmodule PetTrackerWeb.TelemetryController do
           )
 
         newest ->
+          publish(outcome, batch.device_id)
+
           Responses.json(
             conn,
             201,
@@ -86,6 +102,22 @@ defmodule PetTrackerWeb.TelemetryController do
     else
       {:halt, conn} -> conn
     end
+  end
+
+  # Broadcast a committed upload: one private `telemetry` event per stored
+  # point (oldest first, so live clients draw the trail and alerts in order)
+  # to the device's owner, then the community event, if the upload changed
+  # what other owners see (`community_pet_updated` with the stored, sanitized
+  # projection, or `community_pet_removed`). A non-lost pet that stays in its
+  # cell publishes no community event at all. Devices without an owner
+  # publish nothing. (Waking the alert delivery worker arrives with it in
+  # PR 3; the deliveries are already enqueued by the same transaction.)
+  defp publish(%{owner_id: nil}, _device_id), do: :ok
+
+  defp publish(outcome, device_id) do
+    owner_id = outcome.owner_id
+    Enum.each(outcome.accepted, &Events.publish({:telemetry_ingested, owner_id, &1}))
+    Events.publish_community(owner_id, device_id, outcome.community)
   end
 
   defp validate(_conn, {:ok, value}), do: {:ok, value}
@@ -128,6 +160,52 @@ defmodule PetTrackerWeb.TelemetryController do
 
   def ingest_error_response(conn, {:database, error}), do: Responses.database_error(conn, error)
   def ingest_error_response(conn, other), do: Responses.database_error(conn, other)
+
+  @doc "`GET /api/v1/devices/:id/latest`"
+  def latest(conn, %{"id" => raw_id}) do
+    with {:ok, owner} <- Auth.require_owner(conn),
+         {:ok, device_id} <- Guards.uuid(conn, raw_id, "Device id"),
+         {:ok, _device} <- Guards.owned_device(conn, owner, device_id) do
+      case TelemetryDB.latest(device_id) do
+        {:ok, point} ->
+          Responses.json(conn, 200, ordered([{"telemetry", Telemetry.to_json(point)}]))
+
+        {:error, :not_found} ->
+          Responses.not_found(conn, "No telemetry found for device")
+
+        {:error, error} ->
+          Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc "`GET /api/v1/devices/:id/history?from=&to=&limit=`"
+  def history(conn, %{"id" => raw_id}) do
+    with {:ok, owner} <- Auth.require_owner(conn),
+         {:ok, device_id} <- Guards.uuid(conn, raw_id, "Device id"),
+         {:ok, query} <- Guards.valid(conn, QueryParams.parse_history(Guards.query_params(conn))),
+         {:ok, _device} <- Guards.owned_device(conn, owner, device_id) do
+      case TelemetryDB.history(device_id, query) do
+        {:ok, points} ->
+          Responses.json(
+            conn,
+            200,
+            ordered([
+              {"device_id", device_id},
+              {"count", length(points)},
+              {"points", Enum.map(points, &Telemetry.to_json/1)}
+            ])
+          )
+
+        {:error, error} ->
+          Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
 
   defp ordered(pairs), do: Jason.OrderedObject.new(pairs)
 end

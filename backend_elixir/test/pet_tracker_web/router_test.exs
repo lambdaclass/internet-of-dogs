@@ -14,6 +14,9 @@ defmodule PetTrackerWeb.RouterTest do
   @endpoint PetTrackerWeb.Endpoint
 
   @device "0f8fad5b-d9cb-469f-a165-70867728950e"
+  @other "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+  @base "/api/v1/devices/" <> @device
+  @session_cookie {"cookie", "pt_session=pts_" <> String.duplicate("a", 64)}
   @json "application/json; charset=utf-8"
 
   defp send_json(method, path, body) do
@@ -25,6 +28,68 @@ defmodule PetTrackerWeb.RouterTest do
   defp error_message(conn) do
     assert get_resp_header(conn, "content-type") == [@json]
     Jason.decode!(conn.resp_body)["error"]
+  end
+
+  # A request with these headers; POST and PATCH carry an empty JSON object,
+  # like the Gleam router tests. `put_req_header/3` refuses `host` (Plug.Test
+  # sets `conn.host` instead), but Bandit passes the `Host` header through in
+  # `req_headers`, which is what the same-origin check reads.
+  defp send_request(method, path, headers \\ []) do
+    conn =
+      Enum.reduce(headers, build_conn(), fn
+        {"host", v}, conn -> %{conn | req_headers: [{"host", v} | conn.req_headers]}
+        {k, v}, conn -> put_req_header(conn, k, v)
+      end)
+
+    if method in [:post, :patch] do
+      conn
+      |> put_req_header("content-type", "application/json")
+      |> dispatch(@endpoint, method, path, "{}")
+    else
+      dispatch(conn, @endpoint, method, path)
+    end
+  end
+
+  defp assert_unauthorized(method, path, headers) do
+    label = "#{method} #{path} #{inspect(headers)}"
+    conn = send_request(method, path, headers)
+    assert conn.status == 401, label
+    assert error_message(conn) == "Authentication required", label
+    assert get_resp_header(conn, "www-authenticate") == ["Bearer"], label
+  end
+
+  # Every route that requires an owner session. (The alert delivery routes
+  # of the Gleam list arrive in PR 3.)
+  defp owner_routes do
+    [
+      {:get, "/api/v1/devices"},
+      {:post, "/api/v1/devices"},
+      {:get, @base},
+      {:delete, @base},
+      {:get, @base <> "/safe-zones"},
+      {:post, @base <> "/safe-zones"},
+      {:patch, @base <> "/safe-zones/" <> @other},
+      {:delete, @base <> "/safe-zones/" <> @other},
+      {:get, @base <> "/config"},
+      {:patch, @base <> "/config"},
+      {:patch, @base <> "/sharing"},
+      {:post, @base <> "/lost"},
+      {:delete, @base <> "/lost"},
+      {:post, @base <> "/rotate-token"},
+      {:get, @base <> "/latest"},
+      {:get, @base <> "/history"},
+      {:get, @base <> "/alerts"},
+      {:post, @base <> "/alerts/" <> @other <> "/ack"},
+      # A malformed id is not even validated before authentication.
+      {:get, "/api/v1/devices/not-a-uuid"},
+      {:get, "/api/v1/community/pets"},
+      # Neither are query parameters.
+      {:get, "/api/v1/community/pets?limit=nope"},
+      {:get, @base <> "/history?limit=0"},
+      {:post, "/api/v1/auth/logout"},
+      {:get, "/api/v1/auth/me"},
+      {:patch, "/api/v1/auth/me"}
+    ]
   end
 
   defp point(fields \\ %{}) do
@@ -94,6 +159,227 @@ defmodule PetTrackerWeb.RouterTest do
   test "responses carry no default cache-control header" do
     assert get_resp_header(get(build_conn(), "/health"), "cache-control") == []
     assert get_resp_header(get(build_conn(), "/nope"), "cache-control") == []
+  end
+
+  test "the dashboard routes answer 405 with their allow header for other methods" do
+    for {path, methods, allow} <- [
+          {"/api/v1/auth/register", [:get, :put, :patch, :delete, :head], "POST"},
+          {"/api/v1/auth/login", [:get, :put, :patch, :delete], "POST"},
+          {"/api/v1/auth/logout", [:get, :put, :patch, :delete], "POST"},
+          {"/api/v1/auth/me", [:post, :put, :delete], "GET, PATCH"},
+          {"/api/v1/auth/demo-accounts", [:post, :put, :patch, :delete], "GET"},
+          {"/api/v1/community/pets", [:post, :put, :patch, :delete], "GET"},
+          {"/api/v1/devices", [:put, :patch, :delete], "GET, POST"},
+          {@base, [:post, :put, :patch], "DELETE, GET"},
+          {"/api/v1/devices/not-a-uuid", [:post], "DELETE, GET"},
+          {@base <> "/safe-zones", [:put, :patch, :delete], "GET, POST"},
+          {@base <> "/safe-zones/" <> @other, [:get, :post, :put], "DELETE, PATCH"},
+          {@base <> "/config", [:post, :put, :delete], "GET, PATCH"},
+          {@base <> "/sharing", [:get, :post, :put, :delete], "PATCH"},
+          {@base <> "/lost", [:get, :put, :patch], "DELETE, POST"},
+          {@base <> "/rotate-token", [:get, :put, :patch, :delete], "POST"},
+          {@base <> "/latest", [:post, :put, :patch, :delete], "GET"},
+          {@base <> "/history", [:post, :put, :patch, :delete], "GET"},
+          {@base <> "/alerts", [:post, :put, :patch, :delete], "GET"},
+          {@base <> "/alerts/" <> @other <> "/ack", [:get, :put, :patch, :delete], "POST"}
+        ],
+        method <- methods do
+      label = "#{method} #{path}"
+      # Even with a session: the method is checked first.
+      conn = send_request(method, path, [@session_cookie])
+      assert conn.status == 405, label
+      assert get_resp_header(conn, "allow") == [allow], label
+      if method != :head, do: assert(error_message(conn) == "Method not allowed", label)
+    end
+  end
+
+  test "the PR 3 delivery routes and other unknown API paths are 404" do
+    for path <- [
+          "/api/v1/devices/" <> @device <> "/nope",
+          "/api/v1/devices/" <> @device <> "/alerts/" <> @other,
+          "/api/v1/auth"
+        ] do
+      conn = send_request(:get, path)
+      assert conn.status == 404, path
+      assert error_message(conn) == "Not found", path
+    end
+  end
+
+  # Owner sessions ----------------------------------------------------------------
+  # Unit tests start no database, so a request that reached it would crash
+  # with a 500 instead of the 401/403/404 asserted here.
+
+  test "owner routes require a session" do
+    for {method, path} <- owner_routes(), do: assert_unauthorized(method, path, [])
+  end
+
+  test "collar tokens are not owner sessions" do
+    collar = "ptk_" <> String.duplicate("a", 64)
+
+    for {method, path} <- owner_routes(),
+        headers <- [
+          [{"authorization", "Bearer " <> collar}],
+          [{"x-device-token", collar}],
+          [{"cookie", "pt_session=" <> collar}]
+        ] do
+      assert_unauthorized(method, path, headers)
+    end
+  end
+
+  test "malformed session tokens are rejected" do
+    for token <- [
+          "pts_",
+          "pts_" <> String.duplicate("a", 63),
+          "pts_" <> String.duplicate("Z", 64),
+          "pts_" <> String.duplicate("a", 65)
+        ],
+        headers <- [
+          [{"authorization", "Bearer " <> token}],
+          [{"cookie", "pt_session=" <> token}]
+        ] do
+      assert_unauthorized(:get, "/api/v1/devices", headers)
+    end
+  end
+
+  test "cookie sessions reject cross-origin writes" do
+    # Checked before the session is looked up, so no database is needed.
+    conn = send_request(:delete, @base, [@session_cookie, {"origin", "https://evil.example"}])
+    assert conn.status == 403
+    assert error_message(conn) == "Cross-origin request rejected"
+
+    conn = send_request(:post, "/api/v1/auth/logout", [@session_cookie, {"origin", "null"}])
+    assert conn.status == 403
+
+    for {method, path} <- owner_routes(), method != :get do
+      conn =
+        send_request(method, path, [
+          @session_cookie,
+          {"origin", "http://localhost:3000"},
+          {"host", "localhost:8080"}
+        ])
+
+      assert conn.status == 403, path
+      assert error_message(conn) == "Cross-origin request rejected", path
+    end
+
+    # Bearer tokens are not sent by browsers on their own, so the origin
+    # does not matter for them: the session lookup is reached (and crashes,
+    # as no database runs).
+    assert_error_sent(500, fn ->
+      send_request(:delete, @base, [
+        {"authorization", "Bearer pts_" <> String.duplicate("a", 64)},
+        {"origin", "https://evil.example"}
+      ])
+    end)
+  end
+
+  test "public routes need no session" do
+    # Collar telemetry keeps its own authentication: a malformed body is
+    # rejected as such, not with an owner 401.
+    assert send_request(:post, "/api/v1/telemetry").status == 400
+    assert send_request(:post, "/api/v1/telemetry/batch").status == 400
+
+    # Registration and login validate before touching the database.
+    conn = send_request(:post, "/api/v1/auth/register")
+    assert conn.status == 400
+    assert error_message(conn) == "Missing required field: email"
+
+    # A password outside the length rules can never match an account.
+    conn = send_json(:post, "/api/v1/auth/login", ~s({"email":"ana@example.com","password":"x"}))
+    assert conn.status == 401
+    assert error_message(conn) == "Invalid email or password"
+    assert get_resp_header(conn, "www-authenticate") == []
+
+    # The live map stays public.
+    assert send_request(:get, "/").status == 200
+  end
+
+  test "registration and login bodies are validated before the database" do
+    cases = [
+      {"/api/v1/auth/register", ~s({"email":"ana@example.com"}),
+       "Missing required field: password"},
+      {"/api/v1/auth/register", ~s({"email":"ana@example.com","password":"long enough pw"}),
+       "Missing required field: display_name"},
+      {"/api/v1/auth/register",
+       ~s({"email":"not-an-email","password":"long enough pw","display_name":"Ana"}),
+       "email must be a valid email address"},
+      {"/api/v1/auth/register",
+       ~s({"email":"ana@example.com","password":"short","display_name":"Ana"}),
+       "password must be between 8 and 128 bytes long"},
+      {"/api/v1/auth/login", ~s({"email":1}),
+       "Invalid field email: expected string, got integer"},
+      {"/api/v1/auth/login", "[]", "Request body must be a JSON object"}
+    ]
+
+    for {path, body, message} <- cases do
+      conn = send_json(:post, path, body)
+      assert conn.status == 400, body
+      assert error_message(conn) == message, body
+    end
+  end
+
+  test "demo accounts are hidden outside demo mode" do
+    # `DEMO_MODE` is off in tests and no database runs: a 404 (rather than a
+    # crash) shows the handler never queried it. Neither a session nor HEAD
+    # changes that.
+    conn = send_request(:get, "/api/v1/auth/demo-accounts")
+    assert conn.status == 404
+    assert error_message(conn) == "Not found"
+    assert send_request(:get, "/api/v1/auth/demo-accounts", [@session_cookie]).status == 404
+    assert send_request(:head, "/api/v1/auth/demo-accounts").status == 404
+  end
+
+  test "demo accounts reject other methods" do
+    conn = send_request(:post, "/api/v1/auth/demo-accounts")
+    assert conn.status == 405
+    assert get_resp_header(conn, "allow") == ["GET"]
+    assert error_message(conn) == "Method not allowed"
+  end
+
+  # Live-update WebSockets: the checks before the upgrade --------------------------
+
+  test "WebSocket routes accept only GET, before any other check" do
+    for path <- ["/api/v1/ws", @base <> "/ws", "/api/v1/devices/not-a-uuid/ws"],
+        method <- [:post, :put, :patch, :delete, :options, :head] do
+      label = "#{method} #{path}"
+      # A cross-origin request without a session: the method still comes first.
+      conn = send_request(method, path, [{"origin", "https://evil.example"}])
+      assert conn.status == 405, label
+      assert get_resp_header(conn, "allow") == ["GET"], label
+      if method != :head, do: assert(error_message(conn) == "Method not allowed", label)
+    end
+  end
+
+  test "WebSocket handshakes must be same-origin" do
+    for path <- ["/api/v1/ws", @base <> "/ws", "/api/v1/devices/not-a-uuid/ws"],
+        origin <- ["https://evil.example", "null", "http://localhost:3000"] do
+      # Checked before the session, so a valid-looking cookie changes nothing.
+      conn =
+        send_request(:get, path, [
+          @session_cookie,
+          {"origin", origin},
+          {"host", "localhost:8080"},
+          {"upgrade", "websocket"}
+        ])
+
+      assert conn.status == 403, "#{path} #{origin}"
+      assert error_message(conn) == "Cross-origin WebSocket connections are not allowed"
+    end
+  end
+
+  test "WebSocket handshakes require an owner session" do
+    collar = "ptk_" <> String.duplicate("a", 64)
+
+    for path <- ["/api/v1/ws", @base <> "/ws", "/api/v1/devices/not-a-uuid/ws"],
+        headers <- [
+          [],
+          [{"upgrade", "websocket"}],
+          [{"origin", "http://localhost:8080"}, {"host", "localhost:8080"}],
+          [{"authorization", "Bearer " <> collar}],
+          [{"cookie", "pt_session=pts_"}]
+        ] do
+      assert_unauthorized(:get, path, headers)
+    end
   end
 
   # Health ------------------------------------------------------------------------

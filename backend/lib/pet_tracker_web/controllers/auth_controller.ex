@@ -16,13 +16,20 @@ defmodule PetTrackerWeb.AuthController do
 
   @invalid_credentials "Invalid email or password"
 
-  @doc "`POST /api/v1/auth/register`"
+  @doc """
+  `POST /api/v1/auth/register`
+
+  The new account is a platform admin only if its normalised email is in
+  `ADMIN_EMAILS`; the request body cannot choose a role (any `role` key is
+  ignored).
+  """
   def register(conn, _params) do
     with {:ok, conn, payload} <- JsonBody.read(conn, &Owner.decode_register/1),
          {:ok, new} <- Guards.valid(conn, Owner.validate_registration(payload)) do
       token = SessionToken.generate()
+      role = if Context.admin_email?(new.email), do: :admin, else: :owner
 
-      case Owners.register(new, Password.hash(new.password), SessionToken.hash(token)) do
+      case Owners.register(new, Password.hash(new.password), SessionToken.hash(token), role) do
         {:ok, created} ->
           session_response(conn, created, token, 201)
 

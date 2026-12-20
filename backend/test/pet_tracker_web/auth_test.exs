@@ -8,6 +8,8 @@ defmodule PetTrackerWeb.AuthTest do
 
   import PetTrackerWeb.Auth, only: [same_origin?: 2]
 
+  alias PetTrackerWeb.Auth
+
   test "non-browser clients are allowed" do
     assert same_origin?(nil, "localhost:8080")
     assert same_origin?(nil, nil)
@@ -53,5 +55,72 @@ defmodule PetTrackerWeb.AuthTest do
     refute same_origin?("", "localhost:8080")
     refute same_origin?("localhost:8080", "localhost:8080")
     refute same_origin?("file:///index.html", "localhost:8080")
+  end
+
+  # Platform admins ------------------------------------------------------------
+  # Unit tests run without PostgreSQL: requests that would look a session up
+  # are covered by the router tests (401/403 before the lookup) and the
+  # end-to-end checks (scripts/verify_admin.py); the role check itself is
+  # `authorize_admin/2`.
+
+  defp owner(role) do
+    %{
+      id: "a0000000-0000-4000-8000-00000000000a",
+      email: "ana@example.com",
+      display_name: "Ana",
+      created_at: 0,
+      community_handle: nil,
+      role: role
+    }
+  end
+
+  defp error_body(conn), do: Jason.decode!(conn.resp_body)
+
+  test "admins pass the role check" do
+    admin = owner(:admin)
+    conn = Plug.Test.conn(:get, "/api/v1/admin/overview")
+    assert Auth.authorize_admin(conn, admin) == {:ok, admin}
+  end
+
+  test "owners who are not admins get 403, not cacheable" do
+    conn = Plug.Test.conn(:get, "/api/v1/admin/overview")
+    assert {:halt, conn} = Auth.authorize_admin(conn, owner(:owner))
+    assert conn.state == :sent
+    assert conn.status == 403
+    assert error_body(conn) == %{"error" => "Admin access required"}
+    assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
+    assert Plug.Conn.get_resp_header(conn, "www-authenticate") == []
+  end
+
+  test "require_admin answers 401 without a session, not cacheable" do
+    for headers <- [
+          [],
+          [{"authorization", "Bearer ptk_" <> String.duplicate("a", 64)}],
+          [{"authorization", "Bearer pts_short"}],
+          [{"cookie", "pt_session=nope"}]
+        ] do
+      conn = %{Plug.Test.conn(:get, "/api/v1/admin/owners") | req_headers: headers}
+      assert {:halt, conn} = Auth.require_admin(conn), inspect(headers)
+      assert conn.status == 401
+      assert error_body(conn) == %{"error" => "Authentication required"}
+      assert Plug.Conn.get_resp_header(conn, "www-authenticate") == ["Bearer"]
+      assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
+    end
+  end
+
+  test "require_admin rejects cross-origin cookie writes before the lookup" do
+    cookie = {"cookie", "pt_session=pts_" <> String.duplicate("a", 64)}
+
+    for method <- ["POST", "PATCH", "DELETE"] do
+      conn = %{
+        Plug.Test.conn(method, "/api/v1/admin/owners/x/role")
+        | req_headers: [cookie, {"origin", "https://evil.example"}, {"host", "localhost:8080"}]
+      }
+
+      assert {:halt, conn} = Auth.require_admin(conn), method
+      assert conn.status == 403
+      assert error_body(conn) == %{"error" => "Cross-origin request rejected"}
+      assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
+    end
   end
 end

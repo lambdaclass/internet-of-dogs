@@ -115,16 +115,18 @@ defmodule PetTracker.Domain.OwnerTest do
           email: "ana@example.com",
           display_name: "Ana",
           created_at: Time.from_unix_seconds(1_767_225_600),
-          community_handle: nil
+          community_handle: nil,
+          role: :owner
         })
       )
 
     fields = Jason.decode!(encoded)
 
     assert Enum.sort(Map.keys(fields)) ===
-             ["community_handle", "created_at", "display_name", "email", "id"]
+             ["community_handle", "created_at", "display_name", "email", "id", "role"]
 
     assert Map.fetch(fields, "community_handle") === {:ok, nil}
+    assert Map.fetch(fields, "role") === {:ok, "owner"}
     refute String.contains?(encoded, "password")
   end
 
@@ -175,13 +177,15 @@ defmodule PetTracker.Domain.OwnerTest do
         Owner.demo_account_to_json(%{
           email: "sofia@demo.local",
           display_name: "Sofía",
-          pet_count: 2
+          pet_count: 2,
+          role: :owner
         })
       )
 
     fields = Jason.decode!(encoded)
-    assert Enum.sort(Map.keys(fields)) === ["display_name", "email", "pet_count"]
+    assert Enum.sort(Map.keys(fields)) === ["display_name", "email", "pet_count", "role"]
     assert Map.fetch(fields, "pet_count") === {:ok, 2}
+    assert Map.fetch(fields, "role") === {:ok, "owner"}
     refute String.contains?(encoded, "password")
     assert Owner.demo_email_suffix() === "@demo.local"
   end
@@ -202,5 +206,68 @@ defmodule PetTracker.Domain.OwnerTest do
 
     assert Owner.validate_email("ana@exa\u2028mple.com") ===
              {:error, "email must be a valid email address"}
+  end
+
+  # Platform admin roles ---------------------------------------------------------
+
+  test "roles round-trip through their strings" do
+    for role <- [:owner, :admin] do
+      assert Owner.role_from_string(Owner.role_to_string(role)) === {:ok, role}
+    end
+
+    assert Owner.role_to_string(:owner) === "owner"
+    assert Owner.role_to_string(:admin) === "admin"
+
+    for raw <- ["Admin", "ADMIN", " admin", "superuser", "", nil, 1, true] do
+      assert Owner.role_from_string(raw) === {:error, "role must be one of: owner, admin"},
+             inspect(raw)
+    end
+  end
+
+  test "admin? checks owners and roles" do
+    assert Owner.admin?(:admin)
+    refute Owner.admin?(:owner)
+    assert Owner.admin?(%{role: :admin})
+    refute Owner.admin?(%{role: :owner})
+    refute Owner.admin?(nil)
+  end
+
+  test "to json carries the role right after the community handle" do
+    {:ok, id} = Uuid.parse("a0000000-0000-4000-8000-00000000000a")
+
+    json =
+      Owner.to_json(%{
+        id: id,
+        email: "ops@example.com",
+        display_name: "Ops",
+        created_at: Time.from_unix_seconds(1_767_225_600),
+        community_handle: "Ops",
+        role: :admin
+      })
+
+    assert Enum.map(json.values, &elem(&1, 0)) ===
+             ["id", "email", "display_name", "community_handle", "role", "created_at"]
+
+    assert Jason.decode!(Jason.encode!(json))["role"] === "admin"
+
+    demo =
+      Owner.demo_account_to_json(%{
+        email: "admin@demo.local",
+        display_name: "Admin",
+        pet_count: 0,
+        role: :admin
+      })
+
+    assert Enum.map(demo.values, &elem(&1, 0)) === ["email", "display_name", "pet_count", "role"]
+    assert Jason.decode!(Jason.encode!(demo))["role"] === "admin"
+  end
+
+  test "registration ignores a role in the body" do
+    body = ~s({"email":"a@b.co","password":"12345678","display_name":"A","role":"admin"})
+
+    assert {:ok, request} = parse(body, &Owner.decode_register/1)
+    assert request === %{email: "a@b.co", password: "12345678", display_name: "A"}
+    assert {:ok, new} = Owner.validate_registration(request)
+    refute Map.has_key?(new, :role)
   end
 end

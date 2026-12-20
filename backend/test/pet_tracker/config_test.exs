@@ -46,7 +46,8 @@ defmodule PetTracker.ConfigTest do
                 delivery_retry_base_ms: 2000,
                 delivery_max_attempts: 5,
                 delivery_poll_ms: 1000,
-                allow_insecure_delivery_urls: true
+                allow_insecure_delivery_urls: true,
+                admin_emails: []
               }}
   end
 
@@ -261,5 +262,55 @@ defmodule PetTracker.ConfigTest do
              {:error, "DELIVERY_POLL_MS must be an integer between 50 and 60000, got: 60001"}
 
     assert {:error, _} = from([{"ALLOW_INSECURE_DELIVERY_URLS", "yes"}])
+  end
+
+  # Not in the Gleam suite ------------------------------------------------------
+
+  test "ADMIN_EMAILS is a trimmed, normalised, deduplicated list" do
+    {:ok, config} =
+      from([{"ADMIN_EMAILS", "  Ops@Example.com , second@example.org,ops@example.com,,"}])
+
+    assert config.admin_emails == ["ops@example.com", "second@example.org"]
+
+    {:ok, config} = from([{"ADMIN_EMAILS", "solo@example.com"}])
+    assert config.admin_emails == ["solo@example.com"]
+
+    # Duplicates keep the position of their first occurrence.
+    {:ok, config} = from([{"ADMIN_EMAILS", "b@example.com,a@example.com,B@EXAMPLE.COM"}])
+    assert config.admin_emails == ["b@example.com", "a@example.com"]
+  end
+
+  test "ADMIN_EMAILS without entries means no admins" do
+    for raw <- ["", ",", ", ", " , ,\t", "   "] do
+      assert {:ok, %Config{admin_emails: []}} = from([{"ADMIN_EMAILS", raw}]), inspect(raw)
+    end
+
+    assert {:ok, %Config{admin_emails: []}} = from([])
+  end
+
+  test "ADMIN_EMAILS rejects invalid emails" do
+    assert from([{"ADMIN_EMAILS", "ops@example.com, not-an-email"}]) ==
+             {:error, "ADMIN_EMAILS contains an invalid email: not-an-email"}
+
+    assert from([{"ADMIN_EMAILS", "ops@example"}]) ==
+             {:error, "ADMIN_EMAILS contains an invalid email: ops@example"}
+
+    assert from([{"ADMIN_EMAILS", "two words@example.com"}]) ==
+             {:error, "ADMIN_EMAILS contains an invalid email: two words@example.com"}
+
+    # Semicolons are not separators: the whole entry is one invalid email.
+    assert from([{"ADMIN_EMAILS", "a@example.com;b@example.com"}]) ==
+             {:error, "ADMIN_EMAILS contains an invalid email: a@example.com;b@example.com"}
+  end
+
+  test "ADMIN_EMAILS reaches the request context as a set" do
+    {:ok, config} = from([{"ADMIN_EMAILS", "Ops@Example.com,ops@example.com"}])
+    context = PetTracker.Context.new(config, "key", nil)
+
+    assert context.admin_emails == MapSet.new(["ops@example.com"])
+    assert PetTracker.Context.admin_email?(context, "ops@example.com")
+    refute PetTracker.Context.admin_email?(context, "other@example.com")
+    # Lookups take normalised emails, as registration produces them.
+    refute PetTracker.Context.admin_email?(context, "Ops@Example.com")
   end
 end

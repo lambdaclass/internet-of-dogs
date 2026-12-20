@@ -170,6 +170,17 @@ defmodule PetTracker.DB.Deliveries do
 
   # Decoders ---------------------------------------------------------------------
 
+  @doc """
+  Decode the fifteen delivery columns of a row, in table order (`id`,
+  `owner_id`, `alert_id`, `channel`, `target_id`, `idempotency_key`,
+  `status`, `attempts`, `max_attempts`, `next_attempt_at`,
+  `last_status_code`, `last_error`, `created_at`, `delivered_at`,
+  `dead_lettered_at`; ids as text), for queries that read deliveries
+  elsewhere, such as the platform admin API.
+  """
+  @spec decode_row(list()) :: Delivery.t()
+  def decode_row(row), do: decode(row)
+
   defp decode([
          id,
          owner_id,

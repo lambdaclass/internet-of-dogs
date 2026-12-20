@@ -5,29 +5,39 @@ defmodule PetTracker.DB.Owners do
 
   Sessions are stored by the SHA-256 digest of their token
   (`owner_sessions.token_hash`), never by the token itself.
+
+  `role` is `owner` unless the account is a platform admin: set at
+  registration from `ADMIN_EMAILS`, by `promote_emails/1` at startup, or by
+  an admin (`PetTracker.DB.Admin.set_owner_role/3`). Never by the caller.
   """
 
   alias PetTracker.DB
   alias PetTracker.Domain.{Owner, SessionToken}
 
   # The columns `decode/1` reads, in order. Never includes the password hash.
-  @columns "id::text, email, display_name, created_at, community_handle"
+  @columns "id::text, email, display_name, created_at, community_handle, role"
+
+  # How many columns `@columns` has.
+  @column_count 6
 
   @typedoc """
-  Why `register/3` did not create an account: the email is taken (`409`),
+  Why `register/4` did not create an account: the email is taken (`409`),
   PostgreSQL rejected the normalised email (`400`; the API's own validation
   catches every ASCII case, this covers Unicode emails whose lowercase form
   differs between Erlang and PostgreSQL), or another database failure.
   """
   @type register_error :: :email_taken | :email_rejected | {:register_failed, DB.error()}
 
-  @doc "Create an owner and its first session in one transaction."
-  @spec register(map(), String.t(), String.t()) ::
+  @doc """
+  Create an owner with `role` (`:owner` unless its email is in
+  `ADMIN_EMAILS`) and its first session in one transaction.
+  """
+  @spec register(map(), String.t(), String.t(), Owner.role()) ::
           {:ok, Owner.t()} | {:error, register_error()}
-  def register(new, password_hash, token_hash) do
+  def register(new, password_hash, token_hash, role \\ :owner) do
     result =
       DB.transaction(fn ->
-        with {:ok, created} <- insert(new, password_hash),
+        with {:ok, created} <- insert(new, password_hash, role),
              :ok <- wrap_register_error(insert_session(created.id, token_hash)) do
           {:ok, created}
         end
@@ -42,12 +52,14 @@ defmodule PetTracker.DB.Owners do
   defp wrap_register_error(:ok), do: :ok
   defp wrap_register_error({:error, error}), do: {:error, {:register_failed, error}}
 
-  defp insert(new, password_hash) do
+  defp insert(new, password_hash, role) do
     sql =
-      "INSERT INTO owners (email, display_name, password_hash) " <>
-        "VALUES ($1, $2, $3) ON CONFLICT (email) DO NOTHING RETURNING " <> @columns
+      "INSERT INTO owners (email, display_name, password_hash, role) " <>
+        "VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING RETURNING " <> @columns
 
-    case DB.query(sql, [new.email, new.display_name, password_hash]) do
+    params = [new.email, new.display_name, password_hash, Owner.role_to_string(role)]
+
+    case DB.query(sql, params) do
       {:error, {:query_failed, %Postgrex.Error{postgres: %{code: :check_violation} = pg}}} = error ->
         if String.ends_with?(to_string(pg[:constraint]), "owners_email_check"),
           do: {:error, :email_rejected},
@@ -68,7 +80,7 @@ defmodule PetTracker.DB.Owners do
     sql = "SELECT " <> @columns <> ", password_hash FROM owners WHERE email = $1"
 
     with {:ok, row} <- DB.one(DB.query(sql, [email]), :not_found) do
-      {owner_columns, [password_hash]} = Enum.split(row, 5)
+      {owner_columns, [password_hash]} = Enum.split(row, @column_count)
       {:ok, {decode(owner_columns), password_hash}}
     end
   end
@@ -98,7 +110,7 @@ defmodule PetTracker.DB.Owners do
   @spec find_by_session(String.t()) :: {:ok, Owner.t()} | {:error, DB.error()}
   def find_by_session(token_hash) do
     sql = """
-    SELECT o.id::text, o.email, o.display_name, o.created_at, o.community_handle
+    SELECT o.id::text, o.email, o.display_name, o.created_at, o.community_handle, o.role
          FROM owner_sessions s
          JOIN owners o ON o.id = s.owner_id
          WHERE s.token_hash = $1 AND s.expires_at > NOW()\
@@ -135,27 +147,59 @@ defmodule PetTracker.DB.Owners do
   @spec list_demo_accounts() :: {:ok, [Owner.demo_account()]} | {:error, DB.error()}
   def list_demo_accounts do
     sql = """
-    SELECT o.email, o.display_name, COUNT(d.id)::int
+    SELECT o.email, o.display_name, COUNT(d.id)::int, o.role
          FROM owners o
          LEFT JOIN devices d ON d.owner_id = o.id
          WHERE right(o.email, char_length($1)) = $1
-         GROUP BY o.id, o.email, o.display_name
+         GROUP BY o.id, o.email, o.display_name, o.role
          ORDER BY o.display_name ASC, o.email ASC
          LIMIT 50\
     """
 
-    DB.all(DB.query(sql, [Owner.demo_email_suffix()]), fn [email, display_name, pet_count] ->
-      %{email: email, display_name: display_name, pet_count: pet_count}
+    DB.all(DB.query(sql, [Owner.demo_email_suffix()]), fn [email, display_name, pet_count, role] ->
+      {:ok, role} = Owner.role_from_string(role)
+      %{email: email, display_name: display_name, pet_count: pet_count, role: role}
     end)
   end
 
-  defp decode([id, email, display_name, created_at, community_handle]) do
+  @doc """
+  Make the accounts with these (normalised) emails platform admins, at
+  startup from `ADMIN_EMAILS`. Accounts that are already admins, and emails
+  without an account, are left alone; admins missing from the list are never
+  demoted. Returns how many accounts were promoted.
+  """
+  @spec promote_emails([String.t()]) :: {:ok, non_neg_integer()} | {:error, DB.error()}
+  def promote_emails([]), do: {:ok, 0}
+
+  def promote_emails(emails) do
+    sql = "UPDATE owners SET role = 'admin' WHERE email = ANY($1::text[]) AND role <> 'admin'"
+    with {:ok, %{num_rows: count}} <- DB.query(sql, [emails]), do: {:ok, count}
+  end
+
+  @doc """
+  The owner columns `decode_row/1` reads back, qualified with a table alias
+  (for queries that read owners elsewhere, such as the admin role change).
+  """
+  @spec qualified_columns(String.t()) :: String.t()
+  def qualified_columns(alias) do
+    ["id::text", "email", "display_name", "created_at", "community_handle", "role"]
+    |> Enum.map_join(", ", &(alias <> "." <> &1))
+  end
+
+  @doc "Decode the owner columns of a row (see `qualified_columns/1`)."
+  @spec decode_row(list()) :: Owner.t()
+  def decode_row(row), do: decode(row)
+
+  defp decode([id, email, display_name, created_at, community_handle, role]) do
+    {:ok, role} = Owner.role_from_string(role)
+
     %{
       id: id,
       email: email,
       display_name: display_name,
       created_at: DB.timestamp(created_at),
-      community_handle: community_handle
+      community_handle: community_handle,
+      role: role
     }
   end
 end

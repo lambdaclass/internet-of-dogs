@@ -446,6 +446,153 @@ defmodule PetTrackerWeb.RouterTest do
     end
   end
 
+  # Platform admin ----------------------------------------------------------------
+  # Every check here happens before the session lookup, so no database is
+  # needed; the 403 for owners who are not admins is covered by the auth
+  # tests and scripts/verify_admin.py.
+
+  @admin "/api/v1/admin"
+
+  # The 11 admin routes: method, path and the allow header of the path.
+  defp admin_routes do
+    [
+      {:get, @admin <> "/overview", "GET"},
+      {:get, @admin <> "/owners", "GET"},
+      {:get, @admin <> "/owners/" <> @other, "GET"},
+      {:patch, @admin <> "/owners/" <> @other <> "/role", "PATCH"},
+      {:post, @admin <> "/owners/" <> @other <> "/revoke-sessions", "POST"},
+      {:get, @admin <> "/devices", "GET"},
+      {:get, @admin <> "/devices/" <> @device, "GET"},
+      {:delete, @admin <> "/devices/" <> @device <> "/lost", "DELETE"},
+      {:get, @admin <> "/deliveries", "GET"},
+      {:post, @admin <> "/deliveries/" <> @other <> "/retry", "POST"},
+      {:get, @admin <> "/audit-logs", "GET"}
+    ]
+  end
+
+  # Authentication comes before path ids and query parameters are validated.
+  defp admin_unvalidated_routes do
+    [
+      {:get, @admin <> "/owners/not-a-uuid"},
+      {:patch, @admin <> "/owners/not-a-uuid/role"},
+      {:delete, @admin <> "/devices/not-a-uuid/lost"},
+      {:get, @admin <> "/owners?limit=0&role=root"},
+      {:get, @admin <> "/devices?status=lost&owner_id=nope"},
+      {:get, @admin <> "/deliveries?channel=email"},
+      {:get, @admin <> "/audit-logs?action=nope"}
+    ]
+  end
+
+  defp assert_no_store(conn, label) do
+    assert get_resp_header(conn, "cache-control") == ["no-store"], label
+  end
+
+  test "admin routes answer 405 with their allow header, not cacheable" do
+    for {_method, path, allow} <- admin_routes(),
+        method <-
+          [:get, :post, :put, :patch, :delete, :options] --
+            [String.to_atom(String.downcase(allow))],
+        headers <- [[], [@session_cookie]] do
+      label = "#{method} #{path} #{inspect(headers)}"
+      conn = send_request(method, path, headers)
+      assert conn.status == 405, label
+      assert get_resp_header(conn, "allow") == [allow], label
+      assert error_message(conn) == "Method not allowed", label
+      assert_no_store(conn, label)
+    end
+  end
+
+  test "admin routes require a session" do
+    collar = "ptk_" <> String.duplicate("a", 64)
+
+    for {method, path} <-
+          Enum.map(admin_routes(), fn {m, p, _} -> {m, p} end) ++ admin_unvalidated_routes(),
+        headers <- [
+          [],
+          [{"authorization", "Bearer " <> collar}],
+          [{"cookie", "pt_session=" <> collar}],
+          [{"authorization", "Bearer pts_" <> String.duplicate("Z", 64)}],
+          [{"cookie", "pt_session=pts_"}]
+        ] do
+      label = "#{method} #{path} #{inspect(headers)}"
+      assert_unauthorized(method, path, headers)
+      assert_no_store(send_request(method, path, headers), label)
+    end
+  end
+
+  test "admin writes reject cross-origin cookies" do
+    for {method, path, _allow} <- admin_routes(),
+        method != :get,
+        origin <- ["https://evil.example", "null", "http://localhost:3000"] do
+      label = "#{method} #{path} #{origin}"
+
+      conn =
+        send_request(method, path, [
+          @session_cookie,
+          {"origin", origin},
+          {"host", "localhost:8080"}
+        ])
+
+      assert conn.status == 403, label
+      assert error_message(conn) == "Cross-origin request rejected", label
+      assert_no_store(conn, label)
+    end
+  end
+
+  test "admin reads and bearer writes reach the session lookup" do
+    # GET is never subject to the origin check, and bearer tokens are not
+    # sent by browsers on their own: both reach the session lookup (which
+    # crashes, as no database runs) instead of a 403.
+    assert_error_sent(500, fn ->
+      send_request(:get, @admin <> "/overview", [
+        @session_cookie,
+        {"origin", "https://evil.example"},
+        {"host", "localhost:8080"}
+      ])
+    end)
+
+    assert_error_sent(500, fn ->
+      send_request(:delete, @admin <> "/devices/" <> @device <> "/lost", [
+        {"authorization", "Bearer pts_" <> String.duplicate("a", 64)},
+        {"origin", "https://evil.example"}
+      ])
+    end)
+  end
+
+  test "unknown admin paths are 404, not cacheable" do
+    for path <- [
+          @admin,
+          @admin <> "/",
+          @admin <> "/nope",
+          @admin <> "/owners/" <> @other <> "/nope",
+          @admin <> "/devices/" <> @device <> "/config",
+          @admin <> "/deliveries/" <> @other,
+          @admin <> "/audit-logs/" <> @other
+        ],
+        method <- [:get, :post] do
+      label = "#{method} #{path}"
+      conn = send_request(method, path)
+      assert conn.status == 404, label
+      assert error_message(conn) == "Not found", label
+    end
+
+    # Under /api/v1/admin/, the 404 is not cacheable either.
+    assert_no_store(send_request(:get, @admin <> "/nope"), "/nope")
+  end
+
+  test "registration ignores a role in the body before the database" do
+    # Validation still runs on the three known fields only.
+    conn =
+      send_json(
+        :post,
+        "/api/v1/auth/register",
+        ~s({"email":"not-an-email","password":"long enough pw","display_name":"Ana","role":"admin"})
+      )
+
+    assert conn.status == 400
+    assert error_message(conn) == "email must be a valid email address"
+  end
+
   # Health ------------------------------------------------------------------------
 
   test "GET /health without a database is 503 degraded" do

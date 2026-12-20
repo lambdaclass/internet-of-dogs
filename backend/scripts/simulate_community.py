@@ -987,9 +987,10 @@ def verify_demo_accounts(base_url):
     accounts = {account["email"]: account for account in payload["accounts"]}
     for account in payload["accounts"]:
         check(
-            set(account) == {"email", "display_name", "pet_count"},
-            f"a demo account must carry only email, display_name and pet_count: {account}",
+            set(account) == {"email", "display_name", "pet_count", "role"},
+            f"a demo account must carry only email, display_name, pet_count and role: {account}",
         )
+        check(account["role"] in ("owner", "admin"), f"unexpected demo account role: {account}")
         check(account["email"].endswith("@demo.local"), f"a non-demo account is listed: {account}")
     for spec in OWNERS:
         account = accounts.get(spec.email)

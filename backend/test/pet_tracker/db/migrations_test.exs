@@ -295,7 +295,8 @@ defmodule PetTracker.DB.MigrationsTest do
              "004_owners_sessions_and_community_map",
              "005_polygon_safe_zones",
              "006_alert_deliveries_push_and_webhooks",
-             "007_community_privacy_hardening"
+             "007_community_privacy_hardening",
+             "008_admin_roles_and_audit"
            ]
 
     for migration <- loaded do
@@ -310,7 +311,7 @@ defmodule PetTracker.DB.MigrationsTest do
       end
     end
 
-    [initial, drop_index, collar_protocol, owners, polygons, deliveries, privacy] = loaded
+    [initial, drop_index, collar_protocol, owners, polygons, deliveries, privacy, admin] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
     assert length(initial.statements) == 14
@@ -572,11 +573,52 @@ defmodule PetTracker.DB.MigrationsTest do
            )
 
     assert published_index =~ "USING GIST (community_location)"
+
+    # The role column (its CHECK only added with it), the partial admin
+    # index, the audit log table and its two indexes.
+    assert [add_role, admin_index, create_audit, audit_created_index, audit_target_index] =
+             admin.statements
+
+    assert add_role ==
+             "ALTER TABLE owners\n    ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'owner'\n" <>
+               "        CHECK (role IN ('owner', 'admin'))"
+
+    assert admin_index ==
+             "CREATE INDEX IF NOT EXISTS idx_owners_admin_role\n    ON owners (id)\n    WHERE role = 'admin'"
+
+    assert String.starts_with?(create_audit, "CREATE TABLE IF NOT EXISTS admin_audit_logs (")
+
+    for fragment <- [
+          "id             UUID PRIMARY KEY DEFAULT gen_random_uuid()",
+          "actor_owner_id UUID REFERENCES owners (id) ON DELETE SET NULL",
+          "actor_email    TEXT NOT NULL",
+          "'owner_role_changed',",
+          "'owner_sessions_revoked',",
+          "'device_lost_cleared',",
+          "'delivery_retried'",
+          "CHECK (target_type IN ('owner', 'device', 'delivery'))",
+          "target_id      UUID NOT NULL",
+          "metadata       JSONB NOT NULL DEFAULT '{}'::jsonb",
+          "created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()"
+        ] do
+      assert create_audit =~ fragment, fragment
+    end
+
+    # The audit actions the API writes are exactly the ones the table allows.
+    for action <- PetTracker.Domain.Admin.audit_actions() do
+      assert create_audit =~ "'" <> PetTracker.Domain.Admin.action_to_string(action) <> "'"
+    end
+
+    assert audit_created_index ==
+             "CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created\n    ON admin_audit_logs (created_at DESC, id)"
+
+    assert audit_target_index ==
+             "CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_target\n    ON admin_audit_logs (target_type, target_id, created_at DESC)"
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
-    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8]
+    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5]
   end
 
   test "load/1 of a missing directory" do

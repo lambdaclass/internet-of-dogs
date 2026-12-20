@@ -18,7 +18,8 @@ defmodule PetTracker.Context do
     :vapid,
     :vapid_public_key,
     :allow_insecure_delivery_urls,
-    :delivery_max_attempts
+    :delivery_max_attempts,
+    :admin_emails
   ]
   defstruct @enforce_keys
 
@@ -29,7 +30,8 @@ defmodule PetTracker.Context do
   browsers subscribe with is the key the delivery worker signs with) and
   `vapid_public_key` its unpadded base64url public key, both `nil` when Web
   Push is disabled; `delivery_max_attempts` is given to every enqueued alert
-  delivery.
+  delivery; `admin_emails` holds the normalised `ADMIN_EMAILS`, the accounts
+  registration creates as platform admins.
   """
   @type t :: %__MODULE__{
           static_dir: String.t(),
@@ -39,7 +41,8 @@ defmodule PetTracker.Context do
           vapid: Vapid.keypair() | nil,
           vapid_public_key: String.t() | nil,
           allow_insecure_delivery_urls: boolean(),
-          delivery_max_attempts: pos_integer()
+          delivery_max_attempts: pos_integer(),
+          admin_emails: MapSet.t(String.t())
         }
 
   @spec new(Config.t(), String.t(), Vapid.keypair() | nil) :: t()
@@ -52,7 +55,8 @@ defmodule PetTracker.Context do
       vapid: vapid,
       vapid_public_key: vapid && Vapid.public_key_base64url(vapid),
       allow_insecure_delivery_urls: config.allow_insecure_delivery_urls,
-      delivery_max_attempts: config.delivery_max_attempts
+      delivery_max_attempts: config.delivery_max_attempts,
+      admin_emails: MapSet.new(config.admin_emails)
     }
   end
 
@@ -61,4 +65,15 @@ defmodule PetTracker.Context do
 
   @spec get() :: t()
   def get, do: :persistent_term.get(@key)
+
+  @doc """
+  Whether a normalised email is listed in `ADMIN_EMAILS` (of the stored
+  context, or of `context`).
+  """
+  @spec admin_email?(String.t()) :: boolean()
+  def admin_email?(email), do: admin_email?(get(), email)
+
+  @spec admin_email?(t(), String.t()) :: boolean()
+  def admin_email?(%__MODULE__{admin_emails: admin_emails}, email),
+    do: MapSet.member?(admin_emails, email)
 end

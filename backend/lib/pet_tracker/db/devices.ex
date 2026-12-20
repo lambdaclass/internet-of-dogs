@@ -324,23 +324,35 @@ defmodule PetTracker.DB.Devices do
   def clear_lost(id, owner_id, now, secret_key_base) do
     DB.transaction(fn ->
       with {:ok, locked} <- lock_owned(id, owner_id) do
-        before = locked.device
-        reverts_mode = before.is_lost and before.config.tracking_mode == :live
-        tracking_mode = if reverts_mode, do: :normal, else: before.config.tracking_mode
-        changed = %{before | is_lost: false, lost_since: nil, lost_expires_at: nil}
-
-        update_projected(
-          locked,
-          changed,
-          now,
-          secret_key_base,
-          "UPDATE devices SET is_lost = FALSE, lost_since = NULL, " <>
-            "lost_expires_at = NULL, tracking_mode = $2, " <>
-            "config_version = config_version + $3",
-          [DeviceConfig.mode_to_string(tracking_mode), bool_to_int(reverts_mode)]
-        )
+        clear_lost_locked(locked, now, secret_key_base)
       end
     end)
+  end
+
+  @doc """
+  The update of `clear_lost/4` for a device row already locked (`lock/1`)
+  in the caller's transaction, whoever owns it. Used by the platform admin
+  API, which clears a lost report on the owner's behalf with exactly the
+  same rules.
+  """
+  @spec clear_lost_locked(locked(), Time.t(), String.t()) ::
+          {:ok, updated()} | {:error, DB.error()}
+  def clear_lost_locked(locked, now, secret_key_base) do
+    before = locked.device
+    reverts_mode = before.is_lost and before.config.tracking_mode == :live
+    tracking_mode = if reverts_mode, do: :normal, else: before.config.tracking_mode
+    changed = %{before | is_lost: false, lost_since: nil, lost_expires_at: nil}
+
+    update_projected(
+      locked,
+      changed,
+      now,
+      secret_key_base,
+      "UPDATE devices SET is_lost = FALSE, lost_since = NULL, " <>
+        "lost_expires_at = NULL, tracking_mode = $2, " <>
+        "config_version = config_version + $3",
+      [DeviceConfig.mode_to_string(tracking_mode), bool_to_int(reverts_mode)]
+    )
   end
 
   # Run `update` (whose own placeholders are `$2..$n`, `$1` being the device

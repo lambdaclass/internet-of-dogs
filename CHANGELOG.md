@@ -16,7 +16,10 @@ which.
 
 ## [Unreleased]
 
-Everything on `main` from `08fe8f9` to `5524664` (2026-12-11 to 2026-12-18).
+Everything on `main` from `08fe8f9` to `5524664` (2026-12-11 to 2026-12-18),
+plus the backend's reimplementation in Elixir ([#47], [#49], [#51], and the
+cutover that removed the Gleam sources), which has no rows in the
+[verification and size history](#verification-and-size-history) table yet.
 
 ### Added
 
@@ -1021,8 +1024,51 @@ Everything on `main` from `08fe8f9` to `5524664` (2026-12-11 to 2026-12-18).
 - Verified by hand on one board, not in CI: these runs exercised no
   `ModemSession`, no data over the PDP context, and no HTTP/TLS upload.
 
+**Backend, reimplementation in Elixir and Phoenix** ([#47], [#49], [#51], and the cutover; details in [backend/README.md](backend/README.md#implementation-notes))
+
+- The backend is now Elixir 1.20 on Erlang/OTP 28.5: Phoenix 1.8 (router
+  and controllers only; no LiveView, HTML views, asset pipeline, or Node) on
+  Bandit, Ecto SQL with Postgrex (explicit parameterised SQL, no Ecto
+  schemas or Ecto migrations), `Phoenix.PubSub` and `WebSockAdapter` for
+  live updates, and Jason. Web Push (RFC 8291/8292) and HMAC-SHA256
+  webhooks use only OTP's `:crypto`, `:public_key`, `:ssl`, and `:httpc`.
+  It ships as a `mix release` in a 38.8 MB `alpine:3.25.1` runtime image
+  (measured on the cutover tree; [#47] quotes 38.2 MB).
+- Same wire protocol, JSON bytes, status codes, error messages, SQL,
+  migrations, and environment variables as the Gleam backend, so existing
+  databases (including the `pet-tracker_timescaledb_data` volume) and
+  accounts keep working: the migration runner keeps the
+  `schema_migrations` table, advisory lock key, checksums, and log lines.
+  Each step was diffed against a running Gleam stack: [#49] quotes 179 HTTP
+  requests and 46 WebSocket frames with 0 differences, and [#51] 217 API
+  responses, 15 `alert_deliveries` rows, and 19 delivery requests with 0
+  differences.
+- In steps: [#47] the Mix project, Docker and Compose, configuration,
+  migrations, domain modules, `GET /health`, the live map, and telemetry
+  ingestion (259 tests, quoted); [#49] owner auth and sessions, the
+  dashboard API, the community map, and WebSockets (423 tests, quoted);
+  [#51] Web Push subscriptions, webhooks, the delivery log, and the
+  `DeliveryWorker` (516 tests, quoted). Until the cutover the port lived in
+  `backend_elixir/`, with its own `elixir-unit` and `elixir-e2e` CI jobs.
+- Cutover: `backend/` is the Elixir project (`mix.exs`, `config/`, `lib/`,
+  ExUnit `test/`), with `priv/migrations/`, `priv/static/`, `scripts/`, and
+  `docker-compose.yml` unchanged. 516 backend unit tests (measured: `docker
+  build -f backend/Dockerfile --target test .`, 0 failures, 0 warnings),
+  against the Gleam suite's 409. On the cutover tree, every `backend-e2e`
+  check (schema, `401`/`404`, `simulate_collar.py --verify-ws`,
+  `simulate_community.py --verify`, `privacy_probe.py --verify`,
+  `verify_deliveries.py`, restart idempotency) and `vopr-e2e` (5 seeds x 50
+  wakes, determinism and concurrency checks; 383 telemetry rows, 383
+  distinct, 7 devices, 0 future-dated) passed locally against the Compose
+  stack.
+
 ### Changed
 
+- CI `backend-unit` builds the Elixir test stage (`mix format
+  --check-formatted`, `mix compile --warnings-as-errors`, `mix test
+  --warnings-as-errors`) with its own cache scope, and `backend-e2e` and
+  `vopr-e2e` run against the Elixir stack; the temporary `elixir-unit` and
+  `elixir-e2e` jobs are gone, leaving the five jobs (the Elixir cutover).
 - Backend schema management: the first-boot init script was replaced by
   versioned migrations applied by the API. Its statements are now
   `001_initial_schema.sql`, unchanged and idempotent, so databases created
@@ -1228,6 +1274,9 @@ Everything on `main` from `08fe8f9` to `5524664` (2026-12-11 to 2026-12-18).
 
 ### Removed
 
+- The Gleam backend (`backend/gleam.toml`, `backend/manifest.toml`,
+  `backend/src/`, and its gleeunit `backend/test/`), and `backend_elixir/`,
+  whose project moved into `backend/` (the Elixir cutover).
 - `backend/db/init/001_schema.sql` and its `docker-compose.yml` mount,
   superseded by `backend/priv/migrations/001_initial_schema.sql` ([#5]).
 - `backend/.dockerignore`, replaced by the allowlist
@@ -1964,3 +2013,6 @@ Where each number comes from:
 [#41]: https://github.com/lambdaclass/pet-tracker/pull/41
 [#42]: https://github.com/lambdaclass/pet-tracker/pull/42
 [#43]: https://github.com/lambdaclass/pet-tracker/pull/43
+[#47]: https://github.com/lambdaclass/pet-tracker/pull/47
+[#49]: https://github.com/lambdaclass/pet-tracker/pull/49
+[#51]: https://github.com/lambdaclass/pet-tracker/pull/51

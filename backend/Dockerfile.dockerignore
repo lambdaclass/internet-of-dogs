@@ -1,15 +1,20 @@
 # Build-context allowlist for backend/Dockerfile, whose context is the
 # repository root (BuildKit reads <Dockerfile>.dockerignore next to the
-# Dockerfile). Everything is excluded except what the build and the test
-# stage need, so firmware/, .git/, research/ and build outputs are never sent.
+# Dockerfile). Everything is excluded except the backend project and the
+# protocol vectors its test stage checks, so firmware/, .git/, research/ and
+# build outputs are never sent.
 *
-!backend/gleam.toml
-!backend/manifest.toml
-!backend/src
-!backend/src/**
-!backend/test
-!backend/test/**
-!backend/priv
-!backend/priv/**
+!backend
+!backend/**
 !protocol/vectors
 !protocol/vectors/**
+
+# Local build outputs, scratch space, secrets and the E2E scripts, which the
+# image does not need (later rules win over the allowlist).
+backend/_build
+backend/deps
+backend/cover
+backend/tmp
+backend/erl_crash.dump
+backend/.env
+backend/scripts

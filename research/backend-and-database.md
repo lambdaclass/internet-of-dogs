@@ -2,7 +2,9 @@
 
 Phase 1 architecture research evaluating backend runtimes and time-series databases for the `pet-tracker` telemetry service.
 
-> **Status:** working research document. The selected stack (**Gleam on the BEAM + PostgreSQL / TimescaleDB + PostGIS**) is currently validated in the [`backend/`](../backend/README.md) prototype; production transport, authentication, and scaling decisions remain open.
+> **Status:** working research document. The selected stack (**Elixir on the BEAM + PostgreSQL / TimescaleDB + PostGIS**, originally Gleam; see the decision update below) is currently validated in the [`backend/`](../backend/README.md) prototype; production transport, authentication, and scaling decisions remain open.
+
+> **Decision update: Gleam → Elixir.** The MVP backend was first built in Gleam, as evaluated in §3, and has since been reimplemented in **Elixir (Phoenix + Bandit + Ecto/Postgrex)** on the same BEAM runtime (Erlang/OTP 28) and the same TimescaleDB + PostGIS schema and SQL migrations, with an unchanged collar protocol and API ([#47](https://github.com/lambdaclass/pet-tracker/pull/47), [#49](https://github.com/lambdaclass/pet-tracker/pull/49), [#51](https://github.com/lambdaclass/pet-tracker/pull/51), and the cutover that removed the Gleam sources). The database comparison (§2) and the BEAM rationale are unaffected. §3 and the library names in §4 (`mist`, `wisp`, `pog`, `gleam_otp`) are kept as the original, historical evaluation; their Elixir counterparts are Bandit with `WebSockAdapter` (HTTP and WebSockets), the Phoenix router and controllers, Ecto SQL with Postgrex (the connection pool, still with explicit parameterised SQL and no ORM schemas), and `Phoenix.PubSub` (live fan-out). See [backend/README.md](../backend/README.md#implementation-notes).
 
 ## 1. Workload profile and requirements
 

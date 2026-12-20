@@ -247,9 +247,9 @@ the model says nothing about a collar that meets faults forever (see
 
 Firmware paths are relative to `firmware/crates/`, except `board/`, which is
 `firmware/boards/lilygo-t-sim7080g-s3/`, and `host-sim/`, which is
-`firmware/tools/host-sim/`. Backend paths are relative to
-`backend/src/pet_tracker/`. A guard is the `Enable*` constant that a broken
-variant disables.
+`firmware/tools/host-sim/`. Backend paths are relative to `backend/lib/`
+(the Elixir backend). A guard is the `Enable*` constant that a broken variant
+disables.
 
 ### Collar
 
@@ -269,7 +269,7 @@ variant disables.
 | `CollarRecvRejectBatch` | `flush_queue`, arm `UploadOutcome::MalformedRejected if count > 1`: `isolating = count`. | Guard `EnableMalformedIsolation`. `from_http_status` maps `400`, `413`, `415` and `422` to `MalformedRejected`; the model uses `400`. |
 | `CollarRecvRejectFix` | `flush_queue`, arm `UploadOutcome::MalformedRejected`: `pop_batch(1)`, `RtcState::dropped_malformed` plus 1. | No backoff. |
 | `CollarAckPopFails` | `flush_queue`, acknowledgement arm when `pop_batch` fails: `FlushStatus::QueueError`. | The batch stays queued; the next wake re-sends it and gets `409`. |
-| `CollarRecvTransient` | `flush_queue`, arm `UploadOutcome::TransientFailure` (every status `from_http_status` does not classify otherwise, such as `5xx` and `429`): `BackoffState::record_transient_failure`, `FlushStatus::TransientFailure`. Backend side: a rolled-back `ingest.ingest` becomes `500` in `handlers/telemetry.gleam` `ingest_error_response`. | Guard `EnableKeepOnTransient` (`KeepOnTransient`): the arm returns without popping. The request is consumed: nothing was committed. |
+| `CollarRecvTransient` | `flush_queue`, arm `UploadOutcome::TransientFailure` (every status `from_http_status` does not classify otherwise, such as `5xx` and `429`): `BackoffState::record_transient_failure`, `FlushStatus::TransientFailure`. Backend side: a rolled-back `Ingest.ingest` becomes `500` in `pet_tracker_web/controllers/telemetry_controller.ex` `ingest_error_response`. | Guard `EnableKeepOnTransient` (`KeepOnTransient`): the arm returns without popping. The request is consumed: nothing was committed. |
 | `CollarTimeout` | `flush_queue`: `upload` returns `Err` (no HTTP status) or `fixes_sent == Some(0)`: `record_transient_failure`, `FlushStatus::TransportError`. | Guard `EnableKeepOnTransient`. The request may still reach the backend later. |
 | `CollarPowerLoss` | A power cut loses RTC memory: on the next boot `load_rtc_state` (`board/src/rtc_mem.rs`) falls back to `RtcState::decode_or_default`, so `RtcState::backoff` is `BackoffState::IDLE`. The flash queue and `ConfigStore` survive (`storage/tests/power_loss.rs`, `storage/tests/config_power_loss.rs`). | |
 | `BackoffExpire` | Time passes until `BackoffState::is_due` (`next_attempt_s` is reached). | Delays, doubling and jitter are abstracted to a boolean. |
@@ -291,14 +291,14 @@ fault-injecting proxy of `host-sim vopr` (V4), `ProxyAction` in
 
 | Spec | Code | Notes |
 | --- | --- | --- |
-| `BackendHandle` | `handlers/telemetry.gleam` `create_batch` (`POST /api/v1/telemetry/batch`): `telemetry_batch.validate` (`domain/telemetry_batch.gleam`; `web.require_valid` answers `400`), then `ingest.ingest` (`ingest.gleam`), one `pog.transaction` under `devices.lock` (`db/devices.gleam`, `FOR NO KEY UPDATE`), with the points sorted by `telemetry_batch.in_chronological_order`. | Guard `EnableBatchValidation`. |
-| `FirstSeen`, `Ingest` (helpers) | A point's observation is fixed when it is first stored: `geofence_db.evaluate` (`db/geofence.gleam`, PostGIS) decides `inside`, and the point carries `battery_pct`. | See `InsideFor` in [Scope and limitations](#scope-and-limitations). |
-| `StoreAll` | `ingest.gleam` `store_all`: `list.try_fold` over the points, oldest first, carrying the battery state; the tier is written once per upload (`devices.save_battery_tier`). | |
-| `StorePoint` | `ingest.gleam` `store_point`: `telemetry_db.insert` (`db/telemetry.gleam`, `ON CONFLICT (device_id, recorded_at) DO NOTHING`; `db.Conflict` is a duplicate and is not evaluated), then `apply_evaluation` and `apply_battery`. | Guard `EnableDedupe`. Backed by `PRIMARY KEY (device_id, recorded_at)` in migration `001`. |
-| `GeofenceDecide` | `domain/geofence.gleam` `decide`: `RecordInitial`, `IgnoreStale` (`recorded_at` older than the zone state), `Advance(alert:)`. Applied by `ingest.gleam` `apply_evaluation` (`geofence_db.save_state`, `alerts.insert`). | Guard `EnableStaleGeofenceGuard`. |
-| `BatteryDecide`, `NextTier`, `BatteryAlertFor` | `domain/battery.gleam` `decide` (`Keep`, `Advance(tier:, alert:)`), `next_tier`, `alert_for`. Applied by `ingest.gleam` `apply_battery`. The thresholds equal `tracker-core/src/battery.rs` (both checked against the V2 vectors). | Guard `EnableStaleBatteryGuard`. |
+| `BackendHandle` | `pet_tracker_web/controllers/telemetry_controller.ex` `create_batch` (`POST /api/v1/telemetry/batch`): `TelemetryBatch.validate` (`pet_tracker/domain/telemetry_batch.ex`; the controller answers `400` when it fails), then `Ingest.ingest` (`pet_tracker/ingest.ex`), one `Repo.transaction` under `Devices.lock` (`pet_tracker/db/devices.ex`, `FOR NO KEY UPDATE`), with the points sorted by `TelemetryBatch.in_chronological_order`. | Guard `EnableBatchValidation`. |
+| `FirstSeen`, `Ingest` (helpers) | A point's observation is fixed when it is first stored: `Geofence.evaluate` (`pet_tracker/db/geofence.ex`, PostGIS) decides `inside`, and the point carries `battery_pct`. | See `InsideFor` in [Scope and limitations](#scope-and-limitations). |
+| `StoreAll` | `pet_tracker/ingest.ex` `store_all`: `Enum.reduce_while` over the points, oldest first, carrying the battery state; the tier is written once per upload (`Devices.save_battery_tier`). | |
+| `StorePoint` | `pet_tracker/ingest.ex` `store_point`: `Telemetry.insert` (`pet_tracker/db/telemetry.ex`, `ON CONFLICT (device_id, recorded_at) DO NOTHING`; `{:error, :conflict}` is a duplicate and is not evaluated), then `apply_evaluation` (per zone) and `apply_battery`. | Guard `EnableDedupe`. Backed by `PRIMARY KEY (device_id, recorded_at)` in migration `001`. |
+| `GeofenceDecide` | `pet_tracker/domain/geofence.ex` `decide`: `:record_initial`, `:ignore_stale` (`recorded_at` older than the zone state), `{:advance, alert}`. Applied by `pet_tracker/ingest.ex` `apply_evaluation` (`Geofence.save_state`, `Alerts.insert`). | Guard `EnableStaleGeofenceGuard`. |
+| `BatteryDecide`, `NextTier`, `BatteryAlertFor` | `pet_tracker/domain/battery.ex` `decide` (`:keep`, `{:advance, tier, alert}`), `next_tier`, `alert_for`. Applied by `pet_tracker/ingest.ex` `apply_battery`. The thresholds equal `tracker-core/src/battery.rs` (both checked against the V2 vectors). | Guard `EnableStaleBatteryGuard`. |
 | `Answer` (helper) | `create_batch`: with no accepted point (`list.last(outcome.accepted)` is `Error(Nil)`) it answers `409`, otherwise `201`; both include `"config"` (`device_config.to_json(outcome.config)`). | Guard `EnableConfigOn409`. |
-| `BackendPatchConfig` | `handlers/devices.gleam` `update_config` (`PATCH /api/v1/devices/:id/config`) and `db/devices.gleam` `update_config` (`config_version = config_version + 1`, under the device row lock). | The scenario's horizon: no patch after the last fix is taken. |
+| `BackendPatchConfig` | `pet_tracker_web/controllers/devices_controller.ex` `update_config` (`PATCH /api/v1/devices/:id/config`) and `pet_tracker/db/devices.ex` `update_config` (`config_version = config_version + 1`, under the device row lock). | The scenario's horizon: no patch after the last fix is taken. |
 
 ## Broken variants (`broken/`)
 
@@ -407,7 +407,7 @@ removed to close the gap.
   modeled; invalid or misaddressed configs are covered by the V2 vectors.
   Flash failures other than a failed pop are not modeled.
 - **Hand-maintained correspondence.** The mapping tables above are the only
-  link between the model and the Rust and Gleam code, and people review
+  link between the model and the Rust and Elixir code, and people review
   them. The model is not refined against, extracted from or generated from
   the code, and nothing fails when the code changes and the model does not.
   A pull request that changes a code path in the tables should update the

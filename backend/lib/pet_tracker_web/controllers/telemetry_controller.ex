@@ -1,0 +1,217 @@
+defmodule PetTrackerWeb.TelemetryController do
+  @moduledoc """
+  Collar uploads, `POST /api/v1/telemetry` and `POST /api/v1/telemetry/batch`
+  (sections 3.1 and 3.2 of `protocol/README.md`), and the owner's reads of
+  them, `GET /api/v1/devices/:id/latest` and `GET /api/v1/devices/:id/history`.
+  Ported from the original Gleam backend.
+  """
+
+  use Phoenix.Controller, formats: [:json]
+
+  alias PetTracker.{Context, DeliveryWorker, Events, Ingest}
+  alias PetTracker.DB.Telemetry, as: TelemetryDB
+
+  alias PetTracker.Domain.{
+    Alert,
+    DeviceConfig,
+    DeviceToken,
+    QueryParams,
+    Telemetry,
+    TelemetryBatch,
+    Time
+  }
+
+  alias PetTracker.Domain.Geofence
+  alias PetTrackerWeb.{Auth, Guards, JsonBody, Responses}
+
+  @doc "`POST /api/v1/telemetry`"
+  def create(conn, _params) do
+    with {:ok, conn, payload} <- JsonBody.read(conn, &Telemetry.decode_request/1),
+         now = Time.now(),
+         {:ok, point} <- validate(conn, Telemetry.validate(payload, now)),
+         {:ok, outcome} <- ingest(conn, point.device_id, [point], now) do
+      config = {"config", DeviceConfig.to_json(outcome.config)}
+
+      case outcome.accepted do
+        [ingested | _] ->
+          # The transaction has committed, so the point is safe to broadcast.
+          publish(outcome, point.device_id)
+          Responses.json(conn, 201, ordered(Ingest.to_json_fields(ingested) ++ [config]))
+
+        [] ->
+          Responses.json(
+            conn,
+            409,
+            ordered([
+              {"error", "Telemetry for this device and recorded_at has already been received"},
+              config
+            ])
+          )
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc "`POST /api/v1/telemetry/batch`"
+  def create_batch(conn, _params) do
+    with {:ok, conn, payload} <- JsonBody.read(conn, &TelemetryBatch.decode_request/1),
+         now = Time.now(),
+         {:ok, batch} <- validate(conn, TelemetryBatch.validate(payload, now)),
+         points = TelemetryBatch.in_chronological_order(batch.points, now),
+         {:ok, outcome} <- ingest(conn, batch.device_id, points, now) do
+      counts = [
+        {"accepted", length(outcome.accepted)},
+        {"duplicates", outcome.duplicates}
+      ]
+
+      config = {"config", DeviceConfig.to_json(outcome.config)}
+
+      case List.last(outcome.accepted) do
+        nil ->
+          Responses.json(
+            conn,
+            409,
+            ordered(
+              [{"error", "All telemetry points in batch have already been received"}] ++
+                counts ++ [config]
+            )
+          )
+
+        newest ->
+          publish(outcome, batch.device_id)
+
+          Responses.json(
+            conn,
+            201,
+            ordered(
+              counts ++
+                [
+                  {"telemetry", Enum.map(outcome.accepted, &Telemetry.to_json(&1.telemetry))},
+                  {"geofence_status",
+                   Enum.map(newest.geofence_status, &Geofence.status_to_json/1)},
+                  {"alerts_triggered",
+                   outcome.accepted
+                   |> Enum.flat_map(& &1.alerts_triggered)
+                   |> Enum.map(&Alert.to_json/1)},
+                  config
+                ]
+            )
+          )
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  # Broadcast a committed upload: one private `telemetry` event per stored
+  # point (oldest first, so live clients draw the trail and alerts in order)
+  # to the device's owner, then the community event, if the upload changed
+  # what other owners see (`community_pet_updated` with the stored, sanitized
+  # projection, or `community_pet_removed`). A non-lost pet that stays in its
+  # cell publishes no community event at all. Devices without an owner
+  # publish nothing.
+  #
+  # If the upload raised alerts, the delivery worker is woken up to send
+  # their Web Push and webhook deliveries, enqueued by the same transaction.
+  defp publish(%{owner_id: nil}, _device_id), do: :ok
+
+  defp publish(outcome, device_id) do
+    owner_id = outcome.owner_id
+
+    if Enum.any?(outcome.accepted, &(&1.alerts_triggered != [])),
+      do: DeliveryWorker.notify()
+
+    Enum.each(outcome.accepted, &Events.publish({:telemetry_ingested, owner_id, &1}))
+    Events.publish_community(owner_id, device_id, outcome.community)
+  end
+
+  defp validate(_conn, {:ok, value}), do: {:ok, value}
+  defp validate(conn, {:error, message}), do: {:halt, Responses.bad_request(conn, message)}
+
+  defp ingest(conn, device_id, points, now) do
+    context = Context.get()
+
+    result =
+      Ingest.ingest(device_id, points, DeviceToken.from_headers(conn.req_headers),
+        secret_key_base: context.secret_key_base,
+        now: now,
+        delivery_max_attempts: context.delivery_max_attempts
+      )
+
+    case result do
+      {:ok, outcome} -> {:ok, outcome}
+      {:error, error} -> {:halt, ingest_error_response(conn, error)}
+    end
+  end
+
+  @doc """
+  The response for an ingestion failure. The device is checked before the
+  token, so an unknown device is `404` whether or not a token was sent. The
+  status codes are part of the collar protocol
+  (`protocol/vectors/status_outcomes.json`).
+  """
+  @spec ingest_error_response(Plug.Conn.t(), Ingest.error() | term()) :: Plug.Conn.t()
+  def ingest_error_response(conn, :unknown_device),
+    do: Responses.not_found(conn, "Device not found")
+
+  def ingest_error_response(conn, :missing_token) do
+    conn
+    |> put_resp_header("www-authenticate", "Bearer")
+    |> Responses.error(401, "Missing device token")
+  end
+
+  def ingest_error_response(conn, :invalid_token),
+    do: Responses.error(conn, 403, "Invalid device token")
+
+  def ingest_error_response(conn, {:database, error}), do: Responses.database_error(conn, error)
+  def ingest_error_response(conn, other), do: Responses.database_error(conn, other)
+
+  @doc "`GET /api/v1/devices/:id/latest`"
+  def latest(conn, %{"id" => raw_id}) do
+    with {:ok, owner} <- Auth.require_owner(conn),
+         {:ok, device_id} <- Guards.uuid(conn, raw_id, "Device id"),
+         {:ok, _device} <- Guards.owned_device(conn, owner, device_id) do
+      case TelemetryDB.latest(device_id) do
+        {:ok, point} ->
+          Responses.json(conn, 200, ordered([{"telemetry", Telemetry.to_json(point)}]))
+
+        {:error, :not_found} ->
+          Responses.not_found(conn, "No telemetry found for device")
+
+        {:error, error} ->
+          Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc "`GET /api/v1/devices/:id/history?from=&to=&limit=`"
+  def history(conn, %{"id" => raw_id}) do
+    with {:ok, owner} <- Auth.require_owner(conn),
+         {:ok, device_id} <- Guards.uuid(conn, raw_id, "Device id"),
+         {:ok, query} <- Guards.valid(conn, QueryParams.parse_history(Guards.query_params(conn))),
+         {:ok, _device} <- Guards.owned_device(conn, owner, device_id) do
+      case TelemetryDB.history(device_id, query) do
+        {:ok, points} ->
+          Responses.json(
+            conn,
+            200,
+            ordered([
+              {"device_id", device_id},
+              {"count", length(points)},
+              {"points", Enum.map(points, &Telemetry.to_json/1)}
+            ])
+          )
+
+        {:error, error} ->
+          Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  defp ordered(pairs), do: Jason.OrderedObject.new(pairs)
+end

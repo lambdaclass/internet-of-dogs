@@ -1,7 +1,9 @@
-# Gleam build output
-/build/
+# Mix build outputs
+/_build/
+/deps/
+/cover/
+/tmp/
 erl_crash.dump
-*.beam
 *.ez
 
 # Local environment overrides

@@ -1,7 +1,7 @@
 # pet-tracker collar-backend protocol
 
 This directory is the single source of truth for the wire contract between the
-collar firmware (`firmware/`, Rust) and the backend (`backend/`, Gleam). It
+collar firmware (`firmware/`, Rust) and the backend (`backend/`, Elixir). It
 holds this specification and the golden test vectors in
 [`vectors/`](vectors/).
 
@@ -20,7 +20,7 @@ against the new vectors in the same pull request.
   | Suite | Command | CI job | Test files |
   | --- | --- | --- | --- |
   | Firmware | `cargo test --workspace` (run by `firmware/scripts/check-host.sh`) | `firmware-host` | `firmware/crates/tracker-core/tests/protocol_vectors.rs`, `firmware/crates/sim7080g/tests/protocol_vectors.rs` |
-  | Backend | `gleam test` (the `test` stage of `backend/Dockerfile`, built from the repository root) | `backend-unit` | `backend/test/pet_tracker/protocol_vectors_test.gleam` |
+  | Backend | `mix test` (the `test` stage of `backend/Dockerfile`, built from the repository root) | `backend-unit` | `backend/test/pet_tracker/protocol_vectors_test.exs` |
 
 - Requests flow one way: the firmware **encodes** each request vector and
   must produce the expected bytes exactly; the backend **decodes and
@@ -49,7 +49,7 @@ configuration piggybacked on every telemetry answer (section 4). The
 dashboard endpoints are not authenticated yet (ROADMAP gap 8).
 
 Requests must send `Content-Type: application/json` (`415` otherwise) and a
-body within the server's limit (`413` otherwise; wisp's default limit is
+body within the server's limit (`413` otherwise; the backend's limit is
 8,000,000 bytes, far above the firmware's 960 B).
 
 Collar authentication applies to both telemetry endpoints:
@@ -282,14 +282,14 @@ All files are pretty-printed JSON (2-space indent, pure ASCII). Strings that
 hold JSON documents (`expected_json`, `request_json`, `response_json`) keep
 exact bytes, key order, and escapes.
 
-| File | Contents | Firmware checks (`cargo test`) | Backend checks (`gleam test`) |
+| File | Contents | Firmware checks (`cargo test`) | Backend checks (`mix test`) |
 | --- | --- | --- | --- |
 | [`telemetry_single.json`](vectors/telemetry_single.json) | constants; firmware-encoded single requests; `null`-equivalent requests; invalid requests | `SAFE_BATCH_BODY_BYTES`; `encode_telemetry_json` output equals `expected_json` byte for byte; the firmware cannot even construct the out-of-range fixes | `max_clock_skew_minutes`, range constants through `validate`; decodes and validates every `expected_json` to `expected_decoded`; `null` equals absent; every invalid request rejected at the recorded stage |
 | [`telemetry_batch.json`](vectors/telemetry_batch.json) | constants; firmware-encoded batches (1 point, 4 widest, 11 minimal, 12 minimal packed to 11, out of order, partial and only duplicates); `null` batches; invalid batches (including the bare array) | batch constants; `encode_telemetry_batch_json` returns `(expected_json.len(), expected_packed)` and the exact bytes; empty input rejected | `max_points` (1, 100 accepted; 0, 101 rejected); decodes and validates every `expected_json` to `expected_decoded_points`; chronological order; `null` batches; every invalid batch rejected |
-| [`upload_responses.json`](vectors/upload_responses.json) | `201`/`409` single and batch responses (one with a decoy `"config":{}` inside strings and a body over 1 KiB, one with an unknown config key); responses whose config must be refused | `ConfigExtractor` yields `expected_config` fed whole, in 7-byte and 1-byte chunks; outcome of `http_status`; every invalid response yields the exact `ConfigParseError` (whole, 5-byte and 1-byte chunks) | `config` decodes to `expected_config` and validates; canonical configs are byte-identical to `to_json` and last; top-level keys match the shape; invalid configs rejected by `decoder` or `validate` |
-| [`device_config.json`](vectors/device_config.json) | bounds; defaults; tracking modes; 32 static-bound cases (`min`, `max`, `min - 1`, `max + 1` of 8 fields) and every cross-field rule at equality and violated; update cases | `bounds::*`, `DeviceConfig::DEFAULT`, `validate()`, `check_update()`; `parse_device_config_json` for every case and mode | the 8 `*_bounds` constants, `default`, mode helpers, `decoder` + `validate` for every case, `to_json` round trip; the update rule against `validate` |
+| [`upload_responses.json`](vectors/upload_responses.json) | `201`/`409` single and batch responses (one with a decoy `"config":{}` inside strings and a body over 1 KiB, one with an unknown config key); responses whose config must be refused | `ConfigExtractor` yields `expected_config` fed whole, in 7-byte and 1-byte chunks; outcome of `http_status`; every invalid response yields the exact `ConfigParseError` (whole, 5-byte and 1-byte chunks) | `config` decodes to `expected_config` and validates; canonical configs are byte-identical to `to_json` and last; top-level keys match the shape; invalid configs rejected by `decode` or `validate` |
+| [`device_config.json`](vectors/device_config.json) | bounds; defaults; tracking modes; 32 static-bound cases (`min`, `max`, `min - 1`, `max + 1` of 8 fields) and every cross-field rule at equality and violated; update cases | `bounds::*`, `DeviceConfig::DEFAULT`, `validate()`, `check_update()`; `parse_device_config_json` for every case and mode | the 8 field bounds (`bounds`), `default`, mode helpers, `decode` + `validate` for every case, `to_json` round trip; the update rule against `validate` |
 | [`battery_tiers.json`](vectors/battery_tiers.json) | thresholds; every transition from each tier at 0, 9, 10, 11, 14, 15, 19, 20, 21, 24, 25, 100; charging; chatter sequences; backend stale-reading decisions | the 4 constants; `classify_battery_tier_with_hysteresis` (and `classify_battery_tier` from `normal`) for transitions, charging and sequences | the 4 constants; `next_tier` and `decide` (tier and alert) for transitions and sequences; `decide` for the stale-reading cases |
-| [`status_outcomes.json`](vectors/status_outcomes.json) | every row of the status table; every status the backend emits | `UploadOutcome::from_http_status` and `is_ack` for every row and every backend status | every backend status is a table row; the real `web` helpers and `ingest_error_response` produce `201`, `400`, `401` (with `WWW-Authenticate: Bearer`), `403`, `404`, `409`, `413`, `415`, `500` |
+| [`status_outcomes.json`](vectors/status_outcomes.json) | every row of the status table; every status the backend emits | `UploadOutcome::from_http_status` and `is_ack` for every row and every backend status | every backend status is a table row; the real response helpers (`Responses`, `JsonBody`) and `TelemetryController.ingest_error_response` produce `201`, `400`, `401` (with `WWW-Authenticate: Bearer`), `403`, `404`, `409`, `413`, `415`, `500` |
 
 ### Changing the protocol
 

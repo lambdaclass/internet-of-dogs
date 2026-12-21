@@ -9,7 +9,7 @@
 //! {"device_id":"6af7...","config_version":2,"tracking_mode":"live",
 //!  "normal_interval_s":300,"live_interval_s":30,"eco_interval_s":900,
 //!  "stationary_max_interval_s":1800,"stationary_radius_m":25,
-//!  "gnss_timeout_warm_s":45,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}
+//!  "gnss_timeout_warm_s":75,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}
 //! ```
 //!
 //! A `201` batch response puts the echoed `"telemetry"` rows,
@@ -555,7 +555,7 @@ enum Capture {
 ///   "config":{"device_id":"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f","config_version":2,
 ///   "tracking_mode":"live","normal_interval_s":300,"live_interval_s":30,
 ///   "eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,
-///   "gnss_timeout_warm_s":45,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}}"#;
+///   "gnss_timeout_warm_s":75,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}}"#;
 /// let mut extractor = ConfigExtractor::new();
 /// for chunk in body.chunks(7) {
 ///     extractor.feed(chunk);

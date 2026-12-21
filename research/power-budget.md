@@ -63,7 +63,7 @@ Worked conversions used throughout:
 
 | Constant (crate, file) | Value | Effect on the budget |
 | --- | --- | --- |
-| `DeviceConfig::DEFAULT` (`tracker-core`, `config.rs`) | `normal_interval_s` 300 s (60–3600), `live_interval_s` 30 s (15–300), `eco_interval_s` 900 s (300–7200), `stationary_max_interval_s` 1800 s, `stationary_radius_m` 25 m, `gnss_timeout_warm_s` 45, `gnss_timeout_cold_s` 90, `max_batches_per_wake` 8 | Wake cadence and the worst-case GNSS window |
+| `DeviceConfig::DEFAULT` (`tracker-core`, `config.rs`) | `normal_interval_s` 300 s (60–3600), `live_interval_s` 30 s (15–300), `eco_interval_s` 900 s (300–7200), `stationary_max_interval_s` 1800 s, `stationary_radius_m` 25 m, `gnss_timeout_warm_s` 75 (45 before the field walk), `gnss_timeout_cold_s` 90, `max_batches_per_wake` 8 | Wake cadence and the worst-case GNSS window |
 | Stationary backoff (`tracker-core`, `policy.rs`) | From `STATIONARY_STRETCH_MIN_STREAK = 2`, the sleep is `normal × 2^(streak−1)`, capped at 1800 s, so a rest block runs 300, 300, 600, 1200, then 1800 s | Wakes per day while resting, without an IMU |
 | Sleep bounds (`policy.rs`) | `CRITICAL_SLEEP_S` 3600, `MIN_SLEEP_S` 15, `MAX_SLEEP_S` 7200 | Critical cadence: 24 wakes/day |
 | Battery tiers (`battery.rs`) | `CRITICAL_BATTERY_PCT` 10 (exit at 15), `LOW_BATTERY_PCT` 20 (exit at 25) | The Critical reserve. The Low tier demotes Live to Normal (`effective_mode`, `cycle.rs`). |
@@ -149,7 +149,7 @@ Where the charge goes:
 
 **Firmware gates** `[Code]` (`sim7080g/src/gnss.rs`, `tracker-core/src/config.rs`):
 
-- Timeouts: `gnss_timeout_warm_s = 45`, `gnss_timeout_cold_s = 90`.
+- Timeouts: `gnss_timeout_warm_s = 75`, `gnss_timeout_cold_s = 90`. The warm default was 45 s until the [field walk](../docs/hardware-field-walk.md) of 2026-12-21, whose fix intervals put the time to a fix after a DC3 cycle at about 33 to 48 s (estimated, not logged). Every "45 s warm timeout" charge and every indoor-timeout row in this document was computed for the old default and has not been recomputed; at 75 s the dev-kit timeout charge grows to about 5,355 mC (71.4 mA x 75 s).
 - `GnssCriteria::DEFAULT` accepts a fix after **2 consecutive** qualifying reports polled at 1 Hz (`poll_interval_ms = 1000`), each with `HDOP <= 3.5`, accuracy `<= 50 m`, and `satellites_used >= 4`. The ceilings were widened from HDOP 2.5 and 25 m so that 4-satellite geometry on the bench's ceramic patch qualifies: [hardware-research.md §5](hardware-research.md#bench-hardware-and-antenna-observations-lilygo-t-sim7080g-s3), Run 5. Unless one of the two fixes is already `<= 12 m`, up to 5 more polls (`settle_polls`) look for a more accurate fix, so a fix can keep GNSS on up to 5 s longer. The phase charges in this document were not recomputed for that.
 - `start_gnss` first sends `AT+CFUN=0` (cellular RF off; 425 ms and 529 ms on the bench) and then reads `AT+CGNSXTRA` once per wake. Only on the stalled `+CGNSXTRA: -2` does it send `AT+CGNSCOLD` (accepted in 1107 ms on the bench), which also forces a cold start. None of these commands is in the phase charges.
 - `stop_gnss` sends `AT+CGNSPWR=0` and cuts BLDO2 unconditionally, so a hung modem can never keep drawing the antenna's ~20 mA (code comment, `gnss.rs`).
@@ -163,7 +163,7 @@ Where the charge goes:
 
 - **Cutting DC3 may force cold starts.** DC3 is cut on every wake, and the SIM7080G has no backup supply on this board. The receiver should therefore be assumed to lose ephemeris and almanac between wakes `[Estimate]`.
   - Neither XTRA nor A-GNSS injection is implemented in `sim7080g`. Without one of them, a wake reverts to a ~35 s cold start (**2,499 mC**) instead of a ~10 s warm start (**714 mC**).
-  - The firmware still selects the 45 s *warm* timeout whenever a previous fix exists. A cold receiver therefore risks hitting that timeout (§6.1). M4 and H1 must measure TTFF right after a DC3 cycle.
+  - The firmware still selects the *warm* timeout whenever a previous fix exists. A cold receiver therefore risks hitting that timeout (§6.1). The field walk fits that: an estimated 33 to 48 s to a fix after a DC3 cycle, against the 45 s default of the time (now 75 s), and a 245 s gap consistent with two timed-out wakes. In Live mode the board now keeps DC3 on between cycles of one boot, so the receiver can hot start there. M4 and H1 must measure TTFF right after a DC3 cycle.
 - **The MCU costs as much as the receiver.** The ESP32-S3 at 240 MHz contributes 28.4 mA of the 71.4 mA GNSS-phase total, unless M4 adds light sleep or 80 MHz while polling `AT+CGNSINF`.
 
 **GNSS phase comparison**:

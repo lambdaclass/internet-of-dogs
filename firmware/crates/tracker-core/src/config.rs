@@ -69,6 +69,12 @@ pub struct DeviceConfig {
 
 impl DeviceConfig {
     /// Factory defaults. Valid by construction.
+    ///
+    /// `gnss_timeout_warm_s` is 75 s (45 s until the first field walk): a
+    /// wake from deep sleep, with the modem supply `DC3` cut, took the
+    /// SIM7080G about 33 to 48 s to a fix, so 45 s timed out whole wakes.
+    /// It must match `protocol/vectors/device_config.json` and the backend
+    /// (`DeviceConfig.default/1`, migration `011`).
     pub const DEFAULT: Self = Self {
         tracking_mode: TrackingMode::Normal,
         normal_interval_s: 300,
@@ -76,7 +82,7 @@ impl DeviceConfig {
         eco_interval_s: 900,
         stationary_max_interval_s: 1800,
         stationary_radius_m: 25,
-        gnss_timeout_warm_s: 45,
+        gnss_timeout_warm_s: 75,
         gnss_timeout_cold_s: 90,
         max_batches_per_wake: 8,
         config_version: 0,

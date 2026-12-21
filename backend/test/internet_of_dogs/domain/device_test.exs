@@ -266,7 +266,7 @@ defmodule InternetOfDogs.Domain.DeviceTest do
         ~s("config":{"device_id":"0f8fad5b-d9cb-469f-a165-70867728950e","config_version":3,) <>
         ~s("tracking_mode":"live","normal_interval_s":300,"live_interval_s":30,) <>
         ~s("eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,) <>
-        ~s("gnss_timeout_warm_s":45,"gnss_timeout_cold_s":90,"max_batches_per_wake":8},) <>
+        ~s("gnss_timeout_warm_s":75,"gnss_timeout_cold_s":90,"max_batches_per_wake":8},) <>
         ~s("map_visibility":"lost_only","approximate_location":false,"is_lost":true,) <>
         ~s("lost_since":"2026-01-01T00:01:40Z","lost_expires_at":"2026-01-02T00:01:40Z")
 

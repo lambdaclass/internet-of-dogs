@@ -298,7 +298,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "007_community_privacy_hardening",
              "008_admin_roles_and_audit",
              "009_oauth_identities",
-             "010_mobile_push_tokens"
+             "010_mobile_push_tokens",
+             "011_raise_gnss_timeout_warm_default"
            ]
 
     for migration <- loaded do
@@ -323,7 +324,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       privacy,
       admin,
       oauth,
-      mobile_push
+      mobile_push,
+      warm_timeout
     ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
@@ -730,11 +732,24 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              deliveries.statements,
              &(&1 =~ "channel          TEXT NOT NULL CHECK (channel IN ('web_push', 'webhook'))")
            )
+
+    # 011 only moves the column default of gnss_timeout_warm_s from 45 (003,
+    # asserted above and left untouched) to 75, the default the API hands
+    # out; it neither rewrites existing rows nor touches the bounds.
+    assert warm_timeout.statements == [
+             "ALTER TABLE devices\n    ALTER COLUMN gnss_timeout_warm_s SET DEFAULT 75"
+           ]
+
+    device_id = "00000000-0000-0000-0000-000000000000"
+    defaults = InternetOfDogs.Domain.DeviceConfig.default(device_id)
+    [set_default] = warm_timeout.statements
+    assert set_default =~ "SET DEFAULT #{defaults.gnss_timeout_warm_s}"
+    assert defaults.gnss_timeout_warm_s <= defaults.gnss_timeout_cold_s
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
-    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4]
+    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1]
   end
 
   test "load/1 of a missing directory" do

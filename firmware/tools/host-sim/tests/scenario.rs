@@ -51,7 +51,7 @@ fn healthy_wakes_upload_immediately() {
     );
     assert_eq!(
         wake(&outcome, 2).summary.gnss,
-        GnssOutcome::Fixed { timeout_s: 45 }
+        GnssOutcome::Fixed { timeout_s: 75 }
     );
 }
 

@@ -7,7 +7,7 @@
 //! | Layer          | Timer           | Timeout                   | On expiry                     | Fed                                  |
 //! | -------------- | --------------- | ------------------------- | ----------------------------- | ------------------------------------ |
 //! | phase watchdog | TIMG0 MWDT      | [`PHASE_TIMEOUT`] (45 s)  | `ResetSystem` (`CoreMwdt0`)   | at every progress boundary           |
-//! | wake ceiling   | RTC WDT (RWDT)  | [`WAKE_CEILING`] (300 s)  | `ResetCore` (`CoreRtcWdt`)    | never during a provisioned wake      |
+//! | wake ceiling   | RTC WDT (RWDT)  | [`WAKE_CEILING`] (300 s)  | `ResetCore` (`CoreRtcWdt`)    | never during a wake cycle; only between two warm Live cycles |
 //!
 //! - The **phase watchdog** catches a stalled executor: a blocking loop, a
 //!   ROM call that never returns, a deadlock in a driver. [`Watchdogs::feed`]
@@ -17,13 +17,28 @@
 //!   deadline (`modem_hw::BoardModemControl`), per downloaded OTA block, and
 //!   on each poll of bench mode and of the maintenance window. A hang
 //!   anywhere else stops the feeding and resets the chip within 45 s.
-//! - The **wake ceiling** bounds the whole provisioned wake. Feeding it
+//! - The **wake ceiling** bounds every provisioned wake cycle. Feeding it
 //!   needs `&mut Rwdt`, which only bench mode and the USB maintenance
-//!   window are handed ([`AttendedWatchdogs`]): a provisioned wake cannot
-//!   feed it, by construction, so a wake that keeps making
+//!   window are handed ([`AttendedWatchdogs`]), plus the Live warm loop of
+//!   `main.rs` between two cycles ([`Watchdogs::feed_between_live_cycles`]).
+//!   No code inside `tracker_core::run_wake_cycle` (nor the modem pins,
+//!   the CA sync or the modem park) ever receives `&mut Rwdt`: a cycle
+//!   cannot feed it, by construction, so a cycle that keeps making
 //!   "progress" forever (a retry loop, a modem that answers but never
 //!   attaches) still ends in a reset after 300 s instead of draining the
 //!   battery.
+//! - **Live warm loop.** In Live mode a boot may chain several wake cycles,
+//!   with the modem parked idle and the chip awake in between
+//!   (`tracker_core::policy::live_warm_decision`). `main.rs` feeds the
+//!   ceiling only at that clean top-level boundary: after a cycle has
+//!   finished, the modem is parked (`ModemSession::park_idle` succeeded) and
+//!   the decision is `StayWarm`, on each 1 s tick of the idle wait, and
+//!   once more right before the next cycle starts. Each cycle therefore
+//!   still gets exactly one 300 s budget, the wait between two cycles is
+//!   bounded by its own tick count (at most the Live interval, 300 s), and
+//!   the whole chain by `tracker_core::policy::MAX_LIVE_WARM_CYCLES`. The
+//!   phase watchdog keeps watching the wait: a stalled executor stops the
+//!   ticks and resets the chip within 45 s.
 //!
 //! Both resets keep RTC slow memory: MWDT stage action 3 and RWDT
 //! `ResetCore` reset the digital core and leave the RTC domain alone. The
@@ -111,6 +126,19 @@ impl Watchdogs {
             phase.feed();
         }
         StackMonitor::sample();
+    }
+
+    /// Feeds both layers between two warm Live wake cycles of one boot.
+    ///
+    /// Only `main.rs`'s warm loop calls this, at the top-level boundary
+    /// between cycles: after a cycle has finished, the modem has been parked
+    /// idle and `tracker_core::policy::live_warm_decision` returned
+    /// `StayWarm`, on every tick of the idle wait and right before the next
+    /// cycle. Nothing inside a wake cycle receives `&mut Rwdt`, so every
+    /// cycle stays bounded by the [`WAKE_CEILING`] (see the module docs).
+    pub fn feed_between_live_cycles(&self, ceiling: &mut Rwdt) {
+        self.feed();
+        ceiling.feed();
     }
 
     /// Disables both layers immediately before `LowPower::sleep_deep`.

@@ -154,7 +154,7 @@ port error is recorded in the returned `WakeSummary` and handled in place.
    the critical battery level and the last position to the backend, which
    needs a point with `battery_pct <= 10` to raise its `critical_battery`
    alert.
-5. **GNSS, then upload.** Acquire a fix (45 s warm timeout once a position
+5. **GNSS, then upload.** Acquire a fix (75 s warm timeout once a position
    is known, 90 s cold) and queue it. Then, strictly after GNSS because both
    share the SIM7080G RF front end, flush the queue oldest first in batches
    (at most `max_batches_per_wake` requests). Only the fixes a request
@@ -181,6 +181,28 @@ port error is recorded in the returned `WakeSummary` and handled in place.
    one switched to Eco sleeps 900 s. `WakeSummary::mode` still reports the
    mode the wake ran under.
 
+   **Live warm loop (board only).** After a cycle, the board asks
+   `tracker_core::live_warm_decision` whether to deep-sleep or to keep the
+   modem warm for the next cycle. It answers `StayWarm { wait_s }` only if
+   the cycle was not inert by the boot-loop breaker, the battery was read,
+   the cycle needed no modem hard reset, fewer
+   than `MAX_LIVE_WARM_CYCLES` (60) warm cycles ran in this boot, the
+   effective mode of the active configuration is Live, and GNSS got a fix;
+   `wait_s` is the rest of `next_sleep_s` after the cycle's own duration,
+   at least `MIN_LIVE_WARM_WAIT_S` (5 s). The board then parks the modem
+   with `ModemSession::park_idle` (data session closed, `DC3` on, GNSS
+   antenna off), waits in 1 s ticks (the user button ends the wait), sets
+   `RtcState::monotonic_secs` to the time really elapsed, saves `RtcState`
+   to RTC memory, and runs the next cycle, so the receiver can hot start
+   instead of starting from scratch after `DC3` was cut. Any other answer,
+   a park that fails or needs a hard reset, or the button ends the chain:
+   the modem is powered off
+   and the collar deep-sleeps as above. Each cycle stays bounded by the
+   300 s wake ceiling, fed only between two warm cycles. The
+   [field walk](../docs/hardware-field-walk.md) that prompted it saw a Live
+   cadence of 71 to 86 s instead of 30 s; the warm loop has not run on
+   hardware yet.
+
 | Policy | Rule |
 | --- | --- |
 | Battery tiers | Enter Low at ≤ 20 % and Critical at ≤ 10 %. Leave Low at ≥ 25 %; leave Critical for Low at ≥ 15 % and for Normal at ≥ 25 %. External power always means Normal. Low turns Live into Normal; Critical forces Eco. |
@@ -200,7 +222,7 @@ format, bounds, and rules are specified in
 | `eco_interval_s` | 900 | 300–7200, ≥ `normal_interval_s` |
 | `stationary_max_interval_s` | 1800 | `normal_interval_s`–7200 |
 | `stationary_radius_m` | 25 | 5–500 |
-| `gnss_timeout_warm_s` / `gnss_timeout_cold_s` | 45 / 90 | 10–300, warm ≤ cold |
+| `gnss_timeout_warm_s` / `gnss_timeout_cold_s` | 75 / 90 | 10–300, warm ≤ cold |
 | `max_batches_per_wake` | 8 | 1–32 |
 | `config_version` | 0 | an update must be strictly newer |
 | `device_id` | all zero (unprovisioned) | 16-byte UUID (`format_uuid` renders it without allocating) |
@@ -948,10 +970,16 @@ Details: [research/hardware-research.md §5](../research/hardware-research.md#be
 4. `AT+CMNB=<1|2|3>` (Cat-M, NB-IoT, or both).
 5. Poll `AT+CEREG?` every 2 s for up to 180 s. A denied registration fails
    at once.
-6. `AT+CSQ`, converted to dBm.
-7. `AT+CNCFG=0,1,"<apn>"`.
-8. `AT+CNACT=0,1`, then wait for `+APP PDP: 0,ACTIVE` (or query it) for up
-   to 30 s.
+6. `AT+CNACT?`: a PDP context that is already active is reused. Otherwise
+   `AT+CNCFG=0,1,"<apn>"`, then `AT+CNACT=0,1`, then wait for
+   `+APP PDP: 0,ACTIVE` (or query it) for up to 30 s.
+7. `AT+CSQ`, converted to dBm, once the PDP context is up. A
+   `+CSQ: 99,99` (not known) is asked once more 250 ms later; a failed or
+   unknown reading leaves `AttachInfo::rssi_dbm` at `None` and never fails
+   the attach. Until the [field walk](../docs/hardware-field-walk.md) it
+   was asked right after registration, where a fast attach still answers
+   `99,99` on the bench. The uplink stamps this reading on every fix of a
+   batch that has no `signal_rssi` of its own, before it encodes the body.
 
 The APN is validated before any I/O.
 

@@ -480,7 +480,10 @@ impl TelemetryUplink for VoprUplink<'_, '_> {
 
     async fn upload(&mut self, batch: &[TelemetryFix]) -> Result<UplinkResponse, BridgeError> {
         let mut buf = [0_u8; SAFE_BATCH_BODY_BYTES];
-        let (len, packed) = encode_telemetry_batch_json(&self.device_id, batch, &mut buf)
+        // The bytes the modem will send: the uplink stamps its signal
+        // strength on the fixes without one.
+        let stamped = crate::e2e::stamp_like_the_uplink(batch);
+        let (len, packed) = encode_telemetry_batch_json(&self.device_id, &stamped, &mut buf)
             .map_err(|error| self.harness_error(format!("encoding the batch: {error}")))?;
         let body = buf.get(..len).unwrap_or_default();
         let peeked: Vec<u32> = batch

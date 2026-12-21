@@ -4,10 +4,30 @@
 //! - [`next_stationary_state`]: tracks how long the pet has stayed put.
 //! - [`compute_sleep_seconds`]: picks the next deep-sleep duration from the
 //!   effective mode, the stationary streak and the battery tier.
+//! - [`live_warm_decision`]: whether a Live collar keeps its modem warm and
+//!   runs the next wake cycle in the same boot instead of deep-sleeping.
+//!
+//! # Live mode: keeping the modem warm between cycles
+//!
+//! A deep sleep cuts the modem supply (`DC3`), so the SIM7080G loses its
+//! GNSS ephemeris and time and every wake starts from scratch. On the first
+//! field walk (2026-12-21, `docs/hardware-field-walk.md`) that took an
+//! estimated 33 to 48 s to a fix plus about 8 s to upload, so a collar in
+//! Live mode with `live_interval_s = 30` reported every 71 to 86 s instead
+//! of every 30 s.
+//!
+//! With [`LiveWarmDecision::StayWarm`] the board instead parks the modem
+//! idle with `DC3` still on (GNSS antenna `BLDO2` off, data session
+//! detached), waits out the rest of the interval
+//! (`next_sleep_s - cycle_elapsed_s`, at least [`MIN_LIVE_WARM_WAIT_S`]),
+//! and runs the next cycle in the same boot, where the receiver can hot
+//! start. [`live_warm_decision`] allows that only while the previous cycle
+//! got a fix and nothing argues for the safe path; every other outcome is
+//! [`LiveWarmDecision::DeepSleep`], the behaviour of every other mode.
 
 use crate::battery::BatteryTier;
 use crate::config::DeviceConfig;
-use crate::cycle::TrackingMode;
+use crate::cycle::{GnssOutcome, TrackingMode, WakeSummary, effective_mode};
 use crate::telemetry::Coordinates;
 
 /// Deep-sleep duration when the battery is [`BatteryTier::Critical`]
@@ -141,6 +161,94 @@ pub fn compute_sleep_seconds(
     sleep.clamp(MIN_SLEEP_S, MAX_SLEEP_S)
 }
 
+/// Shortest wait between two warm Live cycles, seconds. A cycle that took
+/// its whole interval (or more) still leaves the parked modem a few seconds
+/// before the next fix, rather than starting it back to back.
+pub const MIN_LIVE_WARM_WAIT_S: u32 = 5;
+
+/// Most warm Live cycles one boot may chain (about 30 minutes at the
+/// default 30 s interval). The next decision is then
+/// [`LiveWarmDecision::DeepSleep`]: the modem is powered off, the chip
+/// goes through a real deep sleep and a fresh boot, and any slow drift
+/// (modem state, a leak, the stack) is reset before warm cycles resume.
+pub const MAX_LIVE_WARM_CYCLES: u16 = 60;
+
+/// How a wake that just ended continues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveWarmDecision {
+    /// Park the modem idle with its supply on (GNSS antenna off, data
+    /// session detached), stay awake for `wait_s` seconds, then run the
+    /// next wake cycle in the same boot, with a hot GNSS start.
+    StayWarm {
+        /// Seconds to wait before the next cycle.
+        wait_s: u32,
+    },
+    /// Power the modem off and deep-sleep for
+    /// [`WakeSummary::next_sleep_s`], as every non-Live wake does.
+    DeepSleep,
+}
+
+/// Decides whether a Live collar keeps its modem warm after a wake cycle
+/// (see the module docs).
+///
+/// - `summary`: what the cycle that just ended did;
+/// - `active_config`: the configuration the next cycle will start with, so
+///   a downlink adopted by this cycle ([`WakeSummary::config_update`])
+///   already counts. Like [`crate::cycle::run_wake_cycle`], an invalid one
+///   is replaced by [`DeviceConfig::DEFAULT`] (Normal mode);
+/// - `cycle_elapsed_s`: how long the cycle ran;
+/// - `warm_cycles_completed`: warm waits already taken in this boot;
+/// - `had_modem_hard_reset`: the modem had to be power-cycled during the
+///   cycle (its GNSS state is gone, and it is misbehaving).
+///
+/// Returns [`LiveWarmDecision::StayWarm`] if and only if all of these hold:
+///
+/// 1. the boot-loop breaker did not keep the cycle inert;
+/// 2. the battery was read (a failed read keeps the previous tier, which
+///    may be out of date);
+/// 3. no modem hard reset happened;
+/// 4. fewer than [`MAX_LIVE_WARM_CYCLES`] warm cycles ran in this boot;
+/// 5. the effective mode of `active_config` under the cycle's battery tier
+///    is [`TrackingMode::Live`]: a Low battery (Live becomes Normal), a
+///    Critical one (Eco), or a remote switch to Normal or Eco all mean
+///    deep sleep;
+/// 6. GNSS got a fix: without one (indoors, say) the receiver gains nothing
+///    from staying powered, so `DC3` is cut rather than idling.
+///
+/// The wait is the rest of the interval,
+/// `summary.next_sleep_s - cycle_elapsed_s` (saturating), but at least
+/// [`MIN_LIVE_WARM_WAIT_S`].
+#[must_use]
+pub fn live_warm_decision(
+    summary: &WakeSummary,
+    active_config: &DeviceConfig,
+    cycle_elapsed_s: u32,
+    warm_cycles_completed: u16,
+    had_modem_hard_reset: bool,
+) -> LiveWarmDecision {
+    let config = if active_config.validate().is_ok() {
+        active_config
+    } else {
+        &DeviceConfig::DEFAULT
+    };
+    let stay_warm = !summary.boot_loop
+        && !summary.battery_read_failed
+        && !had_modem_hard_reset
+        && warm_cycles_completed < MAX_LIVE_WARM_CYCLES
+        && effective_mode(config.tracking_mode, summary.tier) == TrackingMode::Live
+        && matches!(summary.gnss, GnssOutcome::Fixed { .. });
+    if stay_warm {
+        LiveWarmDecision::StayWarm {
+            wait_s: summary
+                .next_sleep_s
+                .saturating_sub(cycle_elapsed_s)
+                .max(MIN_LIVE_WARM_WAIT_S),
+        }
+    } else {
+        LiveWarmDecision::DeepSleep
+    }
+}
+
 fn stretched_interval(normal_s: u32, streak: u16, max_s: u32) -> u32 {
     if streak < STATIONARY_STRETCH_MIN_STREAK {
         return normal_s;
@@ -156,6 +264,7 @@ fn stretched_interval(normal_s: u32, streak: u16, max_s: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cycle::{FlushReport, FlushStatus, QueueWrite, SkipReason};
     use crate::telemetry::MicroDegrees;
 
     fn at(lat: i32, lon: i32) -> Coordinates {
@@ -318,5 +427,260 @@ mod tests {
             compute_sleep_seconds(TrackingMode::Normal, &config, 9, BatteryTier::Normal, 0),
             600
         );
+    }
+
+    // -- live_warm_decision ---------------------------------------------------
+
+    /// A Live cycle that got a fix and uploaded it, on a healthy battery,
+    /// with a 30 s interval ahead.
+    fn live_summary() -> WakeSummary {
+        WakeSummary {
+            boot_count: 7,
+            started_at_s: 1_000,
+            boot_loop: false,
+            config_fallback: false,
+            battery: None,
+            battery_read_failed: false,
+            tier: BatteryTier::Normal,
+            mode: TrackingMode::Live,
+            gnss: GnssOutcome::Fixed { timeout_s: 75 },
+            fix: None,
+            queue_write: QueueWrite::NoFix,
+            stationary_streak: 0,
+            flush: FlushReport {
+                status: FlushStatus::Drained,
+                requests: 1,
+                accepted: 1,
+                duplicates: 0,
+                dropped_malformed: 0,
+            },
+            config_update: None,
+            config_updates_rejected: 0,
+            next_sleep_s: 30,
+        }
+    }
+
+    fn config_in(mode: TrackingMode) -> DeviceConfig {
+        DeviceConfig {
+            tracking_mode: mode,
+            ..DeviceConfig::DEFAULT
+        }
+    }
+
+    fn decide(summary: &WakeSummary, config: &DeviceConfig) -> LiveWarmDecision {
+        live_warm_decision(summary, config, 12, 0, false)
+    }
+
+    #[test]
+    fn a_live_fix_stays_warm_for_the_rest_of_the_interval() {
+        let summary = live_summary();
+        let live = config_in(TrackingMode::Live);
+        assert_eq!(
+            live_warm_decision(&summary, &live, 12, 0, false),
+            LiveWarmDecision::StayWarm { wait_s: 18 }
+        );
+        assert_eq!(
+            live_warm_decision(&summary, &live, 0, 0, false),
+            LiveWarmDecision::StayWarm { wait_s: 30 }
+        );
+        // The interval comes from the summary (already sized by any
+        // downlink), not from the configuration.
+        let summary = WakeSummary {
+            next_sleep_s: 120,
+            ..live_summary()
+        };
+        assert_eq!(
+            live_warm_decision(&summary, &live, 40, 0, false),
+            LiveWarmDecision::StayWarm { wait_s: 80 }
+        );
+    }
+
+    #[test]
+    fn the_wait_never_drops_below_the_minimum() {
+        let summary = live_summary();
+        let live = config_in(TrackingMode::Live);
+        for elapsed in [25, 26, 29, 30, 31, 86, u32::MAX] {
+            assert_eq!(
+                live_warm_decision(&summary, &live, elapsed, 0, false),
+                LiveWarmDecision::StayWarm {
+                    wait_s: MIN_LIVE_WARM_WAIT_S
+                },
+                "{elapsed}"
+            );
+        }
+        assert_eq!(
+            live_warm_decision(&summary, &live, 24, 0, false),
+            LiveWarmDecision::StayWarm { wait_s: 6 }
+        );
+    }
+
+    #[test]
+    fn the_boot_loop_breaker_means_deep_sleep() {
+        let summary = WakeSummary {
+            boot_loop: true,
+            ..live_summary()
+        };
+        assert_eq!(
+            decide(&summary, &config_in(TrackingMode::Live)),
+            LiveWarmDecision::DeepSleep
+        );
+    }
+
+    #[test]
+    fn a_failed_battery_read_means_deep_sleep() {
+        let summary = WakeSummary {
+            battery_read_failed: true,
+            ..live_summary()
+        };
+        assert_eq!(
+            decide(&summary, &config_in(TrackingMode::Live)),
+            LiveWarmDecision::DeepSleep
+        );
+    }
+
+    #[test]
+    fn a_modem_hard_reset_means_deep_sleep() {
+        let live = config_in(TrackingMode::Live);
+        assert_eq!(
+            live_warm_decision(&live_summary(), &live, 12, 0, true),
+            LiveWarmDecision::DeepSleep
+        );
+    }
+
+    #[test]
+    fn warm_cycles_are_capped_per_boot() {
+        let summary = live_summary();
+        let live = config_in(TrackingMode::Live);
+        assert_eq!(
+            live_warm_decision(&summary, &live, 12, MAX_LIVE_WARM_CYCLES - 1, false),
+            LiveWarmDecision::StayWarm { wait_s: 18 }
+        );
+        for completed in [MAX_LIVE_WARM_CYCLES, MAX_LIVE_WARM_CYCLES + 1, u16::MAX] {
+            assert_eq!(
+                live_warm_decision(&summary, &live, 12, completed, false),
+                LiveWarmDecision::DeepSleep,
+                "{completed}"
+            );
+        }
+    }
+
+    #[test]
+    fn low_and_critical_batteries_mean_deep_sleep() {
+        let live = config_in(TrackingMode::Live);
+        // Low demotes Live to Normal, Critical forces Eco.
+        for tier in [BatteryTier::Low, BatteryTier::Critical] {
+            let summary = WakeSummary {
+                tier,
+                ..live_summary()
+            };
+            assert_eq!(
+                decide(&summary, &live),
+                LiveWarmDecision::DeepSleep,
+                "{tier:?}"
+            );
+        }
+        let summary = WakeSummary {
+            tier: BatteryTier::Normal,
+            ..live_summary()
+        };
+        assert_eq!(
+            decide(&summary, &live),
+            LiveWarmDecision::StayWarm { wait_s: 18 }
+        );
+    }
+
+    #[test]
+    fn the_active_configuration_decides_the_mode() {
+        // The cycle ran in Live, but a downlink switched the collar to
+        // Normal or Eco: the next cycle is not Live, so deep sleep.
+        for mode in [TrackingMode::Normal, TrackingMode::Eco] {
+            assert_eq!(
+                decide(&live_summary(), &config_in(mode)),
+                LiveWarmDecision::DeepSleep,
+                "{mode:?}"
+            );
+        }
+        // The other way round: a Normal cycle adopted Live (its sleep is
+        // already the Live interval), so the next cycle can start warm.
+        let summary = WakeSummary {
+            mode: TrackingMode::Normal,
+            ..live_summary()
+        };
+        assert_eq!(
+            decide(&summary, &config_in(TrackingMode::Live)),
+            LiveWarmDecision::StayWarm { wait_s: 18 }
+        );
+    }
+
+    #[test]
+    fn an_invalid_configuration_falls_back_to_the_defaults() {
+        // run_wake_cycle runs an invalid configuration as the defaults
+        // (Normal), whatever its tracking_mode says.
+        let invalid = DeviceConfig {
+            live_interval_s: 0,
+            ..config_in(TrackingMode::Live)
+        };
+        assert!(invalid.validate().is_err());
+        assert_eq!(
+            decide(&live_summary(), &invalid),
+            LiveWarmDecision::DeepSleep
+        );
+    }
+
+    #[test]
+    fn no_fix_means_deep_sleep() {
+        let live = config_in(TrackingMode::Live);
+        for gnss in [
+            GnssOutcome::Failed { timeout_s: 75 },
+            GnssOutcome::Skipped(SkipReason::BootLoop),
+            GnssOutcome::Skipped(SkipReason::CriticalBattery),
+        ] {
+            let summary = WakeSummary {
+                gnss,
+                ..live_summary()
+            };
+            assert_eq!(
+                decide(&summary, &live),
+                LiveWarmDecision::DeepSleep,
+                "{gnss:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stays_warm_if_and_only_if_every_guard_holds() {
+        // Bit `i` set: guard `i + 1` of the documented list holds.
+        for guards in 0_u8..64 {
+            let holds = |bit: u8| guards & (1 << bit) != 0;
+            let summary = WakeSummary {
+                boot_loop: !holds(0),
+                battery_read_failed: !holds(1),
+                tier: if holds(4) {
+                    BatteryTier::Normal
+                } else {
+                    BatteryTier::Low
+                },
+                gnss: if holds(5) {
+                    GnssOutcome::Fixed { timeout_s: 75 }
+                } else {
+                    GnssOutcome::Failed { timeout_s: 75 }
+                },
+                ..live_summary()
+            };
+            let completed = if holds(3) { 0 } else { MAX_LIVE_WARM_CYCLES };
+            let decision = live_warm_decision(
+                &summary,
+                &config_in(TrackingMode::Live),
+                12,
+                completed,
+                !holds(2),
+            );
+            let expected = if guards == 0b11_1111 {
+                LiveWarmDecision::StayWarm { wait_s: 18 }
+            } else {
+                LiveWarmDecision::DeepSleep
+            };
+            assert_eq!(decision, expected, "guards {guards:06b}");
+        }
     }
 }

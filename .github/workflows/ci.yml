@@ -105,7 +105,8 @@ jobs:
             003_device_config_auth_and_battery_alerts 004_owners_sessions_and_community_map \
             005_polygon_safe_zones 006_alert_deliveries_push_and_webhooks \
             007_community_privacy_hardening 008_admin_roles_and_audit \
-            009_oauth_identities 010_mobile_push_tokens; do
+            009_oauth_identities 010_mobile_push_tokens \
+            011_raise_gnss_timeout_warm_default; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -212,6 +213,12 @@ jobs:
             "alert_deliveries_channel_check"
           expect "alert_deliveries_channel_check allows web_push, webhook and mobile_push" \
             "$(q "SELECT count(*) FROM pg_constraint WHERE conname = 'alert_deliveries_channel_check' AND pg_get_constraintdef(oid) LIKE '%web_push%webhook%mobile_push%'")" 1
+
+          # 011: new devices get the 75 s warm GNSS timeout (45 s until the
+          # first field walk); the bounds and the warm <= cold check stay.
+          expect "devices.gnss_timeout_warm_s defaults to 75" \
+            "$(q "SELECT column_default FROM information_schema.columns WHERE table_name = 'devices' AND column_name = 'gnss_timeout_warm_s'")" \
+            "75"
 
       - name: Dashboard endpoints require an owner session
         run: |

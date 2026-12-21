@@ -40,7 +40,10 @@ The two runs back parts of three M3 acceptance criteria in
 [ROADMAP.md](../ROADMAP.md): the AXP2101 register readback, the SIM7080G
 half of "first real GNSS fix + cellular `201` upload", and the AT timing
 comparison with `SimModem`. They do not complete M3. See
-[What these runs did not verify](#what-these-runs-did-not-verify).
+[What these runs did not verify](#what-these-runs-did-not-verify). The
+production modem path, data over the PDP context, and the `201` upload
+have since run on the same board during an untethered field walk, without
+a serial log: see [hardware-field-walk.md](hardware-field-walk.md).
 
 Each run ends with its captured log: serial output from the `espflash`
 monitor, verbatim except for the privacy redactions (and, in Run 1, the
@@ -337,8 +340,9 @@ What the comparison shows:
 - **The diagnostic is not the production driver.** It reuses the driver's
   timings, the board's modem power control (`BoardModemControl`), and the
   driver's `+CSQ` and `+CGNSINF` parsers. Its AT loop, however, is its own.
-  The `sim7080g::Modem` typestate and `ModemSession` have still not driven
-  the real modem.
+  The `sim7080g::Modem` typestate and `ModemSession` had not driven the
+  real modem by these runs (they have since, on the
+  [field walk](hardware-field-walk.md), without a serial log).
   - In the production wake order, GNSS runs first, on a freshly booted
     modem. Here cellular ran first and was switched off with `AT+CFUN=0`,
     a command the driver never sends.
@@ -1412,25 +1416,35 @@ Closed by Run 2, open after Run 1:
   view, HPA down to 15.9 m). Host tests replay its `+CGNSINF` lines through
   the fix gates (see [The `+CGNSINF` finding](#the-cgnsinf-finding-18-fields-not-21)).
 
+Closed since by the field walk of 2026-12-21
+([hardware-field-walk.md](hardware-field-walk.md)), which ran the default
+provisioned image of `b87e796` untethered on battery, with no serial log:
+
+- **The production GNSS path on the modem.** Both runs here used the
+  diagnostic's own AT loop. On the walk, `Modem::acquire_fix` took 9 fixes
+  in the production wake order (GNSS first, cellular RF off), each passing
+  the fix gates with an HPA of 3.5 to 8.3 m.
+- **Data over the PDP context, and the `201` upload.** No byte reached a
+  server in these runs. On the walk, DNS, TCP, and TLS 1.2 ran over the
+  context, and all 9 fixes were accepted by
+  `POST /api/v1/telemetry/batch` with `201 Created` through `ModemSession`.
+- **The production modem path.** `sim7080g::Modem`, `ModemSession`, and
+  the provisioned wake loop drove the real modem for every wake of the
+  walk.
+
 These stay open in M3 through M6 of [ROADMAP.md](../ROADMAP.md):
 
-- **The production GNSS path on the modem.** Both runs used the
-  diagnostic's own AT loop. `Modem::acquire_fix` and its gates have seen the
-  real samples only on the host. A fix taken by the production wake order
-  is still to do: GNSS first, on a freshly booted modem, polled every 1 s.
-- **TTFF as a figure.** One outdoor start is a single sample. Cold, warm,
-  and assisted distributions are ROADMAP H1.
-- **Data over the PDP context, and the `201` upload.** No byte reached a
-  server. Still to do:
-  - DNS, TCP, and TLS over the context;
-  - the first `POST /api/v1/telemetry/batch` accepted with `201` through
-    `ModemSession`;
-  - the HTTP AT timings;
+- **The transcript of an upload.** The walk ran untethered, so no AT
+  transcript or HTTP exchange of a `201` upload has been captured. A wired
+  bench capture of one provisioned wake is still to do.
+- **TTFF as a figure.** One outdoor start here is a single sample, and the
+  walk logged no TTFF (its 71 to 86 s between fixes only bound it). Cold,
+  warm, and assisted distributions are ROADMAP H1.
+- **The HTTP AT timings and `SimModem`.** Still to do:
+  - timing `AT+SHCONN`, `AT+SHREQ`, and `AT+SHREAD` on hardware;
   - updating the `SimModem` defaults against all of the measurements,
     including registration times from 1.7 s to 36.6 s and 18-field
     `+CGNSINF` reports.
-- **The production modem path.** `sim7080g::Modem`, `ModemSession`, and
-  the provisioned wake loop on the real modem.
 - **Current draw.** Nothing was measured on a power profiler. Run 1 ran on
   USB-C only, and Run 2 on USB-C with a battery, so neither battery drain
   nor modem peak current is known.

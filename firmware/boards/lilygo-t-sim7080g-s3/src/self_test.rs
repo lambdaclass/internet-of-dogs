@@ -480,7 +480,7 @@ const CREATED_RESPONSE: &str = concat!(
     r#""config":{"device_id":"3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b","config_version":2,"#,
     r#""tracking_mode":"live","normal_interval_s":300,"live_interval_s":30,"#,
     r#""eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,"#,
-    r#""gnss_timeout_warm_s":45,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}}"#
+    r#""gnss_timeout_warm_s":75,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}}"#
 );
 
 const _: () = assert!(

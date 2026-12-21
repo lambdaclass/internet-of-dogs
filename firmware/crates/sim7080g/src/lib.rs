@@ -130,5 +130,5 @@ pub use modem::{
     Modem, ModemConfig, RecoveryLevel, RecoveryReport, ShutdownReport, TransitionError,
 };
 pub use platform::{AsyncTimeout, ModemControl, TimedOut, Transport};
-pub use session::{ModemSession, ModemSlot, SessionError, SessionSettings};
+pub use session::{ModemSession, ModemSlot, SessionError, SessionSettings, with_session_rssi};
 pub use urc::{RegistrationStatus, Urc, UrcState};

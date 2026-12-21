@@ -9,12 +9,31 @@
 //! - [`ModemPositionSource`] ([`PositionSource`]): brings the modem to
 //!   [`Idle`] (powering it on if needed), starts GNSS, runs
 //!   [`Modem::acquire_fix`], stops GNSS and parks the modem [`Idle`] again.
-//! - [`ModemUplink`] ([`TelemetryUplink`]): encodes the batch body
+//! - [`ModemUplink`] ([`TelemetryUplink`]): brings the modem to
+//!   [`CellularActive`] (through [`Idle`]: from GNSS it stops GNSS first),
+//!   stamps the session's signal strength on every fix that has none
+//!   ([`with_session_rssi`]), encodes the batch body
 //!   (`{"device_id":...,"points":[...]}`, as many fixes as fit in 960 B),
-//!   brings the modem to [`CellularActive`] (through [`Idle`]: from GNSS it
-//!   stops GNSS first), POSTs to `/api/v1/telemetry/batch`, streams the
-//!   response through [`ConfigExtractor`] and reports the backend verdict,
-//!   the number of fixes sent and the piggybacked `"config"`.
+//!   POSTs it to `/api/v1/telemetry/batch`, streams the response through
+//!   [`ConfigExtractor`] and reports the backend verdict, the number of
+//!   fixes sent and the piggybacked `"config"`.
+//!
+//! # Signal strength on uploaded fixes
+//!
+//! A fix is taken while the GNSS engine owns the RF front end, so it never
+//! has a cellular signal strength of its own. The uplink therefore attaches
+//! first and stamps [`AttachInfo::rssi_dbm`] (read once the data session is
+//! up, see [`crate::cellular`]) on the fixes without one; a fix that already
+//! carries a value keeps it. If the attach could not read it (or a session
+//! reused from an earlier request has none), one best-effort `AT+CSQ` is
+//! made before encoding. Until the first field walk (2026-12-21) the body
+//! was encoded before the attach, and all 9 fixes were stored with
+//! `signal_rssi = NULL`.
+//!
+//! [`ModemSession::park_idle`] brings the modem back to [`Idle`] with its
+//! supply on, between two wake cycles of one boot (Live mode, see
+//! `tracker_core::policy::live_warm_decision`), so the GNSS engine keeps its
+//! ephemeris and time for a hot start.
 //!
 //! [`ModemSession::provision_ca_cert`] uses the same slot to install the
 //! backend's CA certificate in the modem before the wake cycle runs, and
@@ -92,7 +111,7 @@ use core::fmt;
 
 use tracker_core::cycle::MAX_BATCH_FIXES as CYCLE_MAX_BATCH_FIXES;
 use tracker_core::ports::{PositionSource, TelemetryUplink, UplinkResponse};
-use tracker_core::{TelemetryFix, UploadOutcome};
+use tracker_core::{Coordinates, TelemetryFix, UnixTime, UploadOutcome};
 
 use crate::cellular::{AttachInfo, CellularConfig};
 use crate::config_json::{ConfigExtractor, ConfigParseError};
@@ -247,6 +266,21 @@ impl<T, C> fmt::Debug for ModemSession<'_, T, C> {
 /// Modem state after an operation, and its result.
 type Outcome<T, C, R> = (ModemSlot<T, C>, Result<R, ModemError>);
 
+/// Inert value filling the stamped batch buffer before it is overwritten.
+const PLACEHOLDER_FIX: TelemetryFix =
+    TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(0));
+
+/// `fix` as the uplink sends it: with `session_rssi_dbm` (the signal
+/// strength of the data session that carries it) if it has no signal
+/// strength of its own; a fix that already has one keeps it.
+#[must_use]
+pub const fn with_session_rssi(fix: TelemetryFix, session_rssi_dbm: Option<i16>) -> TelemetryFix {
+    match (fix.signal_rssi_dbm(), session_rssi_dbm) {
+        (None, Some(rssi_dbm)) => fix.with_signal_rssi_dbm(rssi_dbm),
+        _ => fix,
+    }
+}
+
 impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
     /// A session over `slot`.
     #[must_use]
@@ -329,6 +363,34 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             },
         };
         Ok(report)
+    }
+
+    /// Parks the modem [`Idle`] with its supply (`DC3`) still on, between
+    /// two wake cycles of one boot: the data session is closed and detached
+    /// (`AT+SHDISC`, `AT+CNACT=0,0`), a running GNSS engine is stopped
+    /// (antenna `BLDO2` off), and nothing is powered off, so the GNSS
+    /// engine keeps its ephemeris and time for a hot start on the next
+    /// cycle.
+    ///
+    /// A modem that is already [`Idle`] is left as it is, and a powered-off
+    /// one stays off: it is not switched on just to be parked. A detach that
+    /// fails is recovered with [`Modem::recover_to_idle`] (a power cycle
+    /// counts in [`SessionStats::hard_resets`]); if that fails too, the
+    /// modem is left powered off and the error returned.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Unavailable`] if the slot cannot be taken, or
+    /// [`SessionError::Modem`] with the failed transition.
+    pub async fn park_idle(&self) -> Result<(), SessionError> {
+        self.with_modem(async |slot| match slot {
+            ModemSlot::Off(off) => (ModemSlot::Off(off), Ok(())),
+            other => match self.to_idle(other).await {
+                Ok(idle) => (ModemSlot::Idle(idle), Ok(())),
+                Err((slot, error)) => (slot, Err(error)),
+            },
+        })
+        .await
     }
 
     /// Stores the PEM CA certificate `pem` in the modem file system as
@@ -617,11 +679,74 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
         (slot, result)
     }
 
-    async fn post(&self, slot: ModemSlot<T, C>, body: &[u8]) -> Outcome<T, C, Posted> {
+    /// Attaches, stamps the session's signal strength on the fixes without
+    /// one, encodes as many of the oldest (at most
+    /// [`CYCLE_MAX_BATCH_FIXES`]) as fit and POSTs them. The outer result is
+    /// the modem's; the inner one an encoding failure (the modem is fine and
+    /// stays attached).
+    async fn post_batch(
+        &self,
+        slot: ModemSlot<T, C>,
+        batch: &[TelemetryFix],
+    ) -> Outcome<T, C, Result<(Posted, usize), ModemError>> {
         let mut cellular = match self.to_cellular(slot).await {
             Ok(cellular) => cellular,
             Err((slot, error)) => return (slot, Err(error)),
         };
+        let session_rssi_dbm = self.session_rssi(&mut cellular).await;
+        let mut stamped = [PLACEHOLDER_FIX; CYCLE_MAX_BATCH_FIXES];
+        let mut count = 0;
+        for (out, fix) in stamped.iter_mut().zip(batch) {
+            *out = with_session_rssi(*fix, session_rssi_dbm);
+            count += 1;
+        }
+        let fixes = stamped.get(..count).unwrap_or_default();
+        let mut body = [0_u8; SAFE_BATCH_BODY_BYTES];
+        let encoded = encode_telemetry_batch_json(&self.settings.device_id, fixes, &mut body)
+            .and_then(|(len, packed)| {
+                body.get(..len)
+                    .map(|body| (body, packed))
+                    .ok_or(ModemError::BufferTooSmall)
+            });
+        let (body, packed) = match encoded {
+            Ok(encoded) => encoded,
+            Err(error) => return (ModemSlot::Cellular(cellular), Ok(Err(error))),
+        };
+        let posted = self.post_body(&mut cellular, body).await;
+        // The modem stays attached for the next request; a dropped PDP
+        // context is re-established by `to_cellular`.
+        (
+            ModemSlot::Cellular(cellular),
+            posted.map(|posted| Ok((posted, packed))),
+        )
+    }
+
+    /// The signal strength to stamp on this request's fixes: the last
+    /// attach's, or, if that attach could not read one (or there was none),
+    /// one more `AT+CSQ`, best effort. A value read here is kept in
+    /// [`SessionStats::last_attach`] for the next request.
+    async fn session_rssi(&self, cellular: &mut Modem<T, C, CellularActive>) -> Option<i16> {
+        let attach = self.stats.get().last_attach;
+        if let Some(rssi_dbm) = attach.and_then(|info| info.rssi_dbm) {
+            return Some(rssi_dbm);
+        }
+        let rssi_dbm = cellular.signal_quality().await.ok().flatten()?;
+        if let Some(info) = attach {
+            self.update(|stats| {
+                stats.last_attach = Some(AttachInfo {
+                    rssi_dbm: Some(rssi_dbm),
+                    ..info
+                });
+            });
+        }
+        Some(rssi_dbm)
+    }
+
+    async fn post_body(
+        &self,
+        cellular: &mut Modem<T, C, CellularActive>,
+        body: &[u8],
+    ) -> Result<Posted, ModemError> {
         let mut extractor = ConfigExtractor::new();
         let settings = &self.settings;
         let result = cellular
@@ -632,7 +757,7 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
                 &mut extractor,
             )
             .await;
-        let posted = result.map(|response| {
+        result.map(|response| {
             let config = match response.status {
                 200..=299 | 409 => extractor.finish(),
                 _ => Err(ConfigParseError::NotFound),
@@ -649,10 +774,7 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
                 outcome: response.outcome,
                 config: config.ok(),
             }
-        });
-        // The modem stays attached for the next request; a dropped PDP
-        // context is re-established by `to_cellular`.
-        (ModemSlot::Cellular(cellular), posted)
+        })
     }
 }
 
@@ -744,20 +866,23 @@ impl<T: Transport, C: ModemControl> TelemetryUplink for ModemUplink<'_, '_, T, C
     /// many were sent.
     const MAX_BATCH_FIXES: usize = CYCLE_MAX_BATCH_FIXES;
 
-    /// Encodes the oldest fixes of `batch` that fit, attaches if needed and
-    /// POSTs them. The modem stays attached for the next request.
+    /// Attaches if needed, stamps the session's signal strength on the
+    /// fixes without one ([`with_session_rssi`]), encodes the oldest fixes
+    /// of `batch` that fit and POSTs them. The modem stays attached for the
+    /// next request.
+    ///
+    /// An empty batch is refused with [`SessionError::Encode`] before the
+    /// modem is touched (it is never powered on for nothing); a batch the
+    /// encoder refuses after the attach is [`SessionError::Encode`] too.
     async fn upload(&mut self, batch: &[TelemetryFix]) -> Result<UplinkResponse, SessionError> {
         let session = self.session;
-        let mut body = [0_u8; SAFE_BATCH_BODY_BYTES];
-        let (len, packed) =
-            encode_telemetry_batch_json(&session.settings.device_id, batch, &mut body)
-                .map_err(SessionError::Encode)?;
-        let body = body
-            .get(..len)
-            .ok_or(SessionError::Encode(ModemError::BufferTooSmall))?;
-        let posted = session
-            .with_modem(async |slot| session.post(slot, body).await)
-            .await?;
+        if batch.is_empty() {
+            return Err(SessionError::Encode(ModemError::InvalidArgument("fixes")));
+        }
+        let (posted, packed) = session
+            .with_modem(async |slot| session.post_batch(slot, batch).await)
+            .await?
+            .map_err(SessionError::Encode)?;
         let response = UplinkResponse::new(posted.outcome).with_fixes_sent(packed);
         Ok(match posted.config {
             Some(config) => response.with_config_update(config),

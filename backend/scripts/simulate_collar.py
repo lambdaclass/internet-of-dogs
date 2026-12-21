@@ -161,7 +161,7 @@ DEFAULT_CONFIG = {
     "eco_interval_s": 900,
     "stationary_max_interval_s": 1800,
     "stationary_radius_m": 25,
-    "gnss_timeout_warm_s": 45,
+    "gnss_timeout_warm_s": 75,
     "gnss_timeout_cold_s": 90,
     "max_batches_per_wake": 8,
 }

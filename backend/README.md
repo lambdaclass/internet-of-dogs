@@ -1570,7 +1570,7 @@ curl -X PATCH http://localhost:8080/api/v1/devices/$DEVICE_ID/config \
   "eco_interval_s": 900,
   "stationary_max_interval_s": 1800,
   "stationary_radius_m": 25,
-  "gnss_timeout_warm_s": 45,
+  "gnss_timeout_warm_s": 75,
   "gnss_timeout_cold_s": 90,
   "max_batches_per_wake": 8
 }
@@ -1584,9 +1584,16 @@ curl -X PATCH http://localhost:8080/api/v1/devices/$DEVICE_ID/config \
 | `eco_interval_s` | `900` | `300..7200` |
 | `stationary_max_interval_s` | `1800` | `60..7200` |
 | `stationary_radius_m` | `25` | `5..500` |
-| `gnss_timeout_warm_s` | `45` | `10..300` |
+| `gnss_timeout_warm_s` | `75` | `10..300` |
 | `gnss_timeout_cold_s` | `90` | `10..300` |
 | `max_batches_per_wake` | `8` | `1..32` |
+
+The `gnss_timeout_warm_s` default was `45` until migration
+[011_raise_gnss_timeout_warm_default.sql](priv/migrations/011_raise_gnss_timeout_warm_default.sql),
+after the first field walk ([docs/hardware-field-walk.md](../docs/hardware-field-walk.md))
+showed 33 to 48 s fixes after a deep sleep with the modem supply off. The
+migration changes only the column default: devices created before it keep
+their stored value (and their `config_version`) until an owner patches it.
 
 Cross-field rules (also enforced by `CHECK` constraints):
 
@@ -2146,7 +2153,8 @@ INFO Applied migration 007_community_privacy_hardening
 INFO Applied migration 008_admin_roles_and_audit
 INFO Applied migration 009_oauth_identities
 INFO Applied migration 010_mobile_push_tokens
-INFO Database schema is up to date: 10 migration(s) applied now, 0 already applied
+INFO Applied migration 011_raise_gnss_timeout_warm_default
+INFO Database schema is up to date: 11 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -2174,10 +2182,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/011_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/012_add_device_notes.sql`:
 
    ```sql
-   -- 011: free-form notes per device.
+   -- 012: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -2186,7 +2194,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 011_add_device_notes`.
+   reports `Applied migration 012_add_device_notes`.
 
 Rules for migration files:
 

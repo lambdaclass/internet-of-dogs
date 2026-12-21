@@ -10,7 +10,7 @@
 {%- if lang == "es" -%}{%- set langs = ["es", "en"] -%}{%- endif -%}
 <section class="page-hero page-hero--center" aria-labelledby="nf-title-{{ lang }}">
   <div class="container container--narrow">
-    <p class="eyebrow">404</p>
+    <p class="crumb">404</p>
     {%- for l in langs %}
     <div class="not-found{% if not loop.first %} not-found--alt{% endif %}" lang="{{ l }}">
       {% if loop.first -%}

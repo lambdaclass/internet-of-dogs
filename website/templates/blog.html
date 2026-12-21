@@ -4,7 +4,6 @@
 {%- if paginator -%}{%- set posts = paginator.pages -%}{%- else -%}{%- set posts = section.pages -%}{%- endif -%}
 <section class="page-hero" aria-labelledby="blog-title">
   <div class="container container--narrow">
-    <p class="eyebrow">{{ trans(key="blog_eyebrow", lang=lang) }}</p>
     <h1 id="blog-title">{{ section.title }}</h1>
     {% if section.content %}<div class="page-hero__lede">{{ section.content | safe }}</div>{% endif %}
     <p class="page-hero__links">
@@ -22,7 +21,7 @@
     {% if posts %}
     <div class="post-list">
       {% for p in posts %}
-      {{ <post_card page={p} heading="h2" /> }}
+      {{ <post_entry page={p} heading="h2" /> }}
       {% endfor %}
     </div>
     {% else %}

@@ -5,7 +5,7 @@
 <article class="article" aria-labelledby="post-title">
   <header class="article__header">
     <div class="container container--narrow">
-      <p class="eyebrow"><a href="{{ blog.permalink | safe }}">← {{ trans(key="nav_blog", lang=lang) }}</a></p>
+      <p class="crumb"><a href="{{ blog.permalink | safe }}">← {{ trans(key="nav_blog", lang=lang) }}</a></p>
       <h1 id="post-title" class="article__title">{{ page.title }}</h1>
       {% if page.description %}<p class="article__lede">{{ page.description }}</p>{% endif %}
       {{ <post_meta page={page} with_tags={true} /> }}

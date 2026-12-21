@@ -1,6 +1,6 @@
 # Internet of Dogs website
 
-The landing page and blog for Internet of Dogs, built with [Zola](https://www.getzola.org/) 0.23.6. The site is self-contained: its templates, styles, and icons live in this directory, with no theme submodule, no JavaScript framework, and no external fonts.
+The landing page and blog for Internet of Dogs, built with [Zola](https://www.getzola.org/) 0.23.6. The site is self-contained: its templates, styles, and SVG marks live in this directory, with no theme submodule, no JavaScript framework, and no external fonts.
 
 ## Build and preview
 
@@ -19,10 +19,10 @@ zola check           # builds without rendering and checks internal and external
 | Path | Contents |
 | --- | --- |
 | `config.toml` | Site settings: `base_url`, Atom and RSS feeds, the `tags` taxonomy, syntax highlighting (`github-light` / `github-dark`), the Spanish language (`[languages.es]`), and the UI strings of both languages (`[translations]` and `[languages.es.translations]`). |
-| `content/_index.md`, `content/_index.es.md` | Landing page copy in English and Spanish. Every section's text is in the `[extra]` front matter; the Markdown body is the "Try it without a collar" panel. |
+| `content/_index.md`, `content/_index.es.md` | Landing page copy in English and Spanish. Every section's text is in the `[extra]` front matter; the Markdown body is the "Try it without a collar" quickstart. The flow figure's `*_parts` strings are split on ` · ` and set one per line. |
 | `content/blog/` | Blog posts, each as `<slug>.md` (English) and `<slug>.es.md` (Spanish). `_index.md` and `_index.es.md` sort them by date, newest first. |
-| `templates/` | Tera 2 templates. `base.html` is the shared layout (including the language switcher and language detection), `components.html` holds the reusable components (logo, icons, flags, post card, post metadata), and Zola registers them globally. |
-| `static/css/style.css` | The design system: tokens, light and dark palettes, layout, and article typography. |
+| `templates/` | Tera 2 templates. `base.html` is the shared layout (including the language switcher and language detection), `components.html` holds the reusable components (logo, GitHub mark, flags, post entry, post metadata), and Zola registers them globally. |
+| `static/css/style.css` | The design system: tokens, light and dark palettes, layout, and article typography. The look is deliberately an engineering notebook, not a product template: 1px hairline rules instead of cards and shadows, 2px corners, numbered sections, and monospace only for codes, dates, specs, and status markers. |
 | `static/images/concept-render.jpg` | A copy of `hardware/enclosure/prototype/concept-render.jpg`. |
 
 ## Languages
@@ -41,7 +41,7 @@ Write each post in both languages. Add `content/blog/<slug>.md`:
 ```toml
 +++
 title = "Post title"
-description = "One or two sentences, used for cards, feeds, and social previews."
+description = "One or two sentences, used for post lists, feeds, and social previews."
 date = 2026-12-21
 [taxonomies]
 tags = ["firmware"]

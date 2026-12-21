@@ -33,28 +33,33 @@
 {% endif %}
 {% endcomponent post_meta %}
 
-{# A blog post card used on the landing page, the blog listing and tag pages. #}
-{% component post_card(page, heading="h3") %}
-<article class="post-card">
-  <{{ heading }} class="post-card__title"><a href="{{ page.permalink | safe }}">{{ page.title }}</a></{{ heading }}>
-  {{ <post_meta page={page} with_tags={false} /> }}
-  <p class="post-card__summary">
+{# One row of a post list (landing page, blog index, tag pages): the ISO date and
+   reading time in a monospace column, then the title, the description, and
+   optionally the tags. The title comes first in the source so headings lead;
+   CSS places the date column to its left. #}
+{% component post_entry(page, heading="h3", with_tags=true) %}
+<article class="post-entry">
+  <{{ heading }} class="post-entry__title"><a href="{{ page.permalink | safe }}">{{ page.title }}</a></{{ heading }}>
+  <p class="post-entry__meta">
+    {%- if page.date %}<time datetime="{{ page.date }}">{{ page.date | date(format="%Y-%m-%d") }}</time>{% endif -%}
+    <span>{{ page.reading_time }} {{ trans(key="min_read", lang=page.lang) }}</span>
+  </p>
+  <p class="post-entry__summary">
     {%- if page.description -%}
       {{ page.description }}
     {%- elif page.summary -%}
       {{ page.summary | striptags | truncate(length=220) }}
     {%- endif -%}
   </p>
-  {% if page.taxonomies.tags %}
+  {% if with_tags and page.taxonomies.tags %}
   <ul class="tag-list" aria-label="{{ trans(key="tags", lang=page.lang) }}">
     {% for tag in page.taxonomies.tags %}
     <li><a class="tag" href="{{ get_taxonomy_url(kind="tags", term=tag, lang=page.lang) }}">#{{ tag }}</a></li>
     {% endfor %}
   </ul>
   {% endif %}
-  <a class="post-card__more" href="{{ page.permalink | safe }}" aria-label="{{ trans(key="read_post_label", lang=page.lang) }} “{{ page.title }}”">{{ trans(key="read_post", lang=page.lang) }} <span aria-hidden="true">→</span></a>
 </article>
-{% endcomponent post_card %}
+{% endcomponent post_entry %}
 
 {# Flag of a site language for the navbar switcher: inline SVG, so it looks the
    same on every platform (emoji flags do not render on Windows). 3:2, decorative;
@@ -83,31 +88,7 @@
 </span>
 {% endcomponent flag %}
 
-{# Small stroke icons (24x24, currentColor). Always decorative. #}
-{% component icon(name) %}
-<svg class="icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-  {%- if name == "eye" -%}
-  <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>
-  {%- elif name == "shield" -%}
-  <path d="M12 3 4 6v6c0 4.6 3.4 8.4 8 9 4.6-.6 8-4.4 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/>
-  {%- elif name == "unlock" -%}
-  <rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.7-1.5"/><path d="M12 15v2"/>
-  {%- elif name == "wrench" -%}
-  <path d="m8 8-4 4 4 4"/><path d="m16 8 4 4-4 4"/><path d="m13.5 5-3 14"/>
-  {%- elif name == "collar" -%}
-  <rect x="7" y="7.5" width="10" height="9" rx="2.2"/><path d="M2 12h5"/><path d="M17 12h5"/><circle cx="12" cy="12" r="1.6"/>
-  {%- elif name == "chip" -%}
-  <rect x="7" y="7" width="10" height="10" rx="1.5"/><path d="M10 7V4M14 7V4M10 20v-3M14 20v-3M7 10H4M7 14H4M20 10h-3M20 14h-3"/>
-  {%- elif name == "server" -%}
-  <rect x="4" y="4" width="16" height="7" rx="1.5"/><rect x="4" y="13" width="16" height="7" rx="1.5"/><path d="M8 7.5h.01M8 16.5h.01"/>
-  {%- elif name == "map" -%}
-  <path d="M9 4 3 6.5V20l6-2.5 6 2.5 6-2.5V4l-6 2.5L9 4Z"/><path d="M9 4v13.5M15 6.5V20"/>
-  {%- elif name == "check" -%}
-  <path d="m5 12.5 4.5 4.5L19 7.5"/>
-  {%- elif name == "clock" -%}
-  <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
-  {%- elif name == "arrow" -%}
-  <path d="M5 12h14"/><path d="m13 6 6 6-6 6"/>
-  {%- endif -%}
-</svg>
-{% endcomponent icon %}
+{# GitHub mark (16x16 viewBox, currentColor). Decorative: the link around it has a text label. #}
+{% component github_mark(size=16) %}
+<svg class="gh-mark" width="{{ size }}" height="{{ size }}" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+{% endcomponent github_mark %}

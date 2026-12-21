@@ -4,7 +4,7 @@ description = "Hardware y aplicación de código abierto para rastrear mascotas 
 template = "index.html"
 
 [extra]
-status_badge = "Prototipo activo · puesta en marcha del hardware en curso"
+status_line = "Puesta en marcha del prototipo · LILYGO T-SIM7080G-S3"
 headline = "Un rastreador GPS abierto para perros, del collar a la nube"
 lede = "Internet of Dogs es hardware y software de código abierto para rastrear mascotas por GPS en tiempo real: firmware del collar en Rust, un backend en Elixir sobre TimescaleDB + PostGIS y una aplicación web con OpenStreetMap. Sin nube cerrada, sin suscripción obligatoria y con los datos de ubicación en manos de su dueño."
 hero_caption = "Render conceptual, no una fotografía: la caja del prototipo para el kit de desarrollo LILYGO T-SIM7080G-S3 y una celda 18650. Todavía no se imprimió, difiere del CAD en algunos puntos y en el hito H2 la reemplazará una PCB propia en una caja compacta IP67."
@@ -12,12 +12,10 @@ tech = ["Rust #![no_std] + Embassy", "ESP32-S3 · SIM7080G · AXP2101", "Elixir 
 hero_image_alt = "Render conceptual de una caja negra, rectangular y de bordes redondeados, rotulada “LILYGO T-SIM7080G-S3, 18650 battery, PETG case”, con un puerto USB-C, una ventana cuadrada gris claro y ranuras para la correa."
 
 [extra.features]
-eyebrow = "Por qué Internet of Dogs"
 title = "Un rastreador que puedes inspeccionar, tener y reparar"
 lede = "La mayoría de los rastreadores GPS para mascotas son sistemas cerrados: hardware propietario, firmware opaco, una nube que no puedes inspeccionar y una suscripción sin la cual el dispositivo no hace nada útil. Si el fabricante cambia sus precios o apaga sus servidores, el rastreador deja de funcionar, y el historial de ubicaciones de tu mascota es, en la práctica, un mapa de dónde vives y por dónde caminas cada día."
 
 [extra.architecture]
-eyebrow = "Arquitectura del sistema"
 title = "Cuatro partes, un contrato abierto"
 lede = "El collar se despierta, obtiene una posición GNSS y sube lotes JSON por HTTPS. El backend los almacena, evalúa las zonas seguras y los niveles de batería, genera alertas y devuelve la configuración vigente del collar en cada respuesta. La aplicación complementaria lo muestra todo en un mapa."
 verification_title = "Verificación y métodos formales"
@@ -42,31 +40,26 @@ title = "Ayuda a darle forma desde el principio"
 text = "Son bienvenidos los comentarios sobre la arquitectura y las preguntas de diseño abiertas, la experiencia con GNSS de bajo consumo, radios celulares o LoRa y dispositivos portátiles a batería, los casos de uso de dueños de mascotas y los antecedentes (prior art) de los que valga la pena aprender."
 
 [[extra.pillars]]
-icon = "eye"
 title = "Transparente"
 text = "El firmware, el backend, la aplicación web, el protocolo de comunicación, el modelo formal y el CAD de la caja se publican como código abierto bajo la Licencia MIT, que también cubre los archivos de diseño de hardware."
 detail = "Los esquemáticos, el diseño de la PCB y la lista de materiales llegarán con la placa propia en el hito H2."
 
 [[extra.pillars]]
-icon = "shield"
 title = "Privacidad primero"
 text = "Los datos de ubicación pertenecen a su dueño. Cada endpoint del panel requiere una sesión de dueño y devuelve solo los dispositivos de ese dueño, y el inicio de sesión es solo con Google o Apple, sin contraseñas."
 detail = "Compartir en el mapa comunitario de mascotas es opcional (opt-in), por defecto queda en “Lost only” (solo si está perdida), ofrece una posición aproximada de ~150 m y se sirve únicamente desde una proyección pública separada."
 
 [[extra.pillars]]
-icon = "unlock"
 title = "Sin ataduras"
 text = "Un protocolo abierto, formatos de datos abiertos y un backend de código abierto mantienen tus datos portables. No hace falta ninguna suscripción del fabricante para usar el dispositivo ni el software."
 detail = "Con una radio celular sí necesitas un plan de datos, del operador que elijas."
 
 [[extra.pillars]]
-icon = "wrench"
 title = "Hackeable"
 text = "Pensado para entenderse, repararse, modificarse y ampliarse. La lógica del firmware vive en crates portables de Rust que se compilan y prueban en una computadora común; solo un crate delgado de placa toca el ESP32-S3."
 detail = "Un simulador comunitario pone en marcha el backend y el mapa reales, así que puedes probarlo con Docker y sin collar."
 
 [[extra.components]]
-icon = "collar"
 title = "Hardware del collar"
 role = "Un dispositivo pequeño y resistente a la intemperie en el collar: receptor GNSS, microcontrolador, radio inalámbrica, batería y carga."
 today = "Kit de desarrollo LILYGO T-SIM7080G-S3 (ESP32-S3, SIM7080G LTE-M/NB-IoT + GNSS, PMU AXP2101). La puesta en marcha en una placa física está en curso; hay una PCB propia prevista para H2."
@@ -74,7 +67,6 @@ link = "hardware/enclosure/prototype/README.md"
 link_label = "Borrador de la caja"
 
 [[extra.components]]
-icon = "chip"
 title = "Firmware en Rust"
 role = "Obtiene posiciones GNSS, gestiona los estados de energía, guarda datos mientras no hay conexión y reporta la ubicación y la telemetría del dispositivo."
 today = "Rust #![no_std] sobre esp-hal + esp-rtos con el executor Embassy: sin heap y sin unsafe. Sueño profundo, una cola en flash SPI a prueba de cortes de energía, dos watchdogs de hardware y OTA de doble partición con rollback automático (todavía no probada en silicio)."
@@ -82,7 +74,6 @@ link = "firmware/README.md"
 link_label = "firmware/"
 
 [[extra.components]]
-icon = "server"
 title = "Backend"
 role = "Recibe y almacena la telemetría, evalúa geocercas, genera alertas y sirve la API."
 today = "Elixir sobre la BEAM (Phoenix, Bandit, Ecto) con TimescaleDB + PostGIS: ingesta, deduplicación, evaluación de geocercas y creación de alertas en una sola transacción. Las alertas se entregan por Web Push y webhooks firmados."
@@ -90,7 +81,6 @@ link = "backend/README.md"
 link_label = "backend/"
 
 [[extra.components]]
-icon = "map"
 title = "PWA complementaria"
 role = "Muestra la ubicación en vivo y el historial en un mapa, gestiona las zonas seguras y entrega notificaciones."
 today = "Una aplicación web sobre OpenStreetMap, servida por el backend: ubicación en vivo, historial, edición de zonas seguras circulares y poligonales, alertas y un mapa comunitario de mascotas de solo lectura. Todavía sin service worker."
@@ -116,7 +106,6 @@ text = "TLC verifica el modelo del protocolo de subida dentro de límites declar
 link = "formal/README.md"
 
 [extra.status]
-eyebrow = "Estado actual y puesta en marcha"
 title = "Un prototipo activo, verificado paso a paso"
 lede = "Aquí, “prototipo” significa implementado en el repositorio y ejercitado por pruebas y simuladores, pero todavía no validado en campo. La puesta en marcha del hardware se hace a mano sobre una única LILYGO T-SIM7080G-S3 física, no en la CI."
 # La plantilla arma: note_roadmap ROADMAP.md(enlace) note_changelog CHANGELOG.md(enlace).

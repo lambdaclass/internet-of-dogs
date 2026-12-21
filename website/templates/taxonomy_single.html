@@ -3,7 +3,7 @@
 {% block content %}
 <section class="page-hero" aria-labelledby="term-title">
   <div class="container container--narrow">
-    <p class="eyebrow"><a href="{{ get_url(path="tags/", lang=lang, trailing_slash=true) }}">← {{ trans(key="all_tags", lang=lang) }}</a></p>
+    <p class="crumb"><a href="{{ get_url(path="tags/", lang=lang, trailing_slash=true) }}">← {{ trans(key="all_tags", lang=lang) }}</a></p>
     <h1 id="term-title">{{ trans(key="posts_tagged", lang=lang) }} #{{ term.name }}</h1>
   </div>
 </section>
@@ -11,7 +11,7 @@
   <div class="container container--narrow">
     <div class="post-list">
       {% for p in term.pages %}
-      {{ <post_card page={p} heading="h2" /> }}
+      {{ <post_entry page={p} heading="h2" /> }}
       {% endfor %}
     </div>
   </div>

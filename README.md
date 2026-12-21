@@ -27,6 +27,15 @@ Internet of Dogs aims to be an open alternative:
 - **No lock-in:** open protocols, open data formats, and an open-source backend keep your data portable, with no mandatory subscription.
 - **Hackable:** built to be understood, repaired, modified, and extended.
 
+## Current priorities
+
+1. **GPS tracking device (and iOS & Android tracking system):** Complete end-to-end GPS collar tracking on hardware alongside the companion tracking system for iOS and Android.
+2. **3D-printed enclosure:** Print and fit-check the prototype enclosure ([hardware/enclosure/prototype/](hardware/enclosure/prototype/README.md), [research/enclosure-3d-printers.md](research/enclosure-3d-printers.md)) and iterate toward a compact weatherproof housing.
+3. **Complete Elixir backend:** Finish and harden the full Elixir/Phoenix backend (`backend/`)—telemetry ingestion, geofencing, OAuth, native push, and privacy/security controls.
+4. **Admin panel:** Operator console (`/admin`) to inspect all users, devices, deliveries, and their operational status.
+5. **Mobile app:** Native iOS and Android React Native app in `/mobile` ([docs/mobile-app-plan.md](docs/mobile-app-plan.md)).
+6. **In-app eSIM purchase & device assignment:** Allow owners to purchase an eSIM and assign/provision it to their collar device directly from the mobile app.
+
 ## Try the live simulation
 
 No collar needed: a simulator drives the real backend and web map with several owners' pets. You need Docker with Compose v2 and Python 3 (standard library only, nothing to install). From the repository root:

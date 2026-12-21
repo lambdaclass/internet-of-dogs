@@ -18,9 +18,11 @@ which.
 
 Everything on `main` from `08fe8f9` to `5524664` (2026-12-11 to 2026-12-18),
 plus the backend's reimplementation in Elixir ([#47], [#49], [#51], and the
-cutover that removed the Gleam sources) and the platform admin portal ([#53]
-and its `/admin` console follow-up), which have no rows in the
-[verification and size history](#verification-and-size-history) table yet.
+cutover that removed the Gleam sources), the platform admin portal ([#53]
+and its `/admin` console follow-up), and Sign in with Google and Apple
+([#55] and its sign-in UI and password-removal follow-ups), which have no
+rows in the [verification and size history](#verification-and-size-history)
+table yet.
 
 ### Added
 
@@ -1105,8 +1107,54 @@ and its `/admin` console follow-up), which have no rows in the
   `privacy_probe.py --verify`, `verify_deliveries.py`, and
   `verify_admin.py` passed locally against the Compose stack.
 
+**Backend and web app, Sign in with Google and Apple** ([#55] and its sign-in UI and password-removal follow-ups; details in [docs/oauth-setup.md](docs/oauth-setup.md) and [backend/README.md](backend/README.md#sign-in-with-google-and-apple))
+
+- OpenID Connect sign-in ([#55]): `GET /api/v1/auth/providers`,
+  `GET /api/v1/auth/oauth/:provider/start` and the Google (`GET`) and Apple
+  (`form_post`) callbacks, with PKCE, a single-use 10-minute `state`, a
+  nonce, the `pt_oauth_tx` double-submit cookie, RS256 id_token checks
+  against cached and rate-limited JWK Sets, and a fresh ES256 client secret
+  for every Apple token request. Migration `009_oauth_identities` makes
+  `owners.password_hash` nullable and adds `owner_identities` and
+  `oauth_transactions`. The first sign-in creates a passwordless account
+  (an admin when its email is in `ADMIN_EMAILS`); a provider-verified email
+  links a second provider to the same account; Apple Private Relay
+  addresses never become display names. New settings: `PUBLIC_BASE_URL`,
+  `GOOGLE_*`, `APPLE_*`, the test-only `GOOGLE_OIDC_BASE_URL` /
+  `APPLE_OIDC_BASE_URL`, and `DEV_AUTH_ENABLED`.
+- Sign-in UI (follow-up): `/` and `/admin` offer **Continue with Google**
+  and **Continue with Apple** (and, with `DEMO_MODE`, one-click demo
+  logins through the passwordless `POST /api/v1/auth/demo-login`) instead
+  of the password forms, and show a fixed message for each
+  `?auth_error=` code.
+- Password removal (follow-up): Google and Apple are the only sign-in.
+  `POST /api/v1/auth/register` and `POST /api/v1/auth/login` are removed
+  (`404`). `POST /api/v1/auth/dev-session` (only with
+  `DEV_AUTH_ENABLED=true`, `404` otherwise and always in production)
+  creates or signs in to a passwordless account for local scripts and the
+  VOPR; it ignores a `role` in the body and refuses a cross-origin
+  `Origin`. With `APP_ENV=production` the API now also refuses to start
+  without a Google or Apple provider
+  (`At least one OAuth provider (Google or Apple) must be configured when APP_ENV=production`),
+  and `PUBLIC_BASE_URL` must always be `https://`. The six `scripts/*.py`
+  and `host-sim` (`e2e` and `vopr`, live and mock backends) sign in through
+  `dev-session`; `simulate_collar.py --owner-password`,
+  `verify_admin.py --admin-password` and the `demo-pet-tracker` demo
+  password are gone. New guide: [docs/oauth-setup.md](docs/oauth-setup.md)
+  (Google Cloud and Apple Developer setup, settings, production checks,
+  troubleshooting).
+
 ### Changed
 
+- CI `backend-e2e` starts the stack with `DEV_AUTH_ENABLED=true` for the
+  simulators and checks that `POST /api/v1/auth/register` and `/login`
+  answer `404`. It runs `scripts/verify_oauth.py` against its fake OpenID
+  provider with `DEV_AUTH_ENABLED=false` (so `dev-session` must be `404`)
+  and again with `DEMO_MODE=true DEV_AUTH_ENABLED=true`, and checks that
+  `APP_ENV=production` refuses to start without a provider, with
+  `DEMO_MODE`, `DEV_AUTH_ENABLED`, an OIDC endpoint override, or an
+  `http://` `PUBLIC_BASE_URL`. `vopr-e2e` starts its stack with
+  `DEV_AUTH_ENABLED=true` (the password-removal follow-up of [#55]).
 - CI `backend-e2e` starts the stack with `ADMIN_EMAILS=ci-admin@example.com`,
   checks the migration `008` schema, expects `401` from an unauthenticated
   `GET /api/v1/admin/overview`, runs `scripts/verify_admin.py`, and restarts
@@ -1322,6 +1370,11 @@ and its `/admin` console follow-up), which have no rows in the
 
 ### Removed
 
+- Password sign-in: `POST /api/v1/auth/register`, `POST /api/v1/auth/login`,
+  `PetTracker.Domain.Password` (PBKDF2-HMAC-SHA256) and its tests, and the
+  local demo password. Existing `owners.password_hash` values are left in
+  place, unused; those accounts sign in with Google or Apple through their
+  verified email (the password-removal follow-up of [#55]).
 - The Gleam backend (`backend/gleam.toml`, `backend/manifest.toml`,
   `backend/src/`, and its gleeunit `backend/test/`), and `backend_elixir/`,
   whose project moved into `backend/` (the Elixir cutover).
@@ -2065,3 +2118,4 @@ Where each number comes from:
 [#49]: https://github.com/lambdaclass/pet-tracker/pull/49
 [#51]: https://github.com/lambdaclass/pet-tracker/pull/51
 [#53]: https://github.com/lambdaclass/pet-tracker/pull/53
+[#55]: https://github.com/lambdaclass/pet-tracker/pull/55

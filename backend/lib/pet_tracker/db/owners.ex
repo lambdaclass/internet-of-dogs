@@ -6,9 +6,16 @@ defmodule PetTracker.DB.Owners do
   Sessions are stored by the SHA-256 digest of their token
   (`owner_sessions.token_hash`), never by the token itself.
 
-  `role` is `owner` unless the account is a platform admin: set at
-  registration from `ADMIN_EMAILS`, by `promote_emails/1` at startup, or by
-  an admin (`PetTracker.DB.Admin.set_owner_role/3`). Never by the caller.
+  Accounts are created without a password, by a first Google or Apple
+  sign-in (`PetTracker.DB.OAuth`) or, in development only, by
+  `dev_session/3`. `owners.password_hash` (nullable since migration 009) is
+  never read: hashes of accounts registered before password sign-in was
+  removed stay in the table, unused.
+
+  `role` is `owner` unless the account is a platform admin: set when the
+  account is created, from `ADMIN_EMAILS`, by `promote_emails/1` at startup,
+  or by an admin (`PetTracker.DB.Admin.set_owner_role/3`). Never by the
+  caller.
   """
 
   alias PetTracker.DB
@@ -17,84 +24,78 @@ defmodule PetTracker.DB.Owners do
   # The columns `decode/1` reads, in order. Never includes the password hash.
   @columns "id::text, email, display_name, created_at, community_handle, role"
 
-  # How many columns `@columns` has.
-  @column_count 6
-
   @typedoc """
-  Why `register/4` did not create an account: the email is taken (`409`),
-  PostgreSQL rejected the normalised email (`400`; the API's own validation
-  catches every ASCII case, this covers Unicode emails whose lowercase form
-  differs between Erlang and PostgreSQL), or another database failure.
+  Why `dev_session/3` could not sign in: PostgreSQL rejected the normalised
+  email (`:email_rejected`, a `400`; the API's own validation catches every
+  ASCII case, this covers Unicode emails whose lowercase form differs
+  between Erlang and PostgreSQL), or another database failure.
   """
-  @type register_error :: :email_taken | :email_rejected | {:register_failed, DB.error()}
+  @type dev_session_error :: :email_rejected | DB.error()
 
   @doc """
-  Create an owner with `role` (`:owner` unless its email is in
-  `ADMIN_EMAILS`) and its first session in one transaction.
-  """
-  @spec register(map(), String.t(), String.t(), Owner.role()) ::
-          {:ok, Owner.t()} | {:error, register_error()}
-  def register(new, password_hash, token_hash, role \\ :owner) do
-    result =
-      DB.transaction(fn ->
-        with {:ok, created} <- insert(new, password_hash, role),
-             :ok <- wrap_register_error(insert_session(created.id, token_hash)) do
-          {:ok, created}
-        end
-      end)
+  The `DEV_AUTH_ENABLED` development sign-in: find the owner with this
+  (normalised) email or create it without a password, then start a session
+  for it, all in one transaction.
 
-    case result do
-      {:error, {:query_failed, _} = error} -> {:error, {:register_failed, error}}
-      other -> other
+  An existing account is used exactly as it is: its role, display name,
+  community handle, devices and linked identities are never changed, and
+  `display_name` and `role` are ignored. A new account gets `display_name`
+  and `role` (`:admin` only when its email is in `ADMIN_EMAILS`, decided by
+  the caller). Two concurrent first sign-ins with the same email create one
+  account: the loser of the `ON CONFLICT (email) DO NOTHING` insert reads
+  back the winner's row.
+  """
+  @spec dev_session(%{email: String.t(), display_name: String.t()}, String.t(), Owner.role()) ::
+          {:ok, Owner.t()} | {:error, dev_session_error()}
+  def dev_session(request, token_hash, role) do
+    DB.transaction(fn ->
+      with {:ok, owner} <- find_or_create_passwordless(request, role),
+           :ok <- start_session(owner.id, token_hash) do
+        {:ok, owner}
+      end
+    end)
+  end
+
+  defp find_or_create_passwordless(request, role) do
+    case find_by_email(request.email) do
+      {:error, :not_found} -> insert_passwordless(request, role)
+      found -> found
     end
   end
 
-  defp wrap_register_error(:ok), do: :ok
-  defp wrap_register_error({:error, error}), do: {:error, {:register_failed, error}}
-
-  defp insert(new, password_hash, role) do
+  defp insert_passwordless(request, role) do
     sql =
       "INSERT INTO owners (email, display_name, password_hash, role) " <>
-        "VALUES ($1, $2, $3, $4) ON CONFLICT (email) DO NOTHING RETURNING " <> @columns
+        "VALUES ($1, $2, NULL, $3) ON CONFLICT (email) DO NOTHING RETURNING " <> @columns
 
-    params = [new.email, new.display_name, password_hash, Owner.role_to_string(role)]
+    params = [request.email, request.display_name, Owner.role_to_string(role)]
 
     case DB.query(sql, params) do
+      {:ok, %{rows: [row]}} ->
+        {:ok, decode(row)}
+
+      # Created concurrently: the insert waited for the other transaction to
+      # commit, so a new statement sees its row.
+      {:ok, %{rows: []}} ->
+        case find_by_email(request.email) do
+          {:error, :not_found} -> {:error, :conflict}
+          found -> found
+        end
+
       {:error, {:query_failed, %Postgrex.Error{postgres: %{code: :check_violation} = pg}}} = error ->
         if String.ends_with?(to_string(pg[:constraint]), "owners_email_check"),
           do: {:error, :email_rejected},
-          else: {:error, {:register_failed, elem(error, 1)}}
+          else: error
 
-      result ->
-        case DB.one(result, :conflict) do
-          {:ok, row} -> {:ok, decode(row)}
-          {:error, :conflict} -> {:error, :email_taken}
-          {:error, error} -> {:error, {:register_failed, error}}
-        end
-    end
-  end
-
-  @doc """
-  The owner with this (normalised) email and its password hash, which is
-  `nil` for accounts created through Google or Apple sign-in (they have no
-  password, so no password ever matches them).
-  """
-  @spec find_credentials(String.t()) ::
-          {:ok, {Owner.t(), String.t() | nil}} | {:error, DB.error()}
-  def find_credentials(email) do
-    sql = "SELECT " <> @columns <> ", password_hash FROM owners WHERE email = $1"
-
-    with {:ok, row} <- DB.one(DB.query(sql, [email]), :not_found) do
-      {owner_columns, [password_hash]} = Enum.split(row, @column_count)
-      {:ok, {decode(owner_columns), password_hash}}
+      {:error, _} = error ->
+        error
     end
   end
 
   @doc """
   The owner with this (normalised) email, or `:not_found`. Never reads the
-  password hash, so accounts with and without a password (created through
-  Google or Apple sign-in) are found alike. Used by the `DEMO_MODE` demo
-  login, which takes no password.
+  password hash. Used by the `DEMO_MODE` demo login and by
+  `dev_session/3`.
   """
   @spec find_by_email(String.t()) :: {:ok, Owner.t()} | {:error, DB.error()}
   def find_by_email(email) do

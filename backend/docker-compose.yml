@@ -54,19 +54,23 @@ services:
       DEMO_MODE: ${DEMO_MODE:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-}
       # Comma-separated emails of platform admins (/api/v1/admin). Matching
-      # accounts are promoted at startup and new registrations with these
-      # emails start as admins; removing an email never demotes anyone.
+      # accounts are promoted at startup, and new accounts with these emails
+      # (first Google or Apple sign-in, or a development session) start as
+      # admins; removing an email never demotes anyone.
       ADMIN_EMAILS: ${ADMIN_EMAILS:-}
-      # Sign in with Google and Apple. Empty means "off". Set both GOOGLE_*
-      # or neither, and all four APPLE_* or none. APPLE_PRIVATE_KEY is the
-      # .p8 PEM, with newlines written as \n or the whole PEM base64-encoded.
+      # Sign in with Google and Apple, the only sign-in in production (setup
+      # guide: docs/oauth-setup.md). Empty means "off". Set both GOOGLE_* or
+      # neither, and all four APPLE_* or none. APPLE_PRIVATE_KEY is the .p8
+      # PEM, with newlines written as \n or the whole PEM base64-encoded.
       # PUBLIC_BASE_URL is the external origin the OAuth redirect URIs are
-      # built on (default http://localhost:8080, the container's own PORT);
-      # APP_ENV=production requires an https:// one once a provider is set.
-      # GOOGLE_OIDC_BASE_URL / APPLE_OIDC_BASE_URL point the providers at a
-      # fake OpenID provider (scripts/verify_oauth.py), and DEV_AUTH_ENABLED
-      # marks development sign-in as enabled (reported by
-      # GET /api/v1/auth/providers); APP_ENV=production refuses all three.
+      # built on (default http://localhost:8080, the container's own PORT).
+      # APP_ENV=production requires at least one provider and an https://
+      # PUBLIC_BASE_URL. GOOGLE_OIDC_BASE_URL / APPLE_OIDC_BASE_URL point the
+      # providers at a fake OpenID provider (scripts/verify_oauth.py), and
+      # DEV_AUTH_ENABLED=true enables POST /api/v1/auth/dev-session, the
+      # passwordless development sign-in of scripts/*.py and host-sim vopr
+      # (reported by GET /api/v1/auth/providers); APP_ENV=production refuses
+      # all three.
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}

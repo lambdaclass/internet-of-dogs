@@ -512,9 +512,10 @@
           <p class="auth-providers-empty__title">No sign-in provider is configured on this server.</p>
           <p>
             Set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code>, or <code>APPLE_CLIENT_ID</code>
-            with the other <code>APPLE_*</code> variables (see <code>backend/docker-compose.yml</code>), and restart
-            the API. For a local demo, start it with <code>DEMO_MODE=true</code> to sign in with the seeded demo
-            accounts.
+            with the other <code>APPLE_*</code> variables (step-by-step guide: <code>docs/oauth-setup.md</code>; see
+            also <code>backend/docker-compose.yml</code>), and restart the API. For a local demo, start it with
+            <code>DEMO_MODE=true DEV_AUTH_ENABLED=true</code> and seed the demo accounts with
+            <code>scripts/simulate_community.py</code>.
           </p>
         </div>
 

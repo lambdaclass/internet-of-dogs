@@ -13,7 +13,7 @@
 //!   and in a completed wake exactly as many as the push reported).
 //! - **The proxy's commit log**: every batch that reached the backend, in
 //!   backend order. Replaying it through a model of
-//!   `backend/src/pet_tracker/ingest.gleam` (dedupe on `recorded_at`,
+//!   `backend/lib/pet_tracker/ingest.ex` (dedupe on `recorded_at`,
 //!   points sorted oldest first within a batch) yields the rows the backend
 //!   must hold, and an independent geofence and battery-tier state machine
 //!   yields the alerts it must have raised (stale points ignored).
@@ -115,7 +115,7 @@ enum Tier {
     Critical,
 }
 
-/// The backend's battery tier rule (`domain/battery.gleam`): worse is
+/// The backend's battery tier rule (`domain/battery.ex`): worse is
 /// immediate at 20 % / 10 %, better needs 25 % (to Normal) or 15 %
 /// (Critical to Low).
 const fn next_tier(current: Tier, pct: u8) -> Tier {

@@ -29,12 +29,14 @@ step "host-sim summary"
 cargo run --quiet --locked -p host-sim
 
 step "host-sim e2e --mock (in-process HTTP backend on 127.0.0.1, no Docker)"
-# The live variant runs against backend/docker-compose.yml:
+# The live variant runs against backend/docker-compose.yml, started with
+# DEV_AUTH_ENABLED=true (host-sim signs in through POST /api/v1/auth/dev-session):
 #   cargo run -p host-sim -- e2e --backend-url http://localhost:8080
 cargo run --quiet --locked -p host-sim -- e2e --mock
 
 step "host-sim vopr --mock (5 curated seeds x 50 wakes, determinism re-run, concurrency smoke)"
-# The CI job vopr-e2e runs the same seeds against backend/docker-compose.yml:
+# The CI job vopr-e2e runs the same seeds against backend/docker-compose.yml
+# (started with DEV_AUTH_ENABLED=true):
 #   cargo run -p host-sim -- vopr --backend-url http://localhost:8080 \
 #     --seeds 0x5eed0000,0x5eed0001,0x5eed0002,0x5eed0003,0x5eed0004 \
 #     --wakes 50 --check-determinism --concurrency-check

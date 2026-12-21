@@ -16,6 +16,14 @@ defmodule PetTracker.ConfigTest do
 
   @strong_secret "0123456789abcdef0123456789abcdef"
 
+  # What every production configuration needs besides a strong secret: a
+  # sign-in provider (Google here) and an https:// PUBLIC_BASE_URL.
+  @signable [
+    {"GOOGLE_CLIENT_ID", "client.apps.googleusercontent.com"},
+    {"GOOGLE_CLIENT_SECRET", "gsecret"},
+    {"PUBLIC_BASE_URL", "https://pets.example.com"}
+  ]
+
   defp from(pairs) do
     vars = Map.new(pairs)
     Config.from_lookup(&Map.fetch(vars, &1))
@@ -133,7 +141,8 @@ defmodule PetTracker.ConfigTest do
                production([{"SECRET_KEY_BASE", Config.insecure_development_secret()}])
              )
 
-    assert Config.check_production(production([{"SECRET_KEY_BASE", @strong_secret}])) == :ok
+    assert Config.check_production(production([{"SECRET_KEY_BASE", @strong_secret} | @signable])) ==
+             :ok
   end
 
   test "other environments skip the secret check" do
@@ -151,7 +160,14 @@ defmodule PetTracker.ConfigTest do
     refused = {:error, "DEMO_MODE must not be enabled when APP_ENV=production"}
     assert Config.check_production(production([secret, {"DEMO_MODE", "true"}])) == refused
     assert Config.check_production(production([secret, {"DEMO_MODE", "1"}])) == refused
-    assert Config.check_production(production([secret, {"DEMO_MODE", "false"}])) == :ok
+
+    assert Config.check_production(production([secret, {"DEMO_MODE", "false"} | @signable])) ==
+             :ok
+
+    # Refused even with a provider and an https:// base URL.
+    assert Config.check_production(production([secret, {"DEMO_MODE", "true"} | @signable])) ==
+             refused
+
     # A bad secret is still reported first, with its usual message.
     assert Config.check_production(production([{"DEMO_MODE", "true"}])) ==
              {:error, "SECRET_KEY_BASE must be set when APP_ENV=production"}
@@ -220,7 +236,10 @@ defmodule PetTracker.ConfigTest do
     refute config.allow_insecure_delivery_urls
 
     # Web Push stays optional: the production checks still pass.
-    {:ok, config} = from([{"APP_ENV", "production"}, {"SECRET_KEY_BASE", @strong_secret}])
+    {:ok, config} =
+      from([{"APP_ENV", "production"}, {"SECRET_KEY_BASE", @strong_secret} | @signable])
+
+    assert config.vapid == :disabled
     assert Config.check_production(config) == :ok
   end
 
@@ -501,30 +520,87 @@ defmodule PetTracker.ConfigTest do
     assert Config.check_production(production([secret, {"DEV_AUTH_ENABLED", "true"}])) ==
              {:error, "DEV_AUTH_ENABLED must not be enabled when APP_ENV=production"}
 
-    assert Config.check_production(production([secret, {"DEV_AUTH_ENABLED", "false"}])) == :ok
-
-    # Refused even without credentials, and even with an https:// URL.
-    assert Config.check_production(
-             production([secret, {"GOOGLE_OIDC_BASE_URL", "https://idp.example/google"}])
-           ) == {:error, "GOOGLE_OIDC_BASE_URL must not be set when APP_ENV=production"}
+    # Refused even with a provider and an https:// base URL.
+    assert Config.check_production(production([secret, {"DEV_AUTH_ENABLED", "true"} | @signable])) ==
+             {:error, "DEV_AUTH_ENABLED must not be enabled when APP_ENV=production"}
 
     assert Config.check_production(
-             production([secret, {"APPLE_OIDC_BASE_URL", "https://idp.example/apple"}])
-           ) == {:error, "APPLE_OIDC_BASE_URL must not be set when APP_ENV=production"}
+             production([secret, {"DEV_AUTH_ENABLED", "false"} | @signable])
+           ) ==
+             :ok
+
+    # Refused with or without credentials, and even with an https:// URL.
+    for extra <- [[], @signable] do
+      assert Config.check_production(
+               production([
+                 secret,
+                 {"GOOGLE_OIDC_BASE_URL", "https://idp.example/google"} | extra
+               ])
+             ) == {:error, "GOOGLE_OIDC_BASE_URL must not be set when APP_ENV=production"}
+
+      assert Config.check_production(
+               production([secret, {"APPLE_OIDC_BASE_URL", "https://idp.example/apple"} | extra])
+             ) == {:error, "APPLE_OIDC_BASE_URL must not be set when APP_ENV=production"}
+    end
 
     # The secret is still checked first.
     assert Config.check_production(production([{"DEV_AUTH_ENABLED", "true"}])) ==
              {:error, "SECRET_KEY_BASE must be set when APP_ENV=production"}
   end
 
-  test "production with a sign-in provider requires an https:// PUBLIC_BASE_URL" do
+  test "production requires at least one sign-in provider" do
     secret = {"SECRET_KEY_BASE", @strong_secret}
     pem = PetTracker.OidcFixtures.p256_pem().pkcs8
 
     refused =
       {:error,
-       "PUBLIC_BASE_URL must be set to an https:// URL when APP_ENV=production and " <>
-         "Google or Apple sign-in is configured"}
+       "At least one OAuth provider (Google or Apple) must be configured when APP_ENV=production"}
+
+    # Google and Apple are the only way to sign in: without either, nobody
+    # could, whatever else is set.
+    assert Config.check_production(production([secret])) == refused
+
+    assert Config.check_production(
+             production([secret, {"PUBLIC_BASE_URL", "https://pets.example.com"}])
+           ) == refused
+
+    # Blank credentials count as unset.
+    assert Config.check_production(
+             production([
+               secret,
+               {"PUBLIC_BASE_URL", "https://pets.example.com"},
+               {"GOOGLE_CLIENT_ID", " "},
+               {"GOOGLE_CLIENT_SECRET", ""}
+             ])
+           ) == refused
+
+    # Either provider alone, or both, is enough.
+    for providers <- [@google_pair, apple_quad(pem), @google_pair ++ apple_quad(pem)] do
+      assert Config.check_production(
+               production([secret, {"PUBLIC_BASE_URL", "https://pets.example.com"} | providers])
+             ) == :ok
+    end
+
+    # The secret and the development switches are still reported first.
+    assert Config.check_production(production([])) ==
+             {:error, "SECRET_KEY_BASE must be set when APP_ENV=production"}
+
+    assert Config.check_production(production([secret, {"DEMO_MODE", "true"}])) ==
+             {:error, "DEMO_MODE must not be enabled when APP_ENV=production"}
+
+    assert Config.check_production(production([secret, {"DEV_AUTH_ENABLED", "true"}])) ==
+             {:error, "DEV_AUTH_ENABLED must not be enabled when APP_ENV=production"}
+
+    # Other environments need no provider.
+    assert {:ok, config} = from([])
+    assert Config.check_production(config) == :ok
+  end
+
+  test "production requires an https:// PUBLIC_BASE_URL" do
+    secret = {"SECRET_KEY_BASE", @strong_secret}
+    pem = PetTracker.OidcFixtures.p256_pem().pkcs8
+
+    refused = {:error, "PUBLIC_BASE_URL must be set to an https:// URL when APP_ENV=production"}
 
     for providers <- [@google_pair, apple_quad(pem), @google_pair ++ apple_quad(pem)] do
       assert Config.check_production(production([secret | providers])) == refused
@@ -538,8 +614,12 @@ defmodule PetTracker.ConfigTest do
              ) == :ok
     end
 
-    # Without a provider (password sign-in still exists), nothing more is required.
-    assert Config.check_production(production([secret])) == :ok
+    # The missing provider is reported before the base URL.
+    assert Config.check_production(
+             production([secret, {"PUBLIC_BASE_URL", "http://pets.example.com"}])
+           ) ==
+             {:error,
+              "At least one OAuth provider (Google or Apple) must be configured when APP_ENV=production"}
   end
 
   test "development allows overrides, development sign-in and plain-HTTP base URLs" do
@@ -566,6 +646,7 @@ defmodule PetTracker.ConfigTest do
       ])
 
     context = PetTracker.Context.new(config, "key", nil)
+    assert context.app_env == "development"
     assert context.public_base_url == "https://pets.example.com"
     assert context.google_oauth == config.google_oauth
     assert context.apple_oauth == nil

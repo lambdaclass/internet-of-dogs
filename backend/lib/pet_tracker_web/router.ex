@@ -10,15 +10,17 @@ defmodule PetTrackerWeb.Router do
   endpoint).
 
   Public routes: `/`, `/admin` (the admin console page; its data comes
-  from the admin routes), `/static/*`, `/health`, `/api/v1/auth/register`,
-  `/api/v1/auth/login`, `/api/v1/auth/demo-accounts` and
-  `/api/v1/auth/demo-login` (both `404` unless `DEMO_MODE` is on; the demo
-  login only signs in to existing `@demo.local` accounts, without a
-  password), Sign in with Google and Apple
-  (`/api/v1/auth/providers` and `/api/v1/auth/oauth/*`, every response
-  `cache-control: no-store`, `PetTrackerWeb.OAuthController`), and the
-  collar telemetry endpoints (authenticated by the collar's own `ptk_`
-  token). Every other `/api/v1` route requires an
+  from the admin routes), `/static/*`, `/health`, Sign in with Google and
+  Apple (`/api/v1/auth/providers` and `/api/v1/auth/oauth/*`, every
+  response `cache-control: no-store`, `PetTrackerWeb.OAuthController`),
+  `/api/v1/auth/demo-accounts` and `/api/v1/auth/demo-login` (both `404`
+  unless `DEMO_MODE` is on; the demo login only signs in to existing
+  `@demo.local` accounts), `/api/v1/auth/dev-session` (`404` unless
+  `DEV_AUTH_ENABLED` is on, and always in production; the development
+  sign-in of local scripts), and the collar telemetry endpoints
+  (authenticated by the collar's own `ptk_` token). There is no password
+  sign-in: `/api/v1/auth/register` and `/api/v1/auth/login` are unknown
+  paths (`404` for every method). Every other `/api/v1` route requires an
   owner session; the handlers check it with `PetTrackerWeb.Auth`. The
   platform admin routes (`/api/v1/admin/*`) require an admin session and
   answer everything, `405` and `404` included, with `cache-control:
@@ -65,15 +67,7 @@ defmodule PetTrackerWeb.Router do
   get "/health", HealthController, :show
   match :*, "/health", ErrorController, :method_not_allowed, assigns: %{allow: "GET"}
 
-  # Owner accounts.
-  post "/api/v1/auth/register", AuthController, :register
-
-  match :*, "/api/v1/auth/register", ErrorController, :method_not_allowed,
-    assigns: %{allow: "POST"}
-
-  post "/api/v1/auth/login", AuthController, :login
-  match :*, "/api/v1/auth/login", ErrorController, :method_not_allowed, assigns: %{allow: "POST"}
-
+  # Owner sessions (accounts are created by Google or Apple sign-in, below).
   post "/api/v1/auth/logout", AuthController, :logout
   match :*, "/api/v1/auth/logout", ErrorController, :method_not_allowed, assigns: %{allow: "POST"}
 
@@ -91,6 +85,12 @@ defmodule PetTrackerWeb.Router do
   post "/api/v1/auth/demo-login", AuthController, :demo_login
 
   match :*, "/api/v1/auth/demo-login", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  # Development sign-in of local scripts (`DEV_AUTH_ENABLED` only).
+  post "/api/v1/auth/dev-session", AuthController, :dev_session
+
+  match :*, "/api/v1/auth/dev-session", ErrorController, :method_not_allowed,
     assigns: %{allow: "POST"}
 
   # Sign in with Google and Apple (every response no-store).

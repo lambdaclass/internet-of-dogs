@@ -200,12 +200,11 @@ defmodule PetTrackerWeb.RouterTest do
 
   test "the dashboard routes answer 405 with their allow header for other methods" do
     for {path, methods, allow} <- [
-          {"/api/v1/auth/register", [:get, :put, :patch, :delete, :head], "POST"},
-          {"/api/v1/auth/login", [:get, :put, :patch, :delete], "POST"},
           {"/api/v1/auth/logout", [:get, :put, :patch, :delete], "POST"},
           {"/api/v1/auth/me", [:post, :put, :delete], "GET, PATCH"},
           {"/api/v1/auth/demo-accounts", [:post, :put, :patch, :delete], "GET"},
           {"/api/v1/auth/demo-login", [:get, :put, :patch, :delete, :head], "POST"},
+          {"/api/v1/auth/dev-session", [:get, :put, :patch, :delete, :head], "POST"},
           {"/api/v1/community/pets", [:post, :put, :patch, :delete], "GET"},
           {"/api/v1/devices", [:put, :patch, :delete], "GET, POST"},
           {@base, [:post, :put, :patch], "DELETE, GET"},
@@ -354,43 +353,72 @@ defmodule PetTrackerWeb.RouterTest do
     assert send_request(:post, "/api/v1/telemetry").status == 400
     assert send_request(:post, "/api/v1/telemetry/batch").status == 400
 
-    # Registration and login validate before touching the database.
-    conn = send_request(:post, "/api/v1/auth/register")
-    assert conn.status == 400
-    assert error_message(conn) == "Missing required field: email"
-
-    # A password outside the length rules can never match an account.
-    conn = send_json(:post, "/api/v1/auth/login", ~s({"email":"ana@example.com","password":"x"}))
-    assert conn.status == 401
-    assert error_message(conn) == "Invalid email or password"
-    assert get_resp_header(conn, "www-authenticate") == []
-
     # The live map stays public.
     assert send_request(:get, "/").status == 200
   end
 
-  test "registration and login bodies are validated before the database" do
-    cases = [
-      {"/api/v1/auth/register", ~s({"email":"ana@example.com"}),
-       "Missing required field: password"},
-      {"/api/v1/auth/register", ~s({"email":"ana@example.com","password":"long enough pw"}),
-       "Missing required field: display_name"},
-      {"/api/v1/auth/register",
-       ~s({"email":"not-an-email","password":"long enough pw","display_name":"Ana"}),
-       "email must be a valid email address"},
-      {"/api/v1/auth/register",
-       ~s({"email":"ana@example.com","password":"short","display_name":"Ana"}),
-       "password must be between 8 and 128 bytes long"},
-      {"/api/v1/auth/login", ~s({"email":1}),
-       "Invalid field email: expected string, got integer"},
-      {"/api/v1/auth/login", "[]", "Request body must be a JSON object"}
-    ]
-
-    for {path, body, message} <- cases do
-      conn = send_json(:post, path, body)
-      assert conn.status == 400, body
-      assert error_message(conn) == message, body
+  test "password registration and login are gone: 404 for every method" do
+    # Unknown paths now, so no method gets a 405 and no body is ever read.
+    for path <- ["/api/v1/auth/register", "/api/v1/auth/login"],
+        method <- [:get, :post, :put, :patch, :delete, :options],
+        headers <- [[], [@session_cookie]] do
+      label = "#{method} #{path} #{inspect(headers)}"
+      conn = send_request(method, path, headers)
+      assert conn.status == 404, label
+      assert error_message(conn) == "Not found", label
+      assert get_resp_header(conn, "allow") == [], label
+      assert get_resp_header(conn, "set-cookie") == [], label
     end
+
+    for {path, body} <- [
+          {"/api/v1/auth/register",
+           ~s({"email":"ana@example.com","password":"long enough pw","display_name":"Ana"})},
+          {"/api/v1/auth/login", ~s({"email":"ana@example.com","password":"long enough pw"})},
+          {"/api/v1/auth/register", "{"}
+        ] do
+      conn = send_json(:post, path, body)
+      assert conn.status == 404, body
+      assert error_message(conn) == "Not found", body
+    end
+
+    assert send_request(:head, "/api/v1/auth/login").status == 404
+  end
+
+  test "development sessions are hidden without DEV_AUTH_ENABLED, before the body or the database" do
+    # `DEV_AUTH_ENABLED` is off in tests and no database runs: a 404 (rather
+    # than a crash) shows the handler never queried it. It comes before the
+    # origin and body checks. (With it on: DevSessionTest.)
+    for {label, conn} <- [
+          {"valid body",
+           send_json(:post, "/api/v1/auth/dev-session", ~s({"email":"ana@example.com"}))},
+          {"admin role",
+           send_json(
+             :post,
+             "/api/v1/auth/dev-session",
+             ~s({"email":"ana@example.com","role":"admin"})
+           )},
+          {"no email", send_json(:post, "/api/v1/auth/dev-session", "{}")},
+          {"invalid JSON", send_json(:post, "/api/v1/auth/dev-session", "{")},
+          {"with a session", send_request(:post, "/api/v1/auth/dev-session", [@session_cookie])},
+          {"cross-origin",
+           send_request(:post, "/api/v1/auth/dev-session", [
+             {"origin", "https://evil.example"},
+             {"host", "localhost:8080"}
+           ])}
+        ] do
+      assert conn.status == 404, label
+      assert error_message(conn) == "Not found", label
+      assert get_resp_header(conn, "cache-control") == ["no-store"], label
+      assert get_resp_header(conn, "set-cookie") == [], label
+    end
+
+    conn =
+      build_conn()
+      |> put_req_header("content-type", "text/plain")
+      |> post("/api/v1/auth/dev-session", ~s({"email":"ana@example.com"}))
+
+    assert conn.status == 404
+    assert get_resp_header(conn, "cache-control") == ["no-store"]
   end
 
   test "demo accounts are hidden outside demo mode" do
@@ -617,19 +645,6 @@ defmodule PetTrackerWeb.RouterTest do
     assert_no_store(send_request(:get, @admin <> "/nope"), "/nope")
   end
 
-  test "registration ignores a role in the body before the database" do
-    # Validation still runs on the three known fields only.
-    conn =
-      send_json(
-        :post,
-        "/api/v1/auth/register",
-        ~s({"email":"not-an-email","password":"long enough pw","display_name":"Ana","role":"admin"})
-      )
-
-    assert conn.status == 400
-    assert error_message(conn) == "email must be a valid email address"
-  end
-
   # Sign in with Google and Apple ----------------------------------------------------
   # No provider is configured in unit tests (see OAuthControllerTest for the
   # configured paths).
@@ -700,14 +715,6 @@ defmodule PetTrackerWeb.RouterTest do
       assert conn.status == 404, path
       assert error_message(conn) == "Not found", path
     end
-  end
-
-  test "an account without a password cannot sign in with one before the database" do
-    # A password outside the length rules is refused before the lookup (the
-    # passwordless case itself needs a database: scripts/verify_oauth.py).
-    conn = send_json(:post, "/api/v1/auth/login", ~s({"email":"oauth@example.com","password":""}))
-    assert conn.status == 401
-    assert error_message(conn) == "Invalid email or password"
   end
 
   # Health ------------------------------------------------------------------------

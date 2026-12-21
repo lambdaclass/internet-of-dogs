@@ -72,37 +72,72 @@ defmodule PetTracker.Domain.OwnerTest do
              {:error, "display_name must be between 1 and 60 characters long"}
   end
 
-  test "validate registration" do
-    assert Owner.validate_registration(%{
-             email: " Ana@Example.com",
-             password: "correct horse",
-             display_name: " Ana "
-           }) ===
-             {:ok, %{email: "ana@example.com", display_name: "Ana", password: "correct horse"}}
+  test "dev session body: a string email and an optional display name" do
+    assert parse(~s({"email":"a@b.co"}), &Owner.decode_dev_session/1) ===
+             {:ok, %{email: "a@b.co", display_name: nil}}
 
-    assert {:error, "password must be between 8 and 128 bytes long"} =
-             Owner.validate_registration(%{
-               email: "ana@example.com",
-               password: "short",
-               display_name: "Ana"
-             })
+    assert parse(~s({"email":"a@b.co","display_name":null}), &Owner.decode_dev_session/1) ===
+             {:ok, %{email: "a@b.co", display_name: nil}}
 
-    assert {:error, "email must be a valid email address"} =
-             Owner.validate_registration(%{
-               email: "nope",
-               password: "correct horse",
-               display_name: "Ana"
-             })
+    assert parse(~s({"email":"a@b.co","display_name":" A "}), &Owner.decode_dev_session/1) ===
+             {:ok, %{email: "a@b.co", display_name: " A "}}
+
+    assert parse("{}", &Owner.decode_dev_session/1) === {:error, {"Field", "Nothing", ["email"]}}
+
+    assert parse(~s({"email":1}), &Owner.decode_dev_session/1) ===
+             {:error, {"String", "Int", ["email"]}}
+
+    assert parse(~s({"email":null}), &Owner.decode_dev_session/1) ===
+             {:error, {"String", "Nil", ["email"]}}
+
+    assert parse(~s({"email":"a@b.co","display_name":7}), &Owner.decode_dev_session/1) ===
+             {:error, {"String", "Int", ["display_name"]}}
+
+    assert parse("[]", &Owner.decode_dev_session/1) === {:error, {"Dict", "List", []}}
   end
 
-  test "decoders" do
-    assert parse(
-             ~s({"email":"a@b.co","password":"12345678","display_name":"A"}),
-             &Owner.decode_register/1
-           ) === {:ok, %{email: "a@b.co", password: "12345678", display_name: "A"}}
+  test "dev session body: a role, a password and other keys are ignored" do
+    body = ~s({"email":"a@b.co","display_name":"A","role":"admin","password":"x","id":"y"})
 
-    assert parse(~s({"email":"a@b.co"}), &Owner.decode_login/1) ===
-             {:error, {"Field", "Nothing", ["password"]}}
+    assert {:ok, request} = parse(body, &Owner.decode_dev_session/1)
+    assert request === %{email: "a@b.co", display_name: "A"}
+    assert {:ok, validated} = Owner.validate_dev_session(request)
+    assert validated === %{email: "a@b.co", display_name: "A"}
+    refute Map.has_key?(validated, :role)
+  end
+
+  test "validate dev session: the email, then the display name" do
+    assert Owner.validate_dev_session(%{email: " Ana@Example.com", display_name: " Ana "}) ===
+             {:ok, %{email: "ana@example.com", display_name: "Ana"}}
+
+    assert Owner.validate_dev_session(%{email: "nope", display_name: "   "}) ===
+             {:error, "email must be a valid email address"}
+
+    for name <- ["", "   ", String.duplicate("a", 61)] do
+      assert Owner.validate_dev_session(%{email: "ana@example.com", display_name: name}) ===
+               {:error, "display_name must be between 1 and 60 characters long"},
+             inspect(name)
+    end
+  end
+
+  test "validate dev session: without a display name, the email's local part" do
+    assert Owner.validate_dev_session(%{email: " Ana.Perez@Example.com ", display_name: nil}) ===
+             {:ok, %{email: "ana.perez@example.com", display_name: "ana.perez"}}
+
+    # Cut to 60 code points, multi-byte included.
+    long = String.duplicate("ñ", 70)
+
+    assert {:ok, %{display_name: name}} =
+             Owner.validate_dev_session(%{email: long <> "@example.com", display_name: nil})
+
+    assert name === String.duplicate("ñ", 60)
+    assert Owner.validate_display_name(name) === {:ok, name}
+
+    assert Owner.dev_session_display_name("sofia@demo.local") === "sofia"
+    assert Owner.dev_session_display_name("ci-admin@example.com") === "ci-admin"
+    # Nothing usable is left: the fallback name.
+    assert Owner.dev_session_display_name("@example.com") === "Dev User"
+    assert Owner.dev_session_display_name("") === "Dev User"
   end
 
   test "to json never carries the password hash" do
@@ -260,15 +295,6 @@ defmodule PetTracker.Domain.OwnerTest do
 
     assert Enum.map(demo.values, &elem(&1, 0)) === ["email", "display_name", "pet_count", "role"]
     assert Jason.decode!(Jason.encode!(demo))["role"] === "admin"
-  end
-
-  test "registration ignores a role in the body" do
-    body = ~s({"email":"a@b.co","password":"12345678","display_name":"A","role":"admin"})
-
-    assert {:ok, request} = parse(body, &Owner.decode_register/1)
-    assert request === %{email: "a@b.co", password: "12345678", display_name: "A"}
-    assert {:ok, new} = Owner.validate_registration(request)
-    refute Map.has_key?(new, :role)
   end
 
   test "demo login body: a string email, nothing else is read" do

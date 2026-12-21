@@ -1,12 +1,17 @@
 //! Typed calls to the pet-tracker backend REST API
-//! (`backend/src/pet_tracker/router.gleam`) over [`HttpClient`].
+//! (`backend/lib/pet_tracker_web/router.ex`) over [`HttpClient`].
 //!
-//! Every `/api/v1/devices/*` route needs an owner session: register a
-//! throwaway owner with [`BackendApi::register_ephemeral_owner`] (or
-//! [`BackendApi::register_owner`] and [`BackendApi::with_session_token`])
-//! and the client sends `Authorization: Bearer pts_...` on those routes.
-//! The collar upload ([`BackendApi::post_batch`]) is authenticated by the
-//! collar's own [`DeviceToken`] instead, never by the owner session.
+//! Every `/api/v1/devices/*` route needs an owner session. Owners sign in
+//! with Google or Apple in production; host-sim uses the development
+//! sign-in instead, `POST /api/v1/auth/dev-session`, which only exists
+//! while the API runs with `DEV_AUTH_ENABLED=true` (refused with
+//! `APP_ENV=production`). Sign in as a throwaway owner with
+//! [`BackendApi::create_ephemeral_owner`] (or
+//! [`BackendApi::create_dev_session`] and
+//! [`BackendApi::with_session_token`]) and the client sends
+//! `Authorization: Bearer pts_...` on those routes. The collar upload
+//! ([`BackendApi::post_batch`]) is authenticated by the collar's own
+//! [`DeviceToken`] instead, never by the owner session.
 //!
 //! Both tokens are secret: [`DeviceToken`] and [`SessionToken`] never print
 //! them, and error bodies are redacted ([`redact_tokens`]).
@@ -57,8 +62,8 @@ impl fmt::Display for DeviceToken {
 }
 
 /// An owner session token (`pts_` + 64 hex digits), from
-/// `POST /api/v1/auth/register` or `POST /api/v1/auth/login`. `Debug` and
-/// `Display` redact it.
+/// `POST /api/v1/auth/dev-session` (or a Google or Apple sign-in, through
+/// the `pt_session` cookie). `Debug` and `Display` redact it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SessionToken(String);
 
@@ -150,6 +155,14 @@ pub enum ApiError {
         /// What is missing or wrong.
         detail: String,
     },
+    /// `POST /api/v1/auth/dev-session` answered `404`: the backend runs
+    /// without `DEV_AUTH_ENABLED=true` (or with `APP_ENV=production`), so
+    /// development sign-in, and with it every owner route host-sim needs,
+    /// is unavailable.
+    DevAuthDisabled {
+        /// The call.
+        call: &'static str,
+    },
 }
 
 impl fmt::Display for ApiError {
@@ -160,6 +173,12 @@ impl fmt::Display for ApiError {
                 write!(f, "{call}: unexpected HTTP {status}: {body}")
             }
             Self::Body { call, detail } => write!(f, "{call}: unexpected body: {detail}"),
+            Self::DevAuthDisabled { call } => write!(
+                f,
+                "{call}: HTTP 404: development sign-in is disabled on this backend; \
+                 start the API with DEV_AUTH_ENABLED=true (never with APP_ENV=production), \
+                 e.g. `DEV_AUTH_ENABLED=true docker compose -f backend/docker-compose.yml up -d`"
+            ),
         }
     }
 }
@@ -211,14 +230,14 @@ pub struct AlertRecord {
 /// Which credential a call presents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Auth {
-    /// None (`/health`, `/api/v1/auth/register`).
+    /// None (`/health`, `/api/v1/auth/dev-session`).
     Public,
     /// The owner session, when the client has one (`/api/v1/devices/*`).
     Owner,
 }
 
-/// Process-wide serial of [`BackendApi::register_ephemeral_owner`] calls,
-/// so two registrations in the same nanosecond still get distinct emails.
+/// Process-wide serial of [`BackendApi::create_ephemeral_owner`] calls,
+/// so two sign-ins in the same nanosecond still get distinct emails.
 static EPHEMERAL_OWNERS: AtomicU64 = AtomicU64::new(0);
 
 /// Longest label kept in an ephemeral owner's email and display name.
@@ -318,34 +337,42 @@ impl BackendApi {
         }
     }
 
-    /// `POST /api/v1/auth/register`: creates an owner account and returns
-    /// its session token (the backend also sets it as a cookie, ignored
-    /// here). The password is hashed with PBKDF2 (600 000 iterations) on
-    /// the backend, so register sparingly.
+    /// `POST /api/v1/auth/dev-session`: signs in as the owner with `email`
+    /// and returns a fresh session token (the backend also sets it as a
+    /// cookie, ignored here). The first sign-in creates a passwordless
+    /// owner (with `display_name`, or the email's local part when `None`);
+    /// later ones keep that account as it is and only start a new session.
+    /// The backend never lets the caller choose a role.
     ///
     /// # Errors
     ///
-    /// Anything but `201` with a well-formed `session_token` (`409` when
-    /// the email is taken, `400` when a field breaks the length rules).
-    pub fn register_owner(
+    /// [`ApiError::DevAuthDisabled`] when the backend answers `404` (it
+    /// runs without `DEV_AUTH_ENABLED=true`); anything else but `200` with
+    /// a well-formed `session_token` (`400` for an invalid email or display
+    /// name).
+    pub fn create_dev_session(
         &self,
         email: &str,
-        password: &str,
-        display_name: &str,
+        display_name: Option<&str>,
     ) -> Result<SessionToken, ApiError> {
-        const CALL: &str = "POST /api/v1/auth/register";
-        let value = self.call(
-            CALL,
-            Auth::Public,
-            "POST",
-            "/api/v1/auth/register",
-            Some(&json!({
-                "email": email,
-                "password": password,
-                "display_name": display_name,
-            })),
-            201,
-        )?;
+        const CALL: &str = "POST /api/v1/auth/dev-session";
+        let body = display_name.map_or_else(
+            || json!({ "email": email }),
+            |display_name| json!({ "email": email, "display_name": display_name }),
+        );
+        let value = self
+            .call(
+                CALL,
+                Auth::Public,
+                "POST",
+                "/api/v1/auth/dev-session",
+                Some(&body),
+                200,
+            )
+            .map_err(|error| match error {
+                ApiError::Status { status: 404, .. } => ApiError::DevAuthDisabled { call: CALL },
+                other => other,
+            })?;
         let token = value
             .get("session_token")
             .and_then(Value::as_str)
@@ -364,16 +391,17 @@ impl BackendApi {
         }
     }
 
-    /// Registers a throwaway owner (unique `@example.test` email, display
-    /// name `host-sim <label>`) and returns this client acting as that
-    /// owner. Emails combine the process id, the wall clock and a
-    /// process-wide serial, so concurrent and back-to-back calls never
-    /// collide (`409`).
+    /// Signs in as a new throwaway owner (unique `@example.test` email,
+    /// display name `host-sim <label>`) with
+    /// [`BackendApi::create_dev_session`] and returns this client acting as
+    /// that owner. Emails combine the process id, the wall clock and a
+    /// process-wide serial, so concurrent and back-to-back calls always
+    /// create distinct accounts (never another run's existing one).
     ///
     /// # Errors
     ///
-    /// See [`BackendApi::register_owner`].
-    pub fn register_ephemeral_owner(&self, label: &str) -> Result<Self, ApiError> {
+    /// See [`BackendApi::create_dev_session`].
+    pub fn create_ephemeral_owner(&self, label: &str) -> Result<Self, ApiError> {
         let serial = EPHEMERAL_OWNERS.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -391,24 +419,21 @@ impl BackendApi {
             "host-sim-{label}-{}-{nanos:x}-{serial}@example.test",
             std::process::id()
         );
-        // Nobody logs in again: the password only has to satisfy 8..=128
-        // bytes. It is never printed.
-        let password = format!("host-sim-{nanos:032x}-{serial}");
-        let token = self.register_owner(&email, &password, &format!("host-sim {label}"))?;
+        let token = self.create_dev_session(&email, Some(&format!("host-sim {label}")))?;
         Ok(self.with_session_token(token))
     }
 
     /// This client if it already has an owner session, otherwise
-    /// [`BackendApi::register_ephemeral_owner`] with `label`.
+    /// [`BackendApi::create_ephemeral_owner`] with `label`.
     ///
     /// # Errors
     ///
-    /// See [`BackendApi::register_owner`].
+    /// See [`BackendApi::create_dev_session`].
     pub fn ensure_owner_session(&self, label: &str) -> Result<Self, ApiError> {
         if self.session_token.is_some() {
             Ok(self.clone())
         } else {
-            self.register_ephemeral_owner(label)
+            self.create_ephemeral_owner(label)
         }
     }
 

@@ -19,8 +19,10 @@
 //! the piggybacked `"config"` with the streaming `ConfigExtractor`. The
 //! bridge checks that the modem sent exactly the bytes the backend got.
 //!
-//! The flow ([`run`]) registers a throwaway owner account (every device
-//! route needs an owner session), provisions a device and a 150 m "Home
+//! The flow ([`run`]) signs in as a throwaway owner through the
+//! development sign-in, `POST /api/v1/auth/dev-session` (every device
+//! route needs an owner session; the API must run with
+//! `DEV_AUTH_ENABLED=true`), provisions a device and a 150 m "Home
 //! Yard" safe zone as that owner, then walks the collar through healthy uploads, a coverage outage
 //! with flash buffering, a power cut mid-write, a lost acknowledgement
 //! (`504`) answered by a real `409` on retry, a remote switch to Live mode,
@@ -270,15 +272,15 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
     // --- Provisioning ----------------------------------------------------
     let health = api.health()?;
     writeln!(out, "[e2e] GET /health -> 200 {health}")?;
-    // One owner per run (registration costs a PBKDF2 derivation). Only the
-    // redacted form of its session token is ever printed.
-    let api = api.register_ephemeral_owner("e2e")?;
+    // One throwaway owner per run, through the development sign-in. Only
+    // the redacted form of its session token is ever printed.
+    let api = api.create_ephemeral_owner("e2e")?;
     let session = api
         .session_token()
         .map_or_else(|| "<none>".to_owned(), ToString::to_string);
     writeln!(
         out,
-        "[e2e] POST /api/v1/auth/register -> 201 owner session {session}"
+        "[e2e] POST /api/v1/auth/dev-session -> 200 owner session {session}"
     )?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

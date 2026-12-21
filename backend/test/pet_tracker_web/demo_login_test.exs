@@ -3,7 +3,7 @@ defmodule PetTrackerWeb.DemoLoginTest do
   `POST /api/v1/auth/demo-login` with `DEMO_MODE` on, through the whole
   endpoint: every check that runs before the database (unit tests start
   none, so a request that reached it would crash with a 500). Signing in to
-  a seeded or passwordless demo account, and the `404` of an unknown one,
+  a seeded demo account, and the `404` of an unknown one,
   need PostgreSQL: `scripts/verify_oauth.py` covers them end to end. With
   `DEMO_MODE` off (the default), see `PetTrackerWeb.RouterTest`.
 
@@ -80,7 +80,7 @@ defmodule PetTrackerWeb.DemoLoginTest do
   test "the body must be a JSON object with a string email" do
     for {body, message} <- [
           {"{}", "Missing required field: email"},
-          {~s({"password":"demo-pet-tracker"}), "Missing required field: email"},
+          {~s({"password":"long enough pw"}), "Missing required field: email"},
           {~s({"email":1}), "Invalid field email: expected string, got integer"},
           {~s({"email":null}), "Invalid field email: expected string, got null"},
           {"[]", "Request body must be a JSON object"},

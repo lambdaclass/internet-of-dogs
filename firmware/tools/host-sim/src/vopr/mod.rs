@@ -12,10 +12,12 @@
 //! 2. provisions a fresh device and a 150 m safe zone on the backend
 //!    (`--backend-url`, e.g. `backend/docker-compose.yml`, or the
 //!    in-process [`crate::mock_backend`]), as a throwaway owner: every
-//!    device route needs an owner session, so [`run`] registers one owner
-//!    per call, and [`run_with_api`] reuses the session of the client it
-//!    is given (`host-sim vopr` registers once and reuses it for every
-//!    seed, the determinism re-run and the concurrency smoke);
+//!    device route needs an owner session, so [`run`] signs in one new
+//!    owner per call through `POST /api/v1/auth/dev-session` (the API must
+//!    run with `DEV_AUTH_ENABLED=true`), and [`run_with_api`] reuses the
+//!    session of the client it is given (`host-sim vopr` signs in once and
+//!    reuses it for every seed, the determinism re-run and the concurrency
+//!    smoke);
 //! 3. runs the real collar firmware ([`collar`]) wake by wake. Every upload
 //!    is a real HTTP request through a seeded fault-injecting reverse proxy
 //!    ([`proxy`]) that drops requests, loses answers after the backend
@@ -343,26 +345,28 @@ impl From<CollarError> for Violation {
     }
 }
 
-/// Owner accounts the VOPR registers are labelled with this.
+/// Owner accounts the VOPR signs in as are labelled with this.
 const OWNER_LABEL: &str = "vopr";
 
 /// A client for `backend_url` that is up (`GET /health`) and acts as a
-/// freshly registered throwaway owner: one registration (one PBKDF2
-/// derivation on the backend), to share across every run of an invocation
-/// with [`run_with_api`] and [`oracle::run_concurrency_smoke`].
+/// new throwaway owner, signed in once through the development sign-in
+/// (`POST /api/v1/auth/dev-session`, which needs `DEV_AUTH_ENABLED=true`
+/// on the API), to share across every run of an invocation with
+/// [`run_with_api`] and [`oracle::run_concurrency_smoke`].
 ///
 /// # Errors
 ///
-/// The URL is invalid, the backend is down, or registration failed.
+/// The URL is invalid, the backend is down, or the sign-in failed (with a
+/// hint to set `DEV_AUTH_ENABLED=true` when development sign-in is off).
 pub fn owner_api(backend_url: &str) -> Result<BackendApi, Violation> {
     let api = BackendApi::new(backend_url).map_err(harness)?;
     api.health()?;
-    api.register_ephemeral_owner(OWNER_LABEL)
-        .map_err(|error| harness(format!("registering the VOPR owner: {error}")))
+    api.create_ephemeral_owner(OWNER_LABEL)
+        .map_err(|error| harness(format!("signing in the VOPR owner: {error}")))
 }
 
-/// Runs one seed against `backend_url` as a newly registered owner (`mock`
-/// tells the replay command to use `--mock`). To run many seeds, register
+/// Runs one seed against `backend_url` as a new throwaway owner (`mock`
+/// tells the replay command to use `--mock`). To run many seeds, sign in
 /// once with [`owner_api`] and call [`run_with_api`] instead.
 ///
 /// # Errors
@@ -382,8 +386,8 @@ pub fn run(backend_url: &str, config: &RunConfig, mock: bool) -> Result<RunRepor
     }
 }
 
-/// Runs one seed with `api`, reusing its owner session (one is registered
-/// first if it has none). `mock` tells the replay command to use `--mock`.
+/// Runs one seed with `api`, reusing its owner session (a new throwaway
+/// owner signs in first if it has none). `mock` tells the replay command to use `--mock`.
 ///
 /// # Errors
 ///
@@ -399,7 +403,7 @@ pub fn run_with_api(
         Err(error) => Err(Box::new(Failure {
             config: config.clone(),
             backend_url: replay_url,
-            violation: harness(format!("registering the VOPR owner: {error}")),
+            violation: harness(format!("signing in the VOPR owner: {error}")),
             wake: None,
             trace_tail: Vec::new(),
         })),

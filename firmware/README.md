@@ -1352,9 +1352,11 @@ The flow takes the collar through these steps:
 # No Docker: in-process model of the backend (also run by check-host.sh).
 cargo run -p host-sim -- e2e --mock
 
-# Live: the real Gleam + TimescaleDB backend.
+# Live: the real Elixir/Phoenix + TimescaleDB backend. host-sim signs its
+# throwaway owner in through POST /api/v1/auth/dev-session, which needs
+# DEV_AUTH_ENABLED=true (development only; production refuses it).
 cd backend
-docker compose -p pet-tracker-e2e up -d --build --wait
+DEV_AUTH_ENABLED=true docker compose -p pet-tracker-e2e up -d --build --wait
 cd ../firmware
 cargo run -p host-sim -- e2e --backend-url http://localhost:8080
 cd ../backend
@@ -1472,8 +1474,9 @@ upload must see config `r` or `r + 1`, and the backend must answer no
 # No Docker (also run by check-host.sh): the five curated seeds x 50 wakes.
 cargo run -p host-sim -- vopr --mock --check-determinism --concurrency-check
 
-# Live, as in CI job vopr-e2e (with your own -p project and ports).
-cd backend && docker compose -p pet-tracker-vopr up -d --build --wait && cd ..
+# Live, as in CI job vopr-e2e (with your own -p project and ports), with
+# DEV_AUTH_ENABLED=true for the owner's POST /api/v1/auth/dev-session.
+cd backend && DEV_AUTH_ENABLED=true docker compose -p pet-tracker-vopr up -d --build --wait && cd ..
 cargo run --manifest-path firmware/Cargo.toml -p host-sim -- vopr \
   --backend-url http://localhost:8080 \
   --seeds 0x5eed0000,0x5eed0001,0x5eed0002,0x5eed0003,0x5eed0004 \

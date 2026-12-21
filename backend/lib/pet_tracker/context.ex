@@ -13,6 +13,7 @@ defmodule PetTracker.Context do
   @enforce_keys [
     :static_dir,
     :secret_key_base,
+    :app_env,
     :demo_mode,
     :cookie_secure,
     :vapid,
@@ -29,14 +30,16 @@ defmodule PetTracker.Context do
 
   @typedoc """
   `static_dir` is the absolute path of `priv/static`; `secret_key_base` keys
-  the community map's location fuzzing; `vapid` is the VAPID key pair Web
+  the community map's location fuzzing; `app_env` is `APP_ENV`
+  (`development` by default), so development-only routes can refuse
+  production on their own too; `vapid` is the VAPID key pair Web
   Push messages are signed with (resolved once at startup, so the key
   browsers subscribe with is the key the delivery worker signs with) and
   `vapid_public_key` its unpadded base64url public key, both `nil` when Web
   Push is disabled; `delivery_max_attempts` is given to every enqueued alert
   delivery; `admin_emails` holds the normalised `ADMIN_EMAILS`, the accounts
-  registration (and a first Google or Apple sign-in) creates as platform
-  admins. `public_base_url` is the origin OAuth `redirect_uri`s are built
+  a first Google or Apple sign-in (or a development session) creates as
+  platform admins. `public_base_url` is the origin OAuth `redirect_uri`s are built
   on; `google_oauth` and `apple_oauth` are the configured sign-in
   providers (`nil` when off); `dev_auth_enabled` mirrors
   `DEV_AUTH_ENABLED`.
@@ -44,6 +47,7 @@ defmodule PetTracker.Context do
   @type t :: %__MODULE__{
           static_dir: String.t(),
           secret_key_base: String.t(),
+          app_env: String.t(),
           demo_mode: boolean(),
           cookie_secure: boolean(),
           vapid: Vapid.keypair() | nil,
@@ -62,6 +66,7 @@ defmodule PetTracker.Context do
     %__MODULE__{
       static_dir: Application.app_dir(:pet_tracker, "priv/static"),
       secret_key_base: secret_key_base,
+      app_env: config.app_env,
       demo_mode: config.demo_mode,
       cookie_secure: config.cookie_secure,
       vapid: vapid,

@@ -7,13 +7,23 @@
 //! idempotency and alert rules):
 //!
 //! - `GET /health`
-//! - `POST /api/v1/auth/register`: `email` (trimmed, lowercased,
-//!   `local@domain.tld`), `password` (8..=128 bytes) and `display_name`
-//!   (1..=60 characters after trimming), else `400`; `409` for a taken
-//!   email; `201` with `{"owner":{...},"session_token":"pts_..."}`. No
-//!   cookie, login or logout.
+//! - `POST /api/v1/auth/dev-session`, the development sign-in (on unless
+//!   [`MockBackend::set_dev_auth_enabled`] turns it off, like
+//!   `DEV_AUTH_ENABLED`; off, it is `404 {"error":"Not found"}` before the
+//!   body is read): a JSON object (`415` without a JSON content type) with
+//!   a string `email` (trimmed, lowercased, `local@domain.tld`) and an
+//!   optional, nullable string `display_name` (1..=60 characters after
+//!   trimming), checked in that order, else `400` with the backend's
+//!   message. Other keys (`password`, `role`) are ignored. The first
+//!   sign-in of an email creates a passwordless `owner` (named after the
+//!   email's local part when no display name is given); later ones keep
+//!   that account as it is. Always `200` with
+//!   `{"owner":{...},"session_token":"pts_..."}` and a new token. No
+//!   cookie, origin check, logout or admin role.
+//!   `/api/v1/auth/register` and `/api/v1/auth/login` no longer exist:
+//!   `404`, like any unknown path.
 //! - Every `/api/v1/devices/*` route requires `Authorization: Bearer
-//!   pts_...` of a registered owner: missing, malformed or unknown tokens,
+//!   pts_...` of a signed-in owner: missing, malformed or unknown tokens,
 //!   and collar `ptk_` tokens, all get `401 {"error":"Authentication
 //!   required"}`. Devices belong to the owner who created them; another
 //!   owner's device answers `404`, like one that does not exist.
@@ -52,12 +62,13 @@ use crate::backend_api::{SessionToken, parse_rfc3339};
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// `recorded_at` may be at most this far in the future.
 const MAX_CLOCK_SKEW_S: u64 = 300;
-/// Longest accepted email, bytes (`owner.gleam`).
+/// Longest accepted email, bytes (`PetTracker.Domain.Owner`).
 const MAX_EMAIL_BYTES: usize = 254;
-/// Password length rules, bytes (`password.gleam`).
-const PASSWORD_BYTES: std::ops::RangeInclusive<usize> = 8..=128;
-/// Display name length rules, Unicode code points (`owner.gleam`).
+/// Display name length rules, Unicode code points
+/// (`PetTracker.Domain.Owner`).
 const DISPLAY_NAME_CHARS: std::ops::RangeInclusive<usize> = 1..=60;
+/// The display name of a new development owner whose email gives none.
+const DEFAULT_DISPLAY_NAME: &str = "Dev User";
 
 /// One request the mock answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,6 +126,12 @@ impl MockBackend {
     #[must_use]
     pub fn requests(&self) -> Vec<LoggedRequest> {
         lock(&self.state).log.clone()
+    }
+
+    /// Turns the development sign-in (`POST /api/v1/auth/dev-session`) on
+    /// (the default) or off, like the backend's `DEV_AUTH_ENABLED`.
+    pub fn set_dev_auth_enabled(&self, enabled: bool) {
+        lock(&self.state).dev_auth_disabled = !enabled;
     }
 }
 
@@ -270,7 +287,26 @@ fn error_json(message: &str) -> String {
     format!(r#"{{"error":{}}}"#, quote(message))
 }
 
-/// `web.unauthorized()`: the answer to a device route without a valid
+/// `PetTracker.Domain.Decode.describe/1` for a field of the wrong type.
+fn invalid_field(key: &str, expected: &str, found: &Value) -> Response {
+    let found = match found {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_f64() => "number",
+        Value::Number(_) => "integer",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    (
+        400,
+        error_json(&format!(
+            "Invalid field {key}: expected {expected}, got {found}"
+        )),
+    )
+}
+
+/// `Responses.unauthorized/1`: the answer to a device route without a valid
 /// owner session.
 fn unauthorized() -> Response {
     (401, error_json("Authentication required"))
@@ -291,7 +327,7 @@ fn bearer_token(request: &Request) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-/// `owner.validate_email`: the normalised email, if it is
+/// `Owner.validate_email/1`: the normalised email, if it is
 /// `local@domain.tld` without whitespace and at most 254 bytes.
 fn normalize_email(raw: &str) -> Option<String> {
     let email = raw.trim().to_lowercase();
@@ -361,7 +397,7 @@ enum Tier {
     Critical,
 }
 
-/// `backend/src/pet_tracker/domain/battery.gleam`.
+/// `PetTracker.Domain.Battery`.
 const fn next_tier(current: Tier, pct: u8) -> Tier {
     match current {
         Tier::Normal if pct <= 10 => Tier::Critical,
@@ -517,16 +553,56 @@ struct Device {
     alerts: Vec<Alert>,
 }
 
+/// An owner account (`Owner.to_json/1` without the constant fields).
+#[derive(Clone, Debug)]
+struct Owner {
+    id: String,
+    display_name: String,
+    created_at: u64,
+}
+
+impl Owner {
+    /// `Owner.to_json/1` member order; the mock has no community handles
+    /// or admins.
+    fn to_json(&self, email: &str) -> String {
+        format!(
+            r#"{{"id":"{}","email":{},"display_name":{},"community_handle":null,"role":"owner","created_at":"{}"}}"#,
+            self.id,
+            quote(email),
+            quote(&self.display_name),
+            rfc3339(self.created_at)
+        )
+    }
+}
+
+/// The display name of a new development owner without one: the email's
+/// local part, at most 60 code points, or [`DEFAULT_DISPLAY_NAME`].
+fn default_display_name(email: &str) -> String {
+    let local: String = email
+        .split('@')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(*DISPLAY_NAME_CHARS.end())
+        .collect();
+    match local.trim() {
+        "" => DEFAULT_DISPLAY_NAME.to_owned(),
+        name => name.to_owned(),
+    }
+}
+
 #[derive(Debug, Default)]
 struct State {
-    /// Registered owners: normalised email -> owner id.
-    owners: BTreeMap<String, String>,
+    /// Owner accounts by normalised email.
+    owners: BTreeMap<String, Owner>,
     /// Live sessions: `pts_` token -> owner id.
     sessions: HashMap<String, String>,
     devices: BTreeMap<String, Device>,
     hardware_ids: Vec<String>,
     counter: u64,
     log: Vec<LoggedRequest>,
+    /// `DEV_AUTH_ENABLED=false`: `POST /api/v1/auth/dev-session` is `404`.
+    dev_auth_disabled: bool,
 }
 
 type Response = (u16, String);
@@ -564,14 +640,14 @@ impl State {
             ("GET", ["health"]) => {
                 return (200, r#"{"status":"ok","database":"connected"}"#.to_owned());
             }
-            ("POST", ["api", "v1", "auth", "register"]) => return self.register(request),
+            ("POST", ["api", "v1", "auth", "dev-session"]) => return self.dev_session(request),
             ("POST", ["api", "v1", "telemetry", "batch"]) => return self.batch(request),
             _ => {}
         }
         let ["api", "v1", "devices", route @ ..] = segments.as_slice() else {
             return (404, error_json("Not found"));
         };
-        // Like `web.require_owner`: the session is checked before anything
+        // Like `PetTrackerWeb.Auth.require_owner/1`: the session is checked before anything
         // else on every device route.
         let owner = match self.authenticate(request) {
             Ok(owner) => owner,
@@ -590,7 +666,7 @@ impl State {
     }
 
     /// The owner id of the request's `Authorization: Bearer pts_...`
-    /// session (`web.authenticate`). Only well-formed `pts_` tokens are
+    /// session (`PetTrackerWeb.Auth.authenticate/2`). Only well-formed `pts_` tokens are
     /// looked up, so a collar `ptk_` token never authenticates an owner.
     fn authenticate(&self, request: &Request) -> Result<String, Response> {
         bearer_token(request)
@@ -614,59 +690,59 @@ impl State {
             .filter(|device| device.owner_id == owner)
     }
 
-    /// `POST /api/v1/auth/register` (`handlers/auth.gleam`): validated in
-    /// the backend's order (email, display name, password).
-    fn register(&mut self, request: &Request) -> Response {
+    /// `POST /api/v1/auth/dev-session` (`AuthController.dev_session/2`):
+    /// decoded and validated in the backend's order (email, then display
+    /// name), then a find-or-create of the owner and a new session.
+    fn dev_session(&mut self, request: &Request) -> Response {
+        if self.dev_auth_disabled {
+            return (404, error_json("Not found"));
+        }
         let body = match Self::json_body(request) {
             Ok(body) => body,
             Err(response) => return response,
         };
-        let mut fields = Vec::with_capacity(3);
-        for key in ["email", "password", "display_name"] {
-            match body.get(key) {
-                Some(Value::String(text)) => fields.push(text.as_str()),
-                Some(_) => {
-                    return (
-                        400,
-                        error_json(&format!("Invalid field {key}: expected String")),
-                    );
-                }
-                None => return (400, error_json(&format!("Missing required field: {key}"))),
-            }
-        }
-        let [email, password, display_name] = fields.as_slice() else {
-            return (400, error_json("Invalid request body"));
+        let email = match body.get("email") {
+            Some(Value::String(text)) => text.as_str(),
+            Some(other) => return invalid_field("email", "string", other),
+            None => return (400, error_json("Missing required field: email")),
+        };
+        let display_name = match body.get("display_name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.as_str()),
+            Some(other) => return invalid_field("display_name", "string", other),
         };
         let Some(email) = normalize_email(email) else {
             return (400, error_json("email must be a valid email address"));
         };
-        let display_name = display_name.trim();
-        if !DISPLAY_NAME_CHARS.contains(&display_name.chars().count()) {
-            return (
-                400,
-                error_json("display_name must be between 1 and 60 characters long"),
-            );
-        }
-        if !PASSWORD_BYTES.contains(&password.len()) {
-            return (
-                400,
-                error_json("password must be between 8 and 128 bytes long"),
-            );
-        }
-        if self.owners.contains_key(&email) {
-            return (409, error_json("An account with this email already exists"));
-        }
-        let id = self.next_id();
+        let display_name = match display_name.map(str::trim) {
+            Some(name) if DISPLAY_NAME_CHARS.contains(&name.chars().count()) => name.to_owned(),
+            Some(_) => {
+                return (
+                    400,
+                    error_json("display_name must be between 1 and 60 characters long"),
+                );
+            }
+            None => default_display_name(&email),
+        };
+        // An existing account is kept as it is (its display name included).
+        let owner = if let Some(owner) = self.owners.get(&email) {
+            owner.clone()
+        } else {
+            let owner = Owner {
+                id: self.next_id(),
+                display_name,
+                created_at: now_s(),
+            };
+            self.owners.insert(email.clone(), owner.clone());
+            owner
+        };
         let token = self.next_secret("pts_");
         let body = format!(
-            r#"{{"owner":{{"id":"{id}","email":{},"display_name":{},"created_at":"{}"}},"session_token":"{token}"}}"#,
-            quote(&email),
-            quote(display_name),
-            rfc3339(now_s())
+            r#"{{"owner":{},"session_token":"{token}"}}"#,
+            owner.to_json(&email)
         );
-        self.owners.insert(email, id.clone());
-        self.sessions.insert(token, id);
-        (201, body)
+        self.sessions.insert(token, owner.id);
+        (200, body)
     }
 
     fn json_body(request: &Request) -> Result<Map<String, Value>, Response> {
@@ -1157,8 +1233,8 @@ mod tests {
         let anonymous = BackendApi::new(&mock.base_url()).unwrap();
         assert_eq!(status_of(anonymous.create_device("Rex", "hw-1")), 401);
 
-        // A registered owner creates the device.
-        let alice = anonymous.register_ephemeral_owner("alice").unwrap();
+        // A signed-in owner creates the device.
+        let alice = anonymous.create_ephemeral_owner("alice").unwrap();
         let session = alice.session_token().unwrap().clone();
         assert!(session.is_well_formed());
         let created = alice.create_device("Rex", "hw-1").unwrap();
@@ -1208,7 +1284,7 @@ mod tests {
         }
 
         // Another owner cannot see or touch it: 404, like a missing device.
-        let bob = anonymous.register_ephemeral_owner("bob").unwrap();
+        let bob = anonymous.create_ephemeral_owner("bob").unwrap();
         assert_ne!(bob.session_token(), alice.session_token());
         assert_eq!(status_of(bob.get_config(&created.id)), 404);
         assert_eq!(
@@ -1250,95 +1326,279 @@ mod tests {
         assert_eq!(alice.history(&created.id).unwrap().len(), 1);
     }
 
+    /// `POST /api/v1/auth/dev-session` with a raw body: the status and
+    /// the parsed JSON.
+    fn dev_session(client: &HttpClient, body: &[u8]) -> (u16, Value) {
+        let response = client
+            .request("POST", "/api/v1/auth/dev-session", &[], Some(body))
+            .unwrap();
+        let json = serde_json::from_slice(&response.body)
+            .unwrap_or_else(|error| panic!("{error}: {}", response.text()));
+        (response.status, json)
+    }
+
     #[test]
-    fn registration_validates_and_rejects_duplicate_emails() {
+    fn dev_session_creates_a_passwordless_owner_then_signs_in_again() {
         let mock = MockBackend::start().unwrap();
         let api = BackendApi::new(&mock.base_url()).unwrap();
         let client = HttpClient::new(&mock.base_url()).unwrap();
 
-        // The response shape and member order of `session_response`.
+        // The response shape and member order of `session_response`. A
+        // password and a role in the body are ignored.
         let response = client
             .request(
                 "POST",
-                "/api/v1/auth/register",
+                "/api/v1/auth/dev-session",
                 &[],
-                Some(br#"{"email":" Ana@Example.TEST ","password":"password1","display_name":" Ana "}"#),
+                Some(
+                    br#"{"email":" Ana@Example.TEST ","display_name":" Ana ","password":"x","role":"admin"}"#,
+                ),
             )
             .unwrap();
-        assert_eq!(response.status, 201, "{}", response.text());
+        assert_eq!(response.status, 200, "{}", response.text());
         let text = response.text();
         assert!(text.starts_with(r#"{"owner":{"id":""#), "{text}");
         assert!(
-            text.contains(r#"","email":"ana@example.test","display_name":"Ana","created_at":""#),
+            text.contains(
+                r#"","email":"ana@example.test","display_name":"Ana","community_handle":null,"role":"owner","created_at":""#
+            ),
             "{text}"
         );
         assert!(text.contains(r#"Z"},"session_token":"pts_"#), "{text}");
-        let body: Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(body["owner"]["email"], "ana@example.test");
-        assert_eq!(body["owner"]["display_name"], "Ana");
-        let token = SessionToken::new(body["session_token"].as_str().unwrap().to_owned());
-        assert!(token.is_well_formed());
+        let first: Value = serde_json::from_slice(&response.body).unwrap();
+        let first_token = SessionToken::new(first["session_token"].as_str().unwrap().to_owned());
+        assert!(first_token.is_well_formed());
 
-        // The same email, normalised, is taken.
+        // The same email, in any case, signs in to the same account, which
+        // keeps its display name, with a new session token.
+        let (status, again) = dev_session(
+            &client,
+            br#"{"email":"ANA@example.test","display_name":"Someone Else"}"#,
+        );
+        assert_eq!(status, 200, "{again}");
+        assert_eq!(again["owner"]["id"], first["owner"]["id"]);
+        assert_eq!(again["owner"]["display_name"], "Ana");
+        assert_eq!(again["owner"]["created_at"], first["owner"]["created_at"]);
+        assert_ne!(again["session_token"], first["session_token"]);
+        let third = api.create_dev_session("ana@example.test", None).unwrap();
+        assert!(third.is_well_formed());
+        assert_ne!(&third, &first_token);
+
+        // Every session stays valid and acts as the one owner.
+        let device = api
+            .with_session_token(first_token)
+            .create_device("Rex", "hw-ana")
+            .unwrap();
         assert_eq!(
-            status_of(api.register_owner("ana@example.test", "password2", "Ana 2")),
-            409
-        );
-        // Length and shape rules.
-        let long_password = "p".repeat(129);
-        let long_name = "n".repeat(61);
-        for (email, password, display_name) in [
-            ("not-an-email", "password1", "X"),
-            ("x@localhost", "password1", "X"),
-            ("@example.test", "password1", "X"),
-            ("a b@example.test", "password1", "X"),
-            ("x@example.test", "short77", "X"),
-            ("x@example.test", long_password.as_str(), "X"),
-            ("x@example.test", "password1", "   "),
-            ("x@example.test", "password1", long_name.as_str()),
-        ] {
-            assert_eq!(
-                status_of(api.register_owner(email, password, display_name)),
-                400,
-                "{email:?} {password:?} {display_name:?}"
-            );
-        }
-        for body in [
-            &br#"{"email":"x@example.test","password":"password1"}"#[..],
-            br#"{"email":"x@example.test","password":12345678,"display_name":"X"}"#,
-        ] {
-            let response = client
-                .request("POST", "/api/v1/auth/register", &[], Some(body))
-                .unwrap();
-            assert_eq!(response.status, 400, "{}", response.text());
-        }
-        // The limits themselves pass; names count characters, not bytes.
-        let max_password = "p".repeat(128);
-        let max_name = "ñ".repeat(60);
-        assert!(
-            api.register_owner("min@example.test", "eight888", "M")
-                .unwrap()
-                .is_well_formed()
-        );
-        assert!(
-            api.register_owner("max@example.test", &max_password, &max_name)
-                .unwrap()
-                .is_well_formed()
+            api.with_session_token(third)
+                .get_config(&device.id)
+                .unwrap()["config_version"],
+            1
         );
 
-        // Back-to-back ephemeral owners never collide.
-        let first = api.register_ephemeral_owner("e2e").unwrap();
-        let second = api.register_ephemeral_owner("e2e").unwrap();
+        // Without a display name (absent or null), a new owner is named
+        // after the email's local part, at most 60 code points.
+        let long_local = "l".repeat(70);
+        for (body, expected) in [
+            (
+                r#"{"email":"bruno.dev@example.test"}"#.to_owned(),
+                "bruno.dev".to_owned(),
+            ),
+            (
+                r#"{"email":"Carla@example.test","display_name":null}"#.to_owned(),
+                "carla".to_owned(),
+            ),
+            (
+                format!(r#"{{"email":"{long_local}@example.test"}}"#),
+                "l".repeat(60),
+            ),
+        ] {
+            let (status, json) = dev_session(&client, body.as_bytes());
+            assert_eq!(status, 200, "{body}: {json}");
+            assert_eq!(json["owner"]["display_name"], expected.as_str(), "{body}");
+            assert_eq!(json["owner"]["role"], "owner", "{body}");
+        }
+        assert_eq!(default_display_name("@example.test"), DEFAULT_DISPLAY_NAME);
+        // The limits themselves pass; names count characters, not bytes.
+        let max_name = "ñ".repeat(60);
+        let (status, json) = dev_session(
+            &client,
+            format!(r#"{{"email":"max@example.test","display_name":"{max_name}"}}"#).as_bytes(),
+        );
+        assert_eq!(status, 200, "{json}");
+        assert_eq!(json["owner"]["display_name"], max_name.as_str());
+
+        // Five distinct accounts signed in seven times.
+        let sessions = mock
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/api/v1/auth/dev-session" && request.status == 200)
+            .count();
+        assert_eq!(sessions, 7);
+        assert_eq!(lock(&mock.state).owners.len(), 5);
+    }
+
+    #[test]
+    fn dev_session_validates_the_body_before_any_account() {
+        let mock = MockBackend::start().unwrap();
+        let api = BackendApi::new(&mock.base_url()).unwrap();
+        let client = HttpClient::new(&mock.base_url()).unwrap();
+
+        let invalid_email = "email must be a valid email address";
+        let invalid_name = "display_name must be between 1 and 60 characters long";
+        let long_name = "n".repeat(61);
+        let long_name_body =
+            format!(r#"{{"email":"x@example.test","display_name":"{long_name}"}}"#);
+        for (body, message) in [
+            (r#"{"email":"not-an-email"}"#, invalid_email),
+            (r#"{"email":"x@localhost"}"#, invalid_email),
+            (r#"{"email":"@example.test"}"#, invalid_email),
+            (r#"{"email":"a b@example.test"}"#, invalid_email),
+            (r#"{"email":""}"#, invalid_email),
+            // The email is checked before the display name.
+            (r#"{"email":"nope","display_name":"   "}"#, invalid_email),
+            (
+                r#"{"email":"x@example.test","display_name":"   "}"#,
+                invalid_name,
+            ),
+            (
+                r#"{"email":"x@example.test","display_name":""}"#,
+                invalid_name,
+            ),
+            (long_name_body.as_str(), invalid_name),
+            ("{}", "Missing required field: email"),
+            (
+                r#"{"display_name":"X","password":"x"}"#,
+                "Missing required field: email",
+            ),
+            (
+                r#"{"email":1}"#,
+                "Invalid field email: expected string, got integer",
+            ),
+            (
+                r#"{"email":null}"#,
+                "Invalid field email: expected string, got null",
+            ),
+            (
+                r#"{"email":"x@example.test","display_name":5}"#,
+                "Invalid field display_name: expected string, got integer",
+            ),
+            (
+                r#"{"email":"x@example.test","display_name":["X"]}"#,
+                "Invalid field display_name: expected string, got array",
+            ),
+            ("[]", "Request body must be a JSON object"),
+            ("{", "Request body must be valid JSON"),
+        ] {
+            let (status, json) = dev_session(&client, body.as_bytes());
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(json["error"], message, "{body}");
+        }
+        let response = client
+            .request(
+                "POST",
+                "/api/v1/auth/dev-session",
+                &[("Content-Type", "text/plain")],
+                Some(br#"{"email":"x@example.test"}"#),
+            )
+            .unwrap();
+        assert_eq!(response.status, 415, "{}", response.text());
+        assert_eq!(response.text(), r#"{"error":"Unsupported media type"}"#);
+        assert_eq!(
+            status_of(api.create_dev_session("x@example.test", Some(" "))),
+            400
+        );
+        // Nothing was created.
+        assert!(lock(&mock.state).owners.is_empty());
+        assert!(lock(&mock.state).sessions.is_empty());
+
+        // Password sign-in and registration are gone: 404, like any
+        // unknown path.
+        for path in ["/api/v1/auth/register", "/api/v1/auth/login"] {
+            let response = client
+                .request(
+                    "POST",
+                    path,
+                    &[],
+                    Some(
+                        br#"{"email":"x@example.test","password":"password1","display_name":"X"}"#,
+                    ),
+                )
+                .unwrap();
+            assert_eq!(response.status, 404, "{path}");
+            assert_eq!(response.text(), r#"{"error":"Not found"}"#, "{path}");
+        }
+    }
+
+    #[test]
+    fn dev_session_is_404_with_a_hint_when_development_sign_in_is_off() {
+        let mock = MockBackend::start().unwrap();
+        mock.set_dev_auth_enabled(false);
+        let api = BackendApi::new(&mock.base_url()).unwrap();
+        let client = HttpClient::new(&mock.base_url()).unwrap();
+
+        // Before the body is even read.
+        for body in [&br#"{"email":"x@example.test"}"#[..], b"{", b"[]"] {
+            let (status, json) = dev_session(&client, body);
+            assert_eq!(status, 404);
+            assert_eq!(json, serde_json::json!({"error": "Not found"}));
+        }
+        let error = api.create_ephemeral_owner("e2e").unwrap_err();
+        assert!(
+            matches!(error, ApiError::DevAuthDisabled { .. }),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.starts_with("POST /api/v1/auth/dev-session: HTTP 404")
+                && message.contains("DEV_AUTH_ENABLED=true"),
+            "{message}"
+        );
+        assert!(lock(&mock.state).owners.is_empty());
+
+        mock.set_dev_auth_enabled(true);
+        assert!(api.create_ephemeral_owner("e2e").is_ok());
+    }
+
+    #[test]
+    fn ephemeral_owners_never_collide_and_sessions_are_reused() {
+        let mock = MockBackend::start().unwrap();
+        let api = BackendApi::new(&mock.base_url()).unwrap();
+
+        // Back-to-back ephemeral owners are distinct accounts.
+        let first = api.create_ephemeral_owner("e2e").unwrap();
+        let second = api.create_ephemeral_owner("e2e").unwrap();
         assert_ne!(first.session_token(), second.session_token());
+        assert_eq!(lock(&mock.state).owners.len(), 2);
+        assert!(
+            lock(&mock.state)
+                .owners
+                .values()
+                .all(|owner| owner.display_name == "host-sim e2e")
+        );
+        // A label is reduced to ASCII letters, digits and dashes.
+        api.create_ephemeral_owner("Proxy Test!").unwrap();
+        assert!(
+            lock(&mock.state)
+                .owners
+                .keys()
+                .any(|email| email.starts_with("host-sim-proxytest-"))
+        );
         // An existing session is reused, not replaced.
         let reused = first.ensure_owner_session("e2e").unwrap();
         assert_eq!(reused.session_token(), first.session_token());
-        let registers = mock
+        let fresh = api.ensure_owner_session("e2e").unwrap();
+        assert!(
+            fresh
+                .session_token()
+                .is_some_and(SessionToken::is_well_formed)
+        );
+        let sessions = mock
             .requests()
             .iter()
-            .filter(|request| request.path == "/api/v1/auth/register" && request.status == 201)
+            .filter(|request| request.path == "/api/v1/auth/dev-session" && request.status == 200)
             .count();
-        assert_eq!(registers, 5);
+        assert_eq!(sessions, 4);
     }
 
     #[test]

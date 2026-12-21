@@ -7,8 +7,11 @@ alerts when a pet leaves or re-enters a zone or the battery runs low, and
 serves latest position, history, and alerts over a JSON API. Each collar
 authenticates with its own device token and receives its remote configuration
 (tracking mode and intervals) in every upload response. Pet owners have
-accounts: every dashboard endpoint requires an owner session and only ever
-shows that owner's devices. Owners can also opt their pets in to a community
+accounts, created the first time they sign in with Google or Apple (there are
+no passwords; see [Sign in with Google and Apple](#sign-in-with-google-and-apple)
+and the setup guide [../docs/oauth-setup.md](../docs/oauth-setup.md)): every
+dashboard endpoint requires an owner session and only ever shows that owner's
+devices. Owners can also opt their pets in to a community
 map, where other owners see them at an approximate position (about 150 m). A
 pet the owner explicitly reports lost is shown at its exact position until it
 is found or the report expires; new pets appear only then (`lost_only` is the
@@ -49,8 +52,9 @@ alone. The sections below describe the backend's half (see
   (`timescale/timescaledb-ha:pg17-all`) through Ecto SQL and Postgrex:
   explicit parameterised SQL, no Ecto schemas or Ecto migrations
 - **Crypto and outgoing HTTP:** OTP's own `:crypto`, `:public_key`, `:ssl`
-  and `:httpc` (PBKDF2, P-256, AES-GCM, VAPID, Web Push, webhooks), with no
-  third-party HTTP or crypto dependency
+  and `:httpc` (P-256, AES-GCM, VAPID, Web Push, webhooks, and the OpenID
+  Connect id_token checks and Apple client secret of Sign in with Google and
+  Apple), with no third-party HTTP or crypto dependency
 
 The backend was first written in [Gleam](https://gleam.run) and reimplemented
 in Elixir with the same wire protocol, JSON bytes, status codes, error
@@ -99,24 +103,33 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `pet_tracker` / `pet_tracker_dev` / `pet_tracker` | Database credentials, shared by `db` and `api` |
 | `DB_POOL_SIZE` | `10` | Connection pool size |
 | `SECRET_KEY_BASE` | insecure development value | The root of the community map's location key (`k_loc`, see [Sharing and the community map](#sharing-and-the-community-map)). Set a long random value outside local development |
-| `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, and makes `COOKIE_SECURE` default to `true` |
+| `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, at least one sign-in provider (Google or Apple) is configured, and `PUBLIC_BASE_URL` is `https://`; it also refuses `DEMO_MODE`, `DEV_AUTH_ENABLED`, `GOOGLE_OIDC_BASE_URL` and `APPLE_OIDC_BASE_URL` (see [Production startup checks](../docs/oauth-setup.md#production-startup-checks)), and makes `COOKIE_SECURE` default to `true` |
 | `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported by `GET /api/v1/auth/me`; enables `GET /api/v1/auth/demo-accounts` and `POST /api/v1/auth/demo-login` (one-click passwordless demo logins and the user switcher in the web map and the admin console). Refused with `APP_ENV=production` |
-| `COOKIE_SECURE` | `true` when `APP_ENV=production`, else `false` | `true`/`1` or `false`/`0`. Adds `Secure` to the session cookie (needed behind HTTPS) |
+| `DEV_AUTH_ENABLED` | `false` | `true`/`1` or `false`/`0`. Enables `POST /api/v1/auth/dev-session`, the passwordless development sign-in that `scripts/*.py` and `host-sim vopr` use (see [Development sessions](#development-sessions-dev_auth_enabledtrue-only)); reported by `GET /api/v1/auth/providers`. Refused with `APP_ENV=production` |
+| `COOKIE_SECURE` | `true` when `APP_ENV=production`, else `false` | `true`/`1` or `false`/`0`. Adds `Secure` to the session cookie (needed behind HTTPS) and enables the Apple sign-in's `pt_oauth_tx` cookie (`SameSite=None; Secure`) |
+| `PUBLIC_BASE_URL` | `http://localhost:8080` (the container's `PORT`) outside production; unset in production | The external origin the OAuth redirect URIs are built on (`<PUBLIC_BASE_URL>/api/v1/auth/oauth/<provider>/callback`): an absolute `http://` or `https://` URL without a path. Must be `https://` with `APP_ENV=production` |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | unset (Google off) | The Google OAuth web client. Set both or neither |
+| `APPLE_CLIENT_ID` / `APPLE_TEAM_ID` / `APPLE_KEY_ID` / `APPLE_PRIVATE_KEY` | unset (Apple off) | Sign in with Apple: the Services ID, Team ID, Key ID and the `.p8` P-256 key (PEM, `\n`-escaped, or base64). Set all four or none |
+| `GOOGLE_OIDC_BASE_URL` / `APPLE_OIDC_BASE_URL` | unset | Test-only provider endpoint overrides for the fake provider of `scripts/verify_oauth.py`. Refused with `APP_ENV=production` |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | unset | The Web Push key pair, unpadded base64url: the 65-byte uncompressed P-256 public point and the 32-byte private scalar. Set both or neither; the public key must belong to the private key. Unset outside production: a random pair at every start (browsers must subscribe again after a restart). Unset with `APP_ENV=production`: Web Push is disabled (`503`), webhooks still work |
 | `VAPID_SUBJECT` | `mailto:alerts@pet-tracker.local` | Contact sent to push services in every VAPID JWT (`sub`); must start with `mailto:` or `https://` |
 | `DELIVERY_RETRY_BASE_MS` | `2000` | First retry delay of an alert delivery (`50..60000`); each retry doubles it, up to 5 minutes |
 | `DELIVERY_MAX_ATTEMPTS` | `5` | Attempts per delivery before it is dead lettered (`1..20`) |
 | `DELIVERY_POLL_MS` | `1000` | How often the delivery worker looks for due retries and leftover deliveries (`50..60000`) |
 | `ALLOW_INSECURE_DELIVERY_URLS` | `true` unless `APP_ENV=production` | `true`/`1` or `false`/`0`. Whether webhook URLs and push endpoints may use `http://`; when `false` they must use `https://` |
-| `ADMIN_EMAILS` | unset (no admins) | Comma-separated emails of the platform admins. Entries are trimmed and lowercased, blank ones skipped, and each must be a valid account email. Listed accounts become admins when they register, or at the next start if they already exist; removing an email never demotes anyone (see [Admin accounts](#admin-accounts-admin_emails)) |
+| `ADMIN_EMAILS` | unset (no admins) | Comma-separated emails of the platform admins. Entries are trimmed and lowercased, blank ones skipped, and each must be a valid account email. Listed accounts become admins when they are created (first Google or Apple sign-in, or a development session), or at the next start if they already exist; removing an email never demotes anyone (see [Admin accounts](#admin-accounts-admin_emails)) |
 
 The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
 `DB_PASSWORD`, `DB_POOL_SIZE`, `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`,
-`COOKIE_SECURE`, `ADMIN_EMAILS`, and the delivery variables above. Empty
-values count as unset. An invalid value (for example `DEMO_MODE=yes`, a VAPID
-key of the wrong size, only one of the two VAPID keys, or
+`DEV_AUTH_ENABLED`, `COOKIE_SECURE`, `ADMIN_EMAILS`, the sign-in variables,
+and the delivery variables above. Empty values count as unset. An invalid
+value (for example `DEMO_MODE=yes`, a VAPID key of the wrong size, only one of
+the two VAPID keys, only some of the `APPLE_*` variables, or
 `ADMIN_EMAILS=ops@example`) or a failed production check stops
 the API with exit status 1 and an `Invalid configuration: ...` message.
+[../docs/oauth-setup.md](../docs/oauth-setup.md) walks through creating the
+Google and Apple credentials and lists every sign-in setting and production
+check.
 Outside production an unset `SECRET_KEY_BASE` is replaced by a random key at
 every start, which also moves every approximate community position (each
 pet's stored anchor is recomputed with the new key at its next fix or sharing
@@ -166,9 +179,11 @@ from `backend/` directly.
 
 GitHub Actions (`.github/workflows/ci.yml`) runs this build on every pull
 request and push to `main`. It also runs an end-to-end job that starts the
-Compose stack, checks the migrated schema, checks that unauthenticated
-dashboard requests get `401`, runs the collar simulator with `--verify-ws` as a
-fixed owner account, runs the multi-user community simulator with `--verify`
+Compose stack with `DEV_AUTH_ENABLED=true` (the scripts sign in through
+`POST /api/v1/auth/dev-session`), checks the migrated schema, checks that
+unauthenticated dashboard requests get `401` and that the removed
+`POST /api/v1/auth/register` and `POST /api/v1/auth/login` answer `404`, runs
+the collar simulator with `--verify-ws` as a fixed owner account, runs the multi-user community simulator with `--verify`
 (see [Community map demo](#community-map-demo)), runs the community privacy
 probe with `--verify` (see [Community privacy probe](#community-privacy-probe)),
 runs `scripts/verify_deliveries.py` against a fake receiver on the runner (with
@@ -177,28 +192,40 @@ runs `scripts/verify_deliveries.py` against a fake receiver on the runner (with
 `scripts/verify_admin.py` with `ADMIN_EMAILS=ci-admin@example.com` (see
 [Admin end-to-end check](#admin-end-to-end-check)), and restarts the API. After
 the restart it confirms that migrations are idempotent and unauthenticated
-requests still get `401`, then logs in as that owner and reads back the
-devices the simulator registered. It then restarts the API with one more
-account in `ADMIN_EMAILS` (promoted at startup, logged) and again without it
-(still an admin: never demoted automatically). It also checks that
-`/api/v1/auth/demo-accounts` answers `404` without `DEMO_MODE`, and the unit
-job fails if any file in `priv/static/` mentions an HTML string sink
-(`innerHTML`, `outerHTML`, `insertAdjacentHTML`).
+requests still get `401`, then signs in as that owner again (a development
+session) and reads back the devices the simulator registered. It then
+restarts the API with one more account in `ADMIN_EMAILS` (promoted at
+startup, logged) and again without it (still an admin: never demoted
+automatically). It also checks that `/api/v1/auth/demo-accounts` answers
+`404` without `DEMO_MODE`, runs `scripts/verify_oauth.py` against its fake
+OpenID provider with `DEV_AUTH_ENABLED=false` (so `dev-session` must answer
+`404`) and again with `DEMO_MODE=true DEV_AUTH_ENABLED=true` (the demo login
+and development session happy paths), and checks that `APP_ENV=production`
+refuses to start without a Google or Apple provider, with an `http://`
+`PUBLIC_BASE_URL`, or with `DEMO_MODE`, `DEV_AUTH_ENABLED` or an OIDC
+endpoint override. The unit job fails if any file in `priv/static/` mentions
+an HTML string sink (`innerHTML`, `outerHTML`, `insertAdjacentHTML`).
 
 ## Collar simulator
 
 `scripts/simulate_collar.py` drives the whole collar protocol against a running
-stack, using only the Python standard library:
+stack, using only the Python standard library. Its owners sign in through
+`POST /api/v1/auth/dev-session`, so start the stack with
+`DEV_AUTH_ENABLED=true` (the script fails with that hint when the route
+answers `404`):
 
 0. Owner accounts: unauthenticated or unknown-session requests to the
-   dashboard endpoints (REST and WebSocket) get `401`. It registers Owner A
-   (a unique generated email unless `--owner-email` is given) and checks
-   `/auth/me` with the bearer token and with the `pt_session` cookie, a
-   duplicate email (`409`, case-insensitive), invalid registrations (`400`),
-   the same `401` for a wrong password and an unknown email, a second login, a
-   cross-origin cookie logout (`403`), and logout (`204`, only that session
-   ends). It also registers Owner B, another tenant, and checks that the
-   collar's `ptk_` token is not accepted as an owner session.
+   dashboard endpoints (REST and WebSocket) get `401`. It signs in Owner A
+   through a development session (a unique generated email unless
+   `--owner-email` is given) and checks `/auth/me` with the bearer token and
+   with the `pt_session` cookie, that the removed `POST`/`GET
+   /api/v1/auth/register` and `/api/v1/auth/login` answer `404`, invalid
+   development sessions (`400` for a bad email or display name, `403` for a
+   cross-origin `Origin`), a second development session for the same email
+   (any case, with a `role` in the body: the same owner, untouched, with a new
+   session), a cross-origin cookie logout (`403`), and logout (`204`, only
+   that session ends). It also signs in Owner B, another tenant, and checks
+   that the collar's `ptk_` token is not accepted as an owner session.
 1. Checks health and registers a device as Owner A (with a unique generated
    `hardware_id`, so repeated runs work), keeping the `device_token` that the
    API returns only once. A new device is `lost_only`, with no lost report.
@@ -276,14 +303,15 @@ Around those steps it checks tenant isolation and the community map:
 It exits `0` when every check passes and `1` on the first failure.
 
 ```sh
+DEV_AUTH_ENABLED=true docker compose up --build -d --wait
 python3 scripts/simulate_collar.py                  # 0.3 s between points
 python3 scripts/simulate_collar.py --interval 0     # as fast as possible
 python3 scripts/simulate_collar.py --interval 1     # slow enough to watch on the live map
 python3 scripts/simulate_collar.py --interval 0 --verify-ws   # also verify WebSocket events
 python3 scripts/simulate_collar.py --base-url http://localhost:8080 \
   --device-name Luna --hardware-id collar-001
-# Use a fixed owner account (registered on the first run, logged in afterwards):
-python3 scripts/simulate_collar.py --owner-email me@example.com --owner-password 'correct horse'
+# Use a fixed owner account (created by the first development session, reused afterwards):
+python3 scripts/simulate_collar.py --owner-email me@example.com
 # Drive a device created elsewhere (e.g. in the dashboard), as its owner:
 python3 scripts/simulate_collar.py --device-id $DEVICE_ID --device-token ptk_... \
   --session-token pts_...
@@ -291,8 +319,9 @@ python3 scripts/simulate_collar.py --device-id $DEVICE_ID --device-token ptk_...
 
 With `--device-id`, the simulator skips registration and token rotation, sends
 its points after the device's latest one, and only checks what it created. The
-device belongs to an owner, so pass that owner's `--session-token` (or
-`--owner-email` and `--owner-password`). Pass `--device-token` if the device
+device belongs to an owner, so pass that owner's `--session-token` (or their
+`--owner-email`, which starts a development session for that account). Pass
+`--device-token` if the device
 has a token (`has_token: true`). The community map, lost report, and
 community handle steps only run for a device the simulator registered
 itself, so a device created elsewhere keeps its sharing settings and lost
@@ -342,15 +371,16 @@ plus one-click demo accounts with `DEMO_MODE=true`, and opens no WebSocket.
 Either way the server sets the HttpOnly `pt_session` cookie; the page never
 sees the session token. A failed Google or Apple sign-in comes back as
 `?auth_error=<code>`, shown as a fixed message and removed from the address
-bar. The web pages have no password form (`POST /api/v1/auth/register` and
-`login` remain for scripts). To watch a pet move, add a device and run the
-command its token dialog shows (it passes your session as
-`--session-token "$PET_TRACKER_SESSION"`), or let the collar simulator use
-an owner of its own:
+bar. There are no passwords: `POST /api/v1/auth/register` and
+`POST /api/v1/auth/login` no longer exist (`404`), and scripts sign in with
+`POST /api/v1/auth/dev-session` when the API runs with `DEV_AUTH_ENABLED=true`
+(see [Development sessions](#development-sessions-dev_auth_enabledtrue-only)).
+To watch a pet move, add a device and run the command its token dialog shows
+(it passes your session as `--session-token "$PET_TRACKER_SESSION"`), or let
+the collar simulator use an owner of its own (with `DEV_AUTH_ENABLED=true`):
 
 ```sh
-python3 scripts/simulate_collar.py --interval 1 \
-  --owner-email me@example.com --owner-password 'correct horse'
+python3 scripts/simulate_collar.py --interval 1 --owner-email me@example.com
 ```
 
 The page is served by the Phoenix application itself from `priv/static/`
@@ -446,10 +476,13 @@ to this server, unpkg, and the OpenStreetMap tile server.
 ### Community map demo
 
 `scripts/simulate_community.py` seeds five demo owners in Buenos Aires, two
-pets each, and keeps every collar reporting (standard library only):
+pets each, and keeps every collar reporting (standard library only). It
+creates and signs in to the demo accounts through
+`POST /api/v1/auth/dev-session`, so the API needs `DEV_AUTH_ENABLED=true` as
+well as `DEMO_MODE=true` (both local only; production refuses them):
 
 ```sh
-DEMO_MODE=true docker compose up --build -d --wait
+DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up --build -d --wait
 python3 scripts/simulate_community.py            # one tick every 2 s until Ctrl+C
 ```
 
@@ -465,19 +498,20 @@ Every pet is created with an explicit `map_visibility` (the API default is
 `lost_only`). Other owners see the pets of owners without a handle by pet
 name only.
 
-Every demo account uses the **local demo password `demo-pet-tracker`** for
-the API and scripts. Open <http://localhost:8080/>: with `DEMO_MODE=true` the
-sign-in screen lists the demo accounts (one click is a passwordless
-`POST /api/v1/auth/demo-login`) and the account bar can switch between them.
-Without `DEMO_MODE` the web pages only offer Google and Apple sign-in.
+Demo accounts have no password. Open <http://localhost:8080/>: with
+`DEMO_MODE=true` the sign-in screen lists the demo accounts (one click is a
+passwordless `POST /api/v1/auth/demo-login`) and the account bar can switch
+between them. Without `DEMO_MODE` the web pages only offer Google and Apple
+sign-in.
 
 `--with-admin` also seeds a platform admin for the [admin console](#admin-console-admin),
-`admin@demo.local` ("Platform Admin", same password, no pets). The role
+`admin@demo.local` ("Platform Admin", no pets). The role
 comes only from `ADMIN_EMAILS` (see [Admin accounts](#admin-accounts-admin_emails)),
 so start the stack with that email listed:
 
 ```sh
-DEMO_MODE=true ADMIN_EMAILS=admin@demo.local docker compose up --build -d --wait
+DEMO_MODE=true DEV_AUTH_ENABLED=true ADMIN_EMAILS=admin@demo.local \
+  docker compose up --build -d --wait
 python3 scripts/simulate_community.py --with-admin
 ```
 
@@ -488,8 +522,8 @@ count. If the API does not list the email, the account stays a regular owner
 and the simulator prints a warning (with `--verify`, it fails). Restarting
 the API with the email listed promotes the existing account.
 
-Setup is idempotent: owners are registered or logged in and get the
-community handle above (set or cleared with `PATCH /api/v1/auth/me`),
+Setup is idempotent: each owner gets a development session (the first run
+creates the account) and the community handle above (set or cleared with `PATCH /api/v1/auth/me`),
 existing `demo-*` collars are reused with a freshly rotated token, the
 sharing settings and one safe zone per pet are enforced, any lost report
 left by an earlier run is cleared, and every pet starts in `normal` tracking
@@ -527,8 +561,8 @@ python3 scripts/simulate_community.py --interval 0 --verify
 
 `scripts/privacy_probe.py` attacks the community map the way a scraper
 would (standard library only, reusing the WebSocket client and grid helpers
-of `simulate_collar.py`). It registers a victim V, a Sybil S, and an
-attacker A that owns no pets and only reads `GET /api/v1/community/pets` and
+of `simulate_collar.py`). It creates a victim V, a Sybil S, and an
+attacker A through `POST /api/v1/auth/dev-session`; A owns no pets and only reads `GET /api/v1/community/pets` and
 its own `/api/v1/ws`. Each probe runs at a random remote site (printed with
 its `--seed`) so other pets never fall inside a probe area. The probes
 cover the P0 parts of the adversarial verification matrix in
@@ -548,7 +582,7 @@ never receive a private event. Run it against a quiescent stack, as CI does,
 because the "anywhere" probes cover the whole map:
 
 ```sh
-docker compose up --build -d --wait
+DEV_AUTH_ENABLED=true docker compose up --build -d --wait
 python3 scripts/privacy_probe.py --verify             # exit 1 if any probe fails
 python3 scripts/privacy_probe.py --seed 42 --verify   # repeat a run's probe sites
 ```
@@ -567,10 +601,12 @@ no visibility on the owner routes: `/api/v1/devices`, the community map and
 
 ### Admin accounts (`ADMIN_EMAILS`)
 
-There is no public way to become an admin (a `role` key in the registration
-body is ignored). An account is an admin only when:
+There is no public way to become an admin (no sign-in reads a role from the
+request; a `role` key in a development session body is ignored). An account
+is an admin only when:
 
-- it registers with an email listed in `ADMIN_EMAILS`;
+- it is created (its first Google or Apple sign-in, or its first development
+  session) with an email listed in `ADMIN_EMAILS`;
 - it already exists when the API starts with its email listed: right after
   the migrations, before the HTTP listener starts, the API promotes the
   listed accounts and logs `Promoted N admin account(s) from ADMIN_EMAILS`
@@ -764,7 +800,8 @@ Reads are not audited, and neither are actions that change nothing
 `simulate_collar.py` and the fake receiver of `verify_deliveries.py`)
 checks the whole admin surface against a running stack: access control
 (`401`, `403`, cross-origin `403`, `405`, `no-store`) on every route, the
-`ADMIN_EMAILS` registration bootstrap, the console page (`GET` and `HEAD
+`ADMIN_EMAILS` account-creation bootstrap (a `role` in the development
+session body is ignored), the console page (`GET` and `HEAD
 /admin` as `text/html; charset=utf-8` with its Content Security Policy and
 `/static/admin.js`, other methods `405`, and its assets), fleet reads
 against fixtures in every status (totals, filters, search, paging,
@@ -777,7 +814,7 @@ starts; short delivery settings make the dead letter appear within
 seconds:
 
 ```sh
-ADMIN_EMAILS=ci-admin@example.com DELIVERY_RETRY_BASE_MS=150 \
+DEV_AUTH_ENABLED=true ADMIN_EMAILS=ci-admin@example.com DELIVERY_RETRY_BASE_MS=150 \
   DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3 docker compose up --build -d --wait
 python3 scripts/verify_admin.py --base-url http://localhost:8080 \
   --admin-email ci-admin@example.com --receiver-host host.docker.internal
@@ -901,8 +938,11 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/admin` | 200 (admin console HTML; its data needs an admin session) | |
 | `GET` | `/static/*` | 200 | 404 |
 | `GET` | `/health` | 200 | 503 if the database is unreachable |
-| `POST` | `/api/v1/auth/register` | 201 (`owner`, `session_token`, cookie) | 400, 409 (email taken), 415 |
-| `POST` | `/api/v1/auth/login` | 200 (`owner`, `session_token`, cookie) | 400, 401 (wrong email or password), 415 |
+| `GET` | `/api/v1/auth/providers` | 200 (`providers`, `demo_mode`, `dev_auth_enabled`) | |
+| `GET` | `/api/v1/auth/oauth/:provider/start?return_to=/\|/admin` | 302 to Google or Apple (`provider` is `google` or `apple`) | 400 (other `return_to`), 404 (provider not configured) |
+| `GET` | `/api/v1/auth/oauth/google/callback` | 302 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>` | 404 (Google not configured) |
+| `POST` | `/api/v1/auth/oauth/apple/callback` | 303 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>` (Apple's `form_post`) | 404 (Apple not configured), 413 |
+| `POST` | `/api/v1/auth/dev-session` | 200 (`owner`, `session_token`, cookie), body `{"email": "...", "display_name": "..."}` (`display_name` optional), only with `DEV_AUTH_ENABLED=true` | 400, 403 (cross-origin `Origin`), 404 (development sign-in off, always in production), 413, 415 |
 | `POST` | `/api/v1/auth/logout` | 204 (clears the cookie) | 401, 403 (cross-origin cookie request) |
 | `GET` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 401 |
 | `PATCH` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 400, 401, 403 (cross-origin cookie request), 415 |
@@ -950,9 +990,10 @@ Request bodies must be sent with `Content-Type: application/json`
 
 Authentication:
 
-- `/`, `/admin`, `/static/*`, `/health`, `register`, `login`,
-  `demo-accounts`, `demo-login`, `providers` and `oauth/*` are public (the
-  `/admin` page holds no data).
+- `/`, `/admin`, `/static/*`, `/health`, `providers`, `oauth/*`,
+  `demo-accounts`, `demo-login` and `dev-session` are public (the `/admin`
+  page holds no data). `/api/v1/auth/register` and `/api/v1/auth/login`
+  were removed with password sign-in and answer `404` like any unknown path.
 - The two telemetry endpoints require the collar's device token (see
   [Collar authentication](#collar-authentication)).
 - Every other endpoint (`/api/v1/devices*`, `/api/v1/community/pets`,
@@ -973,18 +1014,19 @@ Authentication:
 
 ### Owner accounts
 
+Owners sign in with Google or Apple in the browser (see
+[Sign in with Google and Apple](#sign-in-with-google-and-apple)); the first
+sign-in creates the account. There are no passwords. Scripts and local tools
+get a session with a development session instead (`DEV_AUTH_ENABLED=true`
+only, see [Development sessions](#development-sessions-dev_auth_enabledtrue-only)):
+
 ```sh
-curl -X POST http://localhost:8080/api/v1/auth/register \
+curl -X POST http://localhost:8080/api/v1/auth/dev-session \
   -H 'Content-Type: application/json' \
-  -d '{"email": "me@example.com", "password": "correct horse", "display_name": "Ana"}'
-# 201 {"owner": {"id": "...", "email": "me@example.com", "display_name": "Ana",
+  -d '{"email": "me@example.com", "display_name": "Ana"}'
+# 200 {"owner": {"id": "...", "email": "me@example.com", "display_name": "Ana",
 #      "community_handle": null, "role": "owner", "created_at": "..."},
 #      "session_token": "pts_3f9a..."}
-
-curl -X POST http://localhost:8080/api/v1/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"email": "me@example.com", "password": "correct horse"}'
-# 200, same shape as register
 
 curl -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api/v1/auth/me
 # 200 {"owner": {..., "community_handle": null, ...}, "demo_mode": false}
@@ -999,15 +1041,14 @@ curl -X POST -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api
 ```
 
 - `email` is trimmed and lowercased, must look like `local@domain.tld`, and is
-  at most 254 bytes. It is unique: registering it again (in any case) returns
-  `409 {"error": "An account with this email already exists"}`.
-- `password` must be 8 to 128 bytes (UTF-8). It is stored as PBKDF2-HMAC-SHA256
-  with 600 000 iterations and a 16-byte random salt, in the PHC string format
-  `$pbkdf2-sha256$i=600000$<salt>$<hash>`, using OTP's `crypto` module (no
-  extra native code).
-- `display_name` is trimmed and must be 1 to 60 characters. It is shown in
-  the owner's own account (and the demo account list and the admin
-  console), never on the community map.
+  at most 254 bytes. It is unique (in any case). A Google or Apple sign-in
+  creates the account with the provider's verified email, and a later
+  sign-in with another provider and the same verified email is linked to the
+  same account.
+- `display_name` is 1 to 60 characters: the provider's name for accounts
+  created by Google or Apple (else the email's local part, or `Pet Owner`),
+  or the development session's. It is shown in the owner's own account (and
+  the demo account list and the admin console), never on the community map.
 - `community_handle` is the optional public name shown next to the owner's
   pets on the community map (`owner_handle`). It is `null` for new accounts,
   so other owners see only the pets' names. `PATCH /api/v1/auth/me` accepts
@@ -1019,15 +1060,12 @@ curl -X POST -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api
   `community_pet_updated` with the new `owner_handle`; its position and
   `recorded_at` stay the same.
 - `role` is `owner`, or `admin` for a platform admin (see
-  [Admin accounts](#admin-accounts-admin_emails)). Registration never takes
-  it from the request body.
-- Login answers a wrong password, an unknown email, and a password of invalid
-  length with the same `401 {"error": "Invalid email or password"}`. An
-  unknown email still costs one full PBKDF2 derivation, so timing does not
-  reveal which emails have accounts.
+  [Admin accounts](#admin-accounts-admin_emails)). No sign-in takes it from
+  the request.
 
-Register and login return a new session, both in the body (`session_token`, for
-API clients and scripts) and as a cookie (for browsers):
+Every sign-in starts a new session and sets it as a cookie (for browsers);
+the demo login and the development session also return it in the body
+(`session_token`, for API clients and scripts):
 
 ```text
 Set-Cookie: pt_session=pts_...; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800[; Secure]
@@ -1036,9 +1074,57 @@ Set-Cookie: pt_session=pts_...; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800[;
 `Secure` is added when `COOKIE_SECURE` is true. Auth responses carry
 `Cache-Control: no-store`. Session tokens are `pts_` followed by 64 lowercase
 hex characters (32 random bytes). Only their SHA-256 is stored, and a session
-expires 7 days after it was created; logging in prunes the owner's expired
-sessions. Logout ends only the session it was called with and clears the
-cookie (`Max-Age=0`).
+expires 7 days after it was created; every sign-in prunes the owner's
+expired sessions. Logout ends only the session it was called with and clears
+the cookie (`Max-Age=0`).
+
+#### Sign in with Google and Apple
+
+The sign-in pages (`/` and `/admin`) ask `GET /api/v1/auth/providers` which
+providers are configured and offer **Continue with Google** and **Continue
+with Apple**. Each is the OpenID Connect authorization code flow with PKCE:
+`GET /api/v1/auth/oauth/:provider/start?return_to=/` (or `/admin`) stores a
+single-use, 10-minute transaction and redirects to the provider; the provider
+returns to `GET /api/v1/auth/oauth/google/callback` or, with Apple's
+`form_post`, `POST /api/v1/auth/oauth/apple/callback`; the API exchanges the
+code, verifies the id_token against the provider's keys, signs in to (or
+creates) the account, sets `pt_session` and redirects to `return_to`. A
+known provider identity signs in to its account; otherwise only an email the
+provider marks as verified can link the identity to an existing account or
+create one. A failed sign-in redirects with `?auth_error=` `cancelled`,
+`invalid_state`, `unverified_email`, `account_conflict` or `provider_error`.
+
+[../docs/oauth-setup.md](../docs/oauth-setup.md) covers how it works in
+detail, every setting and production check, step-by-step Google Cloud and
+Apple Developer setup, local testing through a tunnel, and troubleshooting.
+`scripts/verify_oauth.py` checks the whole flow end to end against a fake
+OpenID provider (its docstring has the commands; CI runs it).
+
+#### Development sessions (`DEV_AUTH_ENABLED=true` only)
+
+`POST /api/v1/auth/dev-session` with `{"email": "...", "display_name":
+"..."}` signs in to the account with this email, creating it without a
+password if it does not exist. It is how `scripts/*.py` and `host-sim vopr`
+sign in, since they cannot go through Google or Apple. In order:
+
+1. Without `DEV_AUTH_ENABLED=true` (the default), and always with
+   `APP_ENV=production` (which refuses to start with it anyway), it answers
+   `404 {"error": "Not found"}` without reading the body or touching the
+   database.
+2. A browser request whose `Origin` is another site is `403 {"error":
+   "Cross-origin request rejected"}`, so another web page cannot use a local
+   development server to sign a visitor in. Scripts send no `Origin`.
+3. The usual JSON body checks (`415`, `413`, `400`). `email` is required and
+   validated like any account email; `display_name` is optional (1 to 60
+   characters); without it a new account is named after the email's local
+   part (or `Dev User`).
+4. An existing account is signed in to unchanged: role, display name,
+   community handle, devices, and linked identities stay as they are. A new
+   account is a platform admin only if its email is in `ADMIN_EMAILS`; a
+   `role` key in the body is ignored.
+
+It answers `200` with `owner`, `session_token` and the `pt_session` cookie,
+and every response is `cache-control: no-store`.
 
 #### Demo accounts (`DEMO_MODE=true` only)
 
@@ -1059,8 +1145,8 @@ curl -X POST http://localhost:8080/api/v1/auth/demo-login \
 # 200 {"owner": {..., "email": "sofia@demo.local", ...}, "session_token": "pts_..."}
 ```
 
-The demo login answers like a login (body and `pt_session` cookie) whether or
-not the account has a password, but only for an existing account whose
+The demo login answers `200` with `owner`, `session_token` and the
+`pt_session` cookie, but only for an existing account whose
 normalised email ends in `@demo.local`: any other email is `403`, checked
 before the database, and an unknown demo email is `404 {"error": "Demo
 account not found"}` (it never creates accounts). A browser request whose
@@ -1856,8 +1942,9 @@ or `web_push`. `next_attempt_at` is set only while a delivery is `pending`;
 #### Delivery end-to-end check
 
 `scripts/verify_deliveries.py` (standard library only) starts a fake
-receiver on an ephemeral port, registers two owners with a webhook and a
-push subscription each pointing at it, raises a low-battery alert for each,
+receiver on an ephemeral port, signs in two new owners through
+`POST /api/v1/auth/dev-session`, each with a webhook and a push subscription
+pointing at it, raises a low-battery alert for each,
 and checks five scenarios:
 
 1. Webhook retries: `500`, then `429` with `Retry-After: 0`, then `200`.
@@ -1882,8 +1969,8 @@ receiver on the Docker host as `host.docker.internal` (mapped to the host
 gateway in `docker-compose.yml`, so this also works on Linux):
 
 ```sh
-DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3 \
-  docker compose up --build -d --wait
+DEV_AUTH_ENABLED=true DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 \
+  DELIVERY_MAX_ATTEMPTS=3 docker compose up --build -d --wait
 python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \
   --receiver-host host.docker.internal
 ```
@@ -1891,7 +1978,7 @@ python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \
 Use `--receiver-host 127.0.0.1` for an API running directly on the host.
 `--max-attempts` and `--retry-base-ms` must match the API's settings, and
 the receiver listens on all interfaces unless the receiver host is loopback
-(`--bind` overrides it). Each run registers new owners, so it can be
+(`--bind` overrides it). Each run signs in new owners, so it can be
 repeated against the same database.
 
 ## Database migrations
@@ -1926,7 +2013,8 @@ INFO Applied migration 005_polygon_safe_zones
 INFO Applied migration 006_alert_deliveries_push_and_webhooks
 INFO Applied migration 007_community_privacy_hardening
 INFO Applied migration 008_admin_roles_and_audit
-INFO Database schema is up to date: 8 migration(s) applied now, 0 already applied
+INFO Applied migration 009_oauth_identities
+INFO Database schema is up to date: 9 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -1954,10 +2042,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/009_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/010_add_device_notes.sql`:
 
    ```sql
-   -- 009: free-form notes per device.
+   -- 010: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -1966,7 +2054,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 009_add_device_notes`.
+   reports `Applied migration 010_add_device_notes`.
 
 Rules for migration files:
 
@@ -2074,12 +2162,24 @@ Tables:
   index on `last_location` (`idx_devices_community_location_gist`) with
   `idx_devices_published_location_gist`, a partial GiST index on
   `community_location` for published devices.
-- **`owners`**: owner accounts. `email` is unique and stored lowercased;
-  `password_hash` is the PBKDF2 PHC string. Migration `007` added the
-  optional public `community_handle` (`NULL`, or trimmed and 1 to 40
+- **`owners`**: owner accounts. `email` is unique and stored lowercased.
+  `password_hash` held the PBKDF2 PHC string of the removed password
+  sign-in: migration `009` made it nullable, accounts created since (by
+  Google, Apple, or a development session) have none, and the API no longer
+  reads it (older hashes are left in place, unused). Migration `007` added
+  the optional public `community_handle` (`NULL`, or trimmed and 1 to 40
   characters). Migration `008` added `role` (`owner` by default, or
   `admin`; `CHECK`) with the partial index `idx_owners_admin_role` on the
   admins, which the last-admin check locks before demoting one.
+- **`owner_identities`** (migration `009`): the Google and Apple identities
+  linked to each owner, keyed by the provider's immutable subject
+  (`UNIQUE (provider, provider_subject)`), at most one per provider and
+  owner (`UNIQUE (owner_id, provider)`), with the email and
+  `email_verified` the provider last asserted.
+- **`oauth_transactions`** (migration `009`): the single-use state of each
+  sign-in in progress (the SHA-256 of `state`, the nonce, the PKCE verifier,
+  and `return_to`, which a `CHECK` limits to `/` and `/admin`), deleted by
+  its callback or once expired.
 - **`owner_sessions`**: the SHA-256 of each session token (primary key), its
   owner (`ON DELETE CASCADE`), `created_at`, and `expires_at`, with indexes on
   `owner_id` and `expires_at`.
@@ -2170,9 +2270,9 @@ cutover. The behaviour that keeps it a drop-in replacement:
   ([`lib/pet_tracker_web/plugs/normalize_path.ex`](lib/pet_tracker_web/plugs/normalize_path.ex),
   [`lib/pet_tracker_web/static_files.ex`](lib/pet_tracker_web/static_files.ex)).
   Responses are never compressed and carry no `vary` header.
-- **Owner auth.** The same PBKDF2-SHA256 PHC hashes and `pts_` session
-  digests, so accounts and sessions created by the Gleam backend keep
-  working.
+- **Owner auth.** The same `pts_` session digests, so sessions created by
+  the Gleam backend kept working. (Its PBKDF2-SHA256 password sign-in was
+  carried over too, and later replaced by Sign in with Google and Apple.)
 - **Live updates.** The same 11 event types and JSON frames. Filtering is
   done per subscriber by a `Phoenix.PubSub.Sender`
   (see [WebSockets](#websockets)), so an owner never receives another
@@ -2208,6 +2308,8 @@ backend/
 │                              # decoupling, default visibility, duplicate frames (--verify)
 ├── scripts/verify_deliveries.py # fake receiver: Web Push and webhook delivery end to end
 ├── scripts/verify_admin.py    # platform admin API and /admin console end to end
+├── scripts/verify_oauth.py    # Sign in with Google and Apple end to end, with a fake OpenID provider
+│                              # (scripts sign in through POST /api/v1/auth/dev-session)
 ├── priv/
 │   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
 │   └── static/                # live map: index.html, styles.css, app.js, auth.js (sign-in),
@@ -2219,6 +2321,8 @@ backend/
 │   │   │                      # promotion, then PubSub, the delivery worker and the endpoint
 │   │   ├── admin_bootstrap.ex # startup step: promotes the existing ADMIN_EMAILS accounts
 │   │   ├── config.ex          # environment variables, bounds, production checks
+│   │   ├── oauth.ex, oauth/   # Sign in with Google and Apple: PKCE, provider client, id_token (RS256)
+│   │   │                      # checks, JWK Set cache, Apple ES256 client secret
 │   │   ├── context.ex         # settings resolved once at startup (:persistent_term)
 │   │   ├── repo.ex            # Ecto repo (Postgrex pool)
 │   │   ├── db.ex, db/         # parameterised SQL queries per table
@@ -2226,7 +2330,7 @@ backend/
 │   │   │   └── migrator.ex    # startup step: runs the migrations, retried while the DB starts
 │   │   ├── domain/            # pure types, validation, JSON encoding, geofence and battery
 │   │   │                      # state machines, device config and token rules, owners,
-│   │   │                      # passwords, sessions, sharing, community projection and anchors,
+│   │   │                      # sessions, sharing, community projection and anchors,
 │   │   │                      # P-256, VAPID, RFC 8291 Web Push, webhook signing, delivery retries
 │   │   ├── ingest.ex          # transactional telemetry pipeline: auth, geofences, battery tier,
 │   │   │                      # alert delivery outbox

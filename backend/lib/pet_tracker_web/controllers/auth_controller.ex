@@ -50,9 +50,11 @@ defmodule PetTrackerWeb.AuthController do
   @doc """
   `POST /api/v1/auth/login`
 
-  Unknown emails, wrong passwords and passwords that break the length rules
-  all get the same `401`. An unknown email still costs one full PBKDF2
-  derivation, so response times do not reveal which accounts exist.
+  Unknown emails, wrong passwords, passwords that break the length rules
+  and accounts without a password (created through Google or Apple
+  sign-in) all get the same `401`. An unknown email or a passwordless
+  account still costs one full PBKDF2 derivation, so response times do not
+  reveal which accounts exist or how they sign in.
   """
   def login(conn, _params) do
     case JsonBody.read(conn, &Owner.decode_login/1) do
@@ -71,6 +73,10 @@ defmodule PetTrackerWeb.AuthController do
 
       {:error, error} ->
         Responses.database_error(conn, error)
+
+      {:ok, {_found, nil}} ->
+        Password.dummy_verify(candidate)
+        Responses.error(conn, 401, @invalid_credentials)
 
       {:ok, {found, password_hash}} ->
         if Password.verify(candidate, password_hash) do

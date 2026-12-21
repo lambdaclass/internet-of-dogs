@@ -3,8 +3,9 @@ defmodule PetTracker.Application do
   Loads configuration, starts the PostgreSQL pool, applies pending migrations,
   promotes the `ADMIN_EMAILS` accounts to platform admins
   (`PetTracker.AdminBootstrap`, only when the list is not empty) and only
-  then starts PubSub, the alert delivery worker and the HTTP endpoint, in the
-  same order as the original Gleam backend's `main`.
+  then starts PubSub, the JWK Set cache of Google and Apple sign-in
+  (`PetTracker.OAuth.JwksCache`), the alert delivery worker and the HTTP
+  endpoint, in the same order as the original Gleam backend's `main`.
 
   Invalid configuration (or a production check failing) prints
   `Invalid configuration: <reason>` and halts with status 1.
@@ -66,10 +67,12 @@ defmodule PetTracker.Application do
         do: [{PetTracker.DeliveryWorker, settings: DeliveryWorker.settings(config, vapid)}],
         else: []
 
+    # The JWK Set cache of Google and Apple sign-in needs no database, so it
+    # runs in every environment (unit tests start their own instances too).
     children =
       database ++
         admin_bootstrap ++
-        [{Phoenix.PubSub, name: PetTracker.PubSub}] ++
+        [{Phoenix.PubSub, name: PetTracker.PubSub}, PetTracker.OAuth.JwksCache] ++
         delivery_worker ++
         [PetTrackerWeb.Endpoint]
 

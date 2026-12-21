@@ -47,7 +47,13 @@ defmodule PetTracker.ConfigTest do
                 delivery_max_attempts: 5,
                 delivery_poll_ms: 1000,
                 allow_insecure_delivery_urls: true,
-                admin_emails: []
+                admin_emails: [],
+                public_base_url: "http://localhost:8080",
+                google_oauth: nil,
+                apple_oauth: nil,
+                google_oidc_base_url: nil,
+                apple_oidc_base_url: nil,
+                dev_auth_enabled: false
               }}
   end
 
@@ -312,5 +318,257 @@ defmodule PetTracker.ConfigTest do
     refute PetTracker.Context.admin_email?(context, "other@example.com")
     # Lookups take normalised emails, as registration produces them.
     refute PetTracker.Context.admin_email?(context, "Ops@Example.com")
+  end
+
+  # Sign in with Google and Apple ---------------------------------------------------
+
+  @google_pair [
+    {"GOOGLE_CLIENT_ID", "client.apps.googleusercontent.com"},
+    {"GOOGLE_CLIENT_SECRET", "gsecret"}
+  ]
+
+  defp apple_quad(pem) do
+    [
+      {"APPLE_CLIENT_ID", "com.example.pettracker.web"},
+      {"APPLE_TEAM_ID", "ABCDE12345"},
+      {"APPLE_KEY_ID", "KEY1234567"},
+      {"APPLE_PRIVATE_KEY", pem}
+    ]
+  end
+
+  test "PUBLIC_BASE_URL defaults to the local listener outside production" do
+    assert {:ok, %Config{public_base_url: "http://localhost:8080"}} = from([])
+    assert {:ok, %Config{public_base_url: "http://localhost:9000"}} = from([{"PORT", "9000"}])
+    assert {:ok, %Config{public_base_url: nil}} = from([{"APP_ENV", "production"}])
+  end
+
+  test "PUBLIC_BASE_URL is an origin, trailing slashes removed" do
+    for {raw, expected} <- [
+          {"https://pets.example.com", "https://pets.example.com"},
+          {"https://pets.example.com/", "https://pets.example.com"},
+          {" https://pets.example.com// ", "https://pets.example.com"},
+          {"http://localhost:18089", "http://localhost:18089"},
+          {"http://[::1]:8080/", "http://[::1]:8080"}
+        ] do
+      assert {:ok, %Config{public_base_url: ^expected}} = from([{"PUBLIC_BASE_URL", raw}]), raw
+    end
+
+    for raw <- [
+          "pets.example.com",
+          "/relative",
+          "ftp://pets.example.com",
+          "https://",
+          "https://pets.example.com/app",
+          "https://pets.example.com?x=1",
+          "https://pets.example.com#top",
+          "https://user:pass@pets.example.com",
+          "HTTPS://pets.example.com",
+          "javascript:alert(1)"
+        ] do
+      assert from([{"PUBLIC_BASE_URL", raw}]) ==
+               {:error,
+                "PUBLIC_BASE_URL must be an absolute http:// or https:// URL without a path, " <>
+                  "query, fragment or credentials, got: " <> raw},
+             raw
+    end
+  end
+
+  test "Google sign-in needs both credentials, and gets Google's endpoints" do
+    {:ok, config} = from(@google_pair)
+
+    assert config.google_oauth == %{
+             client_id: "client.apps.googleusercontent.com",
+             client_secret: "gsecret",
+             authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+             token_url: "https://oauth2.googleapis.com/token",
+             jwks_url: "https://www.googleapis.com/oauth2/v3/certs",
+             issuer: "https://accounts.google.com"
+           }
+
+    assert config.apple_oauth == nil
+
+    assert from([{"GOOGLE_CLIENT_ID", "id"}]) ==
+             {:error, "GOOGLE_CLIENT_SECRET must be set together with GOOGLE_CLIENT_ID"}
+
+    assert from([{"GOOGLE_CLIENT_SECRET", "secret"}]) ==
+             {:error, "GOOGLE_CLIENT_ID must be set together with GOOGLE_CLIENT_SECRET"}
+
+    # Blank values count as unset; values are trimmed.
+    assert {:ok, %Config{google_oauth: nil}} =
+             from([{"GOOGLE_CLIENT_ID", "  "}, {"GOOGLE_CLIENT_SECRET", "\t"}])
+
+    assert {:ok, %Config{google_oauth: %{client_id: "id", client_secret: "s"}}} =
+             from([{"GOOGLE_CLIENT_ID", " id "}, {"GOOGLE_CLIENT_SECRET", "s\n"}])
+  end
+
+  test "Apple sign-in needs all four variables, and gets Apple's endpoints" do
+    pem = PetTracker.OidcFixtures.p256_pem()
+    {:ok, config} = from(apple_quad(pem.pkcs8))
+
+    assert config.apple_oauth == %{
+             client_id: "com.example.pettracker.web",
+             team_id: "ABCDE12345",
+             key_id: "KEY1234567",
+             private_key: pem.scalar,
+             authorize_url: "https://appleid.apple.com/auth/authorize",
+             token_url: "https://appleid.apple.com/auth/token",
+             jwks_url: "https://appleid.apple.com/auth/keys",
+             issuer: "https://appleid.apple.com"
+           }
+
+    # Escaped newlines and base64-encoded PEM work too.
+    escaped = pem.pkcs8 |> String.trim() |> String.replace("\n", "\\n")
+    assert {:ok, %Config{apple_oauth: %{private_key: scalar}}} = from(apple_quad(escaped))
+    assert scalar == pem.scalar
+
+    assert {:ok, %Config{apple_oauth: %{private_key: ^scalar}}} =
+             from(apple_quad(Base.encode64(pem.pkcs8)))
+  end
+
+  test "a partial Apple configuration names the missing variable" do
+    pem = PetTracker.OidcFixtures.p256_pem().pkcs8
+    all = apple_quad(pem)
+
+    for {name, _} <- all do
+      assert {:error, message} = from(List.keydelete(all, name, 0)), name
+      others = Enum.map_join(List.keydelete(all, name, 0), ", ", &elem(&1, 0))
+
+      assert message ==
+               name <>
+                 " must be set together with " <> others <> " (Sign in with Apple needs all four)"
+    end
+
+    assert {:error, "APPLE_TEAM_ID must be set together with " <> _} =
+             from([{"APPLE_CLIENT_ID", "com.example.web"}])
+  end
+
+  test "an invalid APPLE_PRIVATE_KEY stops startup" do
+    p384 = :public_key.generate_key({:namedCurve, :secp384r1})
+    p384_pem = :public_key.pem_encode([:public_key.pem_entry_encode(:PrivateKeyInfo, p384)])
+
+    for key <- ["not a key", p384_pem, Base.encode64("garbage")] do
+      assert {:error, "APPLE_PRIVATE_KEY must be a P-256 private key in PEM format" <> _} =
+               from(apple_quad(key))
+    end
+  end
+
+  test "OIDC base URL overrides point every endpoint at a fake provider" do
+    pem = PetTracker.OidcFixtures.p256_pem().pkcs8
+
+    {:ok, config} =
+      from(
+        @google_pair ++
+          apple_quad(pem) ++
+          [
+            {"GOOGLE_OIDC_BASE_URL", "http://host.docker.internal:19090/google/"},
+            {"APPLE_OIDC_BASE_URL", "http://host.docker.internal:19090/apple"}
+          ]
+      )
+
+    assert config.google_oidc_base_url == "http://host.docker.internal:19090/google"
+    assert config.apple_oidc_base_url == "http://host.docker.internal:19090/apple"
+
+    assert Map.take(config.google_oauth, [:authorize_url, :token_url, :jwks_url, :issuer]) == %{
+             authorize_url: "http://host.docker.internal:19090/google/authorize",
+             token_url: "http://host.docker.internal:19090/google/token",
+             jwks_url: "http://host.docker.internal:19090/google/jwks",
+             issuer: "http://host.docker.internal:19090/google"
+           }
+
+    assert config.apple_oauth.issuer == "http://host.docker.internal:19090/apple"
+    assert config.apple_oauth.token_url == "http://host.docker.internal:19090/apple/token"
+
+    for bad <- ["idp:19090", "ftp://idp/google", "http://idp/google?x=1", "http://u:p@idp/"] do
+      assert {:error, "GOOGLE_OIDC_BASE_URL must be an absolute http:// or https:// URL" <> _} =
+               from([{"GOOGLE_OIDC_BASE_URL", bad}]),
+             bad
+    end
+  end
+
+  test "DEV_AUTH_ENABLED" do
+    assert {:ok, %Config{dev_auth_enabled: false}} = from([])
+    assert {:ok, %Config{dev_auth_enabled: true}} = from([{"DEV_AUTH_ENABLED", "true"}])
+    assert {:ok, %Config{dev_auth_enabled: true}} = from([{"DEV_AUTH_ENABLED", "1"}])
+    assert {:ok, %Config{dev_auth_enabled: false}} = from([{"DEV_AUTH_ENABLED", "FALSE"}])
+
+    assert from([{"DEV_AUTH_ENABLED", "on"}]) ==
+             {:error, "DEV_AUTH_ENABLED must be true, false, 1 or 0, got: on"}
+  end
+
+  test "production refuses development sign-in and OIDC endpoint overrides" do
+    secret = {"SECRET_KEY_BASE", @strong_secret}
+
+    assert Config.check_production(production([secret, {"DEV_AUTH_ENABLED", "true"}])) ==
+             {:error, "DEV_AUTH_ENABLED must not be enabled when APP_ENV=production"}
+
+    assert Config.check_production(production([secret, {"DEV_AUTH_ENABLED", "false"}])) == :ok
+
+    # Refused even without credentials, and even with an https:// URL.
+    assert Config.check_production(
+             production([secret, {"GOOGLE_OIDC_BASE_URL", "https://idp.example/google"}])
+           ) == {:error, "GOOGLE_OIDC_BASE_URL must not be set when APP_ENV=production"}
+
+    assert Config.check_production(
+             production([secret, {"APPLE_OIDC_BASE_URL", "https://idp.example/apple"}])
+           ) == {:error, "APPLE_OIDC_BASE_URL must not be set when APP_ENV=production"}
+
+    # The secret is still checked first.
+    assert Config.check_production(production([{"DEV_AUTH_ENABLED", "true"}])) ==
+             {:error, "SECRET_KEY_BASE must be set when APP_ENV=production"}
+  end
+
+  test "production with a sign-in provider requires an https:// PUBLIC_BASE_URL" do
+    secret = {"SECRET_KEY_BASE", @strong_secret}
+    pem = PetTracker.OidcFixtures.p256_pem().pkcs8
+
+    refused =
+      {:error,
+       "PUBLIC_BASE_URL must be set to an https:// URL when APP_ENV=production and " <>
+         "Google or Apple sign-in is configured"}
+
+    for providers <- [@google_pair, apple_quad(pem), @google_pair ++ apple_quad(pem)] do
+      assert Config.check_production(production([secret | providers])) == refused
+
+      assert Config.check_production(
+               production([secret, {"PUBLIC_BASE_URL", "http://pets.example.com"} | providers])
+             ) == refused
+
+      assert Config.check_production(
+               production([secret, {"PUBLIC_BASE_URL", "https://pets.example.com/"} | providers])
+             ) == :ok
+    end
+
+    # Without a provider (password sign-in still exists), nothing more is required.
+    assert Config.check_production(production([secret])) == :ok
+  end
+
+  test "development allows overrides, development sign-in and plain-HTTP base URLs" do
+    {:ok, config} =
+      from(
+        @google_pair ++
+          [
+            {"DEV_AUTH_ENABLED", "true"},
+            {"GOOGLE_OIDC_BASE_URL", "http://127.0.0.1:19090/google"}
+          ]
+      )
+
+    assert Config.check_production(config) == :ok
+
+    {:ok, config} = from([{"APP_ENV", "staging"}, {"DEV_AUTH_ENABLED", "true"} | @google_pair])
+    assert Config.check_production(config) == :ok
+  end
+
+  test "the sign-in settings reach the request context" do
+    {:ok, config} =
+      from([
+        {"PUBLIC_BASE_URL", "https://pets.example.com"},
+        {"DEV_AUTH_ENABLED", "1"} | @google_pair
+      ])
+
+    context = PetTracker.Context.new(config, "key", nil)
+    assert context.public_base_url == "https://pets.example.com"
+    assert context.google_oauth == config.google_oauth
+    assert context.apple_oauth == nil
+    assert context.dev_auth_enabled
   end
 end

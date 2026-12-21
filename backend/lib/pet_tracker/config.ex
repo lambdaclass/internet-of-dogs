@@ -3,14 +3,30 @@ defmodule PetTracker.Config do
   Runtime configuration read from environment variables, with the same
   variables, defaults, bounds, error messages and production guards as the
   original Gleam backend, plus `ADMIN_EMAILS` (the platform admin
-  accounts, see `PetTracker.AdminBootstrap`).
+  accounts, see `PetTracker.AdminBootstrap`) and Sign in with Google and
+  Apple:
+
+  - `PUBLIC_BASE_URL`: the external origin the OAuth `redirect_uri`s are
+    built on (`http://localhost:<PORT>` by default outside production);
+  - `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` (both or neither);
+  - `APPLE_CLIENT_ID` + `APPLE_TEAM_ID` + `APPLE_KEY_ID` +
+    `APPLE_PRIVATE_KEY` (all four or none; the key is a P-256 PEM, see
+    `PetTracker.OAuth.AppleSecret.decode_private_key/1`);
+  - `GOOGLE_OIDC_BASE_URL` / `APPLE_OIDC_BASE_URL`: development and test
+    overrides of the provider endpoints (`<base>/authorize`, `/token`,
+    `/jwks`, issuer `<base>`), so `scripts/verify_oauth.py` can run a fake
+    provider; production refuses them;
+  - `DEV_AUTH_ENABLED` (default `false`): development sign-in for local
+    scripts, reported by `GET /api/v1/auth/providers`; production refuses
+    it.
 
   `from_lookup/1` is pure (it takes the variable lookup as a function), so
   every rule is unit-tested without touching the process environment.
   Variables set to an empty string count as unset.
   """
 
-  alias PetTracker.Domain.{Owner, Validation, Vapid}
+  alias PetTracker.Domain.{Owner, Url, Validation, Vapid}
+  alias PetTracker.OAuth.AppleSecret
 
   @insecure_development_secret "dev-only-insecure-secret-key-base-0123456789abcdef0123456789abcdef"
   @min_production_secret_length 32
@@ -33,9 +49,31 @@ defmodule PetTracker.Config do
     :delivery_max_attempts,
     :delivery_poll_ms,
     :allow_insecure_delivery_urls,
-    :admin_emails
+    :admin_emails,
+    :public_base_url,
+    :google_oauth,
+    :apple_oauth,
+    :google_oidc_base_url,
+    :apple_oidc_base_url,
+    :dev_auth_enabled
   ]
   defstruct @enforce_keys
+
+  @google_endpoints %{
+    authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+    token_url: "https://oauth2.googleapis.com/token",
+    jwks_url: "https://www.googleapis.com/oauth2/v3/certs",
+    issuer: "https://accounts.google.com"
+  }
+
+  @apple_endpoints %{
+    authorize_url: "https://appleid.apple.com/auth/authorize",
+    token_url: "https://appleid.apple.com/auth/token",
+    jwks_url: "https://appleid.apple.com/auth/keys",
+    issuer: "https://appleid.apple.com"
+  }
+
+  @apple_variables ["APPLE_CLIENT_ID", "APPLE_TEAM_ID", "APPLE_KEY_ID", "APPLE_PRIVATE_KEY"]
 
   @typedoc """
   Where the VAPID key pair comes from: both keys set (`{:configured, keypair}`),
@@ -43,6 +81,31 @@ defmodule PetTracker.Config do
   neither set in production (`:disabled`, Web Push off).
   """
   @type vapid :: {:configured, Vapid.keypair()} | :ephemeral | :disabled
+
+  @typedoc "Sign in with Google: the OAuth web client credentials and the endpoints."
+  @type google_oauth :: %{
+          client_id: String.t(),
+          client_secret: String.t(),
+          authorize_url: String.t(),
+          token_url: String.t(),
+          jwks_url: String.t(),
+          issuer: String.t()
+        }
+
+  @typedoc """
+  Sign in with Apple: the Services ID (`client_id`), Team ID, key id, the
+  key's 32-byte P-256 private scalar, and the endpoints.
+  """
+  @type apple_oauth :: %{
+          client_id: String.t(),
+          team_id: String.t(),
+          key_id: String.t(),
+          private_key: <<_::256>>,
+          authorize_url: String.t(),
+          token_url: String.t(),
+          jwks_url: String.t(),
+          issuer: String.t()
+        }
 
   @type t :: %__MODULE__{
           port: 1..65_535,
@@ -62,7 +125,13 @@ defmodule PetTracker.Config do
           delivery_max_attempts: 1..20,
           delivery_poll_ms: 50..60_000,
           allow_insecure_delivery_urls: boolean(),
-          admin_emails: [String.t()]
+          admin_emails: [String.t()],
+          public_base_url: String.t() | nil,
+          google_oauth: google_oauth() | nil,
+          apple_oauth: apple_oauth() | nil,
+          google_oidc_base_url: String.t() | nil,
+          apple_oidc_base_url: String.t() | nil,
+          dev_auth_enabled: boolean()
         }
 
   @type lookup :: (String.t() -> {:ok, String.t()} | :error)
@@ -126,7 +195,14 @@ defmodule PetTracker.Config do
          {:ok, delivery_poll_ms} <- int_var(lookup, "DELIVERY_POLL_MS", 1000, 50, 60_000),
          {:ok, allow_insecure_delivery_urls} <-
            bool_var(lookup, "ALLOW_INSECURE_DELIVERY_URLS", not production),
-         {:ok, admin_emails} <- admin_emails(lookup.("ADMIN_EMAILS")) do
+         {:ok, admin_emails} <- admin_emails(lookup.("ADMIN_EMAILS")),
+         {:ok, public_base_url} <-
+           public_base_url(lookup.("PUBLIC_BASE_URL"), port, production),
+         {:ok, google_oidc_base_url} <- oidc_base_url(lookup, "GOOGLE_OIDC_BASE_URL"),
+         {:ok, apple_oidc_base_url} <- oidc_base_url(lookup, "APPLE_OIDC_BASE_URL"),
+         {:ok, google_oauth} <- google_oauth(lookup, google_oidc_base_url),
+         {:ok, apple_oauth} <- apple_oauth(lookup, apple_oidc_base_url),
+         {:ok, dev_auth_enabled} <- bool_var(lookup, "DEV_AUTH_ENABLED", false) do
       {:ok,
        %__MODULE__{
          port: port,
@@ -146,8 +222,160 @@ defmodule PetTracker.Config do
          delivery_max_attempts: delivery_max_attempts,
          delivery_poll_ms: delivery_poll_ms,
          allow_insecure_delivery_urls: allow_insecure_delivery_urls,
-         admin_emails: admin_emails
+         admin_emails: admin_emails,
+         public_base_url: public_base_url,
+         google_oauth: google_oauth,
+         apple_oauth: apple_oauth,
+         google_oidc_base_url: google_oidc_base_url,
+         apple_oidc_base_url: apple_oidc_base_url,
+         dev_auth_enabled: dev_auth_enabled
        }}
+    end
+  end
+
+  # Sign in with Google and Apple ------------------------------------------------
+
+  # `PUBLIC_BASE_URL`, without trailing slashes. Unset, it is the local
+  # listener outside production and `nil` in production (where
+  # `check_production/1` requires it as soon as a provider is configured).
+  defp public_base_url(:error, port, false), do: {:ok, "http://localhost:#{port}"}
+  defp public_base_url(:error, _port, true), do: {:ok, nil}
+
+  defp public_base_url({:ok, raw}, _port, _production) do
+    case base_url(raw) do
+      {:ok, url} ->
+        {:ok, url}
+
+      :error ->
+        {:error,
+         "PUBLIC_BASE_URL must be an absolute http:// or https:// URL without a path, " <>
+           "query, fragment or credentials, got: " <> raw}
+    end
+  end
+
+  # A development/test override of a provider's endpoints: an absolute
+  # http(s) URL without query, fragment or credentials (a path is allowed:
+  # one fake provider serves both at /google and /apple).
+  defp oidc_base_url(lookup, name) do
+    case lookup.(name) do
+      :error ->
+        {:ok, nil}
+
+      {:ok, raw} ->
+        case base_url(raw, allow_path: true) do
+          {:ok, url} ->
+            {:ok, url}
+
+          :error ->
+            {:error,
+             name <>
+               " must be an absolute http:// or https:// URL without query, fragment or " <>
+               "credentials, got: " <> raw}
+        end
+    end
+  end
+
+  # An absolute http(s) URL with a host and nothing but (optionally) a path,
+  # with trailing slashes removed.
+  defp base_url(raw, opts \\ []) do
+    url = raw |> Validation.trim() |> String.trim_trailing("/")
+
+    case Url.parse(url) do
+      {:ok, %{scheme: scheme, host: host, userinfo: nil, query: nil, fragment: nil, path: path}}
+      when scheme in ["http", "https"] and is_binary(host) and host != "" ->
+        # The scheme as written, lowercase: the production https:// check
+        # compares the stored string.
+        if String.starts_with?(url, ["http://", "https://"]) and
+             (path == "" or Keyword.get(opts, :allow_path, false)),
+           do: {:ok, url},
+           else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  defp endpoints(defaults, nil), do: defaults
+
+  defp endpoints(_defaults, base) do
+    %{
+      authorize_url: base <> "/authorize",
+      token_url: base <> "/token",
+      jwks_url: base <> "/jwks",
+      issuer: base
+    }
+  end
+
+  # Both Google credentials, or neither: one without the other is an error.
+  defp google_oauth(lookup, base) do
+    case {credential(lookup, "GOOGLE_CLIENT_ID"), credential(lookup, "GOOGLE_CLIENT_SECRET")} do
+      {nil, nil} ->
+        {:ok, nil}
+
+      {_client_id, nil} ->
+        {:error, "GOOGLE_CLIENT_SECRET must be set together with GOOGLE_CLIENT_ID"}
+
+      {nil, _client_secret} ->
+        {:error, "GOOGLE_CLIENT_ID must be set together with GOOGLE_CLIENT_SECRET"}
+
+      {client_id, client_secret} ->
+        {:ok,
+         Map.merge(endpoints(@google_endpoints, base), %{
+           client_id: client_id,
+           client_secret: client_secret
+         })}
+    end
+  end
+
+  # All four Apple variables, or none: the error names the first missing one.
+  defp apple_oauth(lookup, base) do
+    values = Map.new(@apple_variables, &{&1, credential(lookup, &1)})
+
+    case Enum.filter(@apple_variables, &is_nil(values[&1])) do
+      [] ->
+        apple_oauth_settings(values, base)
+
+      @apple_variables ->
+        {:ok, nil}
+
+      [missing | _] ->
+        {:error,
+         missing <>
+           " must be set together with " <>
+           Enum.join(@apple_variables -- [missing], ", ") <>
+           " (Sign in with Apple needs all four)"}
+    end
+  end
+
+  defp apple_oauth_settings(values, base) do
+    case AppleSecret.decode_private_key(values["APPLE_PRIVATE_KEY"]) do
+      {:ok, private_key} ->
+        {:ok,
+         Map.merge(endpoints(@apple_endpoints, base), %{
+           client_id: values["APPLE_CLIENT_ID"],
+           team_id: values["APPLE_TEAM_ID"],
+           key_id: values["APPLE_KEY_ID"],
+           private_key: private_key
+         })}
+
+      :error ->
+        {:error,
+         "APPLE_PRIVATE_KEY must be a P-256 private key in PEM format (the .p8 file; " <>
+           "newlines may be written as \\n, or the whole PEM base64-encoded)"}
+    end
+  end
+
+  # A credential, trimmed; blank counts as unset.
+  defp credential(lookup, name) do
+    case lookup.(name) do
+      {:ok, raw} ->
+        case Validation.trim(raw) do
+          "" -> nil
+          value -> value
+        end
+
+      :error ->
+        nil
     end
   end
 
@@ -192,18 +420,44 @@ defmodule PetTracker.Config do
 
   @doc """
   Refuse to run in production with a missing, short, or development
-  `SECRET_KEY_BASE`, or with `DEMO_MODE=true`. The key seeds the community
-  map's location fuzzing, so a guessable key would let anyone undo it. Other
-  environments always pass.
+  `SECRET_KEY_BASE`, with `DEMO_MODE=true` or `DEV_AUTH_ENABLED=true`, with
+  an OIDC endpoint override (`GOOGLE_OIDC_BASE_URL`, `APPLE_OIDC_BASE_URL`),
+  or with Google or Apple sign-in configured but no `https://`
+  `PUBLIC_BASE_URL`. The key seeds the community map's location fuzzing, so
+  a guessable key would let anyone undo it. Other environments always pass.
   """
   @spec check_production(t()) :: :ok | {:error, String.t()}
-  def check_production(%__MODULE__{} = config) do
+  def check_production(%__MODULE__{app_env: "production"} = config) do
     with :ok <- check_production_secret(config) do
-      if config.app_env == "production" and config.demo_mode,
-        do: {:error, "DEMO_MODE must not be enabled when APP_ENV=production"},
-        else: :ok
+      cond do
+        config.demo_mode ->
+          {:error, "DEMO_MODE must not be enabled when APP_ENV=production"}
+
+        config.dev_auth_enabled ->
+          {:error, "DEV_AUTH_ENABLED must not be enabled when APP_ENV=production"}
+
+        config.google_oidc_base_url != nil ->
+          {:error, "GOOGLE_OIDC_BASE_URL must not be set when APP_ENV=production"}
+
+        config.apple_oidc_base_url != nil ->
+          {:error, "APPLE_OIDC_BASE_URL must not be set when APP_ENV=production"}
+
+        (config.google_oauth != nil or config.apple_oauth != nil) and
+            not https?(config.public_base_url) ->
+          {:error,
+           "PUBLIC_BASE_URL must be set to an https:// URL when APP_ENV=production and " <>
+             "Google or Apple sign-in is configured"}
+
+        true ->
+          :ok
+      end
     end
   end
+
+  def check_production(%__MODULE__{}), do: :ok
+
+  defp https?("https://" <> _), do: true
+  defp https?(_url), do: false
 
   defp check_production_secret(%__MODULE__{app_env: "production", secret_key_base: nil}),
     do: {:error, "SECRET_KEY_BASE must be set when APP_ENV=production"}

@@ -19,7 +19,11 @@ defmodule PetTracker.Context do
     :vapid_public_key,
     :allow_insecure_delivery_urls,
     :delivery_max_attempts,
-    :admin_emails
+    :admin_emails,
+    :public_base_url,
+    :google_oauth,
+    :apple_oauth,
+    :dev_auth_enabled
   ]
   defstruct @enforce_keys
 
@@ -31,7 +35,11 @@ defmodule PetTracker.Context do
   `vapid_public_key` its unpadded base64url public key, both `nil` when Web
   Push is disabled; `delivery_max_attempts` is given to every enqueued alert
   delivery; `admin_emails` holds the normalised `ADMIN_EMAILS`, the accounts
-  registration creates as platform admins.
+  registration (and a first Google or Apple sign-in) creates as platform
+  admins. `public_base_url` is the origin OAuth `redirect_uri`s are built
+  on; `google_oauth` and `apple_oauth` are the configured sign-in
+  providers (`nil` when off); `dev_auth_enabled` mirrors
+  `DEV_AUTH_ENABLED`.
   """
   @type t :: %__MODULE__{
           static_dir: String.t(),
@@ -42,7 +50,11 @@ defmodule PetTracker.Context do
           vapid_public_key: String.t() | nil,
           allow_insecure_delivery_urls: boolean(),
           delivery_max_attempts: pos_integer(),
-          admin_emails: MapSet.t(String.t())
+          admin_emails: MapSet.t(String.t()),
+          public_base_url: String.t() | nil,
+          google_oauth: Config.google_oauth() | nil,
+          apple_oauth: Config.apple_oauth() | nil,
+          dev_auth_enabled: boolean()
         }
 
   @spec new(Config.t(), String.t(), Vapid.keypair() | nil) :: t()
@@ -56,7 +68,11 @@ defmodule PetTracker.Context do
       vapid_public_key: vapid && Vapid.public_key_base64url(vapid),
       allow_insecure_delivery_urls: config.allow_insecure_delivery_urls,
       delivery_max_attempts: config.delivery_max_attempts,
-      admin_emails: MapSet.new(config.admin_emails)
+      admin_emails: MapSet.new(config.admin_emails),
+      public_base_url: config.public_base_url,
+      google_oauth: config.google_oauth,
+      apple_oauth: config.apple_oauth,
+      dev_auth_enabled: config.dev_auth_enabled
     }
   end
 

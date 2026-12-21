@@ -3,9 +3,10 @@ defmodule PetTracker.AdminBootstrap do
   Promotes the existing accounts listed in `ADMIN_EMAILS` to platform admins
   while the supervision tree starts, right after `PetTracker.DB.Migrator`
   (so `owners.role` exists) and before the HTTP endpoint (so no request is
-  served with a stale role). Accounts registered later with a listed email
-  become admins at registration instead
-  (`PetTrackerWeb.AuthController.register/2`).
+  served with a stale role). Accounts created later with a listed email
+  (by a first Google or Apple sign-in, `PetTracker.DB.OAuth`, or a
+  development session, `PetTrackerWeb.AuthController.dev_session/2`) are
+  created as admins instead.
 
   Like the migrator, `start_link/1` does its work and returns `:ignore`. It
   never demotes anyone: admins promoted through the API stay admins across

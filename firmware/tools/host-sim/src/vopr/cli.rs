@@ -17,11 +17,11 @@
 //! invariant, the trace tail and the command that replays it, and the
 //! process exits non-zero.
 //!
-//! Every device route of the backend needs an owner session, and each
-//! registration costs a PBKDF2 derivation on the backend, so one invocation
-//! registers exactly one throwaway owner ([`super::owner_api`]) and runs
-//! every seed, the determinism re-run and the concurrency smoke as that
-//! owner.
+//! Every device route of the backend needs an owner session, so one
+//! invocation signs in exactly one throwaway owner through the development
+//! sign-in ([`super::owner_api`], `POST /api/v1/auth/dev-session`: start
+//! the API with `DEV_AUTH_ENABLED=true`) and runs every seed, the
+//! determinism re-run and the concurrency smoke as that owner.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -227,7 +227,7 @@ pub fn main(args: &[&str]) -> ExitCode {
     let session = api
         .session_token()
         .map_or_else(|| "<none>".to_owned(), ToString::to_string);
-    println!("[vopr] owner registered once for this invocation (session {session})");
+    println!("[vopr] owner signed in once for this invocation (session {session})");
     let mut seeds = options.seeds.clone();
     let drawn = random_seeds(options.random_seeds);
     if !drawn.is_empty() {

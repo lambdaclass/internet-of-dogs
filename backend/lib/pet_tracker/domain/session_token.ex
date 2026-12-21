@@ -2,11 +2,12 @@ defmodule PetTracker.Domain.SessionToken do
   @moduledoc """
   Owner session tokens, ported from the original Gleam backend.
 
-  `POST /api/v1/auth/register` and `POST /api/v1/auth/login` generate a
-  random token, return it in the body and in the `pt_session` cookie, and
-  store only its SHA-256 digest (`owner_sessions.token_hash`). Dashboard
-  requests present it as `Authorization: Bearer pts_...` or through the
-  cookie.
+  Every sign-in (Google and Apple, the `DEMO_MODE` demo login and the
+  `DEV_AUTH_ENABLED` development session) generates a random token, returns
+  it in the `pt_session` cookie (and, except for the OAuth redirects, in the
+  body), and stores only its SHA-256 digest (`owner_sessions.token_hash`).
+  Dashboard requests present it as `Authorization: Bearer pts_...` or
+  through the cookie.
 
   Session tokens start with `pts_`, collar tokens with `ptk_`. Only
   well-formed `pts_` tokens are ever looked up, so a collar token can never

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """End-to-end collar simulator for the pet-tracker backend.
 
-Registers an owner account, registers a collar (keeping the device token that
-the API returns only once), creates a 150 m safe zone, and walks through the
-whole collar protocol:
+Signs an owner in through the development sign-in (POST
+/api/v1/auth/dev-session, which only exists when the API runs with
+DEV_AUTH_ENABLED=true), registers a collar (keeping the device token that the
+API returns only once), creates a 150 m safe zone, and walks through the whole
+collar protocol:
 
 1. Token authentication: uploads without a token get 401, with a wrong
    token 403, and both `Authorization: Bearer` and `X-Device-Token` work.
@@ -37,8 +39,14 @@ Around the collar protocol it checks owner accounts and tenant isolation:
 
 - Unauthenticated dashboard requests (REST and WebSocket) get 401, and a
   collar ptk_ token is not an owner session.
-- Register, login (wrong password and unknown email get the same 401),
-  /auth/me with the bearer token and with the pt_session cookie, logout.
+- Development sign-in (POST /api/v1/auth/dev-session): 200 with a session
+  token and an HttpOnly pt_session cookie; signing in again with the same
+  email (any case) returns the same, untouched owner with a new session; a
+  "role" in the body is ignored; an invalid email or display_name is 400 and
+  a cross-origin Origin is 403. The retired password routes
+  (/api/v1/auth/register and /api/v1/auth/login) are 404. /auth/me works with
+  the bearer token and with the pt_session cookie, and logout ends only the
+  presented session.
 - A second owner (Owner B) gets 404 on every endpoint of Owner A's device,
   including its WebSocket and the lost endpoints, and never sees it in
   GET /api/v1/devices.
@@ -72,11 +80,13 @@ To drive a device created elsewhere (for example in the web dashboard), pass
 skips registration, token rotation, and every community map, lost-report and
 handle step, appends its points after the device's latest one, and only checks
 what this run created. Such a device belongs to an owner, so pass that owner's
-session with --session-token (pts_...).
+session with --session-token (pts_...), or their email with --owner-email to
+start a development session for them.
 
 Uses only the Python 3 standard library. Exits 0 when every check passes and
 1 on the first failure.
 
+    DEV_AUTH_ENABLED=true docker compose up --build -d   # in backend/
     python3 scripts/simulate_collar.py --base-url http://localhost:8080 --interval 0
     python3 scripts/simulate_collar.py --interval 0 --verify-ws
     python3 scripts/simulate_collar.py --device-id <uuid> --device-token ptk_... \
@@ -811,7 +821,7 @@ def run(args):
 
     check_unauthenticated(anon)
     api, owner = owner_a_session(anon, args)
-    owner_b, _ = register_owner(anon, "Owner B", f"sim-b-{uuid.uuid4().hex[:12]}@example.com", random_password(), "Sim Owner B")
+    owner_b, _ = new_owner_session(anon, "Owner B", f"sim-b-{uuid.uuid4().hex[:12]}@example.com", "Sim Owner B")
     state = Run(api, args, owner, owner_b)
 
     listeners = []
@@ -874,8 +884,12 @@ def scenario(state, listeners):
 # Owner accounts ------------------------------------------------------------------
 
 
-def random_password():
-    return "sim-" + uuid.uuid4().hex
+DEV_SESSION_PATH = "/api/v1/auth/dev-session"
+DEV_SESSION_OFF_HINT = (
+    "development sign-in is off. Start the API with DEV_AUTH_ENABLED=true (development only; "
+    "production refuses it), e.g. `DEV_AUTH_ENABLED=true docker compose up --build -d` in backend/, "
+    "or pass an existing owner's --session-token"
+)
 
 
 def check_session_cookie(api, token):
@@ -899,26 +913,30 @@ def check_session_payload(api, payload, email, display_name):
         and owner["display_name"] == display_name,
         f"unexpected owner: {owner}",
     )
-    check("password" not in json.dumps(payload), "an auth response leaked the password (hash)")
+    check("password" not in json.dumps(payload), "an auth response leaked a password (hash)")
     check_session_cookie(api, token)
     return token, owner
 
 
-def register_owner(anon, label, email, password, display_name, allow_existing=False):
-    """Register an owner (or, with allow_existing, log in if the email is
-    taken) and return (owner Api, owner JSON)."""
-    step(f"Register {label} ({email})")
-    status, payload = anon.request(
-        "POST",
-        "/api/v1/auth/register",
-        body={"email": email, "password": password, "display_name": display_name},
-    )
-    if status == 409 and allow_existing:
-        payload = anon.expect(200, "POST", "/api/v1/auth/login", body={"email": email, "password": password})
-        token, owner = check_session_payload(anon, payload, email, payload["owner"]["display_name"])
-        ok(f"{email} already exists: logged in as owner {owner['id']}")
-        return anon.as_owner(token), owner
-    check(status == 201, f"POST /api/v1/auth/register: expected HTTP 201, got {status}: {payload}")
+def dev_session(anon, email, display_name=None, extra=None, headers=None):
+    """POST /api/v1/auth/dev-session (no Origin: a script, not a browser).
+    Returns the 200 payload; a 404 means DEV_AUTH_ENABLED is off."""
+    body = {"email": email}
+    if display_name is not None:
+        body["display_name"] = display_name
+    body.update(extra or {})
+    status, payload = anon.request("POST", DEV_SESSION_PATH, body=body, headers=headers)
+    if status == 404:
+        raise CheckFailed(f"POST {DEV_SESSION_PATH} returned 404: {DEV_SESSION_OFF_HINT}")
+    check(status == 200, f"POST {DEV_SESSION_PATH} ({email}): expected HTTP 200, got {status}: {payload}")
+    return payload
+
+
+def new_owner_session(anon, label, email, display_name):
+    """Create a fresh owner (a unique email) through the development sign-in
+    and return (owner Api, owner JSON)."""
+    step(f"Sign in {label} ({email}) through POST {DEV_SESSION_PATH}")
+    payload = dev_session(anon, email, display_name)
     token, owner = check_session_payload(anon, payload, email, display_name)
     check(owner["community_handle"] is None, f"a new owner must have no community handle: {owner}")
     # Simulator accounts are never listed in ADMIN_EMAILS.
@@ -928,8 +946,9 @@ def register_owner(anon, label, email, password, display_name, allow_existing=Fa
 
 
 def owner_a_session(anon, args):
-    """Owner A: an existing session (--session-token), or a registered
-    account whose login, cookie and logout flows are checked."""
+    """Owner A: an existing session (--session-token), or a development
+    session (--owner-email, or a fresh generated email) whose cookie, re-sign
+    in and logout flows are checked."""
     if args.session_token:
         api = anon.as_owner(args.session_token)
         step("Use the existing owner session")
@@ -937,10 +956,18 @@ def owner_a_session(anon, args):
         ok(f"{owner['display_name']} <{owner['email']}>")
         return api, owner
 
-    email = args.owner_email or f"sim-a-{uuid.uuid4().hex[:12]}@example.com"
-    password = args.owner_password or random_password()
-    api, owner = register_owner(anon, "Owner A", email, password, "Sim Owner A", allow_existing=bool(args.owner_email))
-    check_owner_sessions(anon, api, owner, password)
+    if args.owner_email:
+        email = args.owner_email.strip().lower()
+        step(f"Sign in Owner A ({email}) through POST {DEV_SESSION_PATH}")
+        # The account may already exist (a previous run, or a CI restart
+        # check): its display name, handle and role are kept as they are.
+        payload = dev_session(anon, args.owner_email, "Sim Owner A")
+        token, owner = check_session_payload(anon, payload, email, payload.get("owner", {}).get("display_name"))
+        ok(f"owner {owner['id']} ({owner['display_name']!r}, role={owner['role']}), session {token[:8]}...")
+        api = anon.as_owner(token)
+    else:
+        api, owner = new_owner_session(anon, "Owner A", f"sim-a-{uuid.uuid4().hex[:12]}@example.com", "Sim Owner A")
+    check_owner_sessions(anon, api, owner)
     if owner["community_handle"] is not None:
         # A fixed --owner-email account keeps the handle a previous run set;
         # the community checks start from "no handle" (pet name only).
@@ -950,40 +977,50 @@ def owner_a_session(anon, args):
     return api, owner
 
 
-def check_owner_sessions(anon, api, owner, password):
+def check_owner_sessions(anon, api, owner):
     email = owner["email"]
-    step("Owner sessions: /auth/me, login, logout")
+    step("Owner sessions: /auth/me, retired password routes, development sign-in again, logout")
     me = api.expect(200, "GET", "/api/v1/auth/me")
     check(me.get("owner") == owner and isinstance(me.get("demo_mode"), bool), f"unexpected /auth/me: {me}")
     cookie = {"Cookie": f"pt_session={api.session_token}"}
     check(anon.expect(200, "GET", "/api/v1/auth/me", headers=cookie)["owner"] == owner, "cookie session differs")
     ok(f"GET /auth/me works with the bearer token and with the pt_session cookie (demo_mode={me['demo_mode']})")
 
-    anon.expect_error(
-        409,
-        "POST",
-        "/api/v1/auth/register",
-        "already exists",
-        body={"email": f"  {email.upper()} ", "password": password, "display_name": "Copycat"},
-    )
-    anon.expect_error(
-        400, "POST", "/api/v1/auth/register", "password must be between 8 and 128 bytes",
-        body={"email": f"x-{email}", "password": "short", "display_name": "X"},
-    )
-    anon.expect_error(
-        400, "POST", "/api/v1/auth/register", "email must be a valid email address",
-        body={"email": "not-an-email", "password": password, "display_name": "X"},
-    )
-    for body in (
-        {"email": email, "password": password + "x"},
-        {"email": f"nobody-{uuid.uuid4().hex[:8]}@example.com", "password": password},
-    ):
-        anon.expect_error(401, "POST", "/api/v1/auth/login", "Invalid email or password", body=body)
-    ok("duplicate email (any case) -> 409; bad registration -> 400; wrong password and unknown email -> the same 401")
+    # Password sign-in is gone: both routes are unknown paths for every method.
+    for path in ("/api/v1/auth/register", "/api/v1/auth/login"):
+        for method, body in (
+            ("POST", {"email": email, "password": "sim-" + uuid.uuid4().hex, "display_name": "Copycat"}),
+            ("GET", None),
+        ):
+            anon.expect_error(404, method, path, "Not found", body=body)
+    ok("POST and GET /api/v1/auth/register and /api/v1/auth/login -> 404 Not found")
 
-    second = anon.expect(200, "POST", "/api/v1/auth/login", body={"email": email.upper(), "password": password})
-    token, logged_in = check_session_payload(anon, second, email, owner["display_name"])
-    check(logged_in == owner and token != api.session_token, f"login returned {second}")
+    anon.expect_error(
+        400, "POST", DEV_SESSION_PATH, "email must be a valid email address", body={"email": "not-an-email"}
+    )
+    anon.expect_error(
+        400,
+        "POST",
+        DEV_SESSION_PATH,
+        "display_name must be between 1 and 60 characters long",
+        body={"email": f"x-{email}", "display_name": "   "},
+    )
+    anon.expect_error(400, "POST", DEV_SESSION_PATH, "Missing required field: email", body={"display_name": "X"})
+    anon.expect_error(
+        403,
+        "POST",
+        DEV_SESSION_PATH,
+        "Cross-origin request rejected",
+        body={"email": email},
+        headers={"Origin": "https://evil.example"},
+    )
+    ok("dev-session: invalid email, blank display_name or no email -> 400; a cross-origin Origin -> 403")
+
+    # The same email again (any case, padded), with another display name and
+    # a role: the same owner, untouched, with a new session.
+    second = dev_session(anon, f"  {email.upper()} ", "Copycat", extra={"role": "admin"})
+    token, signed_in = check_session_payload(anon, second, email, owner["display_name"])
+    check(signed_in == owner and token != api.session_token, f"a second dev-session returned {second}")
     other = anon.as_owner(token)
     # A cookie-authenticated write from another origin is refused.
     anon.expect_error(
@@ -998,7 +1035,10 @@ def check_owner_sessions(anon, api, owner, password):
     check(cleared.startswith("pt_session=;") and "Max-Age=0" in cleared, f"logout must clear the cookie: {cleared!r}")
     other.expect_error(401, "GET", "/api/v1/auth/me", "Authentication required")
     api.expect(200, "GET", "/api/v1/auth/me")
-    ok("login -> new session; cross-origin cookie logout -> 403; logout -> 204 ends only that session")
+    ok(
+        "dev-session again (any case, a role in the body) -> the same owner, untouched, new session; "
+        "cross-origin cookie logout -> 403; logout -> 204 ends only that session"
+    )
 
 
 def check_unauthenticated(anon):
@@ -2547,23 +2587,18 @@ def main():
     )
     parser.add_argument(
         "--session-token",
-        help="act as an existing owner (pts_...) instead of registering Owner A",
+        help="act as an existing owner (pts_...) instead of signing in Owner A",
     )
     parser.add_argument(
         "--owner-email",
-        help="register Owner A with this email, or log in if it already exists (default: a unique generated email)",
-    )
-    parser.add_argument(
-        "--owner-password",
-        help="Owner A's password, used with --owner-email (default: a random password)",
+        help="sign in Owner A with this email through POST /api/v1/auth/dev-session (needs DEV_AUTH_ENABLED=true), "
+        "creating the account if it does not exist (default: a unique generated email)",
     )
     args = parser.parse_args()
     if args.device_token and not args.device_id:
         parser.error("--device-token requires --device-id")
     if args.device_id and not (args.session_token or args.owner_email):
-        parser.error("--device-id requires the device owner's --session-token (or --owner-email and --owner-password)")
-    if args.owner_email and not args.owner_password:
-        parser.error("--owner-email requires --owner-password")
+        parser.error("--device-id requires the device owner's --session-token (or --owner-email)")
     if args.session_token and args.owner_email:
         parser.error("use either --session-token or --owner-email, not both")
     # Keep progress output ordered with the FAIL line on stderr when piped.

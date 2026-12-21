@@ -82,15 +82,15 @@ fn e2e_flow_passes_against_the_mock_backend() {
     );
     assert!(tokens_redacted(&log, "ptk_"), "{log}");
     assert!(tokens_redacted(&log, "pts_"), "{log}");
-    // Every request reached the mock over TCP, as one owner registered once.
+    // Every request reached the mock over TCP, as one owner signed in once.
     let requests = mock.requests();
     assert_eq!(
         requests
             .iter()
-            .filter(|r| r.path == "/api/v1/auth/register")
+            .filter(|r| r.path == "/api/v1/auth/dev-session")
             .map(|r| r.status)
             .collect::<Vec<_>>(),
-        [201]
+        [200]
     );
     assert!(
         requests.iter().all(|r| r.status != 401),

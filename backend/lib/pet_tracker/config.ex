@@ -16,9 +16,12 @@ defmodule PetTracker.Config do
     overrides of the provider endpoints (`<base>/authorize`, `/token`,
     `/jwks`, issuer `<base>`), so `scripts/verify_oauth.py` can run a fake
     provider; production refuses them;
-  - `DEV_AUTH_ENABLED` (default `false`): development sign-in for local
-    scripts, reported by `GET /api/v1/auth/providers`; production refuses
-    it.
+  - `DEV_AUTH_ENABLED` (default `false`): the development sign-in of local
+    scripts (`POST /api/v1/auth/dev-session`), reported by
+    `GET /api/v1/auth/providers`; production refuses it.
+
+  Google and Apple are the only way to sign in, so production also
+  requires at least one of them (see `check_production/1`).
 
   `from_lookup/1` is pure (it takes the variable lookup as a function), so
   every rule is unit-tested without touching the process environment.
@@ -237,7 +240,7 @@ defmodule PetTracker.Config do
 
   # `PUBLIC_BASE_URL`, without trailing slashes. Unset, it is the local
   # listener outside production and `nil` in production (where
-  # `check_production/1` requires it as soon as a provider is configured).
+  # `check_production/1` requires an https:// one).
   defp public_base_url(:error, port, false), do: {:ok, "http://localhost:#{port}"}
   defp public_base_url(:error, _port, true), do: {:ok, nil}
 
@@ -381,7 +384,7 @@ defmodule PetTracker.Config do
 
   # `ADMIN_EMAILS`: a comma-separated list of the platform admin accounts.
   # Entries are trimmed and empty ones skipped (so `", "` means no admins);
-  # each must be a valid email, which is normalised like registration does
+  # each must be a valid email, which is normalised like account emails are
   # (`Owner.validate_email/1`), and duplicates are dropped, keeping the first.
   defp admin_emails(:error), do: {:ok, []}
 
@@ -419,12 +422,15 @@ defmodule PetTracker.Config do
   defp vapid_setting(:error, :error, false), do: {:ok, :ephemeral}
 
   @doc """
-  Refuse to run in production with a missing, short, or development
-  `SECRET_KEY_BASE`, with `DEMO_MODE=true` or `DEV_AUTH_ENABLED=true`, with
-  an OIDC endpoint override (`GOOGLE_OIDC_BASE_URL`, `APPLE_OIDC_BASE_URL`),
-  or with Google or Apple sign-in configured but no `https://`
-  `PUBLIC_BASE_URL`. The key seeds the community map's location fuzzing, so
-  a guessable key would let anyone undo it. Other environments always pass.
+  Refuse to run in production, in this order, with a missing, short, or
+  development `SECRET_KEY_BASE`, with `DEMO_MODE=true` or
+  `DEV_AUTH_ENABLED=true`, with an OIDC endpoint override
+  (`GOOGLE_OIDC_BASE_URL`, `APPLE_OIDC_BASE_URL`), with neither Google nor
+  Apple sign-in configured (they are the only way to sign in, so nobody
+  could), or without an `https://` `PUBLIC_BASE_URL` (the origin of the
+  OAuth redirect URIs). The key seeds the community map's location
+  fuzzing, so a guessable key would let anyone undo it. Other environments
+  always pass.
   """
   @spec check_production(t()) :: :ok | {:error, String.t()}
   def check_production(%__MODULE__{app_env: "production"} = config) do
@@ -442,11 +448,13 @@ defmodule PetTracker.Config do
         config.apple_oidc_base_url != nil ->
           {:error, "APPLE_OIDC_BASE_URL must not be set when APP_ENV=production"}
 
-        (config.google_oauth != nil or config.apple_oauth != nil) and
-            not https?(config.public_base_url) ->
+        config.google_oauth == nil and config.apple_oauth == nil ->
           {:error,
-           "PUBLIC_BASE_URL must be set to an https:// URL when APP_ENV=production and " <>
-             "Google or Apple sign-in is configured"}
+           "At least one OAuth provider (Google or Apple) must be configured " <>
+             "when APP_ENV=production"}
+
+        not https?(config.public_base_url) ->
+          {:error, "PUBLIC_BASE_URL must be set to an https:// URL when APP_ENV=production"}
 
         true ->
           :ok

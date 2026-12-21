@@ -963,7 +963,7 @@ mod tests {
         let mock = MockBackend::start().unwrap();
         let owner = BackendApi::new(&mock.base_url())
             .unwrap()
-            .register_ephemeral_owner("proxy-test")
+            .create_ephemeral_owner("proxy-test")
             .unwrap();
         let device = owner.create_device("Rex", "hw-proxy").unwrap();
         let session = owner_session.then(|| owner.session_token().unwrap().clone());

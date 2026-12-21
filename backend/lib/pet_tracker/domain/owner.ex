@@ -8,13 +8,14 @@ defmodule PetTracker.Domain.Owner do
   `string:to_graphemes/1`), so the same addresses are accepted.
   """
 
-  alias PetTracker.Domain.{Decode, Password, Time, Validation}
+  alias PetTracker.Domain.{Decode, Time, Validation}
 
   @max_display_name_length 60
   @max_community_handle_length 40
   @profile_editable_fields ["community_handle"]
   @demo_email_suffix "@demo.local"
   @max_email_bytes 254
+  @dev_session_fallback_name "Dev User"
 
   @typedoc """
   What an account may do: every account is an `:owner` of its own devices;
@@ -40,7 +41,7 @@ defmodule PetTracker.Domain.Owner do
 
   @typedoc """
   A seeded demo account, as listed by `GET /api/v1/auth/demo-accounts`.
-  Carries no password: the dashboard signs in with a normal login.
+  The dashboard signs in to it with `POST /api/v1/auth/demo-login`.
   """
   @type demo_account :: %{
           email: String.t(),
@@ -55,17 +56,17 @@ defmodule PetTracker.Domain.Owner do
   """
   @type session :: %{owner: t(), token_hash: String.t()}
 
-  @typedoc "The raw body of `POST /api/v1/auth/register`, before validation."
-  @type register_request :: %{email: String.t(), password: String.t(), display_name: String.t()}
+  @typedoc """
+  The raw body of `POST /api/v1/auth/dev-session` (`DEV_AUTH_ENABLED`
+  only), before validation. `display_name` is `nil` when absent or `null`.
+  """
+  @type dev_session_request :: %{email: String.t(), display_name: String.t() | nil}
 
   @typedoc """
-  A validated registration: normalised email, trimmed display name and a
-  password that satisfies the length rules (not hashed yet).
+  A validated development session request: the normalised email and the
+  display name a new account gets (an existing account keeps its own).
   """
-  @type new_owner :: %{email: String.t(), display_name: String.t(), password: String.t()}
-
-  @typedoc "The raw body of `POST /api/v1/auth/login`."
-  @type login_request :: %{email: String.t(), password: String.t()}
+  @type dev_session :: %{email: String.t(), display_name: String.t()}
 
   @typedoc "The raw body of `POST /api/v1/auth/demo-login` (`DEMO_MODE` only)."
   @type demo_login_request :: %{email: String.t()}
@@ -129,30 +130,7 @@ defmodule PetTracker.Domain.Owner do
   def admin?(:admin), do: true
   def admin?(_role), do: false
 
-  # Registration and login ----------------------------------------------------
-
-  @doc """
-  Decode the body of `POST /api/v1/auth/register`. Only `email`, `password`
-  and `display_name` are read: other keys (a `role`, say) are ignored, so a
-  caller can never choose its own role.
-  """
-  @spec decode_register(term()) :: Decode.result(register_request())
-  def decode_register(data) do
-    with {:ok, email} <- Decode.field(data, "email", &Decode.string/1),
-         {:ok, password} <- Decode.field(data, "password", &Decode.string/1),
-         {:ok, display_name} <- Decode.field(data, "display_name", &Decode.string/1) do
-      {:ok, %{email: email, password: password, display_name: display_name}}
-    end
-  end
-
-  @doc "Decode the body of `POST /api/v1/auth/login`."
-  @spec decode_login(term()) :: Decode.result(login_request())
-  def decode_login(data) do
-    with {:ok, email} <- Decode.field(data, "email", &Decode.string/1),
-         {:ok, password} <- Decode.field(data, "password", &Decode.string/1) do
-      {:ok, %{email: email, password: password}}
-    end
-  end
+  # Demo login and development sessions ------------------------------------
 
   @doc """
   Decode the body of `POST /api/v1/auth/demo-login`: a JSON object with a
@@ -164,14 +142,55 @@ defmodule PetTracker.Domain.Owner do
     with {:ok, email} <- Decode.field(data, "email", &Decode.string/1), do: {:ok, %{email: email}}
   end
 
-  @doc "Validate a registration: the email, then the display name, then the password."
-  @spec validate_registration(register_request()) :: {:ok, new_owner()} | {:error, String.t()}
-  def validate_registration(request) do
-    with {:ok, email} <- validate_email(request.email),
-         {:ok, display_name} <- validate_display_name(request.display_name),
-         {:ok, password} <- Password.validate(request.password) do
-      {:ok, %{email: email, display_name: display_name, password: password}}
+  @doc """
+  Decode the body of `POST /api/v1/auth/dev-session`: a JSON object with a
+  string `email` and an optional (absent or `null`) string `display_name`.
+  Other keys are ignored: a `role` in particular, so a caller can never
+  choose its own role, and a `password`, which no account has.
+  """
+  @spec decode_dev_session(term()) :: Decode.result(dev_session_request())
+  def decode_dev_session(data) do
+    with {:ok, email} <- Decode.field(data, "email", &Decode.string/1),
+         {:ok, display_name} <- Decode.nullable_field(data, "display_name", &Decode.string/1) do
+      {:ok, %{email: email, display_name: display_name}}
     end
+  end
+
+  @doc """
+  Validate a development session request: the email (normalised), then the
+  display name when one is given. Without one, a new account is named after
+  the email's local part (`dev_session_display_name/1`).
+  """
+  @spec validate_dev_session(dev_session_request()) ::
+          {:ok, dev_session()} | {:error, String.t()}
+  def validate_dev_session(request) do
+    with {:ok, email} <- validate_email(request.email),
+         {:ok, display_name} <- dev_session_name(request.display_name, email) do
+      {:ok, %{email: email, display_name: display_name}}
+    end
+  end
+
+  defp dev_session_name(nil, email), do: {:ok, dev_session_display_name(email)}
+  defp dev_session_name(raw, _email), do: validate_display_name(raw)
+
+  @doc """
+  The display name of a development session account created without one:
+  the local part of its (normalised, valid) email, trimmed and cut to
+  `max_display_name_length/0` code points, or `"Dev User"` if nothing is
+  left.
+  """
+  @spec dev_session_display_name(String.t()) :: String.t()
+  def dev_session_display_name(email) do
+    [local | _] = :string.split(email, "@", :leading)
+
+    name =
+      local
+      |> String.to_charlist()
+      |> Enum.take(@max_display_name_length)
+      |> List.to_string()
+      |> Validation.trim()
+
+    if name == "", do: @dev_session_fallback_name, else: name
   end
 
   @doc "Emails are compared and stored trimmed and lowercased."

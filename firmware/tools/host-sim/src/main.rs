@@ -11,6 +11,11 @@
 //! against the in-process mock backend. Exits non-zero on any failed
 //! expectation.
 //!
+//! Against a real backend, `e2e` and `vopr` sign in as a throwaway owner
+//! through `POST /api/v1/auth/dev-session`, so the API must run with
+//! `DEV_AUTH_ENABLED=true` (development only; `APP_ENV=production` refuses
+//! it).
+//!
 //! `host-sim provision ... --out config.bin` builds a verified image of the
 //! board's `config` partition holding the collar's runtime provisioning
 //! (milestone 5) and prints the `espflash write-bin` command that installs

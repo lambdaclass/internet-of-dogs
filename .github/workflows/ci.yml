@@ -59,11 +59,13 @@ jobs:
         shell: bash
         working-directory: backend
     env:
-      # Throwaway credentials for the simulator's owner account (Owner A),
-      # reused after the restart to read the devices back.
+      # The simulator's owner account (Owner A), signed in again after the
+      # restart to read the devices back. Accounts have no password: the
+      # scripts sign in through POST /api/v1/auth/dev-session, which the
+      # stack serves only with DEV_AUTH_ENABLED=true (set on the steps that
+      # start or recreate the API).
       SIM_OWNER_EMAIL: ci-owner@example.com
-      SIM_OWNER_PASSWORD: ci-only-password-not-a-secret
-      # The platform admin verify_admin.py registers (and the only admin
+      # The platform admin verify_admin.py creates (and the only admin
       # until the startup promotion check below adds one).
       ADMIN_EMAILS: ci-admin@example.com
     steps:
@@ -73,6 +75,7 @@ jobs:
       # backoff and dead letters within seconds.
       - name: Start the stack
         env:
+          DEV_AUTH_ENABLED: "true"
           DELIVERY_RETRY_BASE_MS: 150
           DELIVERY_POLL_MS: 100
           DELIVERY_MAX_ATTEMPTS: 3
@@ -200,11 +203,25 @@ jobs:
             exit 1
           fi
           echo "ok: GET /api/v1/auth/demo-accounts -> 404 without DEMO_MODE"
+          # Password registration and login are gone: unknown paths, even with
+          # DEV_AUTH_ENABLED=true.
+          for path in /api/v1/auth/register /api/v1/auth/login; do
+            for method in POST GET; do
+              body="$(curl -s -X "$method" -H 'Content-Type: application/json' \
+                --data '{"email":"ci-owner@example.com","password":"long enough pw","display_name":"CI"}' \
+                -w '\n%{http_code}' "http://localhost:8080$path")"
+              if [ "$(tail -n 1 <<< "$body")" != 404 ] || [ "$(head -n 1 <<< "$body")" != '{"error":"Not found"}' ]; then
+                echo "::error::$method $path returned $(tr '\n' ' ' <<< "$body"), expected 404 Not found"
+                exit 1
+              fi
+              echo "ok: $method $path -> 404 Not found"
+            done
+          done
 
       - name: Run the collar simulator
         run: |
           python3 scripts/simulate_collar.py --interval 0 --verify-ws \
-            --owner-email "$SIM_OWNER_EMAIL" --owner-password "$SIM_OWNER_PASSWORD"
+            --owner-email "$SIM_OWNER_EMAIL"
 
       # Five demo owners and ten pets: tenant isolation, community visibility
       # rules, ~150 m approximation and the Lost Pet transition.
@@ -240,6 +257,8 @@ jobs:
             --admin-email ci-admin@example.com --receiver-host host.docker.internal
 
       - name: Restart the API and verify migrations are idempotent
+        env:
+          DEV_AUTH_ENABLED: "true"
         run: |
           q() { docker compose exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
           snapshot() { q "SELECT version || ' ' || checksum || ' ' || applied_at FROM schema_migrations ORDER BY version"; }
@@ -291,10 +310,11 @@ jobs:
             exit 1
           fi
 
-          # Sessions live in the database, so logging in again after the
-          # restart reads back the devices the simulator registered.
-          token="$(python3 -c 'import json, os; print(json.dumps({"email": os.environ["SIM_OWNER_EMAIL"], "password": os.environ["SIM_OWNER_PASSWORD"]}))' \
-            | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://localhost:8080/api/v1/auth/login \
+          # Accounts live in the database, so signing in again after the
+          # restart (a development session for the existing account, which
+          # creates no new one) reads back the devices the simulator registered.
+          token="$(python3 -c 'import json, os; print(json.dumps({"email": os.environ["SIM_OWNER_EMAIL"]}))' \
+            | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://localhost:8080/api/v1/auth/dev-session \
             | python3 -c 'import json, sys; print(json.load(sys.stdin)["session_token"])')"
           devices_api="$(curl -fsS -H "Authorization: Bearer $token" http://localhost:8080/api/v1/devices \
             | python3 -c 'import json, sys; print(len(json.load(sys.stdin)["devices"]))')"
@@ -302,20 +322,24 @@ jobs:
             echo "::error::expected $owned_before device(s) from GET /api/v1/devices, got $devices_api"
             exit 1
           fi
+          if [ "$(q "SELECT count(*) FROM owners")" != "$owners_before" ]; then
+            echo "::error::signing in to the existing account created another owner"
+            exit 1
+          fi
           echo "data created before the restart is still served: $devices_api device(s), $owners_before owner(s)"
 
       # An existing account added to ADMIN_EMAILS is promoted when the API
       # starts; removing it from ADMIN_EMAILS later never demotes it.
       - name: Promote ADMIN_EMAILS accounts at startup
+        env:
+          # The API is recreated twice here: keep development sign-in on.
+          DEV_AUTH_ENABLED: "true"
         run: |
-          # Registers (register) or logs in (login); prints "<role> <session token>".
-          login_role() {
-            python3 -c 'import json, sys
-          body = {"email": sys.argv[1], "password": sys.argv[2]}
-          if sys.argv[3] == "register":
-              body["display_name"] = "CI Promoted"
-          print(json.dumps(body))' "$1" "$2" "$3" \
-              | curl -fsS -H 'Content-Type: application/json' --data-binary @- "http://localhost:8080/api/v1/auth/$3" \
+          # Signs in (creating the account the first time) through a
+          # development session; prints "<role> <session token>".
+          sign_in_role() {
+            python3 -c 'import json, sys; print(json.dumps({"email": sys.argv[1], "display_name": "CI Promoted"}))' "$1" \
+              | curl -fsS -H 'Content-Type: application/json' --data-binary @- http://localhost:8080/api/v1/auth/dev-session \
               | python3 -c 'import json, sys; payload = json.load(sys.stdin); print(payload["owner"]["role"], payload["session_token"])'
           }
           wait_healthy() {
@@ -334,17 +358,16 @@ jobs:
             fi
           }
           email=ci-promoted@example.com
-          password=ci-only-promoted-password-not-a-secret
           total="$(find priv/migrations -name '*.sql' | wc -l | tr -d ' ')"
           summary="Database schema is up to date: 0 migration(s) applied now, $total already applied"
 
-          read -r role token <<< "$(login_role "$email" "$password" register)"
+          read -r role token <<< "$(sign_in_role "$email")"
           if [ "$role" != owner ]; then
-            echo "::error::$email registered as $role before being listed in ADMIN_EMAILS"
+            echo "::error::$email was created as $role before being listed in ADMIN_EMAILS"
             exit 1
           fi
           expect_admin_api 403 "$token"
-          echo "ok: $email registered as an owner; GET /api/v1/admin/overview -> 403"
+          echo "ok: $email created as an owner; GET /api/v1/admin/overview -> 403"
 
           ADMIN_EMAILS="ci-admin@example.com, $email" docker compose up -d --wait api
           wait_healthy
@@ -357,7 +380,7 @@ jobs:
           done
           # The session from before the restart now carries the admin role.
           expect_admin_api 200 "$token"
-          read -r role token <<< "$(login_role "$email" "$password" login)"
+          read -r role token <<< "$(sign_in_role "$email")"
           if [ "$role" != admin ]; then
             echo "::error::$email is $role after a restart with it in ADMIN_EMAILS"
             exit 1
@@ -370,7 +393,7 @@ jobs:
             echo "::error::the API promoted accounts again with only ci-admin@example.com in ADMIN_EMAILS"
             exit 1
           fi
-          read -r role token <<< "$(login_role "$email" "$password" login)"
+          read -r role token <<< "$(sign_in_role "$email")"
           if [ "$role" != admin ]; then
             echo "::error::$email was demoted after being removed from ADMIN_EMAILS"
             exit 1
@@ -383,8 +406,13 @@ jobs:
       # host.docker.internal:19090): PKCE, state, nonce and RS256 id_token
       # checks, the Apple ES256 client secret (a throwaway P-256 key made
       # here), verified-email linking, Private Relay names, unverified
-      # emails, replay/CSRF/tampering, JWK Set rotation and the ADMIN_EMAILS
-      # bootstrap. Runs last: it recreates the API with the OAuth settings.
+      # emails, replay/CSRF/tampering, JWK Set rotation, the ADMIN_EMAILS
+      # bootstrap and the removed password routes. Runs twice, recreating
+      # the API each time: first with DEMO_MODE and DEV_AUTH_ENABLED off
+      # (demo login and development sessions must be 404), then with both
+      # on (one-click demo login of passwordless @demo.local accounts, and
+      # POST /api/v1/auth/dev-session: same-origin check, role ignored,
+      # idempotent sign-in). Runs last: it changes the API's settings.
       # Then production must refuse the development-only switches.
       - name: Verify Google and Apple sign-in (OpenID Connect)
         env:
@@ -399,21 +427,35 @@ jobs:
         run: |
           key_file="$RUNNER_TEMP/apple-oauth-ci.p8"
           python3 scripts/verify_oauth.py --write-apple-key "$key_file"
-          APPLE_PRIVATE_KEY="$(base64 < "$key_file" | tr -d '\n')" \
-          ADMIN_EMAILS="ci-admin@example.com, $OAUTH_ADMIN_EMAIL" \
-            docker compose up -d --wait api
-          for attempt in $(seq 1 60); do
-            [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/health || true)" = 200 ] && break
-            if [ "$attempt" = 60 ]; then
-              echo "::error::/health did not return 200 after recreating the API with OAuth settings"
+          # Recreates the API with the OAuth settings and DEMO_MODE and
+          # DEV_AUTH_ENABLED set to "$1", then runs verify_oauth.py.
+          verify_with() {
+            DEMO_MODE="$1" DEV_AUTH_ENABLED="$1" \
+            APPLE_PRIVATE_KEY="$(base64 < "$key_file" | tr -d '\n')" \
+            ADMIN_EMAILS="ci-admin@example.com, $OAUTH_ADMIN_EMAIL" \
+              docker compose up -d --wait api
+            for attempt in $(seq 1 60); do
+              [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/health || true)" = 200 ] && break
+              if [ "$attempt" = 60 ]; then
+                echo "::error::/health did not return 200 after recreating the API with OAuth settings"
+                exit 1
+              fi
+              sleep 2
+            done
+            flags="$(curl -fsS http://localhost:8080/api/v1/auth/providers \
+              | python3 -c 'import json, sys; p = json.load(sys.stdin); print(str(p["demo_mode"]).lower(), str(p["dev_auth_enabled"]).lower())')"
+            if [ "$flags" != "$1 $1" ]; then
+              echo "::error::GET /api/v1/auth/providers reports demo_mode/dev_auth_enabled $flags, expected $1 $1"
               exit 1
             fi
-            sleep 2
-          done
-
-          python3 scripts/verify_oauth.py --base-url http://localhost:8080 \
-            --idp-host host.docker.internal --idp-port 19090 \
-            --apple-private-key-file "$key_file" --admin-email "$OAUTH_ADMIN_EMAIL"
+            echo "::group::verify_oauth.py with DEMO_MODE=$1 DEV_AUTH_ENABLED=$1"
+            python3 scripts/verify_oauth.py --base-url http://localhost:8080 \
+              --idp-host host.docker.internal --idp-port 19090 \
+              --apple-private-key-file "$key_file" --admin-email "$OAUTH_ADMIN_EMAIL"
+            echo "::endgroup::"
+          }
+          verify_with false
+          verify_with true
 
           # Neither the client secret nor the Apple key reaches the logs.
           api_logs="$(docker compose logs --no-color api)"
@@ -423,9 +465,25 @@ jobs:
           fi
           echo "ok: no OAuth secret in the API logs"
 
-      - name: Production refuses development sign-in and OIDC overrides
+      # Each refusal sets one offending variable on top of an otherwise valid
+      # production configuration (a strong secret, Google sign-in and an
+      # https:// PUBLIC_BASE_URL, which the first check proves passes), so
+      # every message comes from the guardrail under test.
+      - name: Production refuses development sign-in, OIDC overrides and missing providers
         run: |
           strong_secret="ci-production-check-0123456789abcdef0123456789"
+          valid=(-e GOOGLE_CLIENT_ID=ci-prod.apps.googleusercontent.com -e GOOGLE_CLIENT_SECRET=ci-only-not-a-secret
+                 -e PUBLIC_BASE_URL=https://pets.example.com)
+          # The settings above pass every production check (evaluated
+          # without starting the API).
+          output="$(docker compose run --rm --no-deps -T -e APP_ENV=production \
+            -e SECRET_KEY_BASE="$strong_secret" "${valid[@]}" api \
+            eval '{:ok, config} = PetTracker.Config.load(); IO.puts("check_production: " <> inspect(PetTracker.Config.check_production(config)))' 2>&1)"
+          if ! grep -qxF "check_production: :ok" <<< "$output"; then
+            printf '::error::the baseline production configuration does not pass:\n%s\n' "$output"
+            exit 1
+          fi
+          echo "ok: Google sign-in + https:// PUBLIC_BASE_URL + strong secret passes the production checks"
           refuse() {
             label="$1"; expected="$2"; shift 2
             set +e
@@ -439,14 +497,20 @@ jobs:
             fi
             echo "ok: $label -> exit $status, $expected"
           }
+          refuse "neither Google nor Apple configured" \
+            "At least one OAuth provider (Google or Apple) must be configured when APP_ENV=production" \
+            -e PUBLIC_BASE_URL=https://pets.example.com
+          refuse "DEMO_MODE=true" "DEMO_MODE must not be enabled when APP_ENV=production" \
+            "${valid[@]}" -e DEMO_MODE=true
           refuse "DEV_AUTH_ENABLED=true" "DEV_AUTH_ENABLED must not be enabled when APP_ENV=production" \
-            -e DEV_AUTH_ENABLED=true
+            "${valid[@]}" -e DEV_AUTH_ENABLED=true
           refuse "GOOGLE_OIDC_BASE_URL" "GOOGLE_OIDC_BASE_URL must not be set when APP_ENV=production" \
-            -e GOOGLE_OIDC_BASE_URL=https://idp.example/google
+            "${valid[@]}" -e GOOGLE_OIDC_BASE_URL=https://idp.example/google
           refuse "APPLE_OIDC_BASE_URL" "APPLE_OIDC_BASE_URL must not be set when APP_ENV=production" \
-            -e APPLE_OIDC_BASE_URL=https://idp.example/apple
-          refuse "Google with an http:// PUBLIC_BASE_URL" "PUBLIC_BASE_URL must be set to an https:// URL" \
-            -e GOOGLE_CLIENT_ID=id -e GOOGLE_CLIENT_SECRET=secret -e PUBLIC_BASE_URL=http://pets.example.com
+            "${valid[@]}" -e APPLE_OIDC_BASE_URL=https://idp.example/apple
+          refuse "Google with an http:// PUBLIC_BASE_URL" \
+            "PUBLIC_BASE_URL must be set to an https:// URL when APP_ENV=production" \
+            "${valid[@]}" -e PUBLIC_BASE_URL=http://pets.example.com
 
       - name: Dump Docker Compose logs
         if: failure()
@@ -490,7 +554,10 @@ jobs:
         with:
           workspaces: firmware
 
+      # host-sim signs its owner in through POST /api/v1/auth/dev-session.
       - name: Start the stack
+        env:
+          DEV_AUTH_ENABLED: "true"
         run: docker compose -f backend/docker-compose.yml up --build -d --wait
 
       # Five curated seeds, one per profile (seed % 5), 50 wakes each, against

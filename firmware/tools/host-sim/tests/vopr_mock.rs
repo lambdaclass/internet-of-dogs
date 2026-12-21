@@ -241,7 +241,7 @@ fn vopr_oracle_catches_injected_violations() {
 }
 
 #[test]
-fn vopr_runs_share_one_owner_registration() {
+fn vopr_runs_share_one_owner_sign_in() {
     let mock = MockBackend::start().unwrap();
     let api = owner_api(&mock.base_url()).unwrap();
     assert!(
@@ -263,13 +263,14 @@ fn vopr_runs_share_one_owner_registration() {
     );
     let report = run_concurrency_smoke(&api, 3, DEFAULT_EPOCH_UNIX).unwrap();
     assert_eq!(report.points, 4);
-    // Two runs, three devices, one owner: one registration, no 401.
+    // Two runs, three devices, one owner: one sign-in, no 401.
     let requests = mock.requests();
-    let registrations = requests
+    let sign_ins = requests
         .iter()
-        .filter(|request| request.path == "/api/v1/auth/register")
-        .count();
-    assert_eq!(registrations, 1);
+        .filter(|request| request.path == "/api/v1/auth/dev-session")
+        .map(|request| request.status)
+        .collect::<Vec<_>>();
+    assert_eq!(sign_ins, [200]);
     assert_eq!(
         requests
             .iter()
@@ -289,12 +290,12 @@ fn vopr_runs_share_one_owner_registration() {
             .all(|line| !line.contains(&secret))
     );
     let unauthenticated = host_sim::backend_api::BackendApi::new(&mock.base_url()).unwrap();
-    // Without a session, run_with_api registers one owner itself.
+    // Without a session, run_with_api signs in one new owner itself.
     run_with_api(&unauthenticated, &config, true).unwrap_or_else(|failure| panic!("{failure}"));
     assert_eq!(
         mock.requests()
             .iter()
-            .filter(|request| request.path == "/api/v1/auth/register")
+            .filter(|request| request.path == "/api/v1/auth/dev-session")
             .count(),
         2
     );

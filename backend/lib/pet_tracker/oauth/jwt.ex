@@ -258,8 +258,9 @@ defmodule PetTracker.OAuth.Jwt do
   end
 
   @doc """
-  The email of an id_token, trimmed and lowercased like registration
-  stores it, or `nil` when it is absent or not an email address.
+  The email of an id_token, trimmed and lowercased like `owners.email`
+  stores it (`PetTracker.Domain.Owner.normalize_email/1`), or `nil` when it
+  is absent or not an email address.
   """
   @spec normalize_email(term()) :: String.t() | nil
   def normalize_email(email) when is_binary(email) do

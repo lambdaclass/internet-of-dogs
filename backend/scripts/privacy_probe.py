@@ -2,8 +2,9 @@
 """Adversarial privacy probe for the community map (P0 of
 research/location-privacy.md, verification matrix in section 5.2).
 
-Registers three owners against a running API: a victim V, a Sybil S and an
-attacker A. A owns no pets; it only reads GET /api/v1/community/pets and
+Creates three owners against a running API through the development sign-in
+(POST /api/v1/auth/dev-session, so the API must run with
+DEV_AUTH_ENABLED=true): a victim V, a Sybil S and an attacker A. A owns no pets; it only reads GET /api/v1/community/pets and
 listens on its account-wide /api/v1/ws, exactly like a scraper would. Every
 probe runs at a random remote location (printed with its --seed), so other
 pets in the database never fall inside a probe area.
@@ -60,6 +61,7 @@ always exits 0 (useful to watch the attack against another build).
 Uses only the Python 3 standard library (plus the WebSocket client and grid
 helpers of the sibling simulate_collar.py).
 
+    DEV_AUTH_ENABLED=true docker compose up --build -d   # in backend/
     python3 scripts/privacy_probe.py --verify
     python3 scripts/privacy_probe.py --base-url http://localhost:18081 --seed 42 --verify
 """
@@ -315,16 +317,24 @@ class Probe:
     def site(self, index):
         return Site(self.origin[0] + index * SITE_SPACING_DEG, self.origin[1])
 
-    def register(self, label):
+    def sign_in(self, label):
+        """A fresh owner (a unique email) through the development sign-in."""
         email = f"probe-{label.lower()}-{uuid.uuid4().hex[:12]}@example.com"
         display_name = f"Probe {label} {uuid.uuid4().hex[:6]}"
-        payload = self.anon.call(
-            201,
-            "POST",
-            "/api/v1/auth/register",
-            body={"email": email, "password": "probe-" + uuid.uuid4().hex, "display_name": display_name},
+        path = "/api/v1/auth/dev-session"
+        status, raw = self.anon.raw("POST", path, body={"email": email, "display_name": display_name})
+        check(
+            status != 404,
+            f"POST {path} returned 404: development sign-in is off. Start the API with "
+            "DEV_AUTH_ENABLED=true (development only; production refuses it).",
         )
+        check(status == 200, f"POST {path}: expected HTTP 200, got {status}: {raw[:500]!r}")
+        payload = json.loads(raw)
         owner = payload["owner"]
+        check(
+            owner["email"] == email and owner["display_name"] == display_name and owner["role"] == "owner",
+            f"unexpected new owner: {owner}",
+        )
         check(owner["community_handle"] is None, f"a new owner must have no community handle: {owner}")
         self.secrets += [email, display_name]
         return Client(self.base_url, payload["session_token"])
@@ -333,11 +343,11 @@ class Probe:
         log(f"==> Probe sites around ({self.origin[0]:.5f}, {self.origin[1]:.5f}), --seed {self.seed}")
         health = self.anon.call(200, "GET", "/health")
         check(health.get("status") == "ok", f"unexpected health payload: {health}")
-        self.victim = self.register("Victim")
-        self.sybil = self.register("Sybil")
-        self.attacker = self.register("Attacker")
+        self.victim = self.sign_in("Victim")
+        self.sybil = self.sign_in("Sybil")
+        self.attacker = self.sign_in("Attacker")
         self.listener = open_listener(self.base_url, "/api/v1/ws", self.attacker.session_token)
-        log("    ok  registered victim V, Sybil S and attacker A; A listens on /api/v1/ws")
+        log("    ok  signed in victim V, Sybil S and attacker A (dev-session); A listens on /api/v1/ws")
 
     def create_device(self, owner, owner_label, name, **sharing):
         body = {"name": name, "hardware_id": f"probe-{uuid.uuid4().hex[:12]}", **sharing}

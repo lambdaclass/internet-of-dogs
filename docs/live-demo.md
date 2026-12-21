@@ -30,15 +30,22 @@ it once before the meeting.
 
 From the repository root:
 
-1. Start the backend and TimescaleDB + PostGIS with demo mode on:
+1. Start the backend and TimescaleDB + PostGIS with demo mode and
+   development sign-in on:
 
    ```sh
    cd backend
-   DEMO_MODE=true docker compose up --build -d --wait
+   DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up --build -d --wait
    ```
 
-   Omit `--build` on later runs if the backend code has not changed.
-   `--wait` returns once both containers are healthy.
+   `DEMO_MODE=true` adds the one-click demo logins to the web pages, and
+   `DEV_AUTH_ENABLED=true` lets the simulator create and sign in to the demo
+   accounts (`POST /api/v1/auth/dev-session`). Both are for local use only:
+   the API refuses to start with either one and `APP_ENV=production`, where
+   owners sign in only with Google or Apple
+   ([oauth-setup.md](oauth-setup.md)). Omit `--build` on later runs if the
+   backend code has not changed. `--wait` returns once both containers are
+   healthy.
 
 2. In the same `backend/` directory, start the community simulator:
 
@@ -93,14 +100,16 @@ With `--with-admin` the simulator also seeds the platform admin
 `admin@demo.local` ("Platform Admin", no pets) for the
 [admin console](#showing-the-platform-admin-console-admin).
 
-Every demo account uses the **local demo password `demo-pet-tracker`** (for
-the API and the simulators; the web pages sign in to demo accounts without
-it). Never reuse it anywhere real. `DEMO_MODE=true` only adds one-click demo
-logins and the **Switch user** picker; the API refuses to start with
-`DEMO_MODE=true` and `APP_ENV=production`.
+Demo accounts have no password. The simulator creates them, and signs in
+to them, through the development sign-in (`POST /api/v1/auth/dev-session`,
+which exists only with `DEV_AUTH_ENABLED=true`), and the web pages sign in
+to them with one click (`POST /api/v1/auth/demo-login`, only with
+`DEMO_MODE=true`). `DEMO_MODE=true` only adds those one-click demo logins and
+the **Switch user** picker; the API refuses to start with `DEMO_MODE=true`
+or `DEV_AUTH_ENABLED=true` and `APP_ENV=production`.
 
-Setup is idempotent. Each run registers or logs in the owners, sets (or
-clears) their handles, reuses the `demo-*` collars with a freshly rotated
+Setup is idempotent. Each run signs in the owners (creating them on the
+first run), sets (or clears) their handles, reuses the `demo-*` collars with a freshly rotated
 token, restores the sharing settings above, creates the safe zone if a pet
 has none, clears any lost report left behind, and puts every pet back in
 `normal` tracking mode. Restarting the simulator therefore undoes most
@@ -259,12 +268,13 @@ only from `ADMIN_EMAILS`, so start the stack with the demo admin listed and
 let the simulator seed it. From `backend/`:
 
 ```bash
-DEMO_MODE=true ADMIN_EMAILS=admin@demo.local docker compose up --build -d --wait
+DEMO_MODE=true DEV_AUTH_ENABLED=true ADMIN_EMAILS=admin@demo.local \
+  docker compose up --build -d --wait
 python3 scripts/simulate_community.py --with-admin --lost-at 10 --found-at 40 --cycle 60
 ```
 
-`--with-admin` adds `admin@demo.local` ("Platform Admin", same demo
-password, no pets) to the five owners, and the slower story keeps Coco
+`--with-admin` adds `admin@demo.local` ("Platform Admin", no pets) to the
+five owners, and the slower story keeps Coco
 reported lost for a minute of every two (ticks 10 to 40 of each 60-tick
 cycle). If the stack is already running without `ADMIN_EMAILS`, run the
 first command again: the restarted API promotes the existing account.
@@ -357,13 +367,14 @@ second simulator rotating the demo tokens breaks the predictions.
 
 | Symptom | Fix |
 | --- | --- |
-| `docker compose up` fails because port `8080` or `5432` is already allocated | Use other host ports: `API_PORT=18080 DB_EXTERNAL_PORT=15432 DEMO_MODE=true docker compose up --build -d --wait`, then `python3 scripts/simulate_community.py --base-url http://localhost:18080`, and open <http://localhost:18080/>. |
+| `docker compose up` fails because port `8080` or `5432` is already allocated | Use other host ports: `API_PORT=18080 DB_EXTERNAL_PORT=15432 DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up --build -d --wait`, then `python3 scripts/simulate_community.py --base-url http://localhost:18080`, and open <http://localhost:18080/>. |
 | The sign-in screen says "No demo accounts yet" | Start `python3 scripts/simulate_community.py` first, then reload the page (the list loads when the sign-in screen opens). |
-| No **Demo accounts** section and no **Switch user** picker | The API runs without `DEMO_MODE`, so the web pages only offer Google and Apple sign-in: restart with `DEMO_MODE=true docker compose up -d --wait`. |
-| The API exits with `Invalid configuration: DEMO_MODE must not be enabled when APP_ENV=production` | Demo mode is for local use only: unset `APP_ENV` (check `backend/.env`). |
+| No **Demo accounts** section and no **Switch user** picker | The API runs without `DEMO_MODE`, so the web pages only offer Google and Apple sign-in: restart with `DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up -d --wait`. |
+| The simulator fails with `POST /api/v1/auth/dev-session returned 404: development sign-in is off` | The API runs without `DEV_AUTH_ENABLED=true`: restart with `DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up -d --wait`. |
+| The API exits with `Invalid configuration: DEMO_MODE must not be enabled when APP_ENV=production` (or `DEV_AUTH_ENABLED must not be enabled ...`) | Demo mode and development sign-in are for local use only: unset `APP_ENV` (check `backend/.env`). |
 | The simulator fails with `FAIL: GET http://localhost:8080/health failed: ...` | The stack is not up, or it listens on another port: check `docker compose ps` and pass `--base-url`. |
-| The simulator fails with `... exists but the demo password does not work` or `hardware_id demo-... is registered to another account` | The database holds conflicting data from other runs: reset it with `docker compose down -v` and start again. |
+| The simulator fails with `hardware_id demo-... is registered to another account` | The database holds conflicting data from other runs: reset it with `docker compose down -v` and start again. |
 | The map is blank or has no tiles | The browser needs internet access to `unpkg.com` (Leaflet) and `tile.openstreetmap.org` (tiles); check the network, proxy, or content blockers. |
-| The simulator warns `admin@demo.local is a regular owner`, or `/admin` shows "403 — Platform admin access required" for it | The API runs without `ADMIN_EMAILS=admin@demo.local`. Restart it with `DEMO_MODE=true ADMIN_EMAILS=admin@demo.local docker compose up -d --wait`: the existing account is promoted at startup. Removing the email later never demotes it. |
+| The simulator warns `admin@demo.local is a regular owner`, or `/admin` shows "403 — Platform admin access required" for it | The API runs without `ADMIN_EMAILS=admin@demo.local`. Restart it with `DEMO_MODE=true DEV_AUTH_ENABLED=true ADMIN_EMAILS=admin@demo.local docker compose up -d --wait`: the existing account is promoted at startup. Removing the email later never demotes it. |
 | `/admin` says "No demo admin yet" | Run `python3 scripts/simulate_community.py --with-admin` (with the API started as above), then reload the page. |
 | `simulate_community.py --verify` fails after a demo | Something changed by hand is still there (for example an extra device in a demo account). Delete it or run `docker compose down -v`, and do not run `--verify` while the continuous simulator runs. |

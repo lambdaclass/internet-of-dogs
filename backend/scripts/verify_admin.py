@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """End-to-end check of the platform admin API (/api/v1/admin/*).
 
-Run it against a stack started with ADMIN_EMAILS listing --admin-email (and,
-to see dead letters within seconds, short delivery retry settings):
+Run it against a stack started with ADMIN_EMAILS listing --admin-email, the
+development sign-in on (every account here is created and signed in to
+through POST /api/v1/auth/dev-session) and, to see dead letters within
+seconds, short delivery retry settings:
 
-    ADMIN_EMAILS=ci-admin@example.com DELIVERY_RETRY_BASE_MS=150 \\
+    DEV_AUTH_ENABLED=true ADMIN_EMAILS=ci-admin@example.com DELIVERY_RETRY_BASE_MS=150 \\
         DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3 \\
         docker compose up --build -d --wait
     python3 scripts/verify_admin.py --base-url http://localhost:8080 \\
@@ -21,9 +23,10 @@ reuses); use --receiver-host 127.0.0.1 for an API running on this machine.
    (and those change nothing); 405 with the right allow header for other
    methods. Every admin response, errors included, is cache-control:
    no-store. Admins get no extra visibility on the owner routes.
-2. Bootstrap. Registering with "role": "admin" in the body still creates a
-   plain owner; registering --admin-email (listed in ADMIN_EMAILS) creates
-   an admin. A re-run logs in to the existing admin account instead.
+2. Bootstrap. POST /api/v1/auth/dev-session with "role": "admin" in the
+   body still creates a plain owner, and signing in to it again the same way
+   does not promote it; --admin-email (listed in ADMIN_EMAILS) is created as
+   an admin. A re-run signs in to the existing admin account instead.
 3. Fixtures, tagged with a random run id so they can be searched apart from
    other data: Owner Alpha with four collars (Luna: fresh fixes, a safe
    zone exit alert, reported lost; Milo: never seen; Rocky: a fix 2 h old,
@@ -46,7 +49,8 @@ reuses); use --receiver-host 127.0.0.1 for an API running on this machine.
    admin account"; bodies are validated. Bravo, once promoted, can read
    /overview, and after being demoted gets 403 again. Two admins demoting
    each other at once leave exactly one admin. Revoking Charlie's sessions
-   ends both of them at once (401 on /auth/me). Clearing Luna's lost report
+   ends both of them at once (401 on /auth/me), and a new development
+   session works again. Clearing Luna's lost report
    as an admin puts her back in normal mode, reaches Alpha's live feed
    (device_updated, config_updated) and removes her from the Watcher's
    community map (community_pet_removed); doing it again changes nothing.
@@ -86,7 +90,7 @@ import verify_deliveries  # noqa: E402
 from simulate_collar import CheckFailed, check, open_listener  # noqa: E402
 
 ADMIN = "/api/v1/admin"
-DEFAULT_ADMIN_PASSWORD = "ci-only-admin-password-not-a-secret"
+DEV_SESSION = "/api/v1/auth/dev-session"
 ZONE_CENTER = (-34.6037, -58.3816)
 ZONE_RADIUS_M = 100.0
 # About 450 m north of the zone centre.
@@ -262,10 +266,9 @@ def scan_secrets(payload, where, secret_values):
 
 
 class Owner:
-    def __init__(self, label, email, password, display_name, client, owner):
+    def __init__(self, label, email, display_name, client, owner):
         self.label = label
         self.email = email
-        self.password = password
         self.display_name = display_name
         self.api = client
         self.owner = owner
@@ -294,43 +297,62 @@ class Run:
         self.secret_values.extend(value for value in values if value)
 
 
-def register(run, label, display_name, extra_body=None):
-    email = run.email(label)
-    password = secrets.token_urlsafe(18)
-    body = {"email": email, "password": password, "display_name": display_name}
+def dev_session(run, email, display_name=None, extra_body=None):
+    """POST /api/v1/auth/dev-session (no Origin header: a script, not a
+    browser) and return the 200 payload. The account is created on first use
+    and left untouched afterwards; a 404 means DEV_AUTH_ENABLED is off."""
+    body = {"email": email}
+    if display_name is not None:
+        body["display_name"] = display_name
     body.update(extra_body or {})
-    payload = run.anon.expect(201, "POST", "/api/v1/auth/register", body=body)
+    status, payload = run.anon.request("POST", DEV_SESSION, body=body)
+    check(
+        status != 404,
+        f"POST {DEV_SESSION} returned 404: development sign-in is off. Start the API with "
+        "DEV_AUTH_ENABLED=true (development and CI only; production refuses it).",
+    )
+    check(status == 200, f"POST {DEV_SESSION} ({email}): expected HTTP 200, got {status}: {payload}")
+    check(
+        payload["owner"]["email"] == email and payload["session_token"].startswith("pts_"),
+        f"POST {DEV_SESSION} ({email}): unexpected payload: {payload}",
+    )
+    check(
+        run.anon.last_headers.get("cache-control") == "no-store",
+        f"POST {DEV_SESSION} must not be cacheable: {run.anon.last_headers}",
+    )
+    run.remember(payload["session_token"])
+    return payload
+
+
+def sign_in(run, label, display_name, extra_body=None):
+    """A fresh owner (a unique, run-tagged email) through the development sign-in."""
+    email = run.email(label)
+    payload = dev_session(run, email, display_name, extra_body)
+    owner = payload["owner"]
+    check(
+        owner["display_name"] == display_name and owner["community_handle"] is None,
+        f"unexpected new owner {email}: {owner}",
+    )
     token = payload["session_token"]
-    run.remember(token)
-    return Owner(label, email, password, display_name, run.anon.as_token(token, label), payload["owner"])
+    return Owner(label, email, display_name, run.anon.as_token(token, label), owner)
 
 
 def admin_session(run):
-    """Register --admin-email (bootstrapped as an admin by ADMIN_EMAILS), or
-    log in to it on a re-run."""
+    """Sign in to --admin-email (created as an admin by the ADMIN_EMAILS
+    bootstrap on the first run, signed in to on a re-run)."""
     args = run.args
-    body = {"email": args.admin_email, "password": args.admin_password, "display_name": "CI Admin"}
-    status, payload = run.anon.request("POST", "/api/v1/auth/register", body=body)
-    if status == 201:
-        how = "registered"
-    else:
-        check(status == 409, f"registering {args.admin_email}: expected 201 or 409, got {status}: {payload}")
-        payload = run.anon.expect(
-            200, "POST", "/api/v1/auth/login", body={"email": args.admin_email, "password": args.admin_password}
-        )
-        how = "already registered, logged in"
+    payload = dev_session(run, args.admin_email, "CI Admin")
     owner = payload["owner"]
     check(
         owner.get("role") == "admin",
         f"{args.admin_email} must be an admin (is it listed in ADMIN_EMAILS?): {owner}",
     )
     token = payload["session_token"]
-    run.remember(token)
     client = run.anon.as_token(token, "admin")
     me = client.expect(200, "GET", "/api/v1/auth/me")["owner"]
     check(me["role"] == "admin", f"/auth/me must report the admin role: {me}")
-    ok(f"{args.admin_email} {how}: role=admin (ADMIN_EMAILS bootstrap)")
-    return Owner("admin", args.admin_email, args.admin_password, owner["display_name"], client, owner)
+    ok(f"{args.admin_email} signed in through POST {DEV_SESSION}: role=admin (ADMIN_EMAILS bootstrap)")
+    return Owner("admin", args.admin_email, owner["display_name"], client, owner)
 
 
 def create_device(run, owner, name):
@@ -653,7 +675,7 @@ def check_owner_listing(run, admin, alpha, bravo, charlie, watcher):
         and detail["webhooks_count"] == 0
         and detail["push_subscriptions_count"] == 0
         and detail["latest_session_expires_at"] is not None
-        # Registered with a password: no Google or Apple identity linked.
+        # Created through the development sign-in: no Google or Apple identity linked.
         and detail["identities"] == [],
         f"unexpected Alpha detail: {detail}",
     )
@@ -903,12 +925,13 @@ def check_revoke_sessions(run, admin, charlie):
         run.anon.as_token(token, "charlie").expect_error(401, "GET", "/api/v1/auth/me", "Authentication required")
     summary = admin.api.expect(200, "GET", f"{ADMIN}/owners", query={"q": charlie.email})["owners"][0]
     check(summary["active_session_count"] == 0, f"Charlie still has sessions: {summary}")
-    # A fresh login works again.
-    third = run.anon.expect(200, "POST", "/api/v1/auth/login", body={"email": charlie.email, "password": charlie.password})
-    run.remember(third["session_token"])
+    # A fresh development session works again (same account, untouched).
+    third = dev_session(run, charlie.email)
+    check(third["owner"]["id"] == charlie.id, f"a new dev-session for Charlie returned another owner: {third}")
+    check(third["session_token"] not in tokens, "a new dev-session reused a revoked token")
     run.anon.as_token(third["session_token"], "charlie").expect(200, "GET", "/api/v1/auth/me")
     admin.api.expect_error(404, "POST", f"{ADMIN}/owners/{'0' * 8}-0000-4000-8000-{'0' * 12}/revoke-sessions", "Owner not found")
-    ok("2 sessions revoked -> both tokens 401 at once; a new login works")
+    ok("2 sessions revoked -> both tokens 401 at once; a new dev-session works")
 
 
 def collect_types(listener, wanted, timeout=10.0):
@@ -1111,18 +1134,25 @@ def run_checks(args, receiver):
     placeholder = f"{'0' * 8}-0000-4000-8000-{'0' * 12}"
     check_unauthenticated(run, admin_routes(placeholder, placeholder, placeholder))
 
-    step("Bootstrap: a role in the registration body is ignored; ADMIN_EMAILS makes admins")
-    alpha = register(run, "alpha", f"Alpha {run.run_id}", extra_body={"role": "admin"})
-    check(alpha.owner["role"] == "owner", f"a 'role' in the registration body must be ignored: {alpha.owner}")
+    step("Bootstrap: a role in the dev-session body is ignored; ADMIN_EMAILS makes admins")
+    alpha = sign_in(run, "alpha", f"Alpha {run.run_id}", extra_body={"role": "admin"})
+    check(alpha.owner["role"] == "owner", f"a 'role' in the dev-session body must be ignored: {alpha.owner}")
     check(alpha.api.expect(200, "GET", "/api/v1/auth/me")["owner"]["role"] == "owner", "Alpha's /auth/me role")
-    ok('registering with "role": "admin" in the body -> role=owner')
+    again = dev_session(run, alpha.email, "Alpha renamed", extra_body={"role": "admin"})
+    check(
+        again["owner"] == alpha.owner and again["session_token"] != alpha.token,
+        f"signing in to Alpha again must return the same, untouched owner with a new session: {again}",
+    )
+    # End that extra session again: Alpha's summary below counts exactly one.
+    run.anon.as_token(again["session_token"], "alpha").expect(204, "POST", "/api/v1/auth/logout")
+    ok('dev-session with "role": "admin" in the body -> role=owner (new account and existing account alike)')
     admin = admin_session(run)
-    bravo = register(run, "bravo", f"Bravo {run.run_id}")
-    charlie = register(run, "charlie", f"Charlie {run.run_id}")
-    second = run.anon.expect(200, "POST", "/api/v1/auth/login", body={"email": charlie.email, "password": charlie.password})
-    run.remember(second["session_token"])
+    bravo = sign_in(run, "bravo", f"Bravo {run.run_id}")
+    charlie = sign_in(run, "charlie", f"Charlie {run.run_id}")
+    second = dev_session(run, charlie.email)
+    check(second["owner"]["id"] == charlie.id, f"a second dev-session for Charlie returned another owner: {second}")
     charlie.tokens.append(second["session_token"])
-    watcher = register(run, "watcher", f"Watcher {run.run_id}")
+    watcher = sign_in(run, "watcher", f"Watcher {run.run_id}")
 
     endpoint = receiver.endpoint("webhook", "admin-retry", [], (500, []))
     luna, _milo, _rocky, _toby, kira = setup_fixtures(run, alpha, bravo, endpoint)
@@ -1158,11 +1188,6 @@ def main():
         "--admin-email",
         default="ci-admin@example.com",
         help="an email listed in the stack's ADMIN_EMAILS (default: %(default)s)",
-    )
-    parser.add_argument(
-        "--admin-password",
-        default=os.environ.get("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD),
-        help="password to register the admin with, or to log in on a re-run (default: $ADMIN_PASSWORD or a CI-only value)",
     )
     parser.add_argument(
         "--receiver-host",

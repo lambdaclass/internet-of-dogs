@@ -20,18 +20,22 @@ Owners without a handle ("-") appear on the community map by pet name only.
 
 With --with-admin it also seeds a platform admin, admin@demo.local
 ("Platform Admin", no pets), for the admin console at /admin. The API makes
-it an admin only when its email is listed in ADMIN_EMAILS (at registration,
-or when the API starts), so start the stack with
-DEMO_MODE=true ADMIN_EMAILS=admin@demo.local. Without --with-admin nothing
-changes: the five owners and ten pets above are all that is seeded.
+it an admin only when its email is listed in ADMIN_EMAILS (when the account
+is created, or when the API starts), so start the stack with
+DEMO_MODE=true DEV_AUTH_ENABLED=true ADMIN_EMAILS=admin@demo.local. Without
+--with-admin nothing changes: the five owners and ten pets above are all that
+is seeded.
 
-Every demo account uses the documented LOCAL DEMO password
-"demo-pet-tracker". Never reuse it anywhere real. Start the API with
-DEMO_MODE=true to get one-click demo logins and the "Switch user" picker in
-the web map; the simulator itself works with or without it.
+Demo accounts have no password. The simulator creates them (or signs in to
+them) through the development sign-in, POST /api/v1/auth/dev-session, so
+start the API with DEMO_MODE=true DEV_AUTH_ENABLED=true (local demo only;
+production refuses both): DEV_AUTH_ENABLED lets the simulator seed and sign
+in, and DEMO_MODE adds the one-click demo logins (POST
+/api/v1/auth/demo-login) and the "Switch user" picker to the web map.
 
-Setup is idempotent: each owner is registered (or logged in if the email is
-taken) and gets the community handle above (set or cleared), existing demo-*
+Setup is idempotent: each owner is created (or signed in to, if the email
+already has an account, which is then left as it is) and gets the community
+handle above (set or cleared), existing demo-*
 collars are reused with a freshly rotated token (or created), the sharing
 settings and one safe zone per pet are enforced, any lost report left by an
 earlier run is cleared, and every pet starts in "normal" tracking mode.
@@ -66,6 +70,7 @@ unless --interval is given) and checks, as each owner:
 Uses only the Python 3 standard library. Exits 0 when every check passes and
 1 on the first failure.
 
+    DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up --build -d   # in backend/
     python3 scripts/simulate_community.py                     # run until Ctrl+C
     python3 scripts/simulate_community.py --interval 0 --verify
     python3 scripts/simulate_community.py --base-url http://localhost:18082 --ticks 60
@@ -96,7 +101,7 @@ from simulate_collar import (  # noqa: E402
     open_listener,
 )
 
-DEMO_PASSWORD = "demo-pet-tracker"
+DEV_SESSION_PATH = "/api/v1/auth/dev-session"
 # Seeded by --with-admin; an admin only while listed in the API's ADMIN_EMAILS.
 ADMIN_EMAIL = "admin@demo.local"
 ADMIN_DISPLAY_NAME = "Platform Admin"
@@ -423,24 +428,30 @@ def note_change(pet):
 # Setup ---------------------------------------------------------------------------
 
 
-def login_owner(anon, spec):
-    """Register the demo owner, or log in when the email is taken, and set
-    (or clear) its community handle."""
-    body = {"email": spec.email, "password": DEMO_PASSWORD, "display_name": spec.display_name}
-    status, payload = anon.request("POST", "/api/v1/auth/register", body=body)
-    if status == 409:
-        status, payload = anon.request(
-            "POST", "/api/v1/auth/login", body={"email": spec.email, "password": DEMO_PASSWORD}
-        )
-        check(
-            status == 200,
-            f"{spec.email} exists but the demo password does not work (HTTP {status}: {payload}). "
-            "Delete that account or reset the database (docker compose down -v) to re-seed it.",
-        )
-        action = "logged in"
-    else:
-        check(status == 201, f"register {spec.email}: expected HTTP 201, got {status}: {payload}")
-        action = "registered"
+def dev_session(anon, email, display_name):
+    """Create (or sign in to) a demo account through the development sign-in
+    and return the 200 payload. A 404 means DEV_AUTH_ENABLED is off."""
+    body = {"email": email, "display_name": display_name}
+    status, payload = anon.request("POST", DEV_SESSION_PATH, body=body)
+    check(
+        status != 404,
+        f"POST {DEV_SESSION_PATH} returned 404: development sign-in is off. Start the API with "
+        "DEMO_MODE=true DEV_AUTH_ENABLED=true (local demo only; production refuses both), e.g. "
+        "`DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up --build -d` in backend/.",
+    )
+    check(status == 200, f"POST {DEV_SESSION_PATH} ({email}): expected HTTP 200, got {status}: {payload}")
+    check(
+        payload["owner"]["email"] == email and payload["session_token"].startswith("pts_"),
+        f"POST {DEV_SESSION_PATH} ({email}): unexpected payload: {payload}",
+    )
+    return payload
+
+
+def sign_in_owner(anon, spec):
+    """Create (or sign in to) the demo owner through the development sign-in
+    and set (or clear) its community handle."""
+    payload = dev_session(anon, spec.email, spec.display_name)
+    action = "signed in"
     token = payload["session_token"]
     owner = Owner(spec=spec, api=Api(anon.base_url, token), id=payload["owner"]["id"])
     if payload["owner"].get("community_handle") != spec.handle:
@@ -534,7 +545,7 @@ def setup(base_url):
     check(health.get("status") == "ok", f"unexpected /health payload: {health}")
     owners = []
     for spec in OWNERS:
-        owner, action = login_owner(anon, spec)
+        owner, action = sign_in_owner(anon, spec)
         listed = owner.api.expect(200, "GET", "/api/v1/devices")["devices"]
         existing = {device["hardware_id"]: device for device in listed}
         notes = []
@@ -550,25 +561,13 @@ def setup(base_url):
 
 
 def ensure_admin(base_url, strict):
-    """Register (or log in to) the demo platform admin and check that the API
-    made it one. The role comes only from ADMIN_EMAILS: with `strict`
-    (--verify) a plain owner fails the run, otherwise it is a warning."""
+    """Create (or sign in to) the demo platform admin through the development
+    sign-in and check that the API made it one. The role comes only from
+    ADMIN_EMAILS (never from the request): with `strict` (--verify) a plain
+    owner fails the run, otherwise it is a warning."""
     anon = Api(base_url)
-    body = {"email": ADMIN_EMAIL, "password": DEMO_PASSWORD, "display_name": ADMIN_DISPLAY_NAME}
-    status, payload = anon.request("POST", "/api/v1/auth/register", body=body)
-    if status == 409:
-        status, payload = anon.request(
-            "POST", "/api/v1/auth/login", body={"email": ADMIN_EMAIL, "password": DEMO_PASSWORD}
-        )
-        check(
-            status == 200,
-            f"{ADMIN_EMAIL} exists but the demo password does not work (HTTP {status}: {payload}). "
-            "Delete that account or reset the database (docker compose down -v) to re-seed it.",
-        )
-        action = "logged in"
-    else:
-        check(status == 201, f"register {ADMIN_EMAIL}: expected HTTP 201, got {status}: {payload}")
-        action = "registered"
+    payload = dev_session(anon, ADMIN_EMAIL, ADMIN_DISPLAY_NAME)
+    action = "signed in"
     role = payload["owner"].get("role")
     admin = Api(base_url, payload["session_token"])
     if role != "admin":
@@ -630,19 +629,20 @@ def sharing_label(spec):
 def print_banner(base_url, verify, with_admin=False):
     log("pet-tracker community demo")
     log("=" * 74)
-    log(f"Open {base_url.rstrip('/')}/ and sign in as any demo owner.")
-    log(f"Password for every demo account (local demo only): {DEMO_PASSWORD}")
+    log(f"Open {base_url.rstrip('/')}/ and pick any demo owner (one-click demo login, DEMO_MODE=true).")
+    log("Demo accounts have no password; the simulator seeds them through POST /api/v1/auth/dev-session.")
     log("")
-    log(f"  {'Login':<22} {'Name':<10} {'Handle':<7} Pets")
+    log(f"  {'Email':<22} {'Name':<10} {'Handle':<7} Pets")
     for spec in OWNERS:
         pets = ", ".join(f"{pet.name} ({sharing_label(pet)})" for pet in spec.pets)
         log(f"  {spec.email:<22} {spec.display_name:<10} {spec.handle or '-':<7} {pets}")
     log("")
-    log("Tip: start the API with DEMO_MODE=true for one-click demo logins and the user switcher.")
+    log("Start the API with DEMO_MODE=true DEV_AUTH_ENABLED=true (local demo only): DEV_AUTH_ENABLED")
+    log("lets this simulator seed the accounts, DEMO_MODE adds one-click demo logins and the user switcher.")
     if with_admin:
         log(
-            f"Admin demo login: {ADMIN_EMAIL} (start with DEMO_MODE=true ADMIN_EMAILS={ADMIN_EMAIL} "
-            f"and open {base_url.rstrip('/')}/admin)"
+            f"Admin demo login: {ADMIN_EMAIL} (start with DEMO_MODE=true DEV_AUTH_ENABLED=true "
+            f"ADMIN_EMAILS={ADMIN_EMAIL} and open {base_url.rstrip('/')}/admin)"
         )
     if verify:
         log("Mode: --verify (bounded run with assertions)")
@@ -1165,7 +1165,8 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__.splitlines()[0],
-        epilog=f"Every demo account uses the local demo password {DEMO_PASSWORD!r}.",
+        epilog="Demo accounts have no password: start the API with DEMO_MODE=true DEV_AUTH_ENABLED=true "
+        "(local demo only) so the simulator can seed them through POST /api/v1/auth/dev-session.",
     )
     parser.add_argument("--base-url", default="http://localhost:8080")
     parser.add_argument(

@@ -5,8 +5,10 @@ Starts a fake receiver (http.server.ThreadingHTTPServer on an ephemeral
 port), registers webhooks and Web Push subscriptions that point at it, raises
 alerts by uploading low-battery telemetry, and checks what the receiver got
 and what GET /api/v1/deliveries reports. Run it against a stack started with
-short retry settings:
+short retry settings and the development sign-in (the owners are created
+through POST /api/v1/auth/dev-session):
 
+    DEV_AUTH_ENABLED=true \\
     DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3 \\
         docker compose up --build -d --wait
     python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \\
@@ -48,7 +50,7 @@ id as the idempotency key on every attempt of every channel.
    webhooks, subscriptions or deliveries. Webhook listings never include the
    secret; rotating it returns a new one once; deleting works once.
 
-Every run registers fresh owners, so it can be repeated against the same
+Every run signs in fresh owners (unique emails), so it can be repeated against the same
 database. Uses only the Python 3 standard library (3.9+). Exits 0 when every
 check passes and 1 on the first failure.
 """
@@ -499,14 +501,19 @@ class Owner:
         self.subscription = None
 
 
-def register_owner(anon, label):
+def sign_in_owner(anon, label):
+    """A fresh owner (a unique email) through the development sign-in."""
     suffix = secrets.token_hex(6)
-    body = {
-        "email": f"deliveries-{label.lower()}-{suffix}@example.com",
-        "password": secrets.token_urlsafe(24),
-        "display_name": f"Deliveries {label}",
-    }
-    payload = anon.expect(201, "POST", "/api/v1/auth/register", body=body)
+    path = "/api/v1/auth/dev-session"
+    body = {"email": f"deliveries-{label.lower()}-{suffix}@example.com", "display_name": f"Deliveries {label}"}
+    status, payload = anon.request("POST", path, body=body)
+    check(
+        status != 404,
+        f"POST {path} returned 404: development sign-in is off. Start the API with "
+        "DEV_AUTH_ENABLED=true (development only; production refuses it).",
+    )
+    check(status == 200, f"POST {path}: expected HTTP 200, got {status}: {payload}")
+    check(payload["owner"]["email"] == body["email"], f"POST {path}: unexpected owner: {payload}")
     return Owner(label, Api(anon.base_url, payload["session_token"]), payload["owner"]["id"])
 
 
@@ -669,9 +676,9 @@ def scenarios(args, base_url, receiver):
     status, _ = anon.request("GET", "/api/v1/deliveries")
     check(status == 401, f"unauthenticated GET /api/v1/deliveries: expected 401, got {status}")
 
-    owner_a = register_owner(anon, "A")
-    owner_b = register_owner(anon, "B")
-    log(f"Registered Owner A ({owner_a.id}) and Owner B ({owner_b.id})")
+    owner_a = sign_in_owner(anon, "A")
+    owner_b = sign_in_owner(anon, "B")
+    log(f"Signed in Owner A ({owner_a.id}) and Owner B ({owner_b.id}) through POST /api/v1/auth/dev-session")
 
     vapid = owner_a.api.expect(200, "GET", "/api/v1/push/vapid-public-key")
     vapid_key = vapid.get("public_key", "")

@@ -591,6 +591,19 @@ body.admin-page.has-drawer {
   color: var(--live);
 }
 
+/* Sign-in providers of a member (Google, Apple), in each brand's colours. */
+.pill--provider {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.pill--apple {
+  border-color: #000;
+  background: #000;
+  color: #fff;
+}
+
 /* Tables -------------------------------------------------------------------------- */
 
 .admin-table-wrap {
@@ -1039,6 +1052,40 @@ body.admin-page.has-drawer {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+
+.identity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.identity__email {
+  color: var(--text-2);
+  font-size: 0.78rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.identity__meta {
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.identity__meta--warning {
+  color: var(--warning);
 }
 
 .drawer-list {

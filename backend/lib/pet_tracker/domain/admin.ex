@@ -8,7 +8,10 @@ defmodule PetTracker.Domain.Admin do
   `PetTracker.DB.Admin`; each serializer picks its fields explicitly, so no
   secret (`owners.password_hash`, `owner_sessions.token_hash`,
   `devices.token_hash`, `webhooks.secret`, `push_subscriptions.auth`) can
-  ever reach an admin response, even if a row carried one.
+  ever reach an admin response, even if a row carried one. Neither can a
+  linked identity's provider subject (`owner_identities.provider_subject`):
+  admins see which providers a member signs in with, not the member's
+  account id at Google or Apple.
 
   ## Operational status
 
@@ -481,8 +484,9 @@ defmodule PetTracker.Domain.Admin do
 
   @doc """
   `GET /api/v1/admin/owners/:id`: the summary fields, session and alert
-  channel counts (never the tokens, secrets or keys themselves), and every
-  device of the owner.
+  channel counts (never the tokens, secrets or keys themselves), the
+  linked sign-in identities (`identity_to_json/1`; empty for an account
+  without Google or Apple sign-in), and every device of the owner.
   """
   @spec owner_detail_to_json(map()) :: Jason.OrderedObject.t()
   def owner_detail_to_json(detail) do
@@ -493,10 +497,33 @@ defmodule PetTracker.Domain.Admin do
           {"webhooks_count", detail.webhooks_count},
           {"active_webhooks_count", detail.active_webhooks_count},
           {"push_subscriptions_count", detail.push_subscriptions_count},
+          {"identities", Enum.map(detail.identities, &identity_to_json/1)},
           {"devices", Enum.map(detail.devices, &device_summary_to_json/1)}
         ]
     )
   end
+
+  @doc """
+  A Google or Apple identity linked to an owner, as the member detail lists
+  it: the provider (`google` or `apple`), the email the provider last
+  asserted (`null` if it never sent one; for Apple it may be a Private
+  Relay address that differs from the account's email), whether the
+  provider verified it, and when it was linked. Never the provider's
+  subject (`sub`), which identifies the member at the provider and is not
+  needed for support.
+  """
+  @spec identity_to_json(map()) :: Jason.OrderedObject.t()
+  def identity_to_json(identity) do
+    Jason.OrderedObject.new([
+      {"provider", provider_to_string(identity.provider)},
+      {"email", identity.email},
+      {"email_verified", identity.email_verified},
+      {"created_at", Time.to_rfc3339(identity.created_at)}
+    ])
+  end
+
+  defp provider_to_string(:google), do: "google"
+  defp provider_to_string(:apple), do: "apple"
 
   @doc """
   A row of `GET /api/v1/admin/devices`. `is_lost` is whether the lost report

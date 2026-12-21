@@ -2447,34 +2447,116 @@ input:disabled {
   line-height: 1.45;
 }
 
-.auth-tabs {
+/* Sign in with Google / Apple: each provider's own button style (Google's
+   white button with a grey outline and its four-colour mark, Apple's black
+   button with the white logo), one per row, at least 44 px high. */
+
+.auth-providers {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  margin-bottom: 16px;
-  padding: 4px;
-  border-radius: var(--radius);
-  background: var(--neutral-bg);
+  gap: 10px;
 }
 
-.auth-tabs [role="tab"] {
-  min-height: 36px;
-  border: none;
+.oauth-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 46px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.25;
+  text-align: center;
+  text-decoration: none;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+.oauth-btn__icon {
+  position: absolute;
+  top: 50%;
+  left: 14px;
+  display: grid;
+  place-items: center;
+  transform: translateY(-50%);
+}
+
+.oauth-btn:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.oauth-btn--google {
+  border-color: #747775;
+  background: #fff;
+  color: #1f1f1f;
+}
+
+.oauth-btn--google:hover:not([aria-disabled="true"]) {
+  background: #f8fafd;
+  box-shadow:
+    0 1px 2px rgb(60 64 67 / 0.3),
+    0 1px 3px 1px rgb(60 64 67 / 0.15);
+}
+
+.oauth-btn--apple {
+  border-color: #000;
+  background: #000;
+  color: #fff;
+}
+
+.oauth-btn--apple:hover:not([aria-disabled="true"]) {
+  background: #1f1f1f;
+  box-shadow: var(--shadow);
+}
+
+.oauth-btn:active:not([aria-disabled="true"]) {
+  box-shadow: none;
+}
+
+/* While a demo login runs: visibly off, and auth.js ignores clicks. */
+.oauth-btn[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+@media (forced-colors: active) {
+  .oauth-btn {
+    border-color: ButtonText;
+  }
+}
+
+/* Shown instead of the buttons when the server has no provider configured. */
+.auth-providers-empty {
+  padding: 12px 14px;
+  border: 1px dashed var(--border-strong);
   border-radius: var(--radius-sm);
-  background: transparent;
+  background: var(--surface-2);
   color: var(--neutral);
-  font-size: 0.86rem;
-  font-weight: 650;
+  font-size: 0.8rem;
+  line-height: 1.5;
 }
 
-.auth-tabs [role="tab"][aria-selected="true"] {
-  background: var(--surface);
+.auth-providers-empty p {
+  margin: 0;
+}
+
+.auth-providers-empty p + p {
+  margin-top: 6px;
+}
+
+.auth-providers-empty__title {
   color: var(--text);
-  box-shadow: var(--shadow-sm);
+  font-weight: 700;
 }
 
-.auth-form .btn--block {
-  margin-top: 4px;
+.auth-providers-empty code {
+  overflow-wrap: anywhere;
 }
 
 .input-hint {

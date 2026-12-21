@@ -79,6 +79,29 @@ pass it as --public-base-url.
    ADMIN_EMAILS) and return_to=/admin redirects to /admin with an admin
    account (GET /api/v1/admin/overview is 200); another email gets an
    owner. (Runs right after 1: check 6 looks accounts up as this admin.)
+10. Linked identities in the admin member detail. GET
+   /api/v1/admin/owners/:id lists exactly the identities of a Google-only
+   owner, an Apple-only Private Relay owner and the Google + Apple owner
+   linked by verified email (oldest first: provider, email, email_verified,
+   created_at), and never the provider subject.
+11. Demo login. POST /api/v1/auth/demo-login answers 405 (allow: POST) to
+   other methods. Without DEMO_MODE it is 404 for every email, with no
+   session. With DEMO_MODE=true (start the API with it to run this part):
+   a cross-origin Origin is 403; any email but @demo.local (the OAuth
+   owners, the admin) is 403; an unknown @demo.local email is 404 and
+   creates no account; a passwordless @demo.local account (created through
+   Google sign-in), a @demo.local account with a password, and a seeded
+   demo account if any (scripts/simulate_community.py) sign in with 200,
+   a session token and an HttpOnly pt_session cookie that /api/v1/auth/me
+   accepts, the email being normalised first.
+12. Sign-in UI contract, from the live server: / and /admin carry the
+   strict Content-Security-Policy, the Google / Apple button containers
+   and no password field, login or registration form, inline script or
+   inline event handler; the frontend modules use no HTML sink
+   (innerHTML, outerHTML, insertAdjacentHTML, document.write) and never
+   reference the demo password or the password login and registration
+   routes; the sign-in links the UI builds (return_to / and /admin) are
+   accepted by /start.
 
 Forced JWK Set refreshes are rate-limited (one per provider per 10 s), so
 leave about 10 s between runs against the same API. Every other account is
@@ -121,6 +144,32 @@ DEFAULT_APPLE_CLIENT_ID = "com.example.pettracker.verify"
 DEFAULT_APPLE_TEAM_ID = "VRFYTEAM01"
 DEFAULT_APPLE_KEY_ID = "VRFYKEY001"
 DEFAULT_ADMIN_EMAIL = "ci-oauth-admin@example.com"
+DEMO_EMAIL_SUFFIX = "@demo.local"
+DEMO_LOGIN = "/api/v1/auth/demo-login"
+IDENTITY_KEYS = {"provider", "email", "email_verified", "created_at"}
+RFC3339_UTC = re.compile(r"\A(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z\Z")
+# The Content-Security-Policy of index.html and admin.html.
+STRICT_CSP = (
+    "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; "
+    "img-src 'self' data: https://unpkg.com https://tile.openstreetmap.org; connect-src 'self' ws: wss:; "
+    "manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+)
+# Every frontend module under /static.
+STATIC_MODULES = [
+    "app.js",
+    "auth.js",
+    "api.js",
+    "dom.js",
+    "admin.js",
+    "admin-api.js",
+    "community.js",
+    "format.js",
+    "history.js",
+    "notify.js",
+    "polygon.js",
+    "zone-editor.js",
+]
+HTML_SINKS = ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"]
 
 CALLBACK = {
     "google": "/api/v1/auth/oauth/google/callback",
@@ -1028,9 +1077,230 @@ def check_admin_bootstrap(run):
     check(overview.status == 200, f"GET /api/v1/admin/overview as the OAuth admin: {overview.status}")
     ok(f"{email} (in ADMIN_EMAILS) -> 302 to /admin, role admin, /api/v1/admin/overview 200")
 
-    response, _, _ = run.sign_in("google", Identity(run.sub("plain"), run.email("plain"), True))
-    check(run.me(run.expect_signed_in("plain", response, "google"))["role"] == "owner", "a non-listed email")
+    run.plain_email = run.email("plain")
+    run.plain_sub = run.sub("plain")
+    response, _, _ = run.sign_in("google", Identity(run.plain_sub, run.plain_email, True))
+    plain = run.me(run.expect_signed_in("plain", response, "google"))
+    check(plain["role"] == "owner", "a non-listed email")
+    run.plain_owner_id = plain["id"]
     ok("an email not in ADMIN_EMAILS -> role owner")
+
+
+def utc_instant(value):
+    """An RFC 3339 UTC timestamp as a sortable (seconds, microseconds) pair."""
+    match = RFC3339_UTC.match(value) if isinstance(value, str) else None
+    check(match is not None, f"not an RFC 3339 UTC timestamp: {value!r}")
+    fraction = (match.group(2) or "").ljust(6, "0")[:6]
+    return match.group(1), int(fraction)
+
+
+def admin_get(run, path):
+    response = run.api("GET", path, {"Authorization": "Bearer " + run.admin_token})
+    check(response.status == 200, f"GET {path} as the admin: {response.status} {response.body[:200]!r}")
+    check(response.header("Cache-Control") == "no-store", f"GET {path} must be no-store")
+    return response
+
+
+def check_identities(run):
+    step("10. Admin member detail: linked Google / Apple identities, never the subject")
+    relay_email = run.relay_identity[1]
+    for label, owner_id, email, expected, subjects in [
+        ("Google-only", run.plain_owner_id, run.plain_email, [("google", run.plain_email)], [run.plain_sub]),
+        ("Apple-only (Private Relay)", run.relay_owner_id, relay_email, [("apple", relay_email)], [run.relay_sub]),
+        (
+            "Google + Apple (linked by verified email)",
+            run.google_owner_id,
+            run.google_email,
+            [("google", run.google_email), ("apple", run.google_email)],
+            [run.google_sub, run.apple_link_sub],
+        ),
+    ]:
+        response = admin_get(run, f"/api/v1/admin/owners/{owner_id}")
+        detail = response.json()
+        check(detail.get("id") == owner_id and detail.get("email") == email, f"{label}: {detail}")
+        identities = detail.get("identities")
+        check(isinstance(identities, list), f"{label}: no identities list in {sorted(detail)}")
+        got = [(identity.get("provider"), identity.get("email")) for identity in identities]
+        check(got == expected, f"{label}: identities {got}, expected {expected}")
+        for identity in identities:
+            check(set(identity) == IDENTITY_KEYS, f"{label}: identity fields {sorted(identity)}")
+            check(identity["email_verified"] is True, f"{label}: the provider verified the email: {identity}")
+        instants = [utc_instant(identity["created_at"]) for identity in identities]
+        check(instants == sorted(instants), f"{label}: identities must be oldest first: {identities}")
+        body = response.body.decode("utf-8")
+        for subject in subjects:
+            check(subject not in body, f"{label}: a provider subject leaked into the admin response")
+        check("subject" not in body, f"{label}: the admin response names a subject field")
+        ok(f"{label}: identities {[provider for provider, _ in got]}, verified, oldest first, no subject")
+
+
+def demo_login(run, email, headers=None):
+    all_headers = {"Content-Type": "application/json"}
+    all_headers.update(headers or {})
+    return run.api("POST", DEMO_LOGIN, all_headers, json.dumps({"email": email}))
+
+
+def expect_demo_refused(label, response, status, message):
+    check(
+        response.status == status and response.json() == {"error": message},
+        f"{label}: expected {status} {message!r}, got {response.status} {response.body[:200]!r}",
+    )
+    check(response.header("Cache-Control") == "no-store", f"{label}: must be no-store")
+    check(response.session_token() is None, f"{label}: must not set pt_session")
+
+
+def expect_demo_signed_in(run, label, response, owner_id):
+    """200 with the owner and a session token that is also the HttpOnly cookie."""
+    check(response.status == 200, f"{label}: expected 200, got {response.status} {response.body[:200]!r}")
+    check(response.header("Cache-Control") == "no-store", f"{label}: must be no-store")
+    payload = response.json()
+    check(set(payload) == {"owner", "session_token"}, f"{label}: payload {sorted(payload)}")
+    check(payload["owner"]["id"] == owner_id, f"{label}: signed in to {payload['owner']}, expected {owner_id}")
+    token = response.session_token()
+    check(token is not None and SESSION_TOKEN.match(token), f"{label}: no pt_session cookie")
+    check(payload["session_token"] == token, f"{label}: the body and cookie tokens differ")
+    cookie = response.cookies()["pt_session"]
+    for attribute in ("HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=604800"):
+        check(attribute in cookie.split("; "), f"{label}: pt_session cookie lacks {attribute}: {cookie}")
+    me = run.api("GET", "/api/v1/auth/me", {"Cookie": "pt_session=" + token})
+    check(me.status == 200 and me.json()["owner"]["id"] == owner_id, f"{label}: the cookie session: {me.status}")
+    return token
+
+
+def check_demo_login(run):
+    demo_mode = run.api("GET", "/api/v1/auth/providers").json().get("demo_mode") is True
+    step(f"11. POST {DEMO_LOGIN} (DEMO_MODE {'on' if demo_mode else 'off'})")
+    for method in ("GET", "PUT", "PATCH", "DELETE"):
+        response = run.api(method, DEMO_LOGIN)
+        check(
+            response.status == 405 and response.header("Allow") == "POST",
+            f"{method} {DEMO_LOGIN}: expected 405 allow POST, got {response.status} {response.headers}",
+        )
+    ok("other methods -> 405 allow: POST")
+
+    demo_email = f"oauth-demo-{run.run_id}{DEMO_EMAIL_SUFFIX}"
+    if not demo_mode:
+        for email in [demo_email, "sofia@demo.local", run.google_email, run.args.admin_email]:
+            expect_demo_refused(f"demo login of {email} without DEMO_MODE", demo_login(run, email), 404, "Not found")
+        ok("without DEMO_MODE -> 404 Not found for every email, no session (DEMO_MODE=true runs the rest)")
+        return
+
+    response = demo_login(run, demo_email, {"Origin": "https://evil.example"})
+    expect_demo_refused("cross-origin demo login", response, 403, "Cross-origin request rejected")
+    ok("a cross-origin Origin -> 403, no session")
+
+    for email in [
+        run.google_email,
+        run.relay_identity[1],
+        run.args.admin_email,
+        run.google_email.upper(),
+        f"oauth-demo-{run.run_id}@demo.local.evil.example",
+    ]:
+        response = demo_login(run, email)
+        expect_demo_refused(f"demo login of {email}", response, 403, "Demo login is only allowed for @demo.local accounts")
+    ok("real accounts (Google, Apple relay, the admin) and look-alike domains -> 403, no session")
+
+    expect_demo_refused("unknown demo account", demo_login(run, demo_email), 404, "Demo account not found")
+    check(owners_matching(run, demo_email) == 0, "demo login must never create an account")
+    ok("an unknown @demo.local email -> 404 Demo account not found, no account created")
+
+    # A passwordless @demo.local account: created through Google sign-in.
+    response, _, _ = run.sign_in("google", Identity(run.sub("demo"), demo_email, True, {"name": "Demo Passwordless"}))
+    passwordless = run.me(run.expect_signed_in("Google sign-in of a demo email", response, "google"))
+    response = run.api(
+        "POST",
+        "/api/v1/auth/login",
+        {"Content-Type": "application/json"},
+        json.dumps({"email": demo_email, "password": "demo-pet-tracker"}),
+    )
+    check(response.status == 401, f"the passwordless demo account must refuse password logins: {response.status}")
+    for variant in [demo_email, "  " + demo_email.upper() + " "]:
+        expect_demo_signed_in(run, f"demo login of {variant!r}", demo_login(run, variant), passwordless["id"])
+    origin = run.base_url
+    response = demo_login(run, demo_email, {"Origin": origin})
+    expect_demo_signed_in(run, f"same-origin demo login ({origin})", response, passwordless["id"])
+    ok("a passwordless @demo.local account -> 200, owner + session token + HttpOnly pt_session (email normalised)")
+
+    # A @demo.local account with a password (registration is removed in PR 3).
+    password_email = f"oauth-demo-pw-{run.run_id}{DEMO_EMAIL_SUFFIX}"
+    body = {"email": password_email, "password": secrets.token_urlsafe(18), "display_name": "Demo Password"}
+    response = run.api("POST", "/api/v1/auth/register", {"Content-Type": "application/json"}, json.dumps(body))
+    check(response.status == 201, f"register {password_email}: {response.status} {response.body[:200]!r}")
+    registered = response.json()["owner"]
+    expect_demo_signed_in(run, "demo login of an account with a password", demo_login(run, password_email), registered["id"])
+    ok("a @demo.local account with a password -> 200 without it")
+
+    # Accounts this script made (in this or earlier runs) are not seeded ones.
+    accounts = run.api("GET", "/api/v1/auth/demo-accounts").json().get("accounts", [])
+    seeded = [account for account in accounts if not account.get("email", "").startswith("oauth-demo-")]
+    if seeded:
+        email = seeded[0]["email"]
+        expect_demo_signed_in(run, f"demo login of seeded {email}", demo_login(run, email), owner_id_by_email(run, email))
+        ok(f"a seeded demo account ({email}) -> 200")
+    else:
+        log("    ..  no seeded demo account (run scripts/simulate_community.py to check one too)")
+
+
+def owner_id_by_email(run, email):
+    response = admin_get(run, "/api/v1/admin/owners?q=" + urllib.parse.quote(email))
+    matches = [owner for owner in response.json()["owners"] if owner["email"] == email]
+    check(len(matches) == 1, f"admin owner search for {email}: {matches}")
+    return matches[0]["id"]
+
+
+def check_static_ui(run):
+    step("12. Sign-in UI: Google, Apple and demo only; no password forms, no HTML sinks, strict CSP")
+    for path, present, absent in [
+        (
+            "/",
+            ["auth-providers", "auth-providers-empty", "auth-error", "auth-demo"],
+            ["auth-login", "auth-register", "auth-tab-login", "auth-tab-register", "login-password", "register-password"],
+        ),
+        (
+            "/admin",
+            ["gate-providers", "gate-providers-empty", "gate-error", "gate-demo"],
+            ["gate-login", "gate-email", "gate-password", "gate-submit"],
+        ),
+    ]:
+        response = run.api("GET", path)
+        check(response.status == 200, f"GET {path}: {response.status}")
+        check(response.header("Content-Type") == "text/html; charset=utf-8", f"GET {path}: {response.headers}")
+        page = response.body.decode("utf-8")
+        policies = re.findall(r'http-equiv="Content-Security-Policy"\s+content="([^"]*)"', page)
+        check(policies == [STRICT_CSP], f"GET {path}: Content-Security-Policy {policies}")
+        for element in present:
+            check(f'id="{element}"' in page, f"GET {path}: no #{element}")
+        for element in absent:
+            check(f'id="{element}"' not in page, f"GET {path}: #{element} is still there")
+        check(not re.search(r"type\s*=\s*\"?password", page, re.IGNORECASE), f"GET {path}: a password field")
+        check("demo-pet-tracker" not in page, f"GET {path}: mentions the demo password")
+        check(not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", page, re.IGNORECASE), f"GET {path}: an inline script")
+        check(not re.search(r"\son[a-z]+\s*=", page, re.IGNORECASE), f"GET {path}: an inline event handler")
+    ok("/ and /admin: strict CSP, provider containers, no password field, no inline script or handler")
+
+    for name in STATIC_MODULES:
+        path = "/static/" + name
+        response = run.api("GET", path)
+        check(response.status == 200, f"GET {path}: {response.status}")
+        check(response.header("Content-Type") == "text/javascript; charset=utf-8", f"GET {path}: {response.headers}")
+        source = response.body.decode("utf-8")
+        for sink in HTML_SINKS:
+            check(sink not in source, f"{path} uses {sink}")
+        for needle in ["DEMO_PASSWORD", "demo-pet-tracker", "/api/v1/auth/login", "/api/v1/auth/register"]:
+            check(needle not in source, f"{path} still references {needle}")
+        if name == "auth.js":
+            check("/api/v1/auth/oauth/" in source, "auth.js must link to the OAuth start route")
+        if name in ("api.js", "admin-api.js"):
+            check(DEMO_LOGIN in source, f"{name} must sign in to demo accounts with {DEMO_LOGIN}")
+    ok(f"{len(STATIC_MODULES)} modules: no HTML sink, no demo password, no password login or registration call")
+
+    # The links auth.js builds: encodeURIComponent(return_to).
+    for provider in ("google", "apple"):
+        for return_to in ("/", "/admin"):
+            path = f"/api/v1/auth/oauth/{provider}/start?return_to=" + urllib.parse.quote(return_to, safe="")
+            response = run.api("GET", path)
+            check(response.status == 302, f"GET {path} (as the UI links it): {response.status} {response.body[:200]!r}")
+    ok("the UI's sign-in links (google/apple, return_to / and /admin) -> 302 to the provider")
 
 
 def scenarios(run):
@@ -1050,6 +1320,9 @@ def scenarios(run):
     check_unverified(run)
     check_replay_and_tampering(run)
     check_key_rotation(run)
+    check_identities(run)
+    check_demo_login(run)
+    check_static_ui(run)
     for name, provider in run.idp.providers.items():
         check(not provider.token_failures, f"{name} token endpoint failures: {provider.token_failures}")
     log("All Sign in with Google / Apple checks passed.")

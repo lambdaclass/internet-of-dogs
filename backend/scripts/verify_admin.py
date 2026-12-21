@@ -652,7 +652,9 @@ def check_owner_listing(run, admin, alpha, bravo, charlie, watcher):
         and detail["device_count"] == 4
         and detail["webhooks_count"] == 0
         and detail["push_subscriptions_count"] == 0
-        and detail["latest_session_expires_at"] is not None,
+        and detail["latest_session_expires_at"] is not None
+        # Registered with a password: no Google or Apple identity linked.
+        and detail["identities"] == [],
         f"unexpected Alpha detail: {detail}",
     )
     names = {device["name"] for device in detail["devices"]}
@@ -662,7 +664,10 @@ def check_owner_listing(run, admin, alpha, bravo, charlie, watcher):
     check(b["webhooks_count"] == 1 and b["active_webhooks_count"] == 1 and len(b["devices"]) == 1, f"Bravo: {b}")
     admin.api.expect_error(404, "GET", f"{ADMIN}/owners/{'0' * 8}-0000-4000-8000-{'0' * 12}", "Owner not found")
     admin.api.expect_error(400, "GET", f"{ADMIN}/owners/not-a-uuid", "Owner id must be a valid UUID")
-    ok("Alpha: 4 pets, no webhooks; Bravo: 1 webhook (counted, never shown); unknown -> 404, malformed -> 400")
+    ok(
+        "Alpha: 4 pets, no webhooks, no linked identities; Bravo: 1 webhook (counted, never shown); "
+        "unknown -> 404, malformed -> 400"
+    )
 
 
 def check_device_listing(run, admin, alpha, bravo):

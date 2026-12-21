@@ -4,9 +4,12 @@
 // and rejects with an ApiError carrying the HTTP status and the server's
 // `{"error": "..."}` message when there is one.
 //
-// The owner session travels in the `pt_session` cookie (HttpOnly, set by
-// login and register), so requests are sent with same-origin credentials and
-// the session token itself is never handled by this code.
+// The owner session travels in the `pt_session` cookie (HttpOnly). Browsers
+// get it from Sign in with Google / Apple, which is a page navigation through
+// `/api/v1/auth/oauth/:provider/start` and the server's callback (see
+// auth.js), not a call of this client, or from `demoLogin` in DEMO_MODE.
+// Requests are sent with same-origin credentials and the session token
+// itself is never handled by this code.
 
 export class ApiError extends Error {
   constructor(status, message, path) {
@@ -82,12 +85,16 @@ export const api = {
    * the same `{owner, demo_mode}` shape as `me()`.
    */
   patchMe: (patch) => request("PATCH", "/api/v1/auth/me", patch),
-  login: (email, password) => request("POST", "/api/v1/auth/login", { email, password }),
-  register: (email, password, displayName) =>
-    request("POST", "/api/v1/auth/register", { email, password, display_name: displayName }),
   logout: () => request("POST", "/api/v1/auth/logout"),
+  /** `{providers, demo_mode, dev_auth_enabled}`: the configured sign-in providers. */
+  providers: () => request("GET", "/api/v1/auth/providers"),
   /** 200 only while the server runs with DEMO_MODE=true, 404 otherwise. */
   demoAccounts: () => request("GET", "/api/v1/auth/demo-accounts"),
+  /**
+   * DEMO_MODE only: sign in to a seeded `@demo.local` account by email, without
+   * a password. Resolves with `{owner, session_token}`; the server sets the cookie.
+   */
+  demoLogin: (email) => request("POST", "/api/v1/auth/demo-login", { email }),
 
   // Devices
   listDevices: () => request("GET", "/api/v1/devices"),

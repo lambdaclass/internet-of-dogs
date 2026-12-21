@@ -11,8 +11,10 @@ defmodule PetTrackerWeb.Router do
 
   Public routes: `/`, `/admin` (the admin console page; its data comes
   from the admin routes), `/static/*`, `/health`, `/api/v1/auth/register`,
-  `/api/v1/auth/login`, `/api/v1/auth/demo-accounts` (`404` unless
-  `DEMO_MODE` is on), Sign in with Google and Apple
+  `/api/v1/auth/login`, `/api/v1/auth/demo-accounts` and
+  `/api/v1/auth/demo-login` (both `404` unless `DEMO_MODE` is on; the demo
+  login only signs in to existing `@demo.local` accounts, without a
+  password), Sign in with Google and Apple
   (`/api/v1/auth/providers` and `/api/v1/auth/oauth/*`, every response
   `cache-control: no-store`, `PetTrackerWeb.OAuthController`), and the
   collar telemetry endpoints (authenticated by the collar's own `ptk_`
@@ -85,6 +87,11 @@ defmodule PetTrackerWeb.Router do
 
   match :*, "/api/v1/auth/demo-accounts", ErrorController, :method_not_allowed,
     assigns: %{allow: "GET"}
+
+  post "/api/v1/auth/demo-login", AuthController, :demo_login
+
+  match :*, "/api/v1/auth/demo-login", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
 
   # Sign in with Google and Apple (every response no-store).
   get "/api/v1/auth/providers", OAuthController, :providers

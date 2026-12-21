@@ -13,7 +13,7 @@
 // API is ever parsed as markup or passed to Leaflet as an HTML string.
 
 import { api, onUnauthorized } from "./api.js";
-import { createAuth, DEMO_PASSWORD, isDemoEmail } from "./auth.js";
+import { consumeAuthError, createAuth, isDemoEmail } from "./auth.js";
 import { createCommunity, ownerHandle } from "./community.js";
 import { copyText, h, hydrateIcons, icon, randomHex } from "./dom.js";
 import * as fmt from "./format.js";
@@ -393,18 +393,9 @@ const auth = createAuth({
   api,
   elements: {
     screen: $("auth-screen"),
-    tabLogin: $("auth-tab-login"),
-    tabRegister: $("auth-tab-register"),
     error: $("auth-error"),
-    loginForm: $("auth-login"),
-    loginEmail: $("login-email"),
-    loginPassword: $("login-password"),
-    loginSubmit: $("login-submit"),
-    registerForm: $("auth-register"),
-    registerName: $("register-name"),
-    registerEmail: $("register-email"),
-    registerPassword: $("register-password"),
-    registerSubmit: $("register-submit"),
+    providers: $("auth-providers"),
+    providersEmpty: $("auth-providers-empty"),
     demo: $("auth-demo"),
     demoList: $("auth-demo-list"),
     demoEmpty: $("auth-demo-empty"),
@@ -1921,28 +1912,39 @@ function shellArg(value) {
   return /^[A-Za-z0-9._:/=@+-]+$/.test(text) ? text : `'${text.replace(/'/g, "'\\''")}'`;
 }
 
-/** The simulator drives an existing device as its owner, so it signs in too. */
+/**
+ * The simulator drives an existing device as its owner, so it needs a session
+ * of that owner. Never echo a session token: the shell expands the variable.
+ */
 function simulatorCommand(deviceId, token) {
   const parts = [
     "python3 scripts/simulate_collar.py",
     `--device-id ${shellArg(deviceId)}`,
     `--device-token ${shellArg(token)}`,
+    '--session-token "$PET_TRACKER_SESSION"',
+    "--interval 1",
   ];
-  const email = state.owner?.email;
-  if (email) {
-    parts.push(`--owner-email ${shellArg(email)}`);
-    // Never echo a real password: the shell expands the variable.
-    parts.push(`--owner-password ${isDemoEmail(email) ? DEMO_PASSWORD : '"$PET_TRACKER_PASSWORD"'}`);
-  }
-  parts.push("--interval 1");
   if (location.origin !== DEFAULT_SIMULATOR_ORIGIN) parts.push(`--base-url ${shellArg(location.origin)}`);
   return parts.join(" ");
 }
 
+/** How to set PET_TRACKER_SESSION: a demo login for demo accounts, else the browser's cookie. */
 function simulatorNote() {
   const email = state.owner?.email;
-  if (!email || isDemoEmail(email)) return null;
-  return "Set PET_TRACKER_PASSWORD to your account password first (e.g. read -s PET_TRACKER_PASSWORD; export PET_TRACKER_PASSWORD).";
+  if (state.demoMode && isDemoEmail(email)) {
+    const login = [
+      "curl -s -X POST -H 'Content-Type: application/json'",
+      `-d ${shellArg(JSON.stringify({ email }))}`,
+      shellArg(`${location.origin}/api/v1/auth/demo-login`),
+      `| python3 -c 'import json,sys; print(json.load(sys.stdin)["session_token"])'`,
+    ].join(" ");
+    return `Set PET_TRACKER_SESSION to a session of this demo account first: export PET_TRACKER_SESSION="$(${login})"`;
+  }
+  return (
+    "Set PET_TRACKER_SESSION to your session token first: copy the value of this site's pt_session cookie " +
+    "(browser developer tools, Application > Cookies), then run read -s PET_TRACKER_SESSION; export PET_TRACKER_SESSION. " +
+    "It signs in as you: never share it."
+  );
 }
 
 function resetCopyButton(button, label) {
@@ -3046,16 +3048,12 @@ async function switchUser(email) {
   setConnection("connecting", `Switching to ${name}...`);
   try {
     await api.logout().catch(() => {});
-    await api.login(email, DEMO_PASSWORD);
+    await api.demoLogin(email);
     await startSession();
     showToast(`Signed in as ${state.owner.display_name}.`, { tone: "success" });
   } catch (error) {
     auth.renderAccount(null, { demoMode: false });
-    showSignIn(
-      error.status === 401
-        ? `Could not sign in as ${name} with the demo password.`
-        : `Could not switch to ${name}: ${error.message}`,
-    );
+    showSignIn(`Could not switch to ${name}: ${error.message}`);
   } finally {
     state.switching = false;
     auth.setAccountBusy(false);
@@ -3090,18 +3088,33 @@ onUnauthorized(() => verifySession());
 
 let bootTimer = null;
 
+/**
+ * Why the last Google / Apple sign-in failed (the callback's `?auth_error=`),
+ * until it has been shown once.
+ */
+let pendingAuthError = null;
+
 /** Resume the session of the current cookie, or show the sign-in screen. */
 async function boot() {
   clearTimeout(bootTimer);
+  // Take `?auth_error=` out of the address bar right away, signed in or not.
+  pendingAuthError = consumeAuthError() ?? pendingAuthError;
   if (state.owner) return;
   try {
     await startSession();
+    if (pendingAuthError) {
+      // A failed attempt to sign in again: the existing session is still valid.
+      showToast(`${pendingAuthError} You are still signed in as ${state.owner.display_name}.`, { tone: "warning" });
+      pendingAuthError = null;
+    }
   } catch (error) {
     if (state.owner) return;
     if (error.status === 401) {
-      showSignIn();
+      showSignIn(pendingAuthError);
+      pendingAuthError = null;
     } else {
-      showSignIn(`Cannot reach the server (${error.message}). Retrying...`);
+      const unreachable = `Cannot reach the server (${error.message}). Retrying...`;
+      showSignIn(pendingAuthError ? `${pendingAuthError} ${unreachable}` : unreachable);
       bootTimer = setTimeout(boot, SESSION_RETRY_MS);
     }
   }

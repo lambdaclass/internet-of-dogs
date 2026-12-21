@@ -6,8 +6,10 @@
 // AdminApiError carrying the HTTP status and the server's
 // `{"error": "..."}` message.
 //
-// The session travels in the HttpOnly `pt_session` cookie, so requests use
-// same-origin credentials and no token is ever handled here. The server
+// The session travels in the HttpOnly `pt_session` cookie, set by Sign in with
+// Google / Apple (a page navigation, see auth.js) or by `demoLogin` in
+// DEMO_MODE, so requests use same-origin credentials and no token is ever
+// handled here. The server
 // checks the admin role on every admin request (401 without a session, 403
 // for an owner who is not an admin) and rejects cross-origin cookie writes,
 // so this client holds no authorization logic of its own.
@@ -95,11 +97,16 @@ export const adminApi = {
   // Session -----------------------------------------------------------------
   /** `{owner, demo_mode}`; `owner.role` is `"admin"` for platform admins. */
   me: () => request("GET", "/api/v1/auth/me"),
-  /** `{owner, session_token}`; the server also sets the session cookie. */
-  login: (email, password) => request("POST", "/api/v1/auth/login", { body: { email, password } }),
   logout: () => request("POST", "/api/v1/auth/logout"),
+  /** `{providers, demo_mode, dev_auth_enabled}`: the configured sign-in providers. */
+  providers: () => request("GET", "/api/v1/auth/providers"),
   /** `{demo_mode, accounts}` while the server runs with DEMO_MODE=true; 404 otherwise. */
   demoAccounts: () => request("GET", "/api/v1/auth/demo-accounts"),
+  /**
+   * DEMO_MODE only: sign in to a seeded `@demo.local` account by email, without a
+   * password. `{owner, session_token}`; the server also sets the session cookie.
+   */
+  demoLogin: (email) => request("POST", "/api/v1/auth/demo-login", { body: { email } }),
 
   // Reads -------------------------------------------------------------------
   overview: () => request("GET", `${ADMIN}/overview`),

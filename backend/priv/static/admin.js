@@ -2,9 +2,9 @@
 //
 // Plain browser ES module with no build step, served by the backend at
 // `/admin` and `/static/admin.js`. The page starts with `GET /api/v1/auth/me`:
-// without a session it shows a sign-in card (plus one-click demo admin logins
-// in DEMO_MODE), and a signed-in owner who is not a platform admin gets a 403
-// card. Admins get the console: platform KPIs, a fleet map, members, pets and
+// without a session it shows a sign-in card (Sign in with Google / Apple,
+// coming back to `/admin`, plus one-click demo admin logins in DEMO_MODE), and
+// a signed-in owner who is not a platform admin gets a 403 card. Admins get the console: platform KPIs, a fleet map, members, pets and
 // collars, the delivery outbox and the audit log, with a slide-over drawer
 // for member and device details and the four audited support actions.
 //
@@ -18,8 +18,8 @@
 // nodes. Nothing from the API is parsed as markup.
 
 import { AdminApiError, adminApi as api } from "./admin-api.js";
-import { DEMO_PASSWORD } from "./auth.js";
-import { copyText, h, hydrateIcons, icon } from "./dom.js";
+import { consumeAuthError, createOAuthButtons, providersErrorMessage } from "./auth.js";
+import { copyText, h, hydrateIcons, icon, oauthIcon } from "./dom.js";
 import * as fmt from "./format.js";
 
 const OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
@@ -80,10 +80,8 @@ const ui = {
   gateLead: $("gate-lead"),
   gateSignin: $("gate-signin"),
   gateError: $("gate-error"),
-  gateLogin: $("gate-login"),
-  gateEmail: $("gate-email"),
-  gatePassword: $("gate-password"),
-  gateSubmit: $("gate-submit"),
+  gateProviders: $("gate-providers"),
+  gateProvidersEmpty: $("gate-providers-empty"),
   gateDemo: $("gate-demo"),
   gateDemoList: $("gate-demo-list"),
   gateDemoEmpty: $("gate-demo-empty"),
@@ -166,6 +164,16 @@ const state = {
   phase: "boot",
   me: null,
   gateBusy: false,
+  /** Email of the demo admin being signed in to, while it runs. */
+  gateBusyEmail: null,
+  /** The sign-in card's message (an OAuth callback error, an ended session...). */
+  gateMessage: null,
+  /** Why the sign-in options could not be loaded, while that lasts. */
+  gateProvidersError: null,
+  /** Move focus into the card once its first control is rendered. */
+  gateFocusPending: false,
+  /** null: not in demo mode (or not loaded); otherwise the demo admin accounts. */
+  demoAdmins: null,
   demoRequest: 0,
   overview: null,
   tab: "map",
@@ -324,18 +332,27 @@ function setPhase(phase) {
   ui.shell.hidden = phase !== "shell";
   ui.skipLink.hidden = phase !== "shell";
   if (phase !== "shell") leaveShell();
+  if (phase !== "signin") {
+    oauth.stop();
+    state.gateFocusPending = false;
+  }
 }
 
+/**
+ * Show the sign-in card with an optional message. Idempotent: when it is
+ * already shown only the message changes, and the sign-in options reload.
+ */
 function showSignIn({ message = null } = {}) {
   const wasShown = state.phase === "signin";
   setPhase("signin");
-  ui.gateLead.textContent = "Fleet-wide operations console. Sign in with a platform admin account.";
+  ui.gateLead.textContent = "Fleet-wide operations console. Sign in with the Google or Apple account of a platform admin.";
   setGateError(message);
   if (!wasShown) {
-    ui.gateLogin.reset();
+    state.gateBusyEmail = null;
     setGateBusy(false);
-    ui.gateEmail.focus({ preventScroll: true });
+    state.gateFocusPending = true;
   }
+  oauth.refresh();
   loadDemoAdmins();
 }
 
@@ -402,70 +419,99 @@ function handleAccessError(error) {
 
 async function boot() {
   setPhase("boot");
+  // A failed Google / Apple sign-in comes back as `?auth_error=<code>`: take
+  // it out of the address bar right away, signed in or not.
+  const authError = consumeAuthError();
   try {
     const me = await api.me();
     enter(me.owner);
+    if (authError) {
+      // A failed attempt to sign in again: the existing session is still valid.
+      showToast(`${authError} You are still signed in as ${me.owner.display_name}.`, { tone: "warning" });
+    }
   } catch (error) {
     if (error instanceof AdminApiError && error.unauthenticated) {
-      showSignIn();
+      showSignIn({ message: authError });
     } else {
-      showSignIn({ message: `Could not check your session: ${describeError(error)}` });
+      const message = `Could not check your session: ${describeError(error)}`;
+      showSignIn({ message: authError ? `${authError} ${message}` : message });
     }
   }
 }
 
 // Sign-in card ---------------------------------------------------------------------------
 
+/** One banner: the card's message first, else a provider list failure. */
+function renderGateError() {
+  const text = state.gateMessage ?? state.gateProvidersError;
+  ui.gateError.textContent = text ?? "";
+  ui.gateError.hidden = !text;
+}
+
 function setGateError(message) {
-  ui.gateError.textContent = message ?? "";
-  ui.gateError.hidden = !message;
+  state.gateMessage = message ?? null;
+  renderGateError();
 }
 
-function setGateBusy(busy, label = "Signing in...") {
-  state.gateBusy = busy;
-  ui.gateSubmit.disabled = busy;
-  ui.gateSubmit.textContent = busy ? label : "Sign in";
-  ui.gate.setAttribute("aria-busy", String(busy));
-  for (const button of ui.gateDemoList.querySelectorAll("button")) button.disabled = busy;
+function focusGate() {
+  if (!state.gateFocusPending || state.phase !== "signin") return;
+  const target = oauth.first() ?? ui.gateDemoList.querySelector("button:not(:disabled)");
+  if (!target) return;
+  state.gateFocusPending = false;
+  target.focus({ preventScroll: true });
 }
 
-async function signIn(email, password, { busyLabel, describe } = {}) {
-  if (state.gateBusy) return;
-  setGateError(null);
-  setGateBusy(true, busyLabel);
-  try {
-    const session = await api.login(email, password);
-    ui.gatePassword.value = "";
-    setGateBusy(false);
-    enter(session.owner);
-  } catch (error) {
-    setGateBusy(false);
-    setGateError(
-      describe?.(error) ??
-        (error.status === 401 ? "Wrong email or password." : `Could not sign in: ${describeError(error)}`),
-    );
-  }
-}
-
-ui.gateLogin.addEventListener("submit", (event) => {
-  event.preventDefault();
-  const email = ui.gateEmail.value.trim();
-  const password = ui.gatePassword.value;
-  if (!email) {
-    ui.gateEmail.setAttribute("aria-invalid", "true");
-    ui.gateEmail.focus();
-    return setGateError("Enter your email.");
-  }
-  if (!password) {
-    ui.gatePassword.setAttribute("aria-invalid", "true");
-    ui.gatePassword.focus();
-    return setGateError("Enter your password.");
-  }
-  signIn(email, password);
+/** Sign in with Google / Apple, coming back to this console. */
+const oauth = createOAuthButtons({
+  container: ui.gateProviders,
+  emptyNote: ui.gateProvidersEmpty,
+  returnTo: "/admin",
+  load: () => api.providers(),
+  onError: (error) => {
+    state.gateProvidersError = error ? providersErrorMessage(error) : null;
+    renderGateError();
+  },
+  onRender: () => focusGate(),
 });
 
-for (const input of [ui.gateEmail, ui.gatePassword]) {
-  input.addEventListener("input", () => input.removeAttribute("aria-invalid"));
+/** Disable every sign-in control while a demo login runs. */
+function setGateBusy(busy) {
+  state.gateBusy = busy;
+  ui.gate.setAttribute("aria-busy", String(busy));
+  oauth.setBusy(busy);
+  renderDemoAdmins();
+}
+
+/** One click on a demo admin: `POST /api/v1/auth/demo-login`, no password. */
+async function demoSignIn(account) {
+  if (state.gateBusy) return;
+  setGateError(null);
+  state.gateBusyEmail = account.email;
+  setGateBusy(true);
+  let session = null;
+  let failure = null;
+  try {
+    session = await api.demoLogin(account.email);
+  } catch (error) {
+    failure = error;
+  }
+  state.gateBusyEmail = null;
+  setGateBusy(false);
+  if (session) {
+    enter(session.owner);
+    return;
+  }
+  if (failure.status === 404) {
+    // The account was deleted, or demo mode was turned off: refresh the list.
+    loadDemoAdmins();
+    setGateError(
+      failure.message === "Demo account not found"
+        ? `${account.display_name}'s demo account no longer exists. Re-run the community simulator with --with-admin.`
+        : "Demo mode is off on this server: sign in with Google or Apple.",
+    );
+  } else {
+    setGateError(`Could not sign in as ${account.display_name}: ${describeError(failure)}`);
+  }
 }
 
 /** List the demo admin accounts (DEMO_MODE only) as one-click logins. */
@@ -480,41 +526,47 @@ async function loadDemoAdmins() {
     accounts = null;
   }
   if (request !== state.demoRequest || state.phase !== "signin") return;
-  ui.gateDemo.hidden = accounts === null;
-  if (accounts === null) {
+  state.demoAdmins =
+    accounts === null
+      ? null
+      : accounts.filter(
+          (account) =>
+            account?.role === "admin" && typeof account.email === "string" && typeof account.display_name === "string",
+        );
+  renderDemoAdmins();
+  focusGate();
+}
+
+function renderDemoAdmins() {
+  const admins = state.demoAdmins;
+  ui.gateDemo.hidden = admins === null;
+  if (admins === null) {
     ui.gateDemoList.replaceChildren();
     return;
   }
-  const admins = accounts.filter(
-    (account) =>
-      account?.role === "admin" && typeof account.email === "string" && typeof account.display_name === "string",
-  );
   ui.gateDemoEmpty.hidden = admins.length > 0;
   ui.gateDemoList.hidden = admins.length === 0;
   ui.gateDemoList.replaceChildren(
-    ...admins.map((account) =>
-      h(
+    ...admins.map((account) => {
+      const signingIn = state.gateBusyEmail === account.email;
+      return h(
         "button",
         {
           type: "button",
           className: "demo-account demo-account--admin",
           disabled: state.gateBusy,
+          "aria-busy": signingIn ? "true" : null,
           title: `Sign in as ${account.email}`,
           "aria-label": `Sign in as ${account.display_name}, platform admin`,
-          onclick: () =>
-            signIn(account.email, DEMO_PASSWORD, {
-              busyLabel: `Signing in as ${account.display_name}...`,
-              describe: (error) =>
-                error.status === 401
-                  ? `${account.display_name}'s password is not the demo password. Re-run the community simulator with --with-admin.`
-                  : null,
-            }),
+          onclick: () => demoSignIn(account),
         },
         avatar(account.display_name, "demo-account__avatar"),
         h("span", { className: "demo-account__name" }, account.display_name),
-        h("span", { className: "demo-account__badge" }, icon("shield", { size: 12 }), "Admin"),
-      ),
-    ),
+        signingIn
+          ? h("span", { className: "demo-account__meta" }, "Signing in...")
+          : h("span", { className: "demo-account__badge" }, icon("shield", { size: 12 }), "Admin"),
+      );
+    }),
   );
 }
 
@@ -1775,6 +1827,53 @@ function afterAction() {
 
 // Member detail -------------------------------------------------------------------------------
 
+const PROVIDER_NAMES = { google: "Google", apple: "Apple" };
+
+/**
+ * How a member signs in: one row per linked Google / Apple identity (oldest
+ * first), with the provider's email when it differs from the account's (an
+ * Apple Private Relay address, say), whether the provider verified it and
+ * when it was linked.
+ */
+function identityList(owner) {
+  const identities = (Array.isArray(owner.identities) ? owner.identities : []).filter((identity) =>
+    Object.prototype.hasOwnProperty.call(PROVIDER_NAMES, identity?.provider),
+  );
+  if (identities.length === 0) return h("span", { className: "muted-text" }, "None (local/demo account)");
+  return h(
+    "ul",
+    { className: "identity-list" },
+    identities.map((identity) => {
+      const name = PROVIDER_NAMES[identity.provider];
+      const email = typeof identity.email === "string" && identity.email ? identity.email : null;
+      const verified = identity.email_verified === true;
+      const emailStatus = email ? (verified ? "verified email" : "email not verified") : "no email shared";
+      const linked = identity.created_at ? `linked ${formatDate(identity.created_at)}` : null;
+      return h(
+        "li",
+        {
+          className: "identity",
+          title: [name, email ? `${email} (${verified ? "verified" : "not verified"})` : "no email shared", linked]
+            .filter(Boolean)
+            .join(" · "),
+        },
+        h(
+          "span",
+          { className: `pill pill--provider pill--${identity.provider}` },
+          oauthIcon(identity.provider, { size: 12 }),
+          name,
+        ),
+        email && email !== owner.email ? h("span", { className: "identity__email mono" }, `(${email})`) : null,
+        h(
+          "span",
+          { className: verified ? "identity__meta" : "identity__meta identity__meta--warning" },
+          [emailStatus, linked].filter(Boolean).join(" · "),
+        ),
+      );
+    }),
+  );
+}
+
 function renderOwnerDetail(owner) {
   const isSelf = owner.id === state.me?.id;
   setDrawerHeader({ kicker: isSelf ? "Member · you" : "Member", title: owner.display_name, sub: owner.email });
@@ -1827,7 +1926,7 @@ function renderOwnerDetail(owner) {
   revokeButton.addEventListener("click", async () => {
     const confirmed = await confirmAction({
       title: `Sign ${owner.display_name} out everywhere?`,
-      message: `Deletes every session of ${owner.email} (${plural(owner.active_session_count, "active session")}): each browser and script using one gets 401 at its next request. Their password is unchanged. The action is recorded in the audit log.`,
+      message: `Deletes every session of ${owner.email} (${plural(owner.active_session_count, "active session")}): each browser and script using one gets 401 at its next request. They will need to sign in again. The action is recorded in the audit log.`,
       confirmLabel: "Revoke all sessions",
       warning: isSelf ? "This is your own account: this console signs out too." : null,
     });
@@ -1873,6 +1972,7 @@ function renderOwnerDetail(owner) {
         ["Webhooks", `${count(owner.active_webhooks_count)} active of ${count(owner.webhooks_count)}`],
         ["Push subscriptions", count(owner.push_subscriptions_count)],
         ["Registered", fmt.formatTime(owner.created_at)],
+        ["Sign-in providers", identityList(owner), { wide: true }],
         ["Member id", h("span", { className: "mono" }, owner.id), { wide: true }],
       ]),
     ),
@@ -1942,7 +2042,7 @@ function renderOwnerDetail(owner) {
           "div",
           { className: "drawer-action__text" },
           h("strong", {}, "Force sign-out"),
-          h("span", {}, "For a lost phone or a compromised account. The password is not changed."),
+          h("span", {}, "For a lost phone or a compromised account. They will need to sign in again."),
         ),
         revokeButton,
       ),

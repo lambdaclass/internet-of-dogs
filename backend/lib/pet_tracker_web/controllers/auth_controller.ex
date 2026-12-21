@@ -1,8 +1,9 @@
 defmodule PetTrackerWeb.AuthController do
   @moduledoc """
   Owner accounts and sessions: register, log in, log out, who am I (and its
-  profile update), and the demo account list of `DEMO_MODE`. Ported from
-  the original Gleam backend.
+  profile update), and the demo account list and passwordless demo login
+  of `DEMO_MODE`. Ported from the original Gleam backend. Sign in with
+  Google and Apple is `PetTrackerWeb.OAuthController`.
   """
 
   use Phoenix.Controller, formats: [:json]
@@ -182,8 +183,8 @@ defmodule PetTrackerWeb.AuthController do
 
   Exists only while `DEMO_MODE` is on (which the configuration forbids in
   production): otherwise it answers `404` without touching the database. It
-  never returns passwords; the dashboard signs in to a demo account with a
-  normal `POST /api/v1/auth/login` and the documented demo password.
+  never returns passwords; the dashboard signs in to a demo account with
+  `POST /api/v1/auth/demo-login` (`demo_login/2`), which takes none.
   """
   def demo_accounts(conn, _params) do
     if Context.get().demo_mode do
@@ -207,8 +208,83 @@ defmodule PetTrackerWeb.AuthController do
     end
   end
 
-  # The body and cookie of a successful register or login. The token is in
-  # the body for API clients and in an `HttpOnly` cookie for browsers.
+  @doc """
+  `POST /api/v1/auth/demo-login` with `{"email": "...@demo.local"}`: the
+  one-click sign-in to a seeded demo account of the dashboard and the admin
+  console. Takes no password, so it works whether or not the account has
+  one. Answers like a login: `200` with `owner` and `session_token`, and
+  the `pt_session` cookie.
+
+  Every response is `cache-control: no-store`. In order:
+
+  1. without `DEMO_MODE` (which the configuration forbids in production),
+     `404 Not found` before anything else: the body is not read and the
+     database is never touched;
+  2. a browser request from another origin (an `Origin` header that is not
+     this host, `PetTrackerWeb.Auth.same_origin?/2`) is `403`, so another
+     site cannot sign a visitor in to a demo account;
+  3. the usual JSON body checks (`415`, `413`, `400`);
+  4. an email that does not end with `Owner.demo_email_suffix/0` (after
+     normalisation) is `403`, before the database: this never signs in to a
+     real account;
+  5. an unknown demo email is `404 Demo account not found`: accounts are
+     never created here.
+  """
+  def demo_login(conn, _params) do
+    conn = Responses.no_store(conn)
+
+    with :ok <- require_demo_mode(conn),
+         :ok <- require_same_origin(conn),
+         {:ok, conn, payload} <- JsonBody.read(conn, &Owner.decode_demo_login/1),
+         {:ok, email} <- require_demo_email(conn, Owner.normalize_email(payload.email)) do
+      case Owners.find_by_email(email) do
+        {:ok, owner} -> start_demo_session(conn, owner)
+        {:error, :not_found} -> Responses.not_found(conn, "Demo account not found")
+        {:error, error} -> Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  defp require_demo_mode(conn) do
+    if Context.get().demo_mode, do: :ok, else: {:halt, Responses.not_found(conn, "Not found")}
+  end
+
+  defp require_same_origin(conn) do
+    if Auth.same_origin?(first_header(conn, "origin"), first_header(conn, "host")),
+      do: :ok,
+      else: {:halt, Responses.error(conn, 403, "Cross-origin request rejected")}
+  end
+
+  defp require_demo_email(conn, email) do
+    if Owner.demo_email?(email) do
+      {:ok, email}
+    else
+      message = "Demo login is only allowed for " <> Owner.demo_email_suffix() <> " accounts"
+      {:halt, Responses.error(conn, 403, message)}
+    end
+  end
+
+  defp start_demo_session(conn, owner) do
+    token = SessionToken.generate()
+
+    case Owners.start_session(owner.id, SessionToken.hash(token)) do
+      :ok -> session_response(conn, owner, token, 200)
+      {:error, error} -> Responses.database_error(conn, error)
+    end
+  end
+
+  defp first_header(conn, name) do
+    case get_req_header(conn, name) do
+      [value | _] -> value
+      [] -> nil
+    end
+  end
+
+  # The body and cookie of a successful register, login or demo login. The
+  # token is in the body for API clients and in an `HttpOnly` cookie for
+  # browsers.
   defp session_response(conn, owner, token, status) do
     body =
       Jason.OrderedObject.new([

@@ -270,4 +270,37 @@ defmodule PetTracker.Domain.OwnerTest do
     assert {:ok, new} = Owner.validate_registration(request)
     refute Map.has_key?(new, :role)
   end
+
+  test "demo login body: a string email, nothing else is read" do
+    assert parse(~s({"email":"sofia@demo.local"}), &Owner.decode_demo_login/1) ===
+             {:ok, %{email: "sofia@demo.local"}}
+
+    # A password is ignored: demo logins never take one.
+    assert parse(~s({"email":"sofia@demo.local","password":"x"}), &Owner.decode_demo_login/1) ===
+             {:ok, %{email: "sofia@demo.local"}}
+
+    assert parse("{}", &Owner.decode_demo_login/1) === {:error, {"Field", "Nothing", ["email"]}}
+    assert {:error, _} = parse(~s({"email":1}), &Owner.decode_demo_login/1)
+    assert {:error, _} = parse(~s({"email":null}), &Owner.decode_demo_login/1)
+    assert parse("[]", &Owner.decode_demo_login/1) === {:error, {"Dict", "List", []}}
+  end
+
+  test "demo emails end with @demo.local once normalised" do
+    for email <- ["sofia@demo.local", "admin@demo.local", "@demo.local"] do
+      assert Owner.demo_email?(email), email
+    end
+
+    assert Owner.demo_email?(Owner.normalize_email("  Sofia@Demo.LOCAL "))
+
+    for email <- [
+          "sofia@example.com",
+          "sofia@demo.local.evil.example",
+          "sofia@demo-local",
+          "sofia@notdemo.localhost",
+          "demo.local@example.com",
+          ""
+        ] do
+      refute Owner.demo_email?(email), email
+    end
+  end
 end

@@ -67,6 +67,9 @@ defmodule PetTracker.Domain.Owner do
   @typedoc "The raw body of `POST /api/v1/auth/login`."
   @type login_request :: %{email: String.t(), password: String.t()}
 
+  @typedoc "The raw body of `POST /api/v1/auth/demo-login` (`DEMO_MODE` only)."
+  @type demo_login_request :: %{email: String.t()}
+
   @typedoc """
   The raw body of `PATCH /api/v1/auth/me`. `fields` lists every key of the
   JSON object, so unknown keys can be rejected. `community_handle` is
@@ -94,10 +97,19 @@ defmodule PetTracker.Domain.Owner do
   @doc """
   Accounts whose email ends with this suffix are the local demo accounts
   that `scripts/simulate_community.py` seeds. `GET
-  /api/v1/auth/demo-accounts` lists them, and only when `DEMO_MODE` is on.
+  /api/v1/auth/demo-accounts` lists them and `POST
+  /api/v1/auth/demo-login` signs in to them, both only when `DEMO_MODE` is
+  on.
   """
   @spec demo_email_suffix() :: String.t()
   def demo_email_suffix, do: @demo_email_suffix
+
+  @doc """
+  Whether a (normalised, see `normalize_email/1`) email is one of the local
+  demo accounts: it ends with `demo_email_suffix/0`.
+  """
+  @spec demo_email?(String.t()) :: boolean()
+  def demo_email?(email) when is_binary(email), do: String.ends_with?(email, @demo_email_suffix)
 
   # Roles ---------------------------------------------------------------------
 
@@ -140,6 +152,16 @@ defmodule PetTracker.Domain.Owner do
          {:ok, password} <- Decode.field(data, "password", &Decode.string/1) do
       {:ok, %{email: email, password: password}}
     end
+  end
+
+  @doc """
+  Decode the body of `POST /api/v1/auth/demo-login`: a JSON object with a
+  string `email`. Other keys (a `password`, say) are ignored: demo logins
+  never take one.
+  """
+  @spec decode_demo_login(term()) :: Decode.result(demo_login_request())
+  def decode_demo_login(data) do
+    with {:ok, email} <- Decode.field(data, "email", &Decode.string/1), do: {:ok, %{email: email}}
   end
 
   @doc "Validate a registration: the email, then the display name, then the password."

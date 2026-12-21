@@ -22,7 +22,7 @@ defmodule PetTracker.DB.Admin do
   """
 
   alias PetTracker.DB
-  alias PetTracker.DB.{Alerts, Deliveries, Devices, Owners, SafeZones, Telemetry}
+  alias PetTracker.DB.{Alerts, Deliveries, Devices, OAuth, Owners, SafeZones, Telemetry}
 
   alias PetTracker.Domain.{
     Admin,
@@ -231,8 +231,10 @@ defmodule PetTracker.DB.Admin do
   @doc """
   An owner with the summary fields of `list_owners/2`, when their newest
   active session expires, how many webhooks (and active ones) and push
-  subscriptions they have, and all their devices (as `list_devices/2` rows,
-  newest first). `:not_found` if there is no such owner.
+  subscriptions they have, the Google and Apple identities linked to them
+  (`PetTracker.DB.OAuth.list_identities_for_owner/1`, oldest first), and
+  all their devices (as `list_devices/2` rows, newest first). `:not_found`
+  if there is no such owner.
   """
   @spec get_owner_detail(String.t(), Time.t()) :: {:ok, map()} | {:error, DB.error()}
   def get_owner_detail(owner_id, now) do
@@ -250,6 +252,7 @@ defmodule PetTracker.DB.Admin do
     """
 
     with {:ok, row} <- DB.one(DB.query(sql, [DB.uuid_param(owner_id)]), :not_found),
+         {:ok, identities} <- OAuth.list_identities_for_owner(owner_id),
          {:ok, {devices, _total}} <-
            device_rows(now, %{owner_id: owner_id}, nil, 0) do
       {owner_columns, counts} = Enum.split(row, 6)
@@ -269,6 +272,7 @@ defmodule PetTracker.DB.Admin do
          webhooks_count: webhooks,
          active_webhooks_count: active_webhooks,
          push_subscriptions_count: push_subscriptions,
+         identities: identities,
          devices: devices
        })}
     end

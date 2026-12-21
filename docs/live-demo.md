@@ -93,8 +93,9 @@ With `--with-admin` the simulator also seeds the platform admin
 `admin@demo.local` ("Platform Admin", no pets) for the
 [admin console](#showing-the-platform-admin-console-admin).
 
-Every demo account uses the **local demo password `demo-pet-tracker`**.
-Never reuse it anywhere real. `DEMO_MODE=true` only adds one-click demo
+Every demo account uses the **local demo password `demo-pet-tracker`** (for
+the API and the simulators; the web pages sign in to demo accounts without
+it). Never reuse it anywhere real. `DEMO_MODE=true` only adds one-click demo
 logins and the **Switch user** picker; the API refuses to start with
 `DEMO_MODE=true` and `APP_ENV=production`.
 
@@ -117,9 +118,10 @@ profile).
 
 - The sign-in screen has a **Demo accounts** section (marked `DEMO_MODE`)
   listing Camila, Lucas, Mateo, Sofía, and Valentina, each with 2 pets.
-- Click **Sofía**. This is a real `POST /api/v1/auth/login` with the demo
-  password: the server sets the HttpOnly `pt_session` cookie, and the page
-  never sees the session token.
+- Click **Sofía**. This is a `POST /api/v1/auth/demo-login` with her email
+  only (no password; the route exists only with `DEMO_MODE=true`): the
+  server sets the HttpOnly `pt_session` cookie, and the page never sees the
+  session token.
 - The account bar shows "Signed in as Sofía", her **Community handle**
   (`Sofi`), **Sign out**, and the **Switch user** picker. Switching closes
   the WebSocket and clears every device, trail, zone, alert, and community
@@ -233,8 +235,9 @@ Leave Coco and Lola to the simulator and use Luna for manual reports.
 Click **Add device**, enter a pet name, and click **Generate ID** and
 **Create device**. The "Device created" dialog shows the device token
 (only once) and a ready-to-copy `simulate_collar.py` command with
-`--device-id`, `--device-token`, the signed-in demo owner's email and
-password, and `--interval 1` (`--base-url` is added when the page is not on
+`--device-id`, `--device-token`, `--session-token "$PET_TRACKER_SESSION"`
+(the note under it shows the `curl` demo login that sets the variable) and
+`--interval 1` (`--base-url` is added when the page is not on
 `http://localhost:8080`). Run it from `backend/` to watch the new collar
 walk out of a 150 m safe zone in central Buenos Aires and back in, raising
 alerts, before the script runs the rest of its collar protocol checks
@@ -356,7 +359,7 @@ second simulator rotating the demo tokens breaks the predictions.
 | --- | --- |
 | `docker compose up` fails because port `8080` or `5432` is already allocated | Use other host ports: `API_PORT=18080 DB_EXTERNAL_PORT=15432 DEMO_MODE=true docker compose up --build -d --wait`, then `python3 scripts/simulate_community.py --base-url http://localhost:18080`, and open <http://localhost:18080/>. |
 | The sign-in screen says "No demo accounts yet" | Start `python3 scripts/simulate_community.py` first, then reload the page (the list loads when the sign-in screen opens). |
-| No **Demo accounts** section and no **Switch user** picker | The API runs without `DEMO_MODE`. Sign in manually (for example `sofia@demo.local` / `demo-pet-tracker`), or restart with `DEMO_MODE=true docker compose up -d --wait`. |
+| No **Demo accounts** section and no **Switch user** picker | The API runs without `DEMO_MODE`, so the web pages only offer Google and Apple sign-in: restart with `DEMO_MODE=true docker compose up -d --wait`. |
 | The API exits with `Invalid configuration: DEMO_MODE must not be enabled when APP_ENV=production` | Demo mode is for local use only: unset `APP_ENV` (check `backend/.env`). |
 | The simulator fails with `FAIL: GET http://localhost:8080/health failed: ...` | The stack is not up, or it listens on another port: check `docker compose ps` and pass `--base-url`. |
 | The simulator fails with `... exists but the demo password does not work` or `hardware_id demo-... is registered to another account` | The database holds conflicting data from other runs: reset it with `docker compose down -v` and start again. |

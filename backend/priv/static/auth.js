@@ -1,23 +1,208 @@
-// Sign-in screen, demo quick logins and the signed-in account bar.
+// Sign-in screen (Sign in with Google / Sign in with Apple), demo quick
+// logins and the signed-in account bar, plus the OAuth helpers the admin
+// console (`/admin`) shares.
 //
-// Every login is a real `POST /api/v1/auth/login`: the server answers with an
-// HttpOnly session cookie, so no session token is ever read or stored here.
+// Signing in is a plain link to `GET /api/v1/auth/oauth/:provider/start`:
+// the browser leaves for Google or Apple and comes back through the
+// server's callback, which sets the HttpOnly `pt_session` cookie and
+// redirects to `/` (or `/admin`), or adds `?auth_error=<code>` when the
+// sign-in failed. A first sign-in creates the account. No password and no
+// session token is ever handled here.
+//
 // Demo accounts (listed only while the server runs with DEMO_MODE=true) are
-// ordinary accounts seeded by `scripts/simulate_community.py` with the
-// documented local demo password below; the server never returns passwords.
+// the `@demo.local` accounts seeded by `scripts/simulate_community.py`; one
+// click is a `POST /api/v1/auth/demo-login` with the account's email only.
 //
-// Security: names and emails from the API are rendered with `textContent`
-// (via the `h` helper) only.
+// Security: names, emails and server messages are rendered with
+// `textContent` (via the `h` helper) only. The `auth_error` URL parameter is
+// never rendered: it only selects one of the fixed messages below.
 
-import { copyText, h, icon } from "./dom.js";
+import { copyText, h, icon, oauthIcon } from "./dom.js";
 
-/** Documented password of the local `@demo.local` accounts. */
-export const DEMO_PASSWORD = "demo-pet-tracker";
 export const DEMO_EMAIL_SUFFIX = "@demo.local";
 export const DEMO_SEED_COMMAND = "python3 scripts/simulate_community.py";
 
-const MIN_PASSWORD_LENGTH = 8;
 const AVATAR_COLORS = ["#2563eb", "#9333ea", "#db2777", "#ea580c", "#0891b2", "#4f46e5", "#ca8a04", "#0d9488"];
+
+// Sign in with Google / Apple ------------------------------------------------------
+
+/** The providers this UI can render, in display order, with their names. */
+const OAUTH_PROVIDERS = [
+  ["google", "Google"],
+  ["apple", "Apple"],
+];
+
+/** Wait before retrying a failed `GET /api/v1/auth/providers`. */
+const PROVIDERS_RETRY_MS = 5000;
+
+/**
+ * What each `?auth_error=` code of the OAuth callback means to the user.
+ * Only these exact codes are recognised; anything else gets
+ * `GENERIC_AUTH_ERROR`.
+ */
+export const OAUTH_ERROR_MESSAGES = Object.freeze({
+  cancelled: "Sign-in was cancelled. Choose Google or Apple to try again.",
+  invalid_state: "That sign-in attempt expired or was already used. Please start again.",
+  unverified_email:
+    "Google or Apple did not confirm a verified email address for this account, so you were not signed in. " +
+    "Verify your email with the provider, then try again.",
+  provider_error: "Google or Apple could not complete the sign-in. Please try again in a moment.",
+  account_conflict:
+    "This email is already linked to a different Google or Apple account. " +
+    "Sign in with the account you used before.",
+});
+
+export const GENERIC_AUTH_ERROR = "Sign-in failed. Please try again.";
+
+/** The message for an `auth_error` code (never the code itself). */
+export function describeAuthError(code) {
+  return typeof code === "string" && Object.prototype.hasOwnProperty.call(OAUTH_ERROR_MESSAGES, code)
+    ? OAUTH_ERROR_MESSAGES[code]
+    : GENERIC_AUTH_ERROR;
+}
+
+/**
+ * Take the `auth_error` parameter the OAuth callback added to this page's
+ * URL: remove it from the address bar (keeping any other parameters and the
+ * hash), and return its message, or null when there was none.
+ */
+export function consumeAuthError() {
+  let url;
+  try {
+    url = new URL(window.location.href);
+  } catch {
+    return null;
+  }
+  if (!url.searchParams.has("auth_error")) return null;
+  const code = url.searchParams.get("auth_error");
+  url.searchParams.delete("auth_error");
+  const query = url.searchParams.toString();
+  try {
+    window.history.replaceState(null, "", `${url.pathname}${query ? `?${query}` : ""}${url.hash}`);
+  } catch {
+    // The message still shows; only the address bar keeps the parameter.
+  }
+  return describeAuthError(code);
+}
+
+/** Where a sign-in with `provider` starts; the server allows `/` and `/admin`. */
+function oauthStartUrl(provider, returnTo) {
+  return `/api/v1/auth/oauth/${encodeURIComponent(provider)}/start?return_to=${encodeURIComponent(returnTo)}`;
+}
+
+function preventWhileBusy(event) {
+  if (event.currentTarget.getAttribute("aria-disabled") === "true") event.preventDefault();
+}
+
+/** Mark the provider links busy (while a demo login runs) or ready again. */
+export function setOAuthButtonsBusy(container, busy) {
+  for (const link of container.querySelectorAll(".oauth-btn")) {
+    if (busy) {
+      link.setAttribute("aria-disabled", "true");
+      link.tabIndex = -1;
+    } else {
+      link.removeAttribute("aria-disabled");
+      link.removeAttribute("tabindex");
+    }
+  }
+}
+
+/**
+ * Render "Continue with Google" / "Continue with Apple" links into
+ * `container` for the configured `providers` (unknown names are ignored).
+ * `providers: null` (not loaded yet) shows nothing; an empty list shows
+ * `emptyNote`, the hint for a server without any provider configured.
+ * `busy` renders the links disabled.
+ */
+export function renderOAuthButtons(container, emptyNote, { providers = null, returnTo = "/", busy = false } = {}) {
+  const configured = Array.isArray(providers)
+    ? OAUTH_PROVIDERS.filter(([provider]) => providers.includes(provider))
+    : [];
+  container.replaceChildren(
+    ...configured.map(([provider, name]) =>
+      h(
+        "a",
+        {
+          className: `oauth-btn oauth-btn--${provider}`,
+          href: oauthStartUrl(provider, returnTo),
+          "data-provider": provider,
+          onclick: preventWhileBusy,
+        },
+        h("span", { className: "oauth-btn__icon" }, oauthIcon(provider, { size: 20 })),
+        h("span", { className: "oauth-btn__label" }, `Continue with ${name}`),
+      ),
+    ),
+  );
+  setOAuthButtonsBusy(container, busy);
+  container.hidden = configured.length === 0;
+  if (emptyNote) emptyNote.hidden = !(Array.isArray(providers) && configured.length === 0);
+}
+
+/**
+ * The provider buttons of a sign-in card: `load()` resolves with the body of
+ * `GET /api/v1/auth/providers`; the latest request wins. After a failure the
+ * buttons already shown stay, `onError(error)` reports it (and
+ * `onError(null)` the recovery), and the request is retried every few
+ * seconds, or as soon as the browser is back online, until `stop()`.
+ * `onRender()` runs after every render.
+ */
+export function createOAuthButtons({ container, emptyNote, returnTo, load, onError, onRender }) {
+  const s = { providers: null, busy: false, request: 0, timer: null, active: false, failed: false };
+
+  function render() {
+    renderOAuthButtons(container, emptyNote, { providers: s.providers, returnTo, busy: s.busy });
+    onRender?.();
+  }
+
+  async function refresh() {
+    clearTimeout(s.timer);
+    s.timer = null;
+    s.active = true;
+    const request = ++s.request;
+    try {
+      const data = await load();
+      if (request !== s.request) return;
+      s.providers = Array.isArray(data?.providers) ? data.providers.filter((name) => typeof name === "string") : [];
+      s.failed = false;
+      onError?.(null);
+    } catch (error) {
+      if (request !== s.request) return;
+      s.failed = true;
+      onError?.(error);
+      if (s.active) s.timer = setTimeout(refresh, PROVIDERS_RETRY_MS);
+    }
+    render();
+  }
+
+  /** Stop retrying and ignore the request in flight (the card was hidden). */
+  function stop() {
+    s.active = false;
+    s.request++;
+    clearTimeout(s.timer);
+    s.timer = null;
+  }
+
+  window.addEventListener("online", () => {
+    if (s.active && s.failed) refresh();
+  });
+
+  return {
+    refresh,
+    stop,
+    setBusy(busy) {
+      s.busy = busy;
+      setOAuthButtonsBusy(container, busy);
+    },
+    /** The first provider link, to move focus into the card. */
+    first: () => container.querySelector(".oauth-btn"),
+  };
+}
+
+/** The banner text for a failed `GET /api/v1/auth/providers`. */
+export const providersErrorMessage = (error) =>
+  `Could not load the sign-in options (${error?.message ?? "unknown error"}). Retrying...`;
+
+// Demo accounts and the account bar --------------------------------------------------
 
 export const isDemoEmail = (email) => typeof email === "string" && email.endsWith(DEMO_EMAIL_SUFFIX);
 
@@ -44,21 +229,35 @@ function avatarColor(name) {
   return AVATAR_COLORS[hash % AVATAR_COLORS.length];
 }
 
+function initial(name) {
+  const first = String(name ?? "")
+    .trim()
+    .codePointAt(0);
+  return first ? String.fromCodePoint(first).toUpperCase() : "?";
+}
+
 /**
  * @param {object} options
  * @param {object} options.api REST client.
  * @param {object} options.elements DOM nodes of the auth screen and account bar.
  * @param {() => Promise<void>} options.onAuthenticated Called after a successful
- *   login or registration; rejects if the session could not be started.
+ *   demo login; rejects if the session could not be started.
  * @param {(email: string) => void} options.onSwitchUser Demo user picked in the account bar.
  * @param {() => void} options.onSignOut Sign out clicked in the account bar.
  * @param {(text: string, options?: object) => void} options.showToast
  */
 export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, onSignOut, showToast }) {
   const s = {
-    tab: "login",
     busy: false,
+    /** Email of the demo account being signed in to, while it runs. */
+    busyEmail: null,
     accountBusy: false,
+    /** The message passed to `show()` (or a failed demo login). */
+    message: null,
+    /** Why the sign-in options could not be loaded, while that lasts. */
+    providersError: null,
+    /** Move focus into the card once its first control is rendered. */
+    focusPending: false,
     /** null: not in demo mode (or not loaded); otherwise the listed accounts. */
     demoAccounts: null,
     demoRequest: 0,
@@ -70,131 +269,86 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
 
   const isShown = () => !el.screen.hidden;
 
-  function setError(message) {
-    el.error.textContent = message ?? "";
-    el.error.hidden = !message;
+  /** One banner: the sign-in message first, else a provider list failure. */
+  function renderError() {
+    const text = s.message ?? s.providersError;
+    el.error.textContent = text ?? "";
+    el.error.hidden = !text;
   }
 
-  function setTab(tab, { focus = false } = {}) {
-    s.tab = tab;
-    const login = tab === "login";
-    el.tabLogin.setAttribute("aria-selected", String(login));
-    el.tabRegister.setAttribute("aria-selected", String(!login));
-    el.tabLogin.tabIndex = login ? 0 : -1;
-    el.tabRegister.tabIndex = login ? -1 : 0;
-    el.loginForm.hidden = !login;
-    el.registerForm.hidden = login;
-    setError(null);
-    if (focus) (login ? el.loginEmail : el.registerName).focus();
+  function setMessage(message) {
+    s.message = message ?? null;
+    renderError();
   }
 
-  function setBusy(busy, label) {
+  function focusFirstControl() {
+    if (!s.focusPending || !isShown()) return;
+    const target = oauth.first() ?? el.demoList.querySelector("button:not(:disabled)");
+    if (!target) return;
+    s.focusPending = false;
+    target.focus({ preventScroll: true });
+  }
+
+  const oauth = createOAuthButtons({
+    container: el.providers,
+    emptyNote: el.providersEmpty,
+    returnTo: "/",
+    load: () => api.providers(),
+    onError: (error) => {
+      s.providersError = error ? providersErrorMessage(error) : null;
+      renderError();
+    },
+    onRender: () => focusFirstControl(),
+  });
+
+  /** Disable every sign-in control while a demo login runs. */
+  function setBusy(busy) {
     s.busy = busy;
-    el.loginSubmit.disabled = busy;
-    el.registerSubmit.disabled = busy;
-    el.loginSubmit.textContent = busy && s.tab === "login" ? (label ?? "Signing in...") : "Sign in";
-    el.registerSubmit.textContent = busy && s.tab === "register" ? "Creating account..." : "Create account";
     el.screen.setAttribute("aria-busy", String(busy));
-    for (const button of el.demoList.querySelectorAll("button")) button.disabled = busy;
+    oauth.setBusy(busy);
+    renderDemo();
   }
 
   /**
-   * Show the sign-in screen. Idempotent: when it is already visible only the
-   * message changes, so a retry never wipes what the user is typing.
+   * Show the sign-in screen with an optional message (an OAuth callback
+   * error, an ended session...). Idempotent: when it is already visible only
+   * the message changes, and the sign-in options are reloaded.
    */
   function show({ message = null } = {}) {
     if (!isShown()) {
-      el.loginForm.reset();
-      el.registerForm.reset();
-      for (const input of el.screen.querySelectorAll("input")) input.removeAttribute("aria-invalid");
+      s.busyEmail = null;
       setBusy(false);
       el.screen.hidden = false;
-      setTab("login");
-      setError(message);
-      el.loginEmail.focus({ preventScroll: true });
-    } else {
-      setError(message);
+      s.focusPending = true;
     }
+    setMessage(message);
+    oauth.refresh();
     loadDemoAccounts();
   }
 
   function hide() {
     el.screen.hidden = true;
-    setError(null);
-    // Never keep typed passwords in the DOM once signed in.
-    el.loginPassword.value = "";
-    el.registerPassword.value = "";
+    s.focusPending = false;
+    s.providersError = null;
+    setMessage(null);
+    oauth.stop();
   }
 
-  function invalid(input, message) {
-    input.setAttribute("aria-invalid", "true");
-    input.focus();
-    setError(message);
-  }
-
-  async function authenticate(action, { busyLabel, describeError }) {
+  async function authenticate(action, { describeError, busyEmail = null }) {
     if (s.busy) return;
-    setError(null);
-    setBusy(true, busyLabel);
+    setMessage(null);
+    s.busyEmail = busyEmail;
+    setBusy(true);
     try {
       await action();
       await onAuthenticated();
     } catch (error) {
-      setError(describeError(error));
+      setMessage(describeError(error));
     } finally {
+      s.busyEmail = null;
       setBusy(false);
     }
   }
-
-  el.tabLogin.addEventListener("click", () => setTab("login", { focus: true }));
-  el.tabRegister.addEventListener("click", () => setTab("register", { focus: true }));
-  // Arrow keys move between the two tabs (WAI-ARIA tabs pattern).
-  for (const tab of [el.tabLogin, el.tabRegister]) {
-    tab.addEventListener("keydown", (event) => {
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-      event.preventDefault();
-      const next = s.tab === "login" ? "register" : "login";
-      setTab(next);
-      (next === "login" ? el.tabLogin : el.tabRegister).focus();
-    });
-  }
-  for (const input of el.screen.querySelectorAll("input")) {
-    input.addEventListener("input", () => input.removeAttribute("aria-invalid"));
-  }
-
-  el.loginForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const email = el.loginEmail.value.trim();
-    const password = el.loginPassword.value;
-    if (!email) return invalid(el.loginEmail, "Enter your email.");
-    if (!password) return invalid(el.loginPassword, "Enter your password.");
-    authenticate(() => api.login(email, password), {
-      describeError: (error) =>
-        error.status === 401 ? "Wrong email or password." : `Could not sign in: ${error.message}`,
-    });
-  });
-
-  el.registerForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    const name = el.registerName.value.trim();
-    const email = el.registerEmail.value.trim();
-    const password = el.registerPassword.value;
-    if (!name) return invalid(el.registerName, "Enter a display name.");
-    if (!email) return invalid(el.registerEmail, "Enter your email.");
-    if (password.length < MIN_PASSWORD_LENGTH) {
-      return invalid(el.registerPassword, `The password must have at least ${MIN_PASSWORD_LENGTH} characters.`);
-    }
-    authenticate(() => api.register(email, password, name), {
-      busyLabel: "Creating account...",
-      describeError: (error) => {
-        if (error.status === 409) {
-          el.registerEmail.setAttribute("aria-invalid", "true");
-          return "An account with this email already exists. Sign in instead.";
-        }
-        return error.status === 400 ? error.message : `Could not create the account: ${error.message}`;
-      },
-    });
-  });
 
   // Demo accounts ----------------------------------------------------------------
 
@@ -213,6 +367,7 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
     s.demoAccounts = accounts;
     renderDemo();
     renderSwitcher();
+    focusFirstControl();
     return accounts;
   }
 
@@ -228,13 +383,15 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
     // Platform admins first, on a row of their own, so they stand out.
     const ordered = [...accounts.filter(isAdmin), ...accounts.filter((account) => !isAdmin(account))];
     el.demoList.replaceChildren(
-      ...ordered.map((account) =>
-        h(
+      ...ordered.map((account) => {
+        const signingIn = s.busyEmail === account.email;
+        return h(
           "button",
           {
             type: "button",
             className: isAdmin(account) ? "demo-account demo-account--admin" : "demo-account",
             disabled: s.busy,
+            "aria-busy": signingIn ? "true" : null,
             title: `Sign in as ${account.email}`,
             "aria-label": `Sign in as ${account.display_name}, ${demoAccountMeta(account)}`,
             onclick: () => signInDemo(account),
@@ -245,22 +402,29 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
             initial(account.display_name),
           ),
           h("span", { className: "demo-account__name" }, account.display_name),
-          isAdmin(account)
-            ? h("span", { className: "demo-account__badge" }, icon("shield", { size: 12 }), "Admin")
-            : h("span", { className: "demo-account__meta" }, `· ${petCountLabel(account.pet_count)}`),
-        ),
-      ),
+          signingIn
+            ? h("span", { className: "demo-account__meta" }, "Signing in...")
+            : isAdmin(account)
+              ? h("span", { className: "demo-account__badge" }, icon("shield", { size: 12 }), "Admin")
+              : h("span", { className: "demo-account__meta" }, `· ${petCountLabel(account.pet_count)}`),
+        );
+      }),
     );
   }
 
   function signInDemo(account) {
-    if (s.tab !== "login") setTab("login");
-    authenticate(() => api.login(account.email, DEMO_PASSWORD), {
-      busyLabel: `Signing in as ${account.display_name}...`,
-      describeError: (error) =>
-        error.status === 401
-          ? `${account.display_name}'s password is not the demo password. Re-run ${DEMO_SEED_COMMAND} to reset the demo accounts.`
-          : `Could not sign in: ${error.message}`,
+    authenticate(() => api.demoLogin(account.email), {
+      busyEmail: account.email,
+      describeError: (error) => {
+        if (error.status === 404) {
+          // The account was deleted, or demo mode was turned off: refresh the list.
+          loadDemoAccounts();
+          return error.message === "Demo account not found"
+            ? `${account.display_name}'s demo account no longer exists. Re-run ${DEMO_SEED_COMMAND} to seed it again.`
+            : "Demo mode is off on this server: sign in with Google or Apple.";
+        }
+        return `Could not sign in as ${account.display_name}: ${error.message}`;
+      },
     });
   }
 
@@ -276,11 +440,6 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
   });
 
   // Account bar ------------------------------------------------------------------
-
-  function initial(name) {
-    const first = String(name ?? "").trim().codePointAt(0);
-    return first ? String.fromCodePoint(first).toUpperCase() : "?";
-  }
 
   /**
    * Show the signed-in owner. `demoMode` adds the demo user switcher; a
@@ -335,8 +494,6 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
   el.signOut.addEventListener("click", () => {
     if (!s.accountBusy) onSignOut();
   });
-
-  setTab("login");
 
   return {
     show,

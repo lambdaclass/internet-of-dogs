@@ -556,6 +556,7 @@ defmodule PetTracker.Domain.AdminTest do
           webhooks_count: 2,
           active_webhooks_count: 1,
           push_subscriptions_count: 1,
+          identities: [],
           devices: [device_row()]
         })
       )
@@ -567,11 +568,83 @@ defmodule PetTracker.Domain.AdminTest do
                  "webhooks_count",
                  "active_webhooks_count",
                  "push_subscriptions_count",
+                 "identities",
                  "devices"
                ]
 
     refute_secrets(detail)
-    assert [%{"id" => @device_id}] = Jason.decode!(Jason.encode!(detail))["devices"]
+    decoded = Jason.decode!(Jason.encode!(detail))
+    assert [%{"id" => @device_id}] = decoded["devices"]
+    # An account without Google or Apple sign-in (password or demo only).
+    assert decoded["identities"] == []
+  end
+
+  # Identities as `PetTracker.DB.OAuth.list_identities_for_owner/1` returns them.
+  @google_subject "109876543210987654321"
+  @apple_subject "001234.0123456789abcdef0123456789abcdef.1234"
+
+  defp identity(provider, subject, email, email_verified, seconds) do
+    %{
+      provider: provider,
+      subject: subject,
+      email: email,
+      email_verified: email_verified,
+      created_at: at(seconds)
+    }
+  end
+
+  test "owner detail JSON lists linked identities without the provider subject" do
+    identities = [
+      identity(:google, @google_subject, "ana@example.com", true, 0),
+      identity(:apple, @apple_subject, "x7k2p9qq4m@privaterelay.appleid.com", true, 90),
+      identity(:apple, @apple_subject <> "-legacy", nil, false, 120)
+    ]
+
+    detail =
+      Admin.owner_detail_to_json(
+        Map.merge(owner_row(), %{
+          latest_session_expires_at: nil,
+          webhooks_count: 0,
+          active_webhooks_count: 0,
+          push_subscriptions_count: 0,
+          identities: identities,
+          devices: []
+        })
+      )
+
+    encoded = refute_secrets(detail)
+    # The subject identifies the member at the provider: never serialized.
+    refute encoded =~ @google_subject
+    refute encoded =~ @apple_subject
+    refute encoded =~ "subject"
+
+    [google, relay, no_email] = Jason.decode!(encoded)["identities"]
+
+    assert google == %{
+             "provider" => "google",
+             "email" => "ana@example.com",
+             "email_verified" => true,
+             "created_at" => "2026-01-01T00:00:00Z"
+           }
+
+    # An Apple Private Relay address differs from the account's email.
+    assert relay == %{
+             "provider" => "apple",
+             "email" => "x7k2p9qq4m@privaterelay.appleid.com",
+             "email_verified" => true,
+             "created_at" => "2026-01-01T00:01:30Z"
+           }
+
+    assert no_email == %{
+             "provider" => "apple",
+             "email" => nil,
+             "email_verified" => false,
+             "created_at" => "2026-01-01T00:02:00Z"
+           }
+
+    # Fixed key order, oldest identity first (as stored).
+    assert keys(Admin.identity_to_json(hd(identities))) ==
+             ["provider", "email", "email_verified", "created_at"]
   end
 
   test "device summary JSON" do

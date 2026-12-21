@@ -100,7 +100,7 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `DB_POOL_SIZE` | `10` | Connection pool size |
 | `SECRET_KEY_BASE` | insecure development value | The root of the community map's location key (`k_loc`, see [Sharing and the community map](#sharing-and-the-community-map)). Set a long random value outside local development |
 | `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, and makes `COOKIE_SECURE` default to `true` |
-| `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported by `GET /api/v1/auth/me`; enables `GET /api/v1/auth/demo-accounts` (one-click demo logins and the user switcher in the web map). Refused with `APP_ENV=production` |
+| `DEMO_MODE` | `false` | `true`/`1` or `false`/`0`. Reported by `GET /api/v1/auth/me`; enables `GET /api/v1/auth/demo-accounts` and `POST /api/v1/auth/demo-login` (one-click passwordless demo logins and the user switcher in the web map and the admin console). Refused with `APP_ENV=production` |
 | `COOKIE_SECURE` | `true` when `APP_ENV=production`, else `false` | `true`/`1` or `false`/`0`. Adds `Secure` to the session cookie (needed behind HTTPS) |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | unset | The Web Push key pair, unpadded base64url: the 65-byte uncompressed P-256 public point and the 32-byte private scalar. Set both or neither; the public key must belong to the private key. Unset outside production: a random pair at every start (browsers must subscribe again after a restart). Unset with `APP_ENV=production`: Web Push is disabled (`503`), webhooks still work |
 | `VAPID_SUBJECT` | `mailto:alerts@pet-tracker.local` | Contact sent to push services in every VAPID JWT (`sub`); must start with `mailto:` or `https://` |
@@ -336,11 +336,17 @@ responses: `device_updated`, every `safe_zone_created` / `safe_zone_updated`
 ## Live map
 
 Open <http://localhost:8080/>. Without a session the page shows a sign-in
-screen (**Sign in** or **Create account**: display name, email, and a password
-of at least 8 characters) and opens no WebSocket. Signing in is a normal
-`POST /api/v1/auth/login`, which sets the HttpOnly `pt_session` cookie; the
-page never sees the session token. Then run the collar simulator as the same
-owner to watch a pet move:
+screen with **Continue with Google** and **Continue with Apple** (the
+providers configured on the server; the first sign-in creates the account),
+plus one-click demo accounts with `DEMO_MODE=true`, and opens no WebSocket.
+Either way the server sets the HttpOnly `pt_session` cookie; the page never
+sees the session token. A failed Google or Apple sign-in comes back as
+`?auth_error=<code>`, shown as a fixed message and removed from the address
+bar. The web pages have no password form (`POST /api/v1/auth/register` and
+`login` remain for scripts). To watch a pet move, add a device and run the
+command its token dialog shows (it passes your session as
+`--session-token "$PET_TRACKER_SESSION"`), or let the collar simulator use
+an owner of its own:
 
 ```sh
 python3 scripts/simulate_collar.py --interval 1 \
@@ -459,11 +465,11 @@ Every pet is created with an explicit `map_visibility` (the API default is
 `lost_only`). Other owners see the pets of owners without a handle by pet
 name only.
 
-Every demo account uses the **local demo password `demo-pet-tracker`**. Open
-<http://localhost:8080/>: with `DEMO_MODE=true` the sign-in screen lists the
-demo accounts (one click performs a real login with that password) and the
-account bar can switch between them. Without `DEMO_MODE`, sign in with the
-email and password above.
+Every demo account uses the **local demo password `demo-pet-tracker`** for
+the API and scripts. Open <http://localhost:8080/>: with `DEMO_MODE=true` the
+sign-in screen lists the demo accounts (one click is a passwordless
+`POST /api/v1/auth/demo-login`) and the account bar can switch between them.
+Without `DEMO_MODE` the web pages only offer Google and Apple sign-in.
 
 `--with-admin` also seeds a platform admin for the [admin console](#admin-console-admin),
 `admin@demo.local` ("Platform Admin", same password, no pets). The role
@@ -587,8 +593,12 @@ Open <http://localhost:8080/admin>. The page is public static HTML served
 like the live map (`priv/static/admin.html` with `admin.css`, `admin.js` and
 `admin-api.js`; the same Content Security Policy and SRI-pinned Leaflet
 1.9.4). All of its data comes from `/api/v1/admin/*`, sent with the
-browser's `pt_session` cookie. Signed out, it shows a sign-in form (and,
-with `DEMO_MODE=true`, one-click buttons for the `@demo.local` admins). An
+browser's `pt_session` cookie. Signed out, it shows **Continue with Google**
+and **Continue with Apple** (coming back to `/admin`) and, with
+`DEMO_MODE=true`, one-click buttons for the `@demo.local` admins. The member
+drawer lists how each member signs in (**Sign-in providers**: Google and
+Apple identities, with the provider's email when it differs, such as an
+Apple Private Relay address). An
 owner who is not an admin gets a "403 — Platform admin access required"
 card with a link back to the live map. An admin sees:
 
@@ -636,7 +646,7 @@ returns to the sign-in screen and a `403` to the access-required card.
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/admin/overview` | 200: platform totals | 401, 403 |
 | `GET` | `/api/v1/admin/owners?q=&role=&limit=&offset=` | 200 (`owners`, `total`, `limit`, `offset`), newest first | 400 (invalid parameter), 401, 403 |
-| `GET` | `/api/v1/admin/owners/:id` | 200: the owner with session, webhook and push counts and their `devices` | 400 (malformed UUID), 401, 403, 404 |
+| `GET` | `/api/v1/admin/owners/:id` | 200: the owner with session, webhook and push counts, linked sign-in `identities` (`provider`, `email`, `email_verified`, `created_at`; never the provider's subject) and their `devices` | 400 (malformed UUID), 401, 403, 404 |
 | `PATCH` | `/api/v1/admin/owners/:id/role` | 200 (`owner`), body `{"role": "owner" \| "admin"}` | 400, 401, 403, 404, 409 (last admin), 415 |
 | `POST` | `/api/v1/admin/owners/:id/revoke-sessions` | 200 (`owner_id`, `revoked_sessions`) | 400, 401, 403, 404 |
 | `GET` | `/api/v1/admin/devices?q=&owner_id=&status=&battery_tier=&lost_only=&limit=&offset=` | 200 (`devices`, `total`, `limit`, `offset`), lost pets first, then by last fix | 400, 401, 403 |
@@ -897,6 +907,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 401 |
 | `PATCH` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 400, 401, 403 (cross-origin cookie request), 415 |
 | `GET` | `/api/v1/auth/demo-accounts` | 200 (`demo_mode`, `accounts`), only with `DEMO_MODE=true` | 404 (demo mode off) |
+| `POST` | `/api/v1/auth/demo-login` | 200 (`owner`, `session_token`, cookie), body `{"email": "...@demo.local"}`, only with `DEMO_MODE=true` | 400, 403 (not a `@demo.local` email, or a cross-origin `Origin`), 404 (demo mode off, or no such account), 415 |
 | `GET` | `/api/v1/community/pets` | 200 | 400 (invalid filter), 401 |
 | `POST` | `/api/v1/devices` | 201 (includes `device_token`) | 400, 409 (duplicate `hardware_id`), 415 |
 | `GET` | `/api/v1/devices` | 200 | |
@@ -939,8 +950,9 @@ Request bodies must be sent with `Content-Type: application/json`
 
 Authentication:
 
-- `/`, `/admin`, `/static/*`, `/health`, `register`, `login`, and
-  `demo-accounts` are public (the `/admin` page holds no data).
+- `/`, `/admin`, `/static/*`, `/health`, `register`, `login`,
+  `demo-accounts`, `demo-login`, `providers` and `oauth/*` are public (the
+  `/admin` page holds no data).
 - The two telemetry endpoints require the collar's device token (see
   [Collar authentication](#collar-authentication)).
 - Every other endpoint (`/api/v1/devices*`, `/api/v1/community/pets`,
@@ -1038,11 +1050,27 @@ curl http://localhost:8080/api/v1/auth/demo-accounts
 
 Lists the owners whose email ends in `@demo.local` (seeded by
 `scripts/simulate_community.py`), ordered by display name, with how many
-devices each owns and its `role`. It never returns passwords: the web map signs in to a demo
-account with a normal `POST /api/v1/auth/login` and the documented local demo
-password. Without `DEMO_MODE=true` (the default, and always in production) it
-answers `404 {"error": "Not found"}` without touching the database. Other
-methods get `405` with `allow: GET`.
+devices each owns and its `role`. It never returns passwords: the web map and
+the admin console sign in to a demo account with its email only:
+
+```sh
+curl -X POST http://localhost:8080/api/v1/auth/demo-login \
+  -H 'Content-Type: application/json' -d '{"email": "sofia@demo.local"}'
+# 200 {"owner": {..., "email": "sofia@demo.local", ...}, "session_token": "pts_..."}
+```
+
+The demo login answers like a login (body and `pt_session` cookie) whether or
+not the account has a password, but only for an existing account whose
+normalised email ends in `@demo.local`: any other email is `403`, checked
+before the database, and an unknown demo email is `404 {"error": "Demo
+account not found"}` (it never creates accounts). A browser request whose
+`Origin` is another site is `403`. Every response is `cache-control:
+no-store`.
+
+Without `DEMO_MODE=true` (the default, and always in production) both routes
+answer `404 {"error": "Not found"}` without touching the database (the demo
+login does not even read the body). Other methods get `405` with `allow: GET`
+and `allow: POST`.
 
 Requests present the session as `Authorization: Bearer pts_...` (checked
 first) or as the `pt_session` cookie. A cookie-authenticated request with a

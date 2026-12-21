@@ -205,6 +205,7 @@ defmodule PetTrackerWeb.RouterTest do
           {"/api/v1/auth/logout", [:get, :put, :patch, :delete], "POST"},
           {"/api/v1/auth/me", [:post, :put, :delete], "GET, PATCH"},
           {"/api/v1/auth/demo-accounts", [:post, :put, :patch, :delete], "GET"},
+          {"/api/v1/auth/demo-login", [:get, :put, :patch, :delete, :head], "POST"},
           {"/api/v1/community/pets", [:post, :put, :patch, :delete], "GET"},
           {"/api/v1/devices", [:put, :patch, :delete], "GET, POST"},
           {@base, [:post, :put, :patch], "DELETE, GET"},
@@ -408,6 +409,32 @@ defmodule PetTrackerWeb.RouterTest do
     assert conn.status == 405
     assert get_resp_header(conn, "allow") == ["GET"]
     assert error_message(conn) == "Method not allowed"
+  end
+
+  test "demo login is hidden outside demo mode, before the body or the database" do
+    # `DEMO_MODE` is off in tests and no database runs: a 404 (rather than a
+    # crash) shows the handler never queried it. It comes before the origin
+    # and body checks, so not even a malformed request learns more. (With
+    # demo mode on: DemoLoginTest.)
+    for {label, conn} <- [
+          {"demo email",
+           send_json(:post, "/api/v1/auth/demo-login", ~s({"email":"sofia@demo.local"}))},
+          {"real email",
+           send_json(:post, "/api/v1/auth/demo-login", ~s({"email":"ana@example.com"}))},
+          {"no email", send_json(:post, "/api/v1/auth/demo-login", "{}")},
+          {"invalid JSON", send_json(:post, "/api/v1/auth/demo-login", "{")},
+          {"with a session", send_request(:post, "/api/v1/auth/demo-login", [@session_cookie])},
+          {"cross-origin",
+           send_request(:post, "/api/v1/auth/demo-login", [
+             {"origin", "https://evil.example"},
+             {"host", "localhost:8080"}
+           ])}
+        ] do
+      assert conn.status == 404, label
+      assert error_message(conn) == "Not found", label
+      assert get_resp_header(conn, "cache-control") == ["no-store"], label
+      assert get_resp_header(conn, "set-cookie") == [], label
+    end
   end
 
   # Live-update WebSockets: the checks before the upgrade --------------------------
@@ -716,6 +743,66 @@ defmodule PetTrackerWeb.RouterTest do
     refute conn.resp_body == get(build_conn(), "/").resp_body
     # Trailing and duplicate slashes resolve to the same page.
     assert get(build_conn(), "/admin/").status == 200
+  end
+
+  # The strict policy both pages carry (index.html, admin.html).
+  @csp "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; " <>
+         "img-src 'self' data: https://unpkg.com https://tile.openstreetmap.org; " <>
+         "connect-src 'self' ws: wss:; manifest-src 'self'; object-src 'none'; base-uri 'none'; " <>
+         "form-action 'none'"
+
+  test "the sign-in pages offer only Google, Apple and demo sign-in, under the strict CSP" do
+    for {path, providers, gone} <- [
+          {"/", ~w(auth-providers auth-providers-empty auth-error auth-demo),
+           ~w(auth-login auth-register auth-tab-login auth-tab-register login-email login-password register-password)},
+          {"/admin", ~w(gate-providers gate-providers-empty gate-error gate-demo),
+           ~w(gate-login gate-email gate-password gate-submit)}
+        ] do
+      page = get(build_conn(), path).resp_body
+      assert page =~ ~s(content="#{@csp}"), path
+      assert page =~ ~s(class="auth-providers" role="group" aria-label="Sign in options"), path
+
+      for id <- providers, do: assert(page =~ ~s(id="#{id}"), "#{path} lacks ##{id}")
+      for id <- gone, do: refute(page =~ ~s(id="#{id}"), "#{path} still has ##{id}")
+
+      # No password field, password copy or inline script anywhere.
+      refute page =~ ~r/type="password"/i, path
+      refute page =~ "demo-pet-tracker", path
+      refute page =~ ~r/<script(?![^>]*\bsrc=)[^>]*>/i, path
+      refute page =~ ~r/\son[a-z]+\s*=/i, path
+    end
+  end
+
+  test "the frontend modules sign in without passwords and never build HTML from strings" do
+    files = Path.wildcard(Path.join(PetTracker.Context.get().static_dir, "*.js"))
+    names = Enum.map(files, &Path.basename/1)
+    assert Enum.all?(~w(api.js app.js auth.js admin.js admin-api.js dom.js), &(&1 in names))
+
+    for name <- names do
+      conn = get(build_conn(), "/static/" <> name)
+      assert conn.status == 200, name
+      source = conn.resp_body
+
+      for sink <- ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"] do
+        refute String.contains?(source, sink), "#{name} uses #{sink}"
+      end
+
+      # Password sign-in and registration are gone from the UI (the API
+      # routes stay until the scripts move to OAuth).
+      for needle <- [
+            "DEMO_PASSWORD",
+            "demo-pet-tracker",
+            "/api/v1/auth/login",
+            "/api/v1/auth/register"
+          ] do
+        refute String.contains?(source, needle), "#{name} still references #{needle}"
+      end
+    end
+
+    auth = get(build_conn(), "/static/auth.js").resp_body
+    assert auth =~ "/api/v1/auth/oauth/"
+    assert get(build_conn(), "/static/api.js").resp_body =~ "/api/v1/auth/demo-login"
+    assert get(build_conn(), "/static/admin-api.js").resp_body =~ "/api/v1/auth/demo-login"
   end
 
   test "HEAD /admin answers like GET without a body; other methods are 405" do

@@ -48,32 +48,29 @@
             <span class="admin-badge">Platform Admin</span>
           </h1>
           <p id="gate-lead" class="auth-card__lead">
-            Fleet-wide operations console. Sign in with a platform admin account.
+            Fleet-wide operations console. Sign in with the Google or Apple account of a platform admin.
           </p>
         </header>
 
         <section id="gate-signin" aria-label="Sign in">
           <p id="gate-error" class="form-error auth-error" role="alert" hidden></p>
-          <form id="gate-login" class="auth-form" novalidate>
-            <label class="input-group">
-              <span>Email</span>
-              <input id="gate-email" type="email" autocomplete="username" spellcheck="false" required />
-            </label>
-            <label class="input-group">
-              <span>Password</span>
-              <input id="gate-password" type="password" autocomplete="current-password" required />
-            </label>
-            <button id="gate-submit" class="btn btn--primary btn--block" type="submit">Sign in</button>
-          </form>
+          <div id="gate-providers" class="auth-providers" role="group" aria-label="Sign in options" hidden></div>
+          <div id="gate-providers-empty" class="auth-providers-empty" role="note" hidden>
+            <p class="auth-providers-empty__title">No sign-in provider is configured on this server.</p>
+            <p>
+              Set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code>, or <code>APPLE_CLIENT_ID</code>
+              with the other <code>APPLE_*</code> variables (see <code>backend/docker-compose.yml</code>), and
+              restart the API. For a local demo, start it with <code>DEMO_MODE=true</code> and sign in with the
+              demo admin.
+            </p>
+          </div>
 
           <section id="gate-demo" class="auth-demo" aria-labelledby="gate-demo-title" hidden>
             <div class="auth-demo__header">
               <h2 id="gate-demo-title">Demo admin</h2>
               <span class="auth-demo__pill">DEMO_MODE</span>
             </div>
-            <p class="auth-demo__lead">
-              One click signs in with a real login (local demo password <code>demo-pet-tracker</code>).
-            </p>
+            <p class="auth-demo__lead">One click signs in as the local demo admin (<code>DEMO_MODE</code> only).</p>
             <div id="gate-demo-list" class="auth-demo__list"></div>
             <div id="gate-demo-empty" class="auth-demo__empty" hidden>
               <p>

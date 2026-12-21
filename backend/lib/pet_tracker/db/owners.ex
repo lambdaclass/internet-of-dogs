@@ -91,6 +91,19 @@ defmodule PetTracker.DB.Owners do
   end
 
   @doc """
+  The owner with this (normalised) email, or `:not_found`. Never reads the
+  password hash, so accounts with and without a password (created through
+  Google or Apple sign-in) are found alike. Used by the `DEMO_MODE` demo
+  login, which takes no password.
+  """
+  @spec find_by_email(String.t()) :: {:ok, Owner.t()} | {:error, DB.error()}
+  def find_by_email(email) do
+    sql = "SELECT " <> @columns <> " FROM owners WHERE email = $1"
+
+    with {:ok, row} <- DB.one(DB.query(sql, [email]), :not_found), do: {:ok, decode(row)}
+  end
+
+  @doc """
   Store a new session for an owner, first dropping that owner's expired
   sessions so the table does not grow without bound.
   """

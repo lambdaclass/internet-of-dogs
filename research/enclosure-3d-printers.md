@@ -4,7 +4,8 @@ Which 3D printers sold in Argentina suit the `internet-of-dogs` enclosures: the 
 
 > **Provenance (read first):**
 >
-> - **Prices and stock are a point-in-time snapshot.** Every price and availability figure comes from listings shown as in stock at TP3D (<https://tp3d.com.ar/>), an Argentine retailer, captured on **2026-12-21** in Argentine pesos (ARS). They change often. Check the linked listing before buying.
+> - **Prices and stock are a point-in-time snapshot.** Every ARS price and availability figure comes from listings shown as in stock at TP3D (<https://tp3d.com.ar/>), an Argentine retailer, captured on **2026-12-21** in Argentine pesos (ARS). They change often. Check the linked listing before buying.
+> - **US store prices (USD) are a reference baseline only.** The `US store (USD)` column gives official US manufacturer store prices (Bambu Lab, Creality, Anycubic, Flashforge) as of **2026-12-21**: the promotional price, with the regular MSRP after it where both apply. They are before US sales tax and shipping, and exclude Argentine import duties and taxes. They sit alongside the TP3D ARS prices for reference and are not a cost to buy in Argentina (section 2).
 > - **Printer specifications are retailer listing values.** They are not manufacturer datasheets and were not measured by this project. A `—` cell means the snapshot did not capture that value. It has not been filled in from other sources.
 > - **Nothing here has been printed.** The project owns none of these printers, and the dev-kit enclosure has not been sliced, printed, or fit-checked ([prototype README](../hardware/enclosure/prototype/README.md)). The material guidance in section 1.3 is general FDM and resin practice, not project test results.
 
@@ -72,49 +73,56 @@ Every listing except the Hellbot follows these rules. To the nearest peso, the t
 
 **The refurbished Hellbot Hidra Plus 300 (#1) uses a different scheme.** Its page shows `$ 559.900` next to a "-10%" badge and a current price of `$ 503.910` ("10% de descuento"). The 18 interest-free cuotas of `$ 27.995` add up to that current price. The transfer price, `$ 352.737`, carries a "30% OFF" badge: it is 30% off the current price, not 5% off list. No showroom cash price is shown. The initial capture's Hellbot figures did not reconcile, so its listing was re-read on 2026-12-21. Its build volume, bed temperature, extruder description, materials, warranty, and preorder terms in section 3.1 come from that reading.
 
-Price tiers in section 4 use the list price. The snapshot did not record shipping, warranty terms (except the Hellbot's), or the cost of filament, resin, and spare parts.
+**The `US store (USD)` column is a reference baseline, not an Argentine price.** It gives the official US manufacturer store price (bambulab.com, creality.com, anycubic.com, flashforge.com) on 2026-12-21, written with `,` as the thousands separator (`$1,099` is 1,099 dollars):
+
+- The first figure is the store's price that day. Where it was a promotion, `reg.` gives the regular MSRP. `(from)` marks a starting price.
+- Prices are before US sales tax and shipping, and exclude Argentine import duties and taxes. No exchange rate is applied, so the column does not compare directly with the ARS columns.
+- The US price is for a new unit. For #4 that differs from TP3D's refurbished A1: the US figure is the new standalone A1. For #3 it is the base standalone SPARKX i7.
+- `—` for the Hellbot (#1) means there is no US MSRP: Hellbot is a regional LATAM/Argentina brand.
+
+Price tiers in section 4 use the ARS list price. The snapshot did not record shipping, warranty terms (except the Hellbot's), or the cost of filament, resin, and spare parts.
 
 ## 3. Comparative tables
 
-Printers are grouped by category and sorted by list price, as in the 2026-12-21 snapshot. Each name links to its TP3D listing. Numbers (#) are used for cross-references in section 4.
+Printers are grouped by category and sorted by list price, as in the 2026-12-21 snapshot. Each name links to its TP3D listing. The `US store (USD)` column is the official US store price, a reference baseline (section 2). Numbers (#) are used for cross-references in section 4.
 
 ### 3.1 Open-frame FDM (bed-slinger)
 
-| # | Printer | Condition | List | Transfer | Showroom cash | Interest-free cuotas | Build volume (mm) | Max nozzle / bed | Materials listed | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | [Hellbot Hidra Plus 300](https://tp3d.com.ar/outlet/2117-impresora-hellbot-hidra-plus-v2.html) | Refurbished (outlet) | `$ 503.910` (-10% from `$ 559.900`) | `$ 352.737` (30% off) | — | Up to 18 x `$ 27.995` | 300 x 300 x 400 | — / 100 °C | PLA, ABS, PETG, HIPS, wood, TPU | Two direct-drive extruders, described as *doble extrusor independiente*. 3-month warranty. The listing shows no stock line and has preorder terms (imported; delivery subject to customs). See section 2. |
-| 2 | [Bambu Lab A1 Mini](https://tp3d.com.ar/impresoras-fdm/1671-impresora-bambulab-a1-mini.html) | New | `$ 578.900` | `$ 549.955` | `$ 522.457` | 9 x `$ 64.322` | 180 x 180 x 180 | 300 °C / 80 °C | PLA, PETG, TPU | Smallest captured build volume; still fits the whole dev-kit envelope. |
-| 3 | [Creality SPARKX i7 Color](https://tp3d.com.ar/impresoras-fdm/2669-impresora-creality-sparkx-i7-color.html) (without CFS Lite) | New | `$ 711.999` | `$ 676.399` | — | 3 x `$ 237.333` | 260 x 260 x 255 | 300 °C / — | PLA, PETG, TPU, CF | |
-| 4 | [Bambu Lab A1](https://tp3d.com.ar/outlet/2598-refurbished-impresora-3d-bambu-lab-a1-fdm.html) | Refurbished (official Bambu Lab refurbished) | `$ 768.900` | `$ 730.455` | `$ 693.932` | 3 x `$ 256.300` | 256 x 256 x 256 | — / — (100 °C bed per the A1 Combo listing, #8) | PLA, PETG, TPU, ABS/ASA | ABS/ASA listed, but open frame. |
-| 5 | [Anycubic Kobra X Multicolor (4 colors)](https://tp3d.com.ar/impresoras-fdm/2675-impresora-3d-anycubic-kobra-x-multicolor-4-colores-fdm.html) | New | `$ 1.032.990` | `$ 981.341` | `$ 932.273` | 9 x `$ 114.777` | — | 300 °C / 100 °C | PLA, PETG, TPU, ASA, CF | Direct drive. Four-color multicolor. ASA listed, but open frame. |
-| 6 | [Bambu Lab A1 Mini Combo](https://tp3d.com.ar/impresoras-fdm/1654-impresora-bambulab-a1-mini-combo.html) (AMS Lite) | New | `$ 1.056.900` | `$ 1.004.055` | `$ 953.852` | 9 x `$ 117.433` | 180 x 180 x 180 | 300 °C / 80 °C | PLA, PETG, TPU | A1 Mini plus the AMS Lite multicolor unit. |
-| 7 | [Bambu Lab A2L](https://tp3d.com.ar/TP3D/2739-impresora-3d-bambu-lab-a2l.html) | New | `$ 1.373.900` | `$ 1.305.205` | `$ 1.239.945` | 9 x `$ 152.656` | 330 x 320 x 325 | — | — | Large-format open frame. |
-| 8 | [Bambu Lab A1 Combo](https://tp3d.com.ar/impresoras-fdm/1886-impresora-3d-bambu-lab-a1-combo-multicolor-ams-fdm.html) (AMS Lite) | New | `$ 1.464.900` | `$ 1.391.655` | `$ 1.322.072` | 9 x `$ 162.767` | 256 x 256 x 256 | 300 °C / 100 °C | PLA, PETG, TPU, ABS/ASA | A1 plus the AMS Lite multicolor unit. ABS/ASA listed, but open frame. |
+| # | Printer | Condition | List | Transfer | Showroom cash | Interest-free cuotas | US store (USD) | Build volume (mm) | Max nozzle / bed | Materials listed | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | [Hellbot Hidra Plus 300](https://tp3d.com.ar/outlet/2117-impresora-hellbot-hidra-plus-v2.html) | Refurbished (outlet) | `$ 503.910` (-10% from `$ 559.900`) | `$ 352.737` (30% off) | — | Up to 18 x `$ 27.995` | — | 300 x 300 x 400 | — / 100 °C | PLA, ABS, PETG, HIPS, wood, TPU | Two direct-drive extruders, described as *doble extrusor independiente*. 3-month warranty. The listing shows no stock line and has preorder terms (imported; delivery subject to customs). See section 2. |
+| 2 | [Bambu Lab A1 Mini](https://tp3d.com.ar/impresoras-fdm/1671-impresora-bambulab-a1-mini.html) | New | `$ 578.900` | `$ 549.955` | `$ 522.457` | 9 x `$ 64.322` | `$199` (reg. `$219`) | 180 x 180 x 180 | 300 °C / 80 °C | PLA, PETG, TPU | Smallest captured build volume; still fits the whole dev-kit envelope. |
+| 3 | [Creality SPARKX i7 Color](https://tp3d.com.ar/impresoras-fdm/2669-impresora-creality-sparkx-i7-color.html) (without CFS Lite) | New | `$ 711.999` | `$ 676.399` | — | 3 x `$ 237.333` | `$269–$279` (base standalone) | 260 x 260 x 255 | 300 °C / — | PLA, PETG, TPU, CF | |
+| 4 | [Bambu Lab A1](https://tp3d.com.ar/outlet/2598-refurbished-impresora-3d-bambu-lab-a1-fdm.html) | Refurbished (official Bambu Lab refurbished) | `$ 768.900` | `$ 730.455` | `$ 693.932` | 3 x `$ 256.300` | `$259–$359` (new standalone; reg. `$299–$399`) | 256 x 256 x 256 | — / — (100 °C bed per the A1 Combo listing, #8) | PLA, PETG, TPU, ABS/ASA | ABS/ASA listed, but open frame. |
+| 5 | [Anycubic Kobra X Multicolor (4 colors)](https://tp3d.com.ar/impresoras-fdm/2675-impresora-3d-anycubic-kobra-x-multicolor-4-colores-fdm.html) | New | `$ 1.032.990` | `$ 981.341` | `$ 932.273` | 9 x `$ 114.777` | `$299` (reg. `$399`) | — | 300 °C / 100 °C | PLA, PETG, TPU, ASA, CF | Direct drive. Four-color multicolor. ASA listed, but open frame. |
+| 6 | [Bambu Lab A1 Mini Combo](https://tp3d.com.ar/impresoras-fdm/1654-impresora-bambulab-a1-mini-combo.html) (AMS Lite) | New | `$ 1.056.900` | `$ 1.004.055` | `$ 953.852` | 9 x `$ 117.433` | `$299` (reg. `$329`) | 180 x 180 x 180 | 300 °C / 80 °C | PLA, PETG, TPU | A1 Mini plus the AMS Lite multicolor unit. |
+| 7 | [Bambu Lab A2L](https://tp3d.com.ar/TP3D/2739-impresora-3d-bambu-lab-a2l.html) | New | `$ 1.373.900` | `$ 1.305.205` | `$ 1.239.945` | 9 x `$ 152.656` | `$439` (reg. `$469`) | 330 x 320 x 325 | — | — | Large-format open frame. |
+| 8 | [Bambu Lab A1 Combo](https://tp3d.com.ar/impresoras-fdm/1886-impresora-3d-bambu-lab-a1-combo-multicolor-ams-fdm.html) (AMS Lite) | New | `$ 1.464.900` | `$ 1.391.655` | `$ 1.322.072` | 9 x `$ 162.767` | `$359` (reg. `$399`) | 256 x 256 x 256 | 300 °C / 100 °C | PLA, PETG, TPU, ABS/ASA | A1 plus the AMS Lite multicolor unit. ABS/ASA listed, but open frame. |
 
 ### 3.2 Enclosed CoreXY FDM
 
 TP3D groups these as printers for technical materials (ASA, ABS, PA, PC, CF, plus PETG and TPU). The **Materials listed** column shows only what each listing's captured specifications name. None of these listings is marked refurbished.
 
-| # | Printer | List | Transfer | Showroom cash | Interest-free cuotas | Build volume (mm) | Max nozzle / bed / chamber | Materials listed | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 9 | [Bambu Lab P1S](https://tp3d.com.ar/impresoras-fdm/1890-impresora-3d-bambulab-p1s-fdm.html) | `$ 1.480.900` | `$ 1.406.855` | `$ 1.336.512` | 9 x `$ 164.544` | — | 300 °C / — / — | PLA, PETG, TPU, ABS, ASA, PA, CF | Direct drive. Cheapest enclosed printer in the snapshot. |
-| 10 | [Anycubic Kobra S1 Combo](https://tp3d.com.ar/impresoras-fdm/2680-impresora-3d-anycubic-kobra-s1-combo-fdm26.html) (ACE 2 Pro) | `$ 1.574.990` | `$ 1.496.241` | `$ 1.421.428` | 6 x `$ 262.498` | 250 x 250 x 250 | 320 °C / 120 °C / — | PLA, PETG, TPU, ABS, ASA | Includes the ACE 2 Pro multicolor unit. |
-| 11 | [Creality K2 PRO Combo](https://tp3d.com.ar/impresoras-fdm/2392-impresora-3d-creality-k2-pro-combo-fdm.html) | `$ 2.009.999` | `$ 1.909.499` | — | 3 x `$ 670.000` | — | — / — / 60 °C (active) | — | Cheapest listing that states a heated chamber. Includes the CFS multicolor unit. |
-| 12 | [Bambu Lab P2S](https://tp3d.com.ar/impresoras-fdm/2433-impresora-bambu-lab-p2s.html) | `$ 2.081.900` | `$ 1.977.805` | `$ 1.878.915` | 9 x `$ 231.322` | — | — / 110 °C / — | PLA, PETG, TPU, ABS, ASA, PA, PC, CF | Hardened steel extruder and nozzle. Widest listed material set. |
-| 13 | [Flashforge Creator 5 Pro](https://tp3d.com.ar/TP3D/2740-impresora-3d-flashforge-creator-5-pro-fdm.html) | `$ 2.151.900` | `$ 2.044.305` | — | 3 x `$ 717.300` | 256 x 256 x 256 | 320 °C / 120 °C / 65 °C | ABS, ASA, PA, PC | Four independent toolheads (FlashSwap). |
-| 14 | [Anycubic Kobra S1 Max Combo](https://tp3d.com.ar/impresoras-fdm/2686-impresora-3d-anycubic-kobra-s1-max-combo-fdm.html) | `$ 2.740.990` | `$ 2.603.941` | `$ 2.473.743` | 9 x `$ 304.554` | 350 x 350 x 350 | 350 °C / 120 °C / 65 °C | — | |
-| 15 | [Creality K2 PLUS Combo](https://tp3d.com.ar/impresoras-fdm/1850-impresora-3d-creality-k2-plus-combo-fdm.html) | `$ 3.040.999` | `$ 2.888.949` | — | 3 x `$ 1.013.666` | 350 x 350 x 350 | 350 °C / 120 °C / 60 °C | — | |
+| # | Printer | List | Transfer | Showroom cash | Interest-free cuotas | US store (USD) | Build volume (mm) | Max nozzle / bed / chamber | Materials listed | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 9 | [Bambu Lab P1S](https://tp3d.com.ar/impresoras-fdm/1890-impresora-3d-bambulab-p1s-fdm.html) | `$ 1.480.900` | `$ 1.406.855` | `$ 1.336.512` | 9 x `$ 164.544` | `$349` (reg. `$399`) | — | 300 °C / — / — | PLA, PETG, TPU, ABS, ASA, PA, CF | Direct drive. Cheapest enclosed printer in the snapshot. |
+| 10 | [Anycubic Kobra S1 Combo](https://tp3d.com.ar/impresoras-fdm/2680-impresora-3d-anycubic-kobra-s1-combo-fdm26.html) (ACE 2 Pro) | `$ 1.574.990` | `$ 1.496.241` | `$ 1.421.428` | 6 x `$ 262.498` | `$619` (reg. `$839`) | 250 x 250 x 250 | 320 °C / 120 °C / — | PLA, PETG, TPU, ABS, ASA | Includes the ACE 2 Pro multicolor unit. |
+| 11 | [Creality K2 PRO Combo](https://tp3d.com.ar/impresoras-fdm/2392-impresora-3d-creality-k2-pro-combo-fdm.html) | `$ 2.009.999` | `$ 1.909.499` | — | 3 x `$ 670.000` | `$749` (reg. `$1,099`) | — | — / — / 60 °C (active) | — | Cheapest listing that states a heated chamber. Includes the CFS multicolor unit. |
+| 12 | [Bambu Lab P2S](https://tp3d.com.ar/impresoras-fdm/2433-impresora-bambu-lab-p2s.html) | `$ 2.081.900` | `$ 1.977.805` | `$ 1.878.915` | 9 x `$ 231.322` | `$449` (reg. `$549`) | — | — / 110 °C / — | PLA, PETG, TPU, ABS, ASA, PA, PC, CF | Hardened steel extruder and nozzle. Widest listed material set. |
+| 13 | [Flashforge Creator 5 Pro](https://tp3d.com.ar/TP3D/2740-impresora-3d-flashforge-creator-5-pro-fdm.html) | `$ 2.151.900` | `$ 2.044.305` | — | 3 x `$ 717.300` | `$649` (reg. `$949`) | 256 x 256 x 256 | 320 °C / 120 °C / 65 °C | ABS, ASA, PA, PC | Four independent toolheads (FlashSwap). |
+| 14 | [Anycubic Kobra S1 Max Combo](https://tp3d.com.ar/impresoras-fdm/2686-impresora-3d-anycubic-kobra-s1-max-combo-fdm.html) | `$ 2.740.990` | `$ 2.603.941` | `$ 2.473.743` | 9 x `$ 304.554` | `$899` (from) | 350 x 350 x 350 | 350 °C / 120 °C / 65 °C | — | |
+| 15 | [Creality K2 PLUS Combo](https://tp3d.com.ar/impresoras-fdm/1850-impresora-3d-creality-k2-plus-combo-fdm.html) | `$ 3.040.999` | `$ 2.888.949` | — | 3 x `$ 1.013.666` | `$1,099` (reg. `$1,499`) | 350 x 350 x 350 | 350 °C / 120 °C / 60 °C | — | |
 
 ### 3.3 Resin (MSLA / DLP, for reference)
 
 The **Technology** column repeats TP3D's listing title, which was not checked against the manufacturer. The snapshot captured no build volume for any resin printer, so whether each half of the dev-kit case fits its build plate is unknown.
 
-| # | Printer | Technology (as listed) | Resolution class | List | Transfer | Showroom cash | Interest-free cuotas |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 16 | [Anycubic Photon Mono 4](https://tp3d.com.ar/impresoras-resina/2533-impresora-de-resina-3d-anycubic-photon-mono-4.html) | MSLA | 10K | `$ 518.990` | `$ 493.041` | `$ 468.388` | 9 x `$ 57.666` |
-| 17 | [Anycubic Photon Mono 4 Ultra](https://tp3d.com.ar/impresoras-resina/2246-impresora-3d-anycubic-photon-mono-4-ultra.html) | MSLA | 10K | `$ 760.990` | `$ 722.941` | `$ 686.793` | 9 x `$ 84.554` |
-| 18 | [Creality Halot Mage S](https://tp3d.com.ar/impresoras-resina/1518-impresora-3d-creality-halot-mage-s-dlp.html) | DLP | 14K | `$ 961.999` | `$ 913.899` | — | 3 x `$ 320.666` |
-| 19 | [Anycubic Photon Mono M7](https://tp3d.com.ar/impresoras-resina/1914-impresora-anycubic-photon-mono-m7.html) | DLP | 14K | `$ 1.192.990` | `$ 1.133.341` | `$ 1.076.673` | 9 x `$ 132.554` |
+| # | Printer | Technology (as listed) | Resolution class | List | Transfer | Showroom cash | Interest-free cuotas | US store (USD) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 16 | [Anycubic Photon Mono 4](https://tp3d.com.ar/impresoras-resina/2533-impresora-de-resina-3d-anycubic-photon-mono-4.html) | MSLA | 10K | `$ 518.990` | `$ 493.041` | `$ 468.388` | 9 x `$ 57.666` | `$245` |
+| 17 | [Anycubic Photon Mono 4 Ultra](https://tp3d.com.ar/impresoras-resina/2246-impresora-3d-anycubic-photon-mono-4-ultra.html) | MSLA | 10K | `$ 760.990` | `$ 722.941` | `$ 686.793` | 9 x `$ 84.554` | `$299` |
+| 18 | [Creality Halot Mage S](https://tp3d.com.ar/impresoras-resina/1518-impresora-3d-creality-halot-mage-s-dlp.html) | DLP | 14K | `$ 961.999` | `$ 913.899` | — | 3 x `$ 320.666` | `$391–$459` (reg. `$489`) |
+| 19 | [Anycubic Photon Mono M7](https://tp3d.com.ar/impresoras-resina/1914-impresora-anycubic-photon-mono-m7.html) | DLP | 14K | `$ 1.192.990` | `$ 1.133.341` | `$ 1.076.673` | 9 x `$ 132.554` | `$349` (reg. `$519`) |
 
 ## 4. Engineering trade-offs and recommendations
 
@@ -166,16 +174,16 @@ Alternatives:
 
 ### 4.5 Summary
 
-| Need | Recommendation | List (ARS) | Alternatives |
-| --- | --- | --- | --- |
-| Dev-kit PETG case, TPU trial parts | Bambu Lab A1 Mini (#2) | `$ 578.900` | Refurbished A1 (#4, `$ 768.900`) for a larger, 100 °C bed; refurbished Hellbot Hidra Plus 300 (#1) for the lowest transfer price |
-| H2 ASA/ABS enclosure, TPU loops and gaskets | Bambu Lab P1S (#9) | `$ 1.480.900` | Kobra S1 Combo (#10, `$ 1.574.990`); at ~2M, P2S (#12, `$ 2.081.900`) or K2 Pro Combo (#11, `$ 2.009.999`) |
-| Both phases with one printer | Bambu Lab P1S (#9) | `$ 1.480.900` | Kobra S1 Combo (#10) |
-| Precision gasket channels, snap-fit coupons, molds | Resin, only if FDM cannot hold the tolerances | `$ 518.990` (Photon Mono 4, #16) | Other resin printers in section 3.3 |
+| Need | Recommendation | List (ARS) | US store (USD) | Alternatives |
+| --- | --- | --- | --- | --- |
+| Dev-kit PETG case, TPU trial parts | Bambu Lab A1 Mini (#2) | `$ 578.900` | `$199` (reg. `$219`) | Refurbished A1 (#4, `$ 768.900`) for a larger, 100 °C bed; refurbished Hellbot Hidra Plus 300 (#1) for the lowest transfer price |
+| H2 ASA/ABS enclosure, TPU loops and gaskets | Bambu Lab P1S (#9) | `$ 1.480.900` | `$349` (reg. `$399`) | Kobra S1 Combo (#10, `$ 1.574.990`); at ~2M, P2S (#12, `$ 2.081.900`) or K2 Pro Combo (#11, `$ 2.009.999`) |
+| Both phases with one printer | Bambu Lab P1S (#9) | `$ 1.480.900` | `$349` (reg. `$399`) | Kobra S1 Combo (#10) |
+| Precision gasket channels, snap-fit coupons, molds | Resin, only if FDM cannot hold the tolerances | `$ 518.990` (Photon Mono 4, #16) | `$245` (Photon Mono 4, #16) | Other resin printers in section 3.3 |
 
 ## 5. Limitations and open questions
 
-- **One retailer, one day.** The snapshot covers TP3D on 2026-12-21 only. It does not compare other Argentine retailers, the used market, imports, or print services. ARS prices go stale quickly.
+- **One retailer, one day.** The ARS snapshot covers TP3D on 2026-12-21 only. The US store column is a USD reference baseline, not an Argentine purchase option. The snapshot does not compare other Argentine retailers, the used market, imports, or print services. ARS prices go stale quickly.
 - **Missing specifications.** The snapshot did not capture build volumes for #5, #9, #11, #12, and the resin printers, nozzle or bed temperatures for several rows, chamber filtration for any enclosed printer, or extruder type for most rows. These cells are `—`, not guesses.
 - **The Hellbot row** was re-read from its listing because the initial capture did not reconcile (section 2). It is the only row whose details go beyond the initial capture.
 - **Resin technology labels** are TP3D's listing titles, not manufacturer specifications.
@@ -185,6 +193,7 @@ Alternatives:
 ## Sources
 
 - TP3D catalog, snapshot of 2026-12-21: <https://tp3d.com.ar/>. Each listing is linked from its row in section 3.
+- Official US manufacturer stores, snapshot of 2026-12-21, for the `US store (USD)` column: Bambu Lab (<https://bambulab.com/>), Creality (<https://creality.com/>), Anycubic (<https://anycubic.com/>), and Flashforge (<https://flashforge.com/>).
 - Dev-kit enclosure: [hardware/enclosure/prototype/README.md](../hardware/enclosure/prototype/README.md) and [internet-of-dogs-case.scad](../hardware/enclosure/prototype/internet-of-dogs-case.scad).
 - Collar targets: [hardware-research.md](hardware-research.md), sections 1 and 5.
 - H2 acceptance criteria: [ROADMAP.md](../ROADMAP.md), milestone H2.

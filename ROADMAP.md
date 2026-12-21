@@ -1394,14 +1394,22 @@ Acceptance criteria:
   - *Open (paused for later):* a browser test in CI that checks it (item 3
     above).
 
-#### F3: Decide on a dedicated frontend or native mobile app. `Planned` (after H3)
+#### F3: Decide on a dedicated frontend or native mobile app. `Done`
 
-Acceptance criteria:
+Decision: build a native iOS and Android companion app in `/mobile` using **React Native** (TypeScript), keeping the existing web app (`backend/priv/static/`) as the desktop/browser client. Native mobile push delivery (APNs/FCM via the Expo Push API, migration `010_mobile_push_tokens.sql`) landed on the backend in [#61].
 
-- A decision record in `docs/` compares PWA and native apps using field-trial
-  data from H3: push delivery rate on iOS and Android, notification latency,
-  and the offline needs owners actually had. It ends with a go or no-go and,
-  on go, an F4 scope with its own acceptance criteria.
+#### F4: React Native iOS and Android companion app (`/mobile`). `Planned`
+
+Detailed architecture, backend integration notes, and milestones (M0–M5) live in [docs/mobile-app-plan.md](docs/mobile-app-plan.md).
+
+Summary of milestones and acceptance criteria:
+
+- **M0 (Scaffold & Contracts):** React Native TypeScript project in `/mobile` (`ios/` + `android/`), typed `/api/v1` client using `Authorization: Bearer pts_...`, and passing unit tests + simulator/emulator boot against `/health`.
+- **M1 (Auth & Live Updates):** Mobile OAuth handoff (Google/Apple + Demo/Dev sign-in), Keychain/Keystore session persistence, and `/api/v1/ws` live updates with `AppState` reconnection.
+- **M2 (Live Map & History):** `react-native-maps` pet markers, `ECO`/`LIVE` mode toggle, collar management, and history route playback.
+- **M3 (Safe Zones & Alerts):** Interactive circular safe-zone editor (polygon creation hidden, matching [#57]; existing polygons rendered read-only) and alerts inbox with `ack`.
+- **M4 (Community, Lost Mode & Native Push):** Bounding-box community map, `Report Lost` / `Mark as Found`, Android `geofence_alerts` / `battery_alerts` channels, `/api/v1/push/mobile-tokens` registration, and notification deep linking.
+- **M5 (Offline, E2E & Release):** Offline state handling, Maestro E2E suite, and iOS/Android store readiness.
 
 ### Track 4: Hardware, bench measurements, field validation (`research/`, `docs/`, `hardware/`)
 

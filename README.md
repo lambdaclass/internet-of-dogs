@@ -35,6 +35,7 @@ Internet of Dogs aims to be an open alternative:
 4. **Admin panel:** Operator console (`/admin`) to inspect all users, devices, deliveries, and their operational status.
 5. **Mobile app:** Native iOS and Android React Native app in `/mobile` ([docs/mobile-app-plan.md](docs/mobile-app-plan.md)).
 6. **In-app eSIM purchase & device assignment:** Allow owners to purchase an eSIM and assign/provision it to their collar device directly from the mobile app.
+7. **Formalization with `lambda-hdl`:** Formalize and verify hardware/protocol components using [lambda-hdl](https://github.com/lambdaclass/lambda-hdl).
 
 ## Try the live simulation
 

@@ -938,6 +938,75 @@ Acceptance criteria:
   - *Open:* the soak itself, and with it the real stack headroom and how
     often the 300 s wake ceiling cuts a wake in real coverage.
 
+#### M7: Board crate on the esp-hal 1.3+ / esp-rtos 0.5 release train. `Planned` (blocked on an `idf-rust` image with Rust 1.100)
+
+Scope: move `firmware/boards/lilygo-t-sim7080g-s3` from the esp-hal 1.2
+release train (`esp-hal` 1.2.3, `esp-rtos` 0.4.0, and the matching
+`esp-bootloader-esp-idf`, `esp-storage`, `esp-println`, and `esp-backtrace`)
+to the esp-hal 1.3+ / esp-rtos 0.5 train. This is a dependency upgrade, not a
+feature milestone, so the roadmap table in
+[firmware/README.md](firmware/README.md) does not list it. No other item in
+this file blocks it.
+
+Blocker: `esp-hal` 1.3.0 and `esp-rtos` 0.5.0 (released 2026-12-08), and
+the `esp-sync` 0.4.0 they depend on, declare `rust-version = "1.100"`. The
+board builds only with the toolchain in
+[firmware/Dockerfile](firmware/Dockerfile),
+`espressif/idf-rust:esp32s3_1.95.0.0` pinned by digest, and declares
+`rust-version = "1.95"`. No official `idf-rust` image ships Rust 1.100 yet.
+The header of the board's
+[Cargo.toml](firmware/boards/lilygo-t-sim7080g-s3/Cargo.toml) records the
+same reason for staying on 1.2.
+
+Why:
+
+- Newer `esp-hal` and `esp-rtos` features and fixes. Nobody has assessed yet
+  which of them this board needs.
+- `cargo audit` finds no vulnerability in the board's
+  [Cargo.lock](firmware/boards/lilygo-t-sim7080g-s3/Cargo.lock), but it
+  reports 11 warnings. Nine are `unsound` advisories against `heapless` 0.8.0
+  (RUSTSEC-2026-0574 through RUSTSEC-2026-0582), which `esp-sync` 0.3.0 pulls
+  in through `embassy-sync` 0.6.2 and 0.7.2. `esp-sync` 0.4.0 no longer
+  depends on `embassy-sync` 0.6 or 0.7, so this migration removes them. The
+  other two are `unmaintained`: `paste` 1.0.15 (RUSTSEC-2024-0436) and
+  `unsafe-libyaml` 0.2.11 (RUSTSEC-2024-0449). The migration does not remove
+  those: `esp-hal` 1.3.0 still depends on `paste`, and `esp-config` 0.9.0 on
+  `serde_yaml` 0.9 and, through it, `unsafe-libyaml`.
+
+Until this lands, CI `firmware-host` audits the board lockfile without
+`--deny warnings`, so it fails only on vulnerabilities. It audits the host
+workspace's lockfile with `--deny warnings`
+([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+
+Every bench capture in `docs/` was made on `esp-hal` 1.2.3 and `esp-rtos`
+0.4.0. The criteria below do not re-run any of them, so the migrated image
+stays unverified on silicon until a new capture covers it.
+
+Acceptance criteria:
+
+- Once Espressif ships an ESP32-S3 `idf-rust` image with Rust 1.100 or newer,
+  [firmware/Dockerfile](firmware/Dockerfile) pins it by tag and digest. The
+  board's `rust-version` is raised to match. The portable crates'
+  `rust-version = "1.95"` can stay, because it is a minimum.
+- The board's [Cargo.toml](firmware/boards/lilygo-t-sim7080g-s3/Cargo.toml)
+  requires `esp-hal` 1.3+ and `esp-rtos` 0.5+, with the companion crates on
+  the matching versions. Its
+  [Cargo.lock](firmware/boards/lilygo-t-sim7080g-s3/Cargo.lock) is
+  re-resolved with the new toolchain
+  (`firmware/scripts/build-esp32s3.sh --update-lockfile`). The version table
+  in [firmware/README.md](firmware/README.md#toolchain-and-dependency-versions)
+  says the same.
+- [build-esp32s3.sh](firmware/scripts/build-esp32s3.sh) passes:
+  `clippy -D warnings`, a warning-free Xtensa release build, and the
+  `espflash save-image` fit check for `app0`. This runs in local Docker only
+  until V1 adds `firmware-xtensa` to CI (gap 3).
+- `cargo audit --file firmware/boards/lilygo-t-sim7080g-s3/Cargo.lock --deny unsound`
+  passes (today it fails on the nine `heapless` advisories). The board
+  audit step in CI `firmware-host` gains `--deny unsound`, so an
+  unsound dependency fails CI. `--deny warnings` stays off for as long as
+  the release train depends on the unmaintained `paste` and
+  `unsafe-libyaml`.
+
 ### Track 2: Backend (`backend/`, Elixir and Phoenix on the BEAM + TimescaleDB + PostGIS)
 
 The backend was built in Gleam through B0 to B3 and P0, then reimplemented in

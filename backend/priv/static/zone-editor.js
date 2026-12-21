@@ -10,6 +10,9 @@
 // itself, or has no area), and such a shape is never submitted.
 // Edit: the same card and preview, pre-filled with an existing zone. The
 // shape is chosen on creation and locked afterwards.
+// While POLYGON_DRAWING_ENABLED is false, new zones are circles only: the
+// shape selector is hidden and cannot switch to polygon. Existing polygon
+// zones still open, edit and save as before.
 //
 // The editor only talks to the map and its own DOM; persisting the zone is
 // delegated to `onSave`, which should reject with an Error whose message is
@@ -23,6 +26,12 @@ export const RADIUS_SLIDER_MIN_M = 25;
 export const RADIUS_SLIDER_MAX_M = 2000;
 export const MAX_RADIUS_M = 100_000;
 export const DEFAULT_RADIUS_M = 150;
+
+/**
+ * Whether new safe zones can be drawn as polygons. Turned off for now; set to
+ * true to bring back the Circle | Polygon selector (renderShape unhides it).
+ */
+export const POLYGON_DRAWING_ENABLED = false;
 
 const INVALID_COLOR = "#dc2626";
 
@@ -121,6 +130,8 @@ export function createZoneEditor({ map, elements: el, onSave, onChange }) {
     }
     el.shapeControl.title =
       session.mode === "edit" ? "The shape of a safe zone cannot be changed after it is created" : "";
+    const shapeGroup = el.shapeControl?.closest(".input-group");
+    if (shapeGroup) shapeGroup.hidden = !POLYGON_DRAWING_ENABLED;
     el.circleFields.hidden = polygon;
     el.polygonFields.hidden = !polygon;
   }
@@ -419,6 +430,7 @@ export function createZoneEditor({ map, elements: el, onSave, onChange }) {
   }
 
   function setShape(shape) {
+    if (!POLYGON_DRAWING_ENABLED && shape === "polygon") return;
     if (!session || session.mode === "edit" || session.saving || session.shape === shape) return;
     if (shape === "polygon") clearCircle();
     else clearPolygon();

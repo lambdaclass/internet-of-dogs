@@ -413,6 +413,7 @@ const auth = createAuth({
     accountBar: $("account-bar"),
     accountAvatar: $("account-avatar"),
     accountName: $("account-name"),
+    adminLink: $("admin-link"),
     switchWrap: $("account-switch-wrap"),
     switchSelect: $("account-switch"),
     signOut: $("sign-out"),

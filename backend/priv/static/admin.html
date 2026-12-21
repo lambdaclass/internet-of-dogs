@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <!--
+      Same policy as the live map (index.html): scripts and styles only from
+      this server and the pinned Leaflet build (with SRI), images only from
+      OpenStreetMap tiles, Leaflet and inline data: SVGs. Every string from
+      the API is rendered as text by admin.js; nothing is parsed as markup.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; img-src 'self' data: https://unpkg.com https://tile.openstreetmap.org; connect-src 'self' ws: wss:; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="referrer" content="same-origin" />
+    <meta name="description" content="pet-tracker platform admin console." />
+    <meta name="theme-color" content="#0f172a" />
+    <title>pet-tracker · Platform Admin</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='11' fill='%230f172a' stroke='white' stroke-width='4'/%3E%3C/svg%3E"
+    />
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/admin.css" />
+  </head>
+  <body class="admin-page">
+    <a class="skip-link" href="#admin-main">Skip to content</a>
+
+    <div id="boot" class="admin-boot" role="status" aria-live="polite">
+      <span class="brand__mark" aria-hidden="true"></span>
+      <span>Checking your session...</span>
+    </div>
+
+    <!-- Access gate: sign in, or 403 for owners who are not admins ------------------ -->
+    <div id="gate" class="auth-screen admin-gate" hidden>
+      <div class="auth-card admin-gate__card" role="region" aria-labelledby="gate-title">
+        <header class="auth-card__header">
+          <h1 id="gate-title" class="brand">
+            <span class="brand__mark" aria-hidden="true"></span>pet-tracker
+            <span class="admin-badge">Platform Admin</span>
+          </h1>
+          <p id="gate-lead" class="auth-card__lead">
+            Fleet-wide operations console. Sign in with a platform admin account.
+          </p>
+        </header>
+
+        <section id="gate-signin" aria-label="Sign in">
+          <p id="gate-error" class="form-error auth-error" role="alert" hidden></p>
+          <form id="gate-login" class="auth-form" novalidate>
+            <label class="input-group">
+              <span>Email</span>
+              <input id="gate-email" type="email" autocomplete="username" spellcheck="false" required />
+            </label>
+            <label class="input-group">
+              <span>Password</span>
+              <input id="gate-password" type="password" autocomplete="current-password" required />
+            </label>
+            <button id="gate-submit" class="btn btn--primary btn--block" type="submit">Sign in</button>
+          </form>
+
+          <section id="gate-demo" class="auth-demo" aria-labelledby="gate-demo-title" hidden>
+            <div class="auth-demo__header">
+              <h2 id="gate-demo-title">Demo admin</h2>
+              <span class="auth-demo__pill">DEMO_MODE</span>
+            </div>
+            <p class="auth-demo__lead">
+              One click signs in with a real login (local demo password <code>demo-pet-tracker</code>).
+            </p>
+            <div id="gate-demo-list" class="auth-demo__list"></div>
+            <div id="gate-demo-empty" class="auth-demo__empty" hidden>
+              <p>
+                No demo admin yet. Start the API with <code>ADMIN_EMAILS=admin@demo.local</code>, then seed it from
+                <code>backend/</code>:
+              </p>
+              <div class="command command--compact">
+                <pre id="gate-demo-command" class="command__text">
+python3 scripts/simulate_community.py --with-admin</pre>
+                <button id="gate-demo-copy" class="btn btn--on-dark btn--sm" type="button" data-icon="copy">
+                  Copy
+                </button>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <section id="gate-forbidden" class="admin-forbidden" aria-labelledby="gate-forbidden-title" hidden>
+          <div class="admin-forbidden__icon" data-icon="shieldX" data-icon-size="28" aria-hidden="true"></div>
+          <h2 id="gate-forbidden-title" class="admin-forbidden__title">403 — Platform admin access required</h2>
+          <p class="admin-forbidden__text">
+            You are signed in as <strong id="gate-who"></strong>, which is a regular owner account. Ask a platform admin
+            to promote it, or sign in with an admin account.
+          </p>
+          <div class="admin-forbidden__actions">
+            <a class="btn btn--primary" href="/" data-icon="map">Back to live map</a>
+            <button id="gate-signout" class="btn" type="button" data-icon="logout">Sign out</button>
+          </div>
+        </section>
+
+        <footer id="gate-footer" class="admin-gate__footer">
+          <a href="/" class="admin-link-quiet">← Back to the live map</a>
+        </footer>
+      </div>
+    </div>
+
+    <!-- Admin shell ------------------------------------------------------------- -->
+    <div id="shell" class="admin" hidden>
+      <header class="admin-topbar">
+        <div class="admin-topbar__brand">
+          <h1 class="brand">
+            <span class="brand__mark" aria-hidden="true"></span>pet-tracker
+            <span class="admin-badge">Platform Admin</span>
+          </h1>
+          <div id="status" class="connection" data-state="connecting" role="status" aria-live="polite">
+            <span class="connection__dot" aria-hidden="true"></span>
+            <span id="status-label">Loading...</span>
+          </div>
+        </div>
+        <div class="admin-topbar__actions">
+          <button
+            id="auto-refresh"
+            class="btn btn--sm admin-toggle"
+            type="button"
+            aria-pressed="true"
+            title="Reload the overview and the open tab every 15 seconds"
+          >
+            Auto-refresh 15 s
+          </button>
+          <button id="refresh" class="btn btn--sm" type="button" data-icon="rotate">Refresh</button>
+          <a class="btn btn--ghost btn--sm" href="/" data-icon="map">Live map</a>
+          <div class="admin-who" title="Signed-in admin">
+            <span id="who-avatar" class="account-bar__avatar" aria-hidden="true"></span>
+            <span class="admin-who__text">
+              <span id="who-name" class="admin-who__name"></span>
+              <span id="who-email" class="admin-who__email"></span>
+            </span>
+          </div>
+          <button id="sign-out" class="btn btn--ghost btn--sm" type="button" data-icon="logout">Sign out</button>
+        </div>
+      </header>
+
+      <main id="admin-main" class="admin-main" tabindex="-1">
+        <section id="kpis" class="kpis" aria-label="Platform overview" aria-busy="true"></section>
+
+        <div class="admin-tabs" role="tablist" aria-label="Workspace">
+          <button
+            id="tab-map"
+            class="admin-tab"
+            role="tab"
+            type="button"
+            aria-controls="panel-map"
+            data-tab="map"
+            data-icon="map"
+          >
+            Fleet map
+          </button>
+          <button
+            id="tab-members"
+            class="admin-tab"
+            role="tab"
+            type="button"
+            aria-controls="panel-members"
+            data-tab="members"
+            data-icon="users"
+          >
+            Members <span id="tab-members-count" class="count"></span>
+          </button>
+          <button
+            id="tab-pets"
+            class="admin-tab"
+            role="tab"
+            type="button"
+            aria-controls="panel-pets"
+            data-tab="pets"
+            data-icon="paw"
+          >
+            Pets &amp; collars <span id="tab-pets-count" class="count"></span>
+          </button>
+          <button
+            id="tab-deliveries"
+            class="admin-tab"
+            role="tab"
+            type="button"
+            aria-controls="panel-deliveries"
+            data-tab="deliveries"
+            data-icon="send"
+          >
+            Deliveries <span id="tab-deliveries-count" class="count count--alert"></span>
+          </button>
+          <button
+            id="tab-audit"
+            class="admin-tab"
+            role="tab"
+            type="button"
+            aria-controls="panel-audit"
+            data-tab="audit"
+            data-icon="list"
+          >
+            Audit log
+          </button>
+        </div>
+
+        <!-- Fleet map -->
+        <section id="panel-map" class="admin-panel" role="tabpanel" aria-labelledby="tab-map" hidden>
+          <div class="admin-toolbar">
+            <div id="map-filters" class="admin-chips" role="group" aria-label="Show on the map"></div>
+            <div class="admin-toolbar__end">
+              <span id="map-note" class="admin-note"></span>
+              <button id="map-fit" class="btn btn--sm" type="button" data-icon="focus">Fit all</button>
+            </div>
+          </div>
+          <div class="fleet-map-wrap">
+            <div id="fleet-map" class="fleet-map" role="region" aria-label="Fleet map"></div>
+            <div class="fleet-legend" aria-hidden="true">
+              <span><i class="dot dot--lost"></i>Lost</span>
+              <span><i class="dot dot--online"></i>Online</span>
+              <span><i class="dot dot--stale"></i>Stale</span>
+              <span><i class="dot dot--offline"></i>Offline</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Members -->
+        <section id="panel-members" class="admin-panel" role="tabpanel" aria-labelledby="tab-members" hidden>
+          <form id="members-filters" class="admin-toolbar" role="search" novalidate>
+            <label class="admin-search">
+              <span class="visually-hidden">Search members</span>
+              <span class="admin-search__icon" data-icon="search" aria-hidden="true"></span>
+              <input
+                id="members-q"
+                type="search"
+                maxlength="100"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Search name, email or handle"
+              />
+            </label>
+            <label class="admin-select">
+              <span>Role</span>
+              <select id="members-role">
+                <option value="">All</option>
+                <option value="admin">Admin</option>
+                <option value="owner">Owner</option>
+              </select>
+            </label>
+          </form>
+          <div id="members-table" class="admin-table-wrap"></div>
+          <nav id="members-pager" class="admin-pager" aria-label="Members pages"></nav>
+        </section>
+
+        <!-- Pets & collars -->
+        <section id="panel-pets" class="admin-panel" role="tabpanel" aria-labelledby="tab-pets" hidden>
+          <form id="pets-filters" class="admin-toolbar" role="search" novalidate>
+            <label class="admin-search">
+              <span class="visually-hidden">Search pets and collars</span>
+              <span class="admin-search__icon" data-icon="search" aria-hidden="true"></span>
+              <input
+                id="pets-q"
+                type="search"
+                maxlength="100"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Search pet, hardware ID or owner"
+              />
+            </label>
+            <label class="admin-select">
+              <span>Status</span>
+              <select id="pets-status">
+                <option value="">All</option>
+                <option value="online">Online</option>
+                <option value="stale">Stale</option>
+                <option value="offline">Offline</option>
+                <option value="never_seen">Never seen</option>
+              </select>
+            </label>
+            <label class="admin-select">
+              <span>Battery</span>
+              <select id="pets-battery">
+                <option value="">All</option>
+                <option value="normal">Normal</option>
+                <option value="low">Low</option>
+                <option value="critical">Critical</option>
+              </select>
+            </label>
+            <label class="switch admin-switch">
+              <input id="pets-lost" type="checkbox" />
+              <span class="switch__track" aria-hidden="true"></span>
+              <span>Lost only</span>
+            </label>
+          </form>
+          <div id="pets-table" class="admin-table-wrap"></div>
+          <nav id="pets-pager" class="admin-pager" aria-label="Pets pages"></nav>
+        </section>
+
+        <!-- Deliveries -->
+        <section id="panel-deliveries" class="admin-panel" role="tabpanel" aria-labelledby="tab-deliveries" hidden>
+          <form id="deliveries-filters" class="admin-toolbar" novalidate>
+            <label class="admin-select">
+              <span>Status</span>
+              <select id="deliveries-status">
+                <option value="dead_letter">Dead letter</option>
+                <option value="">All</option>
+                <option value="pending">Pending</option>
+                <option value="delivered">Delivered</option>
+              </select>
+            </label>
+            <label class="admin-select">
+              <span>Channel</span>
+              <select id="deliveries-channel">
+                <option value="">All</option>
+                <option value="webhook">Webhook</option>
+                <option value="web_push">Web Push</option>
+              </select>
+            </label>
+            <p class="admin-note admin-toolbar__end">
+              Retry requeues a dead-lettered delivery with a fresh set of attempts.
+            </p>
+          </form>
+          <div id="deliveries-table" class="admin-table-wrap"></div>
+          <nav id="deliveries-pager" class="admin-pager" aria-label="Deliveries pages"></nav>
+        </section>
+
+        <!-- Audit log -->
+        <section id="panel-audit" class="admin-panel" role="tabpanel" aria-labelledby="tab-audit" hidden>
+          <form id="audit-filters" class="admin-toolbar" novalidate>
+            <label class="admin-select">
+              <span>Action</span>
+              <select id="audit-action">
+                <option value="">All</option>
+                <option value="owner_role_changed">Role changed</option>
+                <option value="owner_sessions_revoked">Sessions revoked</option>
+                <option value="device_lost_cleared">Lost report cleared</option>
+                <option value="delivery_retried">Delivery retried</option>
+              </select>
+            </label>
+            <p class="admin-note admin-toolbar__end">
+              Every support action is written in the same database transaction as the change.
+            </p>
+          </form>
+          <div id="audit-table" class="admin-table-wrap"></div>
+          <nav id="audit-pager" class="admin-pager" aria-label="Audit log pages"></nav>
+        </section>
+      </main>
+    </div>
+
+    <!-- Slide-over detail drawer --------------------------------------------------- -->
+    <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+    <aside
+      id="drawer"
+      class="drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="drawer-title"
+      aria-describedby="drawer-sub"
+      tabindex="-1"
+      hidden
+    >
+      <header class="drawer__header">
+        <button id="drawer-back" class="icon-btn" type="button" aria-label="Back" data-icon="arrowLeft" hidden></button>
+        <div class="drawer__titles">
+          <p id="drawer-kicker" class="drawer__kicker"></p>
+          <h2 id="drawer-title" class="drawer__title"></h2>
+          <p id="drawer-sub" class="drawer__sub"></p>
+        </div>
+        <button id="drawer-close" class="icon-btn icon-btn--lg" type="button" aria-label="Close" data-icon="x"></button>
+      </header>
+      <div id="drawer-body" class="drawer__body" aria-live="polite"></div>
+    </aside>
+
+    <!-- Confirmation ------------------------------------------------------------------ -->
+    <dialog
+      id="confirm-dialog"
+      class="dialog dialog--compact"
+      aria-labelledby="confirm-title"
+      aria-describedby="confirm-message"
+    >
+      <div class="dialog__body">
+        <h2 id="confirm-title" class="dialog__title"></h2>
+        <p id="confirm-message" class="dialog__lead"></p>
+        <div id="confirm-warning" class="notice notice--warning" role="note" hidden>
+          <span data-icon="siren" aria-hidden="true"></span>
+          <p id="confirm-warning-text"></p>
+        </div>
+        <footer class="dialog__footer">
+          <button id="confirm-cancel" class="btn" type="button">Cancel</button>
+          <button id="confirm-ok" class="btn btn--danger" type="button">Confirm</button>
+        </footer>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast admin-toast" role="status" aria-live="polite" hidden></div>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script type="module" src="/static/admin.js"></script>
+  </body>
+</html>

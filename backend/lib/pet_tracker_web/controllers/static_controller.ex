@@ -1,5 +1,12 @@
 defmodule PetTrackerWeb.StaticController do
-  @moduledoc "The live map: `GET /` (`index.html`) and `GET /static/*`."
+  @moduledoc """
+  The web frontend: the live map (`GET /`, `index.html`), the platform admin
+  console (`GET /admin`, `admin.html`) and `GET /static/*`.
+
+  Both pages are public HTML: the admin console only renders what
+  `/api/v1/admin/*` returns, and those routes check for an admin session
+  themselves (`PetTrackerWeb.AdminController`).
+  """
 
   use Phoenix.Controller, formats: [:json]
 
@@ -8,6 +15,9 @@ defmodule PetTrackerWeb.StaticController do
 
   @doc "`GET /`: `priv/static/index.html`, with the same headers as any static file."
   def index(conn, _params), do: serve(conn, "/static/index.html")
+
+  @doc "`GET /admin`: `priv/static/admin.html`, with the same headers as any static file."
+  def admin(conn, _params), do: serve(conn, "/static/admin.html")
 
   @doc "`GET /static/*path`"
   def show(conn, _params), do: serve(conn, conn.request_path)

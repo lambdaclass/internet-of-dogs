@@ -128,6 +128,7 @@ defmodule PetTrackerWeb.RouterTest do
   test "every route answers 405 with an allow header for other methods" do
     for {path, methods, allow} <- [
           {"/", [:post, :put, :patch, :delete, :options], "GET"},
+          {"/admin", [:post, :put, :patch, :delete, :options], "GET"},
           {"/static/app.js", [:post, :put, :patch, :delete], "GET"},
           {"/health", [:post, :put, :patch, :delete, :options], "GET"},
           {"/api/v1/telemetry", [:get, :put, :patch, :delete, :head], "POST"},
@@ -143,7 +144,15 @@ defmodule PetTrackerWeb.RouterTest do
   end
 
   test "unknown paths are 404 with a JSON error" do
-    for path <- ["/nope", "/api", "/api/v1", "/api/v1/telemetry/batch/extra", "/healthz"],
+    for path <- [
+          "/nope",
+          "/api",
+          "/api/v1",
+          "/api/v1/telemetry/batch/extra",
+          "/healthz",
+          "/admin/nope",
+          "/administrator"
+        ],
         method <- [:get, :post] do
       conn = dispatch(build_conn(), @endpoint, method, path)
       assert conn.status == 404, path
@@ -178,6 +187,7 @@ defmodule PetTrackerWeb.RouterTest do
 
   test "HEAD is answered as GET" do
     assert head(build_conn(), "/").status == 200
+    assert head(build_conn(), "/admin").status == 200
     assert head(build_conn(), "/static/styles.css").status == 200
     assert head(build_conn(), "/health").status == 503
     assert head(build_conn(), "/nope").status == 404
@@ -612,11 +622,43 @@ defmodule PetTrackerWeb.RouterTest do
     assert [_etag] = get_resp_header(conn, "etag")
   end
 
+  test "GET /admin serves the admin console page" do
+    conn = get(build_conn(), "/admin")
+    assert conn.status == 200
+    assert get_resp_header(conn, "content-type") == ["text/html; charset=utf-8"]
+    assert [etag] = get_resp_header(conn, "etag")
+    assert etag =~ ~r/^[0-9A-F]+-[0-9A-F]+$/
+    assert conn.resp_body =~ "<html"
+    assert conn.resp_body =~ ~s(http-equiv="Content-Security-Policy")
+    assert conn.resp_body =~ ~s(src="/static/admin.js")
+    # The page is the same bytes as /static/admin.html, and is not the live map.
+    assert conn.resp_body == get(build_conn(), "/static/admin.html").resp_body
+    refute conn.resp_body == get(build_conn(), "/").resp_body
+    # Trailing and duplicate slashes resolve to the same page.
+    assert get(build_conn(), "/admin/").status == 200
+  end
+
+  test "HEAD /admin answers like GET without a body; other methods are 405" do
+    conn = head(build_conn(), "/admin")
+    assert conn.status == 200
+    assert conn.resp_body == ""
+    assert get_resp_header(conn, "content-type") == ["text/html; charset=utf-8"]
+
+    conn = post(build_conn(), "/admin")
+    assert conn.status == 405
+    assert get_resp_header(conn, "allow") == ["GET"]
+    assert error_message(conn) == "Method not allowed"
+  end
+
   test "static files get their MIME type and an ETag" do
     for {path, type} <- [
           {"/static/app.js", "text/javascript; charset=utf-8"},
           {"/static/styles.css", "text/css; charset=utf-8"},
           {"/static/index.html", "text/html; charset=utf-8"},
+          {"/static/admin.html", "text/html; charset=utf-8"},
+          {"/static/admin.js", "text/javascript; charset=utf-8"},
+          {"/static/admin-api.js", "text/javascript; charset=utf-8"},
+          {"/static/admin.css", "text/css; charset=utf-8"},
           {"/static/manifest.webmanifest", "application/octet-stream"}
         ] do
       conn = get(build_conn(), path)

@@ -55,6 +55,11 @@ reuses); use --receiver-host 127.0.0.1 for an API running on this machine.
 6. Audit log. Every action above left exactly the expected entries, with
    the admin as actor and the right target and metadata; no-op actions
    left none.
+7. Admin console. GET /admin (and HEAD) serves the console page as
+   text/html; charset=utf-8 with its Content-Security-Policy and the
+   /static/admin.js module, without a session (the page holds no data);
+   other methods are 405 with allow: GET; /static/admin.js,
+   /static/admin-api.js and /static/admin.css are served with their types.
 
 The anti-lockout check needs --admin-email to be the only admin when the
 script starts. Uses only the Python 3 standard library (3.9+) and the
@@ -106,6 +111,14 @@ SECRET_KEYS = {
 SECRET_PREFIXES = ("pts_", "ptk_", "whsec_", "$pbkdf2")
 
 ALL_ACTIONS = ("owner_role_changed", "owner_sessions_revoked", "device_lost_cleared", "delivery_retried")
+
+# The admin console page and the static assets it loads.
+CONSOLE = "/admin"
+CONSOLE_ASSETS = {
+    "/static/admin.js": "text/javascript; charset=utf-8",
+    "/static/admin-api.js": "text/javascript; charset=utf-8",
+    "/static/admin.css": "text/css; charset=utf-8",
+}
 
 
 def log(message):
@@ -493,6 +506,32 @@ def check_owner_routes_unchanged(admin, luna):
     admin.api.expect_error(404, "GET", f"/api/v1/devices/{luna['id']}", "Device not found")
     admin.api.expect_error(404, "DELETE", f"/api/v1/devices/{luna['id']}/lost", "Device not found")
     ok("GET /api/v1/devices lists only the admin's own; another owner's device is 404 there")
+
+
+def check_admin_console(run):
+    step("GET /admin serves the admin console page and its assets")
+    anon = run.anon
+    page = anon.expect(200, "GET", CONSOLE)
+    content_type = anon.last_headers.get("content-type")
+    check(content_type == "text/html; charset=utf-8", f"GET {CONSOLE}: content-type {content_type!r}")
+    check(isinstance(page, str), f"GET {CONSOLE}: expected an HTML page, got {type(page).__name__}")
+    for needle in ("<html", 'http-equiv="Content-Security-Policy"', "object-src 'none'", 'src="/static/admin.js"'):
+        check(needle in page, f"GET {CONSOLE}: the page does not contain {needle!r}")
+    check(anon.last_headers.get("etag"), f"GET {CONSOLE}: no etag header: {anon.last_headers}")
+    head = anon.expect(200, "HEAD", CONSOLE)
+    check(not head, f"HEAD {CONSOLE}: expected no body, got {head!r}")
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        anon.expect_error(405, method, CONSOLE, "Method not allowed", body={} if method != "DELETE" else None)
+        check(anon.last_headers.get("allow") == "GET", f"{method} {CONSOLE}: allow {anon.last_headers.get('allow')!r}")
+    for path, expected_type in CONSOLE_ASSETS.items():
+        body = anon.expect(200, "GET", path)
+        content_type = anon.last_headers.get("content-type")
+        check(content_type == expected_type, f"GET {path}: content-type {content_type!r}, expected {expected_type!r}")
+        check(body, f"GET {path}: empty body")
+    ok(
+        f"GET/HEAD {CONSOLE} -> 200 text/html with its CSP and /static/admin.js; other methods -> 405 allow: GET; "
+        f"{', '.join(CONSOLE_ASSETS)} -> 200"
+    )
 
 
 def list_all(client, path, key, query):
@@ -1063,6 +1102,7 @@ def run_checks(args, receiver):
     check(health.get("status") == "ok", f"unexpected /health payload: {health}")
     log(f"Run {run.tag} against {run.base_url}; fake receiver at {receiver.origin}")
 
+    check_admin_console(run)
     placeholder = f"{'0' * 8}-0000-4000-8000-{'0' * 12}"
     check_unauthenticated(run, admin_routes(placeholder, placeholder, placeholder))
 

@@ -18,7 +18,8 @@ which.
 
 Everything on `main` from `08fe8f9` to `5524664` (2026-12-11 to 2026-12-18),
 plus the backend's reimplementation in Elixir ([#47], [#49], [#51], and the
-cutover that removed the Gleam sources), which has no rows in the
+cutover that removed the Gleam sources) and the platform admin portal ([#53]
+and its `/admin` console follow-up), which have no rows in the
 [verification and size history](#verification-and-size-history) table yet.
 
 ### Added
@@ -1062,8 +1063,55 @@ cutover that removed the Gleam sources), which has no rows in the
   distinct, 7 devices, 0 future-dated) passed locally against the Compose
   stack.
 
+**Backend and web app, platform admin portal** ([#53] and its `/admin` console follow-up; details in [backend/README.md](backend/README.md#platform-admin) and [docs/live-demo.md](docs/live-demo.md#showing-the-platform-admin-console-admin))
+
+- Platform admins: migration `008_admin_roles_and_audit` adds `owners.role`
+  (`owner` or `admin`) and the `admin_audit_logs` table. Accounts listed in
+  `ADMIN_EMAILS` (comma-separated, validated at startup) become admins when
+  they register, and existing ones are promoted when the API starts
+  (logged). Nothing demotes automatically, and the API refuses to demote the
+  last admin (`409`). The owner JSON and the demo account list carry `role`
+  ([#53]).
+- Admin API ([#53]): 11 routes under `/api/v1/admin/*`. They give a
+  platform overview, owner and device listings with search, filters, paging
+  and details, the delivery log, and the audit log. Each device has an
+  operational status (`online`, `stale`, `offline`, `never_seen`) from the
+  age of its last fix against the collar's expected cadence. Four support
+  actions are audited in the same transaction as the change: changing a
+  role, revoking all of an owner's sessions, clearing a lost report (with
+  the owner's own rules and live updates), and retrying a dead-lettered
+  delivery. Every route needs an admin session (`401`, `403`, cross-origin
+  writes refused), every response is `cache-control: no-store`, and no
+  response carries a password hash, token, webhook secret, or push key.
+- Admin console (follow-up): `GET /admin` serves a zero-build page
+  (`admin.html`, `admin.css`, `admin.js`, `admin-api.js`) with the live
+  map's Content Security Policy, SRI-pinned Leaflet 1.9.4, and no HTML
+  string sinks. It has a sign-in gate (a one-click demo admin with
+  `DEMO_MODE`, a `403` card for other owners), six KPIs, a Fleet Map of
+  every collar by status with lost pets highlighted, Members, Pets &
+  Collars, Deliveries and Audit Log tabs with search, filters and paging, a
+  details panel whose support actions ask for confirmation, and
+  auto-refresh. A platform admin's live map has an **Admin** link, and the
+  demo account list shows admins first with an Admin badge.
+- Scripts: `scripts/verify_admin.py` ([#53], extended in the follow-up to
+  `GET`/`HEAD /admin` and the console assets) checks access control, the
+  bootstrap, the reads, the support actions, and the audit trail end to
+  end. `scripts/simulate_community.py --with-admin` seeds the demo admin
+  `admin@demo.local` (the stack must list it in `ADMIN_EMAILS`).
+- 563 backend unit tests (measured on the follow-up tree: `docker build -f
+  backend/Dockerfile --target test .`, 0 failures, 0 warnings; [#53]
+  quotes 561). On that tree, `simulate_collar.py --verify-ws`,
+  `simulate_community.py --verify` (also with `--with-admin`),
+  `privacy_probe.py --verify`, `verify_deliveries.py`, and
+  `verify_admin.py` passed locally against the Compose stack.
+
 ### Changed
 
+- CI `backend-e2e` starts the stack with `ADMIN_EMAILS=ci-admin@example.com`,
+  checks the migration `008` schema, expects `401` from an unauthenticated
+  `GET /api/v1/admin/overview`, runs `scripts/verify_admin.py`, and restarts
+  the API twice to check that `ADMIN_EMAILS` promotes an existing account
+  at startup and never demotes it ([#53]).
 - CI `backend-unit` builds the Elixir test stage (`mix format
   --check-formatted`, `mix compile --warnings-as-errors`, `mix test
   --warnings-as-errors`) with its own cache scope, and `backend-e2e` and
@@ -2016,3 +2064,4 @@ Where each number comes from:
 [#47]: https://github.com/lambdaclass/pet-tracker/pull/47
 [#49]: https://github.com/lambdaclass/pet-tracker/pull/49
 [#51]: https://github.com/lambdaclass/pet-tracker/pull/51
+[#53]: https://github.com/lambdaclass/pet-tracker/pull/53

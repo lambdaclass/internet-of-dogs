@@ -23,6 +23,12 @@ export const isDemoEmail = (email) => typeof email === "string" && email.endsWit
 
 const petCountLabel = (count) => (count === 1 ? "1 pet" : `${count} pets`);
 
+/** Platform admins (`role: "admin"`) can open the `/admin` console. */
+export const isAdmin = (account) => account?.role === "admin";
+
+/** What a demo account is listed with: its role for an admin, else its pets. */
+const demoAccountMeta = (account) => (isAdmin(account) ? "Platform admin" : petCountLabel(account.pet_count));
+
 function validAccount(account) {
   return (
     account &&
@@ -219,16 +225,18 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
     }
     el.demoEmpty.hidden = accounts.length > 0;
     el.demoList.hidden = accounts.length === 0;
+    // Platform admins first, on a row of their own, so they stand out.
+    const ordered = [...accounts.filter(isAdmin), ...accounts.filter((account) => !isAdmin(account))];
     el.demoList.replaceChildren(
-      ...accounts.map((account) =>
+      ...ordered.map((account) =>
         h(
           "button",
           {
             type: "button",
-            className: "demo-account",
+            className: isAdmin(account) ? "demo-account demo-account--admin" : "demo-account",
             disabled: s.busy,
             title: `Sign in as ${account.email}`,
-            "aria-label": `Sign in as ${account.display_name}, ${petCountLabel(account.pet_count)}`,
+            "aria-label": `Sign in as ${account.display_name}, ${demoAccountMeta(account)}`,
             onclick: () => signInDemo(account),
           },
           h(
@@ -237,7 +245,9 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
             initial(account.display_name),
           ),
           h("span", { className: "demo-account__name" }, account.display_name),
-          h("span", { className: "demo-account__meta" }, `· ${petCountLabel(account.pet_count)}`),
+          isAdmin(account)
+            ? h("span", { className: "demo-account__badge" }, icon("shield", { size: 12 }), "Admin")
+            : h("span", { className: "demo-account__meta" }, `· ${petCountLabel(account.pet_count)}`),
         ),
       ),
     );
@@ -272,11 +282,15 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
     return first ? String.fromCodePoint(first).toUpperCase() : "?";
   }
 
-  /** Show the signed-in owner. `demoMode` adds the demo user switcher. */
+  /**
+   * Show the signed-in owner. `demoMode` adds the demo user switcher; a
+   * platform admin also gets the link to the `/admin` console.
+   */
   function renderAccount(owner, { demoMode }) {
     s.owner = owner;
     s.demoMode = demoMode;
     el.accountBar.hidden = !owner;
+    if (el.adminLink) el.adminLink.hidden = !isAdmin(owner);
     if (!owner) return;
     el.accountName.textContent = owner.display_name;
     el.accountName.title = owner.email;
@@ -295,7 +309,7 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
     }
     const current = s.owner.email;
     const options = accounts.map((account) =>
-      h("option", { value: account.email }, `${account.display_name} · ${petCountLabel(account.pet_count)}`),
+      h("option", { value: account.email }, `${account.display_name} · ${demoAccountMeta(account)}`),
     );
     if (!accounts.some((account) => account.email === current)) {
       options.unshift(h("option", { value: "", disabled: true }, "Switch to a demo user..."));

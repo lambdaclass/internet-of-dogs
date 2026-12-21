@@ -7,7 +7,9 @@ demo owners and ten pets in Buenos Aires, and the browser shows the same web
 map a real owner uses. The short version is in the README's
 [Try the live simulation](../README.md#try-the-live-simulation); the
 reference for everything shown here is
-[backend/README.md](../backend/README.md#live-map).
+[backend/README.md](../backend/README.md#live-map). The platform operator's
+view of the same demo is in
+[Showing the Platform Admin console](#showing-the-platform-admin-console-admin).
 
 ## Prerequisites
 
@@ -86,6 +88,10 @@ The simulator creates (or reuses) these owners and collars, as defined in
 | | | | Simón | Caballito | `Private` | Home, 60 m |
 
 Other owners see the pets of owners without a handle (`-`) by pet name only.
+
+With `--with-admin` the simulator also seeds the platform admin
+`admin@demo.local` ("Platform Admin", no pets) for the
+[admin console](#showing-the-platform-admin-console-admin).
 
 Every demo account uses the **local demo password `demo-pet-tracker`**.
 Never reuse it anywhere real. `DEMO_MODE=true` only adds one-click demo
@@ -241,6 +247,66 @@ the inspector) or reset the database before running
 per demo owner. See [Collar simulator](../backend/README.md#collar-simulator)
 for everything it checks.
 
+## Showing the Platform Admin console (/admin)
+
+The same demo also shows the platform operator's side: a fleet-wide console
+at `/admin`, open only to platform admins (see
+[Platform admin](../backend/README.md#platform-admin)). Admin rights come
+only from `ADMIN_EMAILS`, so start the stack with the demo admin listed and
+let the simulator seed it. From `backend/`:
+
+```bash
+DEMO_MODE=true ADMIN_EMAILS=admin@demo.local docker compose up --build -d --wait
+python3 scripts/simulate_community.py --with-admin --lost-at 10 --found-at 40 --cycle 60
+```
+
+`--with-admin` adds `admin@demo.local` ("Platform Admin", same demo
+password, no pets) to the five owners, and the slower story keeps Coco
+reported lost for a minute of every two (ticks 10 to 40 of each 60-tick
+cycle). If the stack is already running without `ADMIN_EMAILS`, run the
+first command again: the restarted API promotes the existing account.
+
+Open <http://localhost:8080/admin> and click **Platform Admin** under
+**Demo admin**. On the live map the demo admin is listed first, with an
+**Admin** badge, and its account bar has an **Admin** link to the console.
+Signing in to `/admin` as any other demo owner shows a "403 — Platform
+admin access required" card instead.
+
+A 30-second walkthrough:
+
+1. **KPIs.** The top row counts the whole platform: on a fresh database, 6
+   members (1 admin) and 10 online collars, plus lost pets, unacknowledged
+   alerts and failed deliveries. **Auto-refresh** (on) updates them every
+   15 seconds.
+2. **Fleet Map.** Every collar at its real last position, colored by status
+   (online, stale, offline): the exact positions the community map only
+   shows approximately, which is why this view is admin-only. Once Coco is
+   reported lost it is drawn on top in a pulsing red halo; the **Lost only**
+   chip leaves just the lost pets. Clicking a marker opens the collar's
+   details.
+3. **Members.** Type `vale` in the search box and open Valentina: her pets,
+   sessions, and the **Promote to admin** and **Revoke all sessions**
+   actions. Then open Platform Admin and click **Demote to owner**: the API
+   refuses with "Cannot remove the last admin account" (`409`), and nothing
+   changes.
+4. **Pets & Clear Lost.** While Coco is lost, click the **Lost pets** KPI:
+   **Pets & Collars** lists only the lost pets, Coco first. Open it, read the
+   "Reported lost" banner (since when, and when the report expires), and
+   click **Clear lost report**, then confirm. Coco's collar goes back to
+   `normal` tracking, and the change reaches Valentina's live map and every
+   other owner's community map at once: in a second browser signed in as
+   Sofía, Coco's red pin turns back into an approximate one. The simulator
+   reports Coco lost again in the next cycle; its own "found" step then
+   changes nothing.
+5. **Audit Log.** The action is at the top: `admin@demo.local`, "Cleared the
+   lost report of Coco · tracking mode back to normal", and a link to the
+   collar. Every role change, session revocation, cleared lost report and
+   delivery retry is recorded here; reads and refused actions are not.
+
+The **Deliveries** tab lists failed (dead-lettered) Web Push and webhook
+deliveries, with a **Retry** button on each. The demo owners have no
+webhooks or push subscriptions, so it stays empty unless you add some.
+
 ## Pre-demo sanity checks (optional)
 
 Run these from `backend/` before starting the continuous simulator, not
@@ -295,4 +361,6 @@ second simulator rotating the demo tokens breaks the predictions.
 | The simulator fails with `FAIL: GET http://localhost:8080/health failed: ...` | The stack is not up, or it listens on another port: check `docker compose ps` and pass `--base-url`. |
 | The simulator fails with `... exists but the demo password does not work` or `hardware_id demo-... is registered to another account` | The database holds conflicting data from other runs: reset it with `docker compose down -v` and start again. |
 | The map is blank or has no tiles | The browser needs internet access to `unpkg.com` (Leaflet) and `tile.openstreetmap.org` (tiles); check the network, proxy, or content blockers. |
+| The simulator warns `admin@demo.local is a regular owner`, or `/admin` shows "403 — Platform admin access required" for it | The API runs without `ADMIN_EMAILS=admin@demo.local`. Restart it with `DEMO_MODE=true ADMIN_EMAILS=admin@demo.local docker compose up -d --wait`: the existing account is promoted at startup. Removing the email later never demotes it. |
+| `/admin` says "No demo admin yet" | Run `python3 scripts/simulate_community.py --with-admin` (with the API started as above), then reload the page. |
 | `simulate_community.py --verify` fails after a demo | Something changed by hand is still there (for example an extra device in a demo account). Delete it or run `docker compose down -v`, and do not run `--verify` while the continuous simulator runs. |

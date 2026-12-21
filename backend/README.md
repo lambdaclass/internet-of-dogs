@@ -18,6 +18,9 @@ delivered outside the dashboard, at least once and keyed by the alert id:
 to the owner's browsers through Web Push (VAPID, RFC 8291 encryption) and to
 the owner's webhooks as JSON signed with HMAC-SHA256, with retry backoff and
 a dead-letter state (see [Alert delivery](#alert-delivery-web-push-and-webhooks)).
+Platform operators (accounts listed in `ADMIN_EMAILS`) get a fleet-wide
+admin console at `/admin` and an audited support API (see
+[Platform admin](#platform-admin)).
 The community map's threat model and hardening plan are in
 [../research/location-privacy.md](../research/location-privacy.md); this
 backend implements its phase P0 (see
@@ -105,12 +108,14 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `DELIVERY_MAX_ATTEMPTS` | `5` | Attempts per delivery before it is dead lettered (`1..20`) |
 | `DELIVERY_POLL_MS` | `1000` | How often the delivery worker looks for due retries and leftover deliveries (`50..60000`) |
 | `ALLOW_INSECURE_DELIVERY_URLS` | `true` unless `APP_ENV=production` | `true`/`1` or `false`/`0`. Whether webhook URLs and push endpoints may use `http://`; when `false` they must use `https://` |
+| `ADMIN_EMAILS` | unset (no admins) | Comma-separated emails of the platform admins. Entries are trimmed and lowercased, blank ones skipped, and each must be a valid account email. Listed accounts become admins when they register, or at the next start if they already exist; removing an email never demotes anyone (see [Admin accounts](#admin-accounts-admin_emails)) |
 
 The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
 `DB_PASSWORD`, `DB_POOL_SIZE`, `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`,
-`COOKIE_SECURE`, and the delivery variables above. Empty values count as
-unset. An invalid value (for example `DEMO_MODE=yes`, a VAPID key of the wrong
-size, or only one of the two VAPID keys) or a failed production check stops
+`COOKIE_SECURE`, `ADMIN_EMAILS`, and the delivery variables above. Empty
+values count as unset. An invalid value (for example `DEMO_MODE=yes`, a VAPID
+key of the wrong size, only one of the two VAPID keys, or
+`ADMIN_EMAILS=ops@example`) or a failed production check stops
 the API with exit status 1 and an `Invalid configuration: ...` message.
 Outside production an unset `SECRET_KEY_BASE` is replaced by a random key at
 every start, which also moves every approximate community position (each
@@ -168,10 +173,14 @@ fixed owner account, runs the multi-user community simulator with `--verify`
 probe with `--verify` (see [Community privacy probe](#community-privacy-probe)),
 runs `scripts/verify_deliveries.py` against a fake receiver on the runner (with
 `DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3`, see
-[Delivery end-to-end check](#delivery-end-to-end-check)), and restarts the API. After
+[Delivery end-to-end check](#delivery-end-to-end-check)), runs
+`scripts/verify_admin.py` with `ADMIN_EMAILS=ci-admin@example.com` (see
+[Admin end-to-end check](#admin-end-to-end-check)), and restarts the API. After
 the restart it confirms that migrations are idempotent and unauthenticated
 requests still get `401`, then logs in as that owner and reads back the
-devices the simulator registered. It also checks that
+devices the simulator registered. It then restarts the API with one more
+account in `ADMIN_EMAILS` (promoted at startup, logged) and again without it
+(still an admin: never demoted automatically). It also checks that
 `/api/v1/auth/demo-accounts` answers `404` without `DEMO_MODE`, and the unit
 job fails if any file in `priv/static/` mentions an HTML string sink
 (`innerHTML`, `outerHTML`, `insertAdjacentHTML`).
@@ -340,7 +349,8 @@ python3 scripts/simulate_collar.py --interval 1 \
 
 The page is served by the Phoenix application itself from `priv/static/`
 (`index.html`, `styles.css`, and the ES modules `app.js`, `auth.js`,
-`community.js`, `api.js`, ...). It loads Leaflet 1.9.4 from unpkg (pinned with
+`community.js`, `api.js`, ...; the admin console's `admin.html`, `admin.css`,
+`admin.js` and `admin-api.js` live there too). It loads Leaflet 1.9.4 from unpkg (pinned with
 SRI hashes) and standard OpenStreetMap raster tiles, so the browser needs
 internet access.
 
@@ -348,7 +358,9 @@ internet access.
   an optional **Community handle** setting (saved with
   `PATCH /api/v1/auth/me`; leave it blank to show other owners only your
   pets' names), and **Sign out**. With `DEMO_MODE=true` it also has a
-  **Switch user** picker listing the `@demo.local` accounts.
+  **Switch user** picker listing the `@demo.local` accounts. A platform
+  admin also gets an **Admin** link to the admin console (`/admin`, see
+  [Platform admin](#platform-admin)); it is hidden for every other owner.
 - **Connection indicator:** shows `Live`, `Reconnecting...` (exponential
   backoff from 0.5 s up to 10 s), `Offline` (browser offline) or `Signed out`.
 - **Devices panel:** a card per device with a status badge (`Inside`,
@@ -453,6 +465,23 @@ demo accounts (one click performs a real login with that password) and the
 account bar can switch between them. Without `DEMO_MODE`, sign in with the
 email and password above.
 
+`--with-admin` also seeds a platform admin for the [admin console](#admin-console-admin),
+`admin@demo.local` ("Platform Admin", same password, no pets). The role
+comes only from `ADMIN_EMAILS` (see [Admin accounts](#admin-accounts-admin_emails)),
+so start the stack with that email listed:
+
+```sh
+DEMO_MODE=true ADMIN_EMAILS=admin@demo.local docker compose up --build -d --wait
+python3 scripts/simulate_community.py --with-admin
+```
+
+Then open <http://localhost:8080/admin>; with `DEMO_MODE=true` its sign-in
+screen offers the demo admin as a one-click login, and the live map lists it
+first among the demo accounts, with an **Admin** badge instead of a pet
+count. If the API does not list the email, the account stays a regular owner
+and the simulator prints a warning (with `--verify`, it fails). Restarting
+the API with the email listed promotes the existing account.
+
 Setup is idempotent: owners are registered or logged in and get the
 community handle above (set or cleared with `PATCH /api/v1/auth/me`),
 existing `demo-*` collars are reused with a freshly rotated token, the
@@ -480,7 +509,8 @@ approximate again; and no community pet carries a private field. Sofía's
 `/api/v1/ws` must receive exactly one community frame per change of a pet's
 published state (no duplicates, none for Kira while it naps in one cell)
 and no other owner's private events. It also checks
-`/api/v1/auth/demo-accounts` (listed with 2 pets each in demo mode, `404`
+`/api/v1/auth/demo-accounts` (listed with 2 pets each in demo mode, and
+with `--with-admin` the admin with `role: "admin"` and no pets; `404`
 otherwise). It exits 0 on success and 1 on the first failure:
 
 ```sh
@@ -519,6 +549,232 @@ python3 scripts/privacy_probe.py --seed 42 --verify   # repeat a run's probe sit
 
 Without `--verify` it prints the same report and always exits 0 (useful to
 watch the attack against another build). `--base-url` selects another stack.
+
+## Platform admin
+
+Platform admins are owner accounts with `role: "admin"`. They sign in like
+every owner and keep their own pets and live map. They also get fleet-wide
+observability and four audited support actions: the console at `/admin`
+and the JSON API under `/api/v1/admin/*` that it calls. Being an admin adds
+no visibility on the owner routes: `/api/v1/devices`, the community map and
+`/api/v1/ws` behave exactly as for any other owner.
+
+### Admin accounts (`ADMIN_EMAILS`)
+
+There is no public way to become an admin (a `role` key in the registration
+body is ignored). An account is an admin only when:
+
+- it registers with an email listed in `ADMIN_EMAILS`;
+- it already exists when the API starts with its email listed: right after
+  the migrations, before the HTTP listener starts, the API promotes the
+  listed accounts and logs `Promoted N admin account(s) from ADMIN_EMAILS`
+  (a failed promotion is logged and leaves them owners); or
+- another admin promotes it (`PATCH /api/v1/admin/owners/:id/role`).
+
+Removing an email from `ADMIN_EMAILS` never demotes anyone; it only stops
+future promotions, so demote admins from the console or the API. Demoting
+the last admin is refused (`409 {"error": "Cannot remove the last admin
+account"}`), and two admins demoting each other at the same time leave
+exactly one, so a platform that has an admin always keeps one.
+
+```sh
+ADMIN_EMAILS=ops@example.com docker compose up --build -d --wait
+```
+
+### Admin console (`/admin`)
+
+Open <http://localhost:8080/admin>. The page is public static HTML served
+like the live map (`priv/static/admin.html` with `admin.css`, `admin.js` and
+`admin-api.js`; the same Content Security Policy and SRI-pinned Leaflet
+1.9.4). All of its data comes from `/api/v1/admin/*`, sent with the
+browser's `pt_session` cookie. Signed out, it shows a sign-in form (and,
+with `DEMO_MODE=true`, one-click buttons for the `@demo.local` admins). An
+owner who is not an admin gets a "403 — Platform admin access required"
+card with a link back to the live map. An admin sees:
+
+- **Top bar:** connection state and the time of the last update,
+  **Auto-refresh** (every 15 s while the tab is visible; on by default),
+  **Refresh**, a link to the live map, the admin's name and email, and
+  **Sign out**.
+- **KPIs** from `GET /api/v1/admin/overview`: members (and admins), online
+  collars, stale and offline collars, lost pets, unacknowledged alerts, and
+  failed (dead-lettered) deliveries. **Lost pets** and **Failed
+  deliveries** open the matching filtered list.
+- **Fleet Map:** the last position of up to 1000 collars, colored by
+  operational status, with lost pets on top inside a pulsing halo; filter
+  chips with counts (All, Lost only, Online, Stale, Offline, Low/critical
+  battery) and **Fit all**. Clicking a marker opens the collar.
+- **Members:** search (email, display name, community handle) and role
+  filter; pets, active sessions, unacknowledged alerts, last fix, and
+  registration date per member.
+- **Pets & Collars:** search (pet name, hardware id, owner email or name),
+  status, battery and lost filters; lost pets first.
+- **Deliveries:** dead letters by default, with status and channel filters
+  and a **Retry** button on each dead letter.
+- **Audit Log:** every support action, newest first, in words (for example
+  `ana@example.com: owner → admin`), filterable by action; owner and collar
+  targets open their details.
+
+Clicking a row opens a side panel (closed with Esc, the backdrop, or its
+close button) with the details and actions. For a member: their pets, their
+sessions, webhooks and push subscriptions (counts), **Promote to admin** or
+**Demote to owner**, and **Revoke all sessions**. For a collar: the owner (**Open
+member**), last position (**Show on fleet map**), latest telemetry,
+configuration, safe zones, recent alerts and deliveries (each dead letter
+with **Retry**), and **Clear lost report** while it is lost. Every action
+asks for confirmation, with an extra warning when it targets your own
+account (demoting yourself leaves the console; revoking your own sessions
+signs you out), and reports the result in a toast; refusals such as the
+last-admin `409` are also shown next to the action. Lists are paged 25 rows
+at a time. As on the live map, every API string is rendered with
+`textContent` or as a DOM node, never as HTML; a `401` from any request
+returns to the sign-in screen and a `403` to the access-required card.
+
+### Admin API
+
+| Method | Path | Success | Errors |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/admin/overview` | 200: platform totals | 401, 403 |
+| `GET` | `/api/v1/admin/owners?q=&role=&limit=&offset=` | 200 (`owners`, `total`, `limit`, `offset`), newest first | 400 (invalid parameter), 401, 403 |
+| `GET` | `/api/v1/admin/owners/:id` | 200: the owner with session, webhook and push counts and their `devices` | 400 (malformed UUID), 401, 403, 404 |
+| `PATCH` | `/api/v1/admin/owners/:id/role` | 200 (`owner`), body `{"role": "owner" \| "admin"}` | 400, 401, 403, 404, 409 (last admin), 415 |
+| `POST` | `/api/v1/admin/owners/:id/revoke-sessions` | 200 (`owner_id`, `revoked_sessions`) | 400, 401, 403, 404 |
+| `GET` | `/api/v1/admin/devices?q=&owner_id=&status=&battery_tier=&lost_only=&limit=&offset=` | 200 (`devices`, `total`, `limit`, `offset`), lost pets first, then by last fix | 400, 401, 403 |
+| `GET` | `/api/v1/admin/devices/:id` | 200: the device with `has_token`, `config`, `latest_telemetry`, `safe_zones`, and the 20 most recent alerts and deliveries | 400, 401, 403, 404 |
+| `DELETE` | `/api/v1/admin/devices/:id/lost` | 200 (`device`, `changed`) | 400, 401, 403, 404 |
+| `GET` | `/api/v1/admin/deliveries?status=&channel=&limit=&offset=` | 200 (`deliveries`, `total`, `limit`, `offset`), newest first | 400, 401, 403 |
+| `POST` | `/api/v1/admin/deliveries/:id/retry` | 200 (`delivery`) | 400, 401, 403, 404, 409 (not `dead_letter`) |
+| `GET` | `/api/v1/admin/audit-logs?action=&limit=&offset=` | 200 (`audit_logs`, `total`, `limit`, `offset`), newest first | 400, 401, 403 |
+
+```sh
+curl -H "Authorization: Bearer $ADMIN_TOKEN" http://localhost:8080/api/v1/admin/overview
+# 200 {"generated_at": "...", "owners_total": 8, "admins_total": 1,
+#      "active_sessions_total": 9, "devices_total": 11,
+#      "devices_by_status": {"online": 10, "stale": 0, "offline": 0, "never_seen": 1},
+#      "devices_lost_total": 1,
+#      "devices_by_battery_tier": {"normal": 11, "low": 0, "critical": 0},
+#      "alerts_unacknowledged_total": 14, "deliveries_pending_total": 0,
+#      "deliveries_dead_letter_total": 0}
+
+curl -H "Authorization: Bearer $ADMIN_TOKEN" \
+  'http://localhost:8080/api/v1/admin/devices?status=offline&battery_tier=critical&limit=10'
+# 200 {"devices": [{"id": "...", "name": "Rex", "hardware_id": "...",
+#      "owner": {"id": "...", "email": "...", "display_name": "..."},
+#      "operational_status": "offline", "tracking_mode": "normal",
+#      "battery_tier": "critical", "map_visibility": "community",
+#      "approximate_location": true, "is_lost": false, ...,
+#      "last_location": {"latitude": ..., "longitude": ..., "recorded_at": "..."}, ...}],
+#      "total": 1, "limit": 10, "offset": 0}
+
+curl -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"role": "admin"}' http://localhost:8080/api/v1/admin/owners/$OWNER_ID/role
+# 200 {"owner": {"id": "...", "email": "...", ..., "role": "admin", "created_at": "..."}}
+```
+
+- **Access.** Every route checks the caller before anything else, path ids
+  included: `401 {"error": "Authentication required"}` without an owner
+  session (collar `ptk_` tokens are refused), `403 {"error": "Admin access
+  required"}` for an owner who is not an admin, and, for cookie-authenticated
+  writes from another origin, the usual `403 {"error": "Cross-origin request
+  rejected"}`. The role is read with the session on every request, so a
+  demotion takes effect at once. Other methods get `405` with the path's
+  `allow` header, and unknown `/api/v1/admin/*` paths `404`.
+- **No caching.** Every response, errors, `404` and `405` included, carries
+  `cache-control: no-store`: these responses hold other people's emails and
+  exact collar positions. No response ever carries a password hash, a
+  session or collar token (or its digest), a webhook secret, or a push key.
+- **Listings** take `limit` (1 to 200, default 50) and `offset` (0 to
+  1 000 000). `q` is a case-insensitive substring (at most 100 characters;
+  `%` and `_` match literally). `role` is `owner` or `admin`; `status`
+  (devices) is `online`, `stale`, `offline` or `never_seen`; `battery_tier`
+  is `normal`, `low` or `critical`; `lost_only` is `true` or `false`;
+  delivery `status` is `pending`, `delivered` or `dead_letter`, and
+  `channel` is `web_push` or `webhook`; `action` is one of the audit actions
+  below. Any other value is `400` with the reason, for example
+  `{"error": "status must be one of: online, stale, offline, never_seen"}`.
+- **Owners** carry `role`, `device_count`, `active_session_count`,
+  `lost_device_count`, `unacknowledged_alerts_count`, and `last_seen_at`
+  (the newest fix of any of their devices).
+- **Devices** carry their owner, `operational_status` (below),
+  `tracking_mode`, `battery_tier`, sharing settings, the lost report,
+  `last_location`, and counts of active safe zones, unacknowledged alerts and
+  dead-lettered deliveries. `is_lost` (and the `lost_only` filter, the lost
+  totals and the ordering) only counts reports that have not expired.
+- **Deliveries** carry the owner's email and display name, the device, and
+  the alert's type and message on top of the owner's own
+  [delivery](#deliveries) fields.
+- **Clearing a lost report** follows the rules of the owner's own
+  `DELETE /api/v1/devices/:id/lost`: a pet still in `live` cadence goes back
+  to `normal`, the owner's live feed gets `device_updated` (and
+  `config_updated`), and other owners' community maps update. `changed` is
+  `false` (and nothing is audited) when the pet was not lost.
+- **Retrying a delivery** requeues a `dead_letter` delivery as `pending`,
+  due now, with its attempts, error and status code reset, and wakes the
+  delivery worker. It keeps its idempotency key (the alert id), so a
+  receiver that did get an earlier attempt can drop the duplicate.
+- **Setting the current role again** succeeds without an audit entry.
+  Revoking sessions deletes every session of the owner (expired ones
+  included), so all their tokens stop working at once.
+
+The `operational_status` of a collar compares the age of its last fix with
+how often it is expected to report (`effective_s`: `live_interval_s` in
+`live` mode, `eco_interval_s` in `eco` mode, and the larger of
+`normal_interval_s` and `stationary_max_interval_s` in `normal` mode, since
+a resting collar backs off between wakes):
+
+| Status | Last fix |
+| --- | --- |
+| `never_seen` | none yet |
+| `online` | at most `max(2 × effective_s, 10 min)` old |
+| `stale` | at most `max(6 × effective_s, 1 h)` old |
+| `offline` | older |
+
+### Audit log
+
+Every support action that changes something writes one row to
+`admin_audit_logs`, in the same transaction as the change: the acting admin
+(`actor_owner_id`, and `actor_email`, copied so the entry stays readable if
+that account is deleted), the action, its target, and action-specific
+`metadata` that never holds a secret. `GET /api/v1/admin/audit-logs` lists
+them newest first, with `metadata` keys sorted.
+
+| `action` | `target_type` | `metadata` |
+| --- | --- | --- |
+| `owner_role_changed` | `owner` | `previous_role`, `new_role`, `target_email` |
+| `owner_sessions_revoked` | `owner` | `revoked_sessions`, `target_email` |
+| `device_lost_cleared` | `device` | `device_name`, `owner_id`, `was_lost`, `was_effectively_lost`, `lost_expires_at`, `tracking_mode_reverted` |
+| `delivery_retried` | `delivery` | `alert_id`, `channel`, `owner_id`, `previous_attempts` |
+
+Reads are not audited, and neither are actions that change nothing
+(setting the current role, clearing a pet that is not lost).
+
+### Admin end-to-end check
+
+`scripts/verify_admin.py` (standard library only, reusing
+`simulate_collar.py` and the fake receiver of `verify_deliveries.py`)
+checks the whole admin surface against a running stack: access control
+(`401`, `403`, cross-origin `403`, `405`, `no-store`) on every route, the
+`ADMIN_EMAILS` registration bootstrap, the console page (`GET` and `HEAD
+/admin` as `text/html; charset=utf-8` with its Content Security Policy and
+`/static/admin.js`, other methods `405`, and its assets), fleet reads
+against fixtures in every status (totals, filters, search, paging,
+lost-first order, no secrets), the last-admin guard (including two admins
+demoting each other at once), role changes, session revocation, clearing a
+lost report (live feed and community map), retrying a dead letter through
+the fake receiver (delivered exactly once), and the audit trail of all of
+it. `--admin-email` must be in `ADMIN_EMAILS` and be the only admin when it
+starts; short delivery settings make the dead letter appear within
+seconds:
+
+```sh
+ADMIN_EMAILS=ci-admin@example.com DELIVERY_RETRY_BASE_MS=150 \
+  DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3 docker compose up --build -d --wait
+python3 scripts/verify_admin.py --base-url http://localhost:8080 \
+  --admin-email ci-admin@example.com --receiver-host host.docker.internal
+```
+
+Use `--receiver-host 127.0.0.1` for an API running directly on this machine.
+It exits 0 when every check passes and 1 on the first failure.
 
 ## WebSockets
 
@@ -625,13 +881,14 @@ that window are dropped with a warning.
 
 ## API reference
 
-All API responses are JSON (only `/` and `/static/*` serve other content).
+All API responses are JSON (only `/`, `/admin` and `/static/*` serve other content).
 Errors always use the shape `{"error": "message"}`.
 Timestamps are RFC 3339 strings and are returned in UTC.
 
 | Method | Path | Success | Errors |
 | --- | --- | --- | --- |
 | `GET` | `/` | 200 (live map HTML) | |
+| `GET` | `/admin` | 200 (admin console HTML; its data needs an admin session) | |
 | `GET` | `/static/*` | 200 | 404 |
 | `GET` | `/health` | 200 | 503 if the database is unreachable |
 | `POST` | `/api/v1/auth/register` | 201 (`owner`, `session_token`, cookie) | 400, 409 (email taken), 415 |
@@ -673,6 +930,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/webhooks/:id/rotate-secret` | 200 (includes the new `secret`, once) | 400, 401, 403, 404 |
 | `DELETE` | `/api/v1/webhooks/:id` | 204 | 400, 401, 403, 404 |
 | `GET` | `/api/v1/deliveries` | 200 (`deliveries`, newest first) | 400 (invalid filter), 401 |
+| any | `/api/v1/admin/*` | the 11 platform admin routes, see [Admin API](#admin-api) | 401, 403 (not an admin), ... |
 
 A known path called with the wrong method returns `405` with an `allow` header
 (for example `allow: GET, PATCH` on `/config`). Unknown paths return `404`.
@@ -681,8 +939,8 @@ Request bodies must be sent with `Content-Type: application/json`
 
 Authentication:
 
-- `/`, `/static/*`, `/health`, `register`, `login`, and `demo-accounts` are
-  public.
+- `/`, `/admin`, `/static/*`, `/health`, `register`, `login`, and
+  `demo-accounts` are public (the `/admin` page holds no data).
 - The two telemetry endpoints require the collar's device token (see
   [Collar authentication](#collar-authentication)).
 - Every other endpoint (`/api/v1/devices*`, `/api/v1/community/pets`,
@@ -697,6 +955,9 @@ Authentication:
   the caller's devices. Webhooks and push subscriptions of another owner
   answer `404` the same way, and `GET /api/v1/deliveries` lists only the
   caller's deliveries.
+- `/api/v1/admin/*` requires an owner session whose account is a platform
+  admin; any other owner gets `403 {"error": "Admin access required"}`
+  (see [Admin API](#admin-api)).
 
 ### Owner accounts
 
@@ -705,7 +966,8 @@ curl -X POST http://localhost:8080/api/v1/auth/register \
   -H 'Content-Type: application/json' \
   -d '{"email": "me@example.com", "password": "correct horse", "display_name": "Ana"}'
 # 201 {"owner": {"id": "...", "email": "me@example.com", "display_name": "Ana",
-#      "community_handle": null, "created_at": "..."}, "session_token": "pts_3f9a..."}
+#      "community_handle": null, "role": "owner", "created_at": "..."},
+#      "session_token": "pts_3f9a..."}
 
 curl -X POST http://localhost:8080/api/v1/auth/login \
   -H 'Content-Type: application/json' \
@@ -732,8 +994,8 @@ curl -X POST -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api
   `$pbkdf2-sha256$i=600000$<salt>$<hash>`, using OTP's `crypto` module (no
   extra native code).
 - `display_name` is trimmed and must be 1 to 60 characters. It is shown in
-  the owner's own account (and the demo account list), never on the
-  community map.
+  the owner's own account (and the demo account list and the admin
+  console), never on the community map.
 - `community_handle` is the optional public name shown next to the owner's
   pets on the community map (`owner_handle`). It is `null` for new accounts,
   so other owners see only the pets' names. `PATCH /api/v1/auth/me` accepts
@@ -744,6 +1006,9 @@ curl -X POST -H "Authorization: Bearer $SESSION_TOKEN" http://localhost:8080/api
   owner currently on the community map is re-broadcast to other owners as
   `community_pet_updated` with the new `owner_handle`; its position and
   `recorded_at` stay the same.
+- `role` is `owner`, or `admin` for a platform admin (see
+  [Admin accounts](#admin-accounts-admin_emails)). Registration never takes
+  it from the request body.
 - Login answers a wrong password, an unknown email, and a password of invalid
   length with the same `401 {"error": "Invalid email or password"}`. An
   unknown email still costs one full PBKDF2 derivation, so timing does not
@@ -768,12 +1033,12 @@ cookie (`Max-Age=0`).
 ```sh
 curl http://localhost:8080/api/v1/auth/demo-accounts
 # 200 {"demo_mode": true, "accounts": [
-#   {"email": "camila@demo.local", "display_name": "Camila", "pet_count": 2}, ...]}
+#   {"email": "camila@demo.local", "display_name": "Camila", "pet_count": 2, "role": "owner"}, ...]}
 ```
 
 Lists the owners whose email ends in `@demo.local` (seeded by
 `scripts/simulate_community.py`), ordered by display name, with how many
-devices each owns. It never returns passwords: the web map signs in to a demo
+devices each owns and its `role`. It never returns passwords: the web map signs in to a demo
 account with a normal `POST /api/v1/auth/login` and the documented local demo
 password. Without `DEMO_MODE=true` (the default, and always in production) it
 answers `404 {"error": "Not found"}` without touching the database. Other
@@ -1632,7 +1897,8 @@ INFO Applied migration 004_owners_sessions_and_community_map
 INFO Applied migration 005_polygon_safe_zones
 INFO Applied migration 006_alert_deliveries_push_and_webhooks
 INFO Applied migration 007_community_privacy_hardening
-INFO Database schema is up to date: 7 migration(s) applied now, 0 already applied
+INFO Applied migration 008_admin_roles_and_audit
+INFO Database schema is up to date: 8 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -1660,10 +1926,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/008_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/009_add_device_notes.sql`:
 
    ```sql
-   -- 008: free-form notes per device.
+   -- 009: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -1672,7 +1938,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 008_add_device_notes`.
+   reports `Applied migration 009_add_device_notes`.
 
 Rules for migration files:
 
@@ -1706,7 +1972,7 @@ Earlier versions created the schema with a first-boot script,
 created, and `docker-compose.yml` no longer mounts it. Its statements are now
 `001_initial_schema.sql`, unchanged and still idempotent, so no manual step is
 needed. On first startup against such a database, the API re-applies `001` as
-a no-op, applies `002` to `007`, and records them. Existing data is kept,
+a no-op, applies `002` to `008`, and records them. Existing data is kept,
 apart from the sharing downgrade of migration `007` described below.
 
 Migration `003` gives existing devices the default configuration, battery tier
@@ -1749,6 +2015,12 @@ Migration `007_community_privacy_hardening` is phase P0 of
   `idx_devices_community_location_gist` (on the real `last_location`), which
   only served the old community prefilter.
 
+Migration `008_admin_roles_and_audit` adds the platform admin role and the
+audit log (see [Platform admin](#platform-admin)). Every existing account
+stays an owner (`owners.role` defaults to `owner`) until it is listed in
+`ADMIN_EMAILS` at a start, and `admin_audit_logs` starts empty. Like every
+migration it is idempotent (`IF NOT EXISTS`).
+
 ## Schema notes
 
 Tables:
@@ -1777,7 +2049,9 @@ Tables:
 - **`owners`**: owner accounts. `email` is unique and stored lowercased;
   `password_hash` is the PBKDF2 PHC string. Migration `007` added the
   optional public `community_handle` (`NULL`, or trimmed and 1 to 40
-  characters).
+  characters). Migration `008` added `role` (`owner` by default, or
+  `admin`; `CHECK`) with the partial index `idx_owners_admin_role` on the
+  admins, which the last-admin check locks before demoting one.
 - **`owner_sessions`**: the SHA-256 of each session token (primary key), its
   owner (`ON DELETE CASCADE`), `created_at`, and `expires_at`, with indexes on
   `owner_id` and `expires_at`.
@@ -1813,6 +2087,14 @@ Tables:
   makes enqueueing idempotent; `ON DELETE CASCADE` from `owners` and
   `alerts`. A partial index on `(next_attempt_at, created_at) WHERE status =
   'pending'` serves the worker, and `(owner_id, created_at DESC)` the listing.
+- **`admin_audit_logs`** (migration `008`): one row per admin support
+  action, written in the same transaction as the change: `actor_owner_id`
+  (references `owners`, `ON DELETE SET NULL`), `actor_email` (copied),
+  `action` and `target_type` (`CHECK`ed against the four actions and
+  `owner`, `device`, `delivery`), `target_id` (no foreign key, since it
+  points at one of three tables), `metadata` (`JSONB`, never a secret) and
+  `created_at`. Indexes on `(created_at DESC, id)` for the listing and
+  `(target_type, target_id, created_at DESC)`.
 - **`schema_migrations`**: applied migrations (see
   [Database migrations](#database-migrations)).
 
@@ -1897,14 +2179,17 @@ backend/
 ├── scripts/privacy_probe.py   # adversarial community map probe: LIMIT oracle, live
 │                              # decoupling, default visibility, duplicate frames (--verify)
 ├── scripts/verify_deliveries.py # fake receiver: Web Push and webhook delivery end to end
+├── scripts/verify_admin.py    # platform admin API and /admin console end to end
 ├── priv/
 │   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
 │   └── static/                # live map: index.html, styles.css, app.js, auth.js (sign-in),
-│                              # community.js (community layer), api.js, ... (Leaflet + OSM)
+│                              # community.js (community layer), api.js, ... (Leaflet + OSM);
+│                              # admin console: admin.html, admin.css, admin.js, admin-api.js
 ├── lib/
 │   ├── pet_tracker/
-│   │   ├── application.ex     # supervision tree: config, Repo, migrations, then PubSub,
-│   │   │                      # the delivery worker and the endpoint
+│   │   ├── application.ex     # supervision tree: config, Repo, migrations, ADMIN_EMAILS
+│   │   │                      # promotion, then PubSub, the delivery worker and the endpoint
+│   │   ├── admin_bootstrap.ex # startup step: promotes the existing ADMIN_EMAILS accounts
 │   │   ├── config.ex          # environment variables, bounds, production checks
 │   │   ├── context.ex         # settings resolved once at startup (:persistent_term)
 │   │   ├── repo.ex            # Ecto repo (Postgrex pool)
@@ -1924,11 +2209,12 @@ backend/
 │       ├── endpoint.ex        # Bandit endpoint: plugs, no Plug.Parsers
 │       ├── router.ex          # path/method dispatch, 405 + allow, 404
 │       ├── plugs/             # raw path normalisation, request log
-│       ├── auth.ex            # owner sessions (Bearer or cookie) and the same-origin check
+│       ├── auth.ex            # owner sessions (Bearer or cookie), the admin check, and the
+│       │                      # same-origin check
 │       ├── json_body.ex, guards.ex, responses.ex  # request body, checks, JSON responses
-│       ├── static_files.ex    # the live map and /static/*
+│       ├── static_files.ex    # the live map, the admin console page and /static/*
 │       ├── live_socket.ex     # WebSocket connection (WebSock)
-│       └── controllers/       # one module per resource (auth, devices, community, ...),
+│       └── controllers/       # one module per resource (auth, devices, community, admin, ...),
 │                              # plus the WebSocket handshake; publish events after writes
 └── test/                      # ExUnit tests (no database), including protocol_vectors_test.exs
                                # (the shared ../protocol/vectors/*.json); test/support/ holds

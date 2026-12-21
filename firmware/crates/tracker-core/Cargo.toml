@@ -1,6 +1,6 @@
 [package]
 name = "tracker-core"
-description = "Portable, allocation-free domain model and hardware ports for the pet-tracker collar firmware."
+description = "Portable, allocation-free domain model and hardware ports for the Internet of Dogs collar firmware."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

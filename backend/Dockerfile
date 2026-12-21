@@ -32,7 +32,7 @@ RUN mix deps.get --check-locked \
 COPY backend/lib ./lib
 # priv/migrations holds the SQL migrations applied at startup and priv/static
 # the live map. Both must be present before `mix release` so they are bundled
-# into the release, where Application.app_dir(:pet_tracker, "priv") finds them.
+# into the release, where Application.app_dir(:internet_of_dogs, "priv") finds them.
 COPY backend/priv ./priv
 RUN mix compile --warnings-as-errors \
  && mix release
@@ -55,7 +55,7 @@ FROM alpine:3.25.1 AS runtime
 RUN apk add --no-cache libstdc++ libgcc ncurses-libs openssl ca-certificates \
  && addgroup -S app && adduser -S -G app -H -h /app app
 
-COPY --from=builder --chown=app:app /repo/backend/_build/prod/rel/pet_tracker /app
+COPY --from=builder --chown=app:app /repo/backend/_build/prod/rel/internet_of_dogs /app
 
 USER app
 WORKDIR /app
@@ -67,5 +67,5 @@ ENV LANG=C.UTF-8 \
     PORT=8080
 EXPOSE 8080
 
-ENTRYPOINT ["/app/bin/pet_tracker"]
+ENTRYPOINT ["/app/bin/internet_of_dogs"]
 CMD ["start"]

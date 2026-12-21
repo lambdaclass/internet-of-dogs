@@ -1,12 +1,12 @@
 //! The collar-backend protocol vectors in `protocol/vectors/` (shared with the
-//! backend's `gleam test`), checked against the `sim7080g` codec: the single
+//! backend's `mix test`), checked against the `sim7080g` codec: the single
 //! and batch telemetry encoders must produce the expected bytes exactly, and
 //! `ConfigExtractor` / `parse_device_config_json` must read every upload
 //! response and `DeviceConfig` vector as specified.
 //!
 //! The vectors are the authority (`protocol/README.md`). An encoder or parser
 //! change on this side only fails here; the backend decodes the same bytes in
-//! `backend/test/pet_tracker/protocol_vectors_test.gleam`.
+//! `backend/test/internet_of_dogs/protocol_vectors_test.exs`.
 
 #![allow(
     clippy::unwrap_used,

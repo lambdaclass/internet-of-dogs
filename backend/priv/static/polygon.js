@@ -1,7 +1,7 @@
 // Polygon safe zone geometry, shared by the zone editor, the map and browser
 // tests. Pure functions on `{ lat, lng }` vertices: no DOM, no Leaflet.
 //
-// `validatePolygon` mirrors backend/src/pet_tracker/domain/polygon.gleam:
+// `validatePolygon` mirrors backend/lib/internet_of_dogs/domain/polygon.ex:
 // the same rules, checked in the same order, on a closed ring (the last
 // vertex repeats the first). Messages are written for the editor rather than
 // copied from the API, which also answers with a 400 and its own message.

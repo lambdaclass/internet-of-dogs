@@ -1,4 +1,4 @@
-# pet-tracker
+# Internet of Dogs
 
 Open-source hardware and app for real-time GPS pet tracking.
 
@@ -14,13 +14,13 @@ Open-source hardware and app for real-time GPS pet tracking.
 
 ![Concept render of the dev-kit prototype enclosure for the LILYGO T-SIM7080G-S3 + 18650](hardware/enclosure/prototype/concept-render.jpg)
 
-*Concept render, not a photograph, of the dev-kit prototype enclosure for the LILYGO T-SIM7080G-S3 and an 18650 cell: not yet printed, and to be replaced in milestone H2 by a custom PCB in a miniaturized enclosure (details in [hardware/enclosure/prototype/README.md](hardware/enclosure/prototype/README.md), CAD source in [pet-tracker-case.scad](hardware/enclosure/prototype/pet-tracker-case.scad)).*
+*Concept render, not a photograph, of the dev-kit prototype enclosure for the LILYGO T-SIM7080G-S3 and an 18650 cell: not yet printed, and to be replaced in milestone H2 by a custom PCB in a miniaturized enclosure (details in [hardware/enclosure/prototype/README.md](hardware/enclosure/prototype/README.md), CAD source in [internet-of-dogs-case.scad](hardware/enclosure/prototype/internet-of-dogs-case.scad)).*
 
 ## Why
 
 Most GPS pet trackers on the market are closed systems: proprietary hardware, opaque firmware, a closed cloud service you cannot inspect, and a monthly subscription required for the device to do anything useful. If the vendor changes its pricing or shuts down its servers, the tracker stops working. Meanwhile, your pet's location history, which is effectively a map of where you live and walk every day, is handled with no visibility into how it is stored, processed, or shared.
 
-pet-tracker aims to be an open alternative:
+Internet of Dogs aims to be an open alternative:
 
 - **Transparent:** schematics, PCB layouts, enclosure files, firmware, backend, and app are all published as open source.
 - **Privacy-first:** location data belongs to the owner. The backend code that stores and processes it is open source and open to review.
@@ -99,7 +99,7 @@ Not yet run on silicon: the production `ModemSession` path and any data over the
 
 ### Prototype enclosure
 
-The **concept render** at the top of this README (not a photograph) shows the first dev-kit prototype enclosure for the LILYGO T-SIM7080G-S3 and an 18650 cell (about 117 x 39 x 46 mm from the CAD parameters). The enclosure is for bench work and early trials before the electronics move to a custom PCB in a compact IP67 housing (milestone H2 in [ROADMAP.md](ROADMAP.md)), and it has not been printed or fit-checked on physical hardware. The source is [pet-tracker-case.scad](hardware/enclosure/prototype/pet-tracker-case.scad), and [hardware/enclosure/prototype/README.md](hardware/enclosure/prototype/README.md) has its parameters, where the render differs from the CAD, and the CAD gaps to fix before a first print.
+The **concept render** at the top of this README (not a photograph) shows the first dev-kit prototype enclosure for the LILYGO T-SIM7080G-S3 and an 18650 cell (about 117 x 39 x 46 mm from the CAD parameters). The enclosure is for bench work and early trials before the electronics move to a custom PCB in a compact IP67 housing (milestone H2 in [ROADMAP.md](ROADMAP.md)), and it has not been printed or fit-checked on physical hardware. The source is [internet-of-dogs-case.scad](hardware/enclosure/prototype/internet-of-dogs-case.scad), and [hardware/enclosure/prototype/README.md](hardware/enclosure/prototype/README.md) has its parameters, where the render differs from the CAD, and the CAD gaps to fix before a first print.
 
 ### Open design questions
 
@@ -171,7 +171,7 @@ For the decision records, hardware safety invariants, wake cycle, and the field 
 
 ### Backend and database
 
-The Phase 1 / MVP backend stack is **Elixir on the BEAM** (Phoenix + Bandit + Ecto/Postgrex) with **PostgreSQL / TimescaleDB + PostGIS**. TimescaleDB + PostGIS was chosen over ClickHouse, QuestDB, InfluxDB, and VictoriaMetrics because it keeps append-heavy time-series telemetry (hypertables), geodetic geofencing (PostGIS `GEOGRAPHY` on WGS 84), and ACID relational state (devices, safe zones, zone state, and alerts) in a single database, so telemetry ingestion, deduplication, geofence evaluation, and alert creation run in one transaction. The BEAM's lightweight processes and OTP supervision suit concurrent telemetry ingestion and live WebSocket fan-out. The backend was first built in Gleam and then reimplemented in Elixir on the same OTP 28 runtime, wire protocol, and database schema ([#47](https://github.com/lambdaclass/pet-tracker/pull/47), [#49](https://github.com/lambdaclass/pet-tracker/pull/49), [#51](https://github.com/lambdaclass/pet-tracker/pull/51), and the cutover); existing databases keep working unchanged. The stack is validated in the containerized [`backend/`](backend/README.md) prototype, which has since added owner authentication and tenant isolation, circle and polygon safe zones, Web Push and webhook alert delivery, and P0 community-map privacy hardening. The collar's JSON-over-HTTPS contract is pinned in [protocol/](protocol/README.md) (V2); a compact encoding, protocol versioning, and scaling remain open. For the full database comparison, runtime evaluation, and open questions, see [research/backend-and-database.md](research/backend-and-database.md).
+The Phase 1 / MVP backend stack is **Elixir on the BEAM** (Phoenix + Bandit + Ecto/Postgrex) with **PostgreSQL / TimescaleDB + PostGIS**. TimescaleDB + PostGIS was chosen over ClickHouse, QuestDB, InfluxDB, and VictoriaMetrics because it keeps append-heavy time-series telemetry (hypertables), geodetic geofencing (PostGIS `GEOGRAPHY` on WGS 84), and ACID relational state (devices, safe zones, zone state, and alerts) in a single database, so telemetry ingestion, deduplication, geofence evaluation, and alert creation run in one transaction. The BEAM's lightweight processes and OTP supervision suit concurrent telemetry ingestion and live WebSocket fan-out. The backend was first built in Gleam and then reimplemented in Elixir on the same OTP 28 runtime, wire protocol, and database schema ([#47](https://github.com/lambdaclass/internet-of-dogs/pull/47), [#49](https://github.com/lambdaclass/internet-of-dogs/pull/49), [#51](https://github.com/lambdaclass/internet-of-dogs/pull/51), and the cutover); existing databases keep working unchanged. The stack is validated in the containerized [`backend/`](backend/README.md) prototype, which has since added owner authentication and tenant isolation, circle and polygon safe zones, Web Push and webhook alert delivery, and P0 community-map privacy hardening. The collar's JSON-over-HTTPS contract is pinned in [protocol/](protocol/README.md) (V2); a compact encoding, protocol versioning, and scaling remain open. For the full database comparison, runtime evaluation, and open questions, see [research/backend-and-database.md](research/backend-and-database.md).
 
 ### Location privacy
 
@@ -213,7 +213,9 @@ The project is at an early stage, which makes this the best time to shape its di
 - Use cases and feature requests from pet owners
 - Prior art and related open-source projects worth learning from
 
-To share ideas, ask questions, or start an architecture discussion, open an issue at [github.com/lambdaclass/pet-tracker/issues](https://github.com/lambdaclass/pet-tracker/issues). To work on the code, start with [backend/README.md](backend/README.md) and [firmware/README.md](firmware/README.md), which explain how to build, test, and run each component, and [protocol/README.md](protocol/README.md) for the contract between them; then pick up a `Next` item from [ROADMAP.md](ROADMAP.md). There is no formal contribution guide yet.
+To share ideas, ask questions, or start an architecture discussion, open an issue at [github.com/lambdaclass/internet-of-dogs/issues](https://github.com/lambdaclass/internet-of-dogs/issues). To work on the code, start with [backend/README.md](backend/README.md) and [firmware/README.md](firmware/README.md), which explain how to build, test, and run each component, and [protocol/README.md](protocol/README.md) for the contract between them; then pick up a `Next` item from [ROADMAP.md](ROADMAP.md). There is no formal contribution guide yet.
+
+The project was called `pet-tracker` until the repository was renamed to `internet-of-dogs`; GitHub redirects the old URLs. Serial logs captured before the rename (in [docs/](docs/)) still print the old name, and stacks created before it keep their old Compose project and database names ([backend/README.md](backend/README.md#upgrading-a-stack-created-before-the-rename)).
 
 ## License
 

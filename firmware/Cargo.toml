@@ -1,4 +1,4 @@
-# Host / portable workspace for the pet-tracker collar firmware.
+# Host / portable workspace for the internet-of-dogs collar firmware.
 #
 # Everything here builds and tests on the development host (`cargo test --workspace`).
 # The ESP32-S3 board crate lives in `boards/lilygo-t-sim7080g-s3` as a separate
@@ -23,7 +23,7 @@ edition = "2024"
 # `Dockerfile` (Rust 1.95), so they must not require a newer compiler.
 rust-version = "1.95"
 license = "MIT"
-repository = "https://github.com/lambdaclass/pet-tracker"
+repository = "https://github.com/lambdaclass/internet-of-dogs"
 publish = false
 
 [workspace.dependencies]

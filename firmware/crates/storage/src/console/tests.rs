@@ -61,7 +61,7 @@ fn lines(text: &str) -> Vec<u8> {
 fn full_provisioning_flow() {
     let mut rig = Rig::new();
     let script = std::format!(
-        "help\nSET-DEVICE {DEVICE}\nset-token {TOKEN}\nset-url https://api.pet-tracker.example\n\
+        "help\nSET-DEVICE {DEVICE}\nset-token {TOKEN}\nset-url https://api.internet-of-dogs.example\n\
          set-apn iot.1nce.net\nset-ca-name isrg.pem\nbegin-ca\nsubject=CN=Test Root\n{PEM}status\nsave\nstatus\n"
     );
     let (out, action, changed) = session(&mut rig, &[&lines(&script)]);
@@ -71,12 +71,12 @@ fn full_provisioning_flow() {
         "OK: commands",
         &std::format!("OK: device_id staged ({DEVICE})"),
         "OK: token staged (<redacted, 68 chars>)",
-        "OK: backend_url staged (https://api.pet-tracker.example)",
+        "OK: backend_url staged (https://api.internet-of-dogs.example)",
         "OK: apn staged (iot.1nce.net)",
         "OK: ca_cert_name staged (isrg.pem)",
         "OK: CA certificate staged (",
         "OK: CA certificate saved (isrg.pem (",
-        "OK: provisioning saved (device 5e7a3c10-9b2d-4f61-8a07-c43e52d1960f, backend https://api.pet-tracker.example (TLS 1.2, CA isrg.pem), APN iot.1nce.net, token <redacted, 68 chars>)",
+        "OK: provisioning saved (device 5e7a3c10-9b2d-4f61-8a07-c43e52d1960f, backend https://api.internet-of-dogs.example (TLS 1.2, CA isrg.pem), APN iot.1nce.net, token <redacted, 68 chars>)",
         "stored CA: isrg.pem (",
         "not synced to the modem yet",
         "staged:  device_id -, token <unset>",

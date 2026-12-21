@@ -10,12 +10,12 @@
 
 [package]
 name = "lilygo-t-sim7080g-s3"
-description = "pet-tracker collar firmware for the LILYGO T-SIM7080G-S3 (ESP32-S3 + SIM7080G + AXP2101)."
+description = "Internet of Dogs collar firmware for the LILYGO T-SIM7080G-S3 (ESP32-S3 + SIM7080G + AXP2101)."
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
-repository = "https://github.com/lambdaclass/pet-tracker"
+repository = "https://github.com/lambdaclass/internet-of-dogs"
 publish = false
 
 [[bin]]

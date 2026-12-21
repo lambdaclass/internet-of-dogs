@@ -13,7 +13,7 @@
 //!   and in a completed wake exactly as many as the push reported).
 //! - **The proxy's commit log**: every batch that reached the backend, in
 //!   backend order. Replaying it through a model of
-//!   `backend/lib/pet_tracker/ingest.ex` (dedupe on `recorded_at`,
+//!   `backend/lib/internet_of_dogs/ingest.ex` (dedupe on `recorded_at`,
 //!   points sorted oldest first within a batch) yields the rows the backend
 //!   must hold, and an independent geofence and battery-tier state machine
 //!   yields the alerts it must have raised (stale points ignored).

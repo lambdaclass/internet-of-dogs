@@ -305,7 +305,7 @@ const EXPECTED_JSON: &str = concat!(
 
 /// Endpoint used against the simulated modem (nothing leaves the board).
 const SELF_TEST_ENDPOINT: HttpEndpoint<'static> = HttpEndpoint {
-    base_url: "https://api.pet-tracker.test",
+    base_url: "https://api.internet-of-dogs.test",
     tls: TlsConfig::Tls12 {
         ca_cert_name: "ca.pem",
     },
@@ -900,7 +900,7 @@ pub async fn provisioning_store() -> Result<ProvisioningRun, &'static str> {
     let data = ProvisioningData::new(
         SELF_TEST_DEVICE_ID,
         SELF_TEST_TOKEN,
-        "https://api.pet-tracker.test",
+        "https://api.internet-of-dogs.test",
         "iot.example",
         "ca.pem",
     )
@@ -985,7 +985,7 @@ pub async fn console_flow() -> Result<usize, &'static str> {
         b"set-token ",
         token,
         b"\r\n",
-        b"set-url https://api.pet-tracker.test\r\n",
+        b"set-url https://api.internet-of-dogs.test\r\n",
         b"set-apn iot.example\r\n",
         b"set-ca-name ca.pem\r\n",
         b"begin-ca\r\n",

@@ -1,4 +1,4 @@
-//! An in-process model of the pet-tracker backend on `127.0.0.1:0`, so the
+//! An in-process model of the internet-of-dogs backend on `127.0.0.1:0`, so the
 //! end-to-end flow ([`crate::e2e`]) and its HTTP client run in `cargo test`
 //! and `check-host.sh` without Docker.
 //!
@@ -62,10 +62,10 @@ use crate::backend_api::{SessionToken, parse_rfc3339};
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// `recorded_at` may be at most this far in the future.
 const MAX_CLOCK_SKEW_S: u64 = 300;
-/// Longest accepted email, bytes (`PetTracker.Domain.Owner`).
+/// Longest accepted email, bytes (`InternetOfDogs.Domain.Owner`).
 const MAX_EMAIL_BYTES: usize = 254;
 /// Display name length rules, Unicode code points
-/// (`PetTracker.Domain.Owner`).
+/// (`InternetOfDogs.Domain.Owner`).
 const DISPLAY_NAME_CHARS: std::ops::RangeInclusive<usize> = 1..=60;
 /// The display name of a new development owner whose email gives none.
 const DEFAULT_DISPLAY_NAME: &str = "Dev User";
@@ -287,7 +287,7 @@ fn error_json(message: &str) -> String {
     format!(r#"{{"error":{}}}"#, quote(message))
 }
 
-/// `PetTracker.Domain.Decode.describe/1` for a field of the wrong type.
+/// `InternetOfDogs.Domain.Decode.describe/1` for a field of the wrong type.
 fn invalid_field(key: &str, expected: &str, found: &Value) -> Response {
     let found = match found {
         Value::Null => "null",
@@ -397,7 +397,7 @@ enum Tier {
     Critical,
 }
 
-/// `PetTracker.Domain.Battery`.
+/// `InternetOfDogs.Domain.Battery`.
 const fn next_tier(current: Tier, pct: u8) -> Tier {
     match current {
         Tier::Normal if pct <= 10 => Tier::Critical,
@@ -647,7 +647,7 @@ impl State {
         let ["api", "v1", "devices", route @ ..] = segments.as_slice() else {
             return (404, error_json("Not found"));
         };
-        // Like `PetTrackerWeb.Auth.require_owner/1`: the session is checked before anything
+        // Like `InternetOfDogsWeb.Auth.require_owner/1`: the session is checked before anything
         // else on every device route.
         let owner = match self.authenticate(request) {
             Ok(owner) => owner,
@@ -666,7 +666,7 @@ impl State {
     }
 
     /// The owner id of the request's `Authorization: Bearer pts_...`
-    /// session (`PetTrackerWeb.Auth.authenticate/2`). Only well-formed `pts_` tokens are
+    /// session (`InternetOfDogsWeb.Auth.authenticate/2`). Only well-formed `pts_` tokens are
     /// looked up, so a collar `ptk_` token never authenticates an owner.
     fn authenticate(&self, request: &Request) -> Result<String, Response> {
         bearer_token(request)

@@ -4,7 +4,7 @@
 // Browsers only allow notification permission prompts and audio playback
 // after a user gesture, so `enable()` must be called from a click handler.
 
-const STORAGE_KEY = "pet-tracker:notifications";
+const STORAGE_KEY = "internet-of-dogs:notifications";
 
 function readPreference() {
   try {

@@ -1,6 +1,6 @@
 //! JSON codec tests. `serde_json` (host-only dev-dependency) is the strict
 //! RFC 8259 oracle; the field set and types mirror `TelemetryRequest` in
-//! `backend/src/pet_tracker/domain/telemetry.gleam`.
+//! `backend/lib/internet_of_dogs/domain/telemetry.ex`.
 
 use std::string::{String, ToString};
 

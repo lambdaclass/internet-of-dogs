@@ -1,23 +1,23 @@
-defmodule PetTracker.MixProject do
+defmodule InternetOfDogs.MixProject do
   use Mix.Project
 
   def project do
     [
-      app: :pet_tracker,
+      app: :internet_of_dogs,
       version: "0.1.0",
       elixir: "~> 1.18",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       releases: [
-        pet_tracker: [include_executables_for: [:unix]]
+        internet_of_dogs: [include_executables_for: [:unix]]
       ]
     ]
   end
 
   def application do
     [
-      mod: {PetTracker.Application, []},
+      mod: {InternetOfDogs.Application, []},
       # `:inets` (httpc), `:ssl` and `:public_key` (the OS CA store) send
       # alert deliveries; bundled into the release with no third-party
       # HTTP or crypto dependency.

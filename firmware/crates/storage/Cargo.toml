@@ -1,6 +1,6 @@
 [package]
 name = "storage"
-description = "Power-loss-safe, wear-levelled flash persistence (telemetry queue, device configuration) for the pet-tracker collar."
+description = "Power-loss-safe, wear-levelled flash persistence (telemetry queue, device configuration) for the Internet of Dogs collar."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

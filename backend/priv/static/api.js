@@ -1,4 +1,4 @@
-// REST client for the pet-tracker API (`/api/v1`).
+// REST client for the internet-of-dogs API (`/api/v1`).
 //
 // Every call resolves with the parsed JSON body (or null for 204 No Content)
 // and rejects with an ApiError carrying the HTTP status and the server's

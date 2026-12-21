@@ -1,4 +1,4 @@
-//! Portable, hardware-agnostic core of the pet-tracker collar firmware.
+//! Portable, hardware-agnostic core of the internet-of-dogs collar firmware.
 //!
 //! The crate is `#![no_std]`, allocation-free and free of `unsafe`. It holds
 //! the domain model and the decision logic shared by the ESP32-S3 board

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Reproducible ESP32-S3 (Xtensa) build of the pet-tracker firmware.
+# Reproducible ESP32-S3 (Xtensa) build of the internet-of-dogs firmware.
 #
 #   firmware/scripts/build-esp32s3.sh   # build, export the ELF, print a report
 #
@@ -44,8 +44,8 @@ WORKDIR /work/boards/${BOARD}
 
 # Registry and target directories are BuildKit cache mounts: incremental
 # rebuilds, nothing cached inside image layers.
-RUN --mount=type=cache,id=pet-tracker-fw-registry,target=/home/esp/.cargo/registry,uid=1000,gid=1000,sharing=locked \
-    --mount=type=cache,id=pet-tracker-fw-target,target=/work/boards/${BOARD}/target,uid=1000,gid=1000,sharing=locked \
+RUN --mount=type=cache,id=internet-of-dogs-fw-registry,target=/home/esp/.cargo/registry,uid=1000,gid=1000,sharing=locked \
+    --mount=type=cache,id=internet-of-dogs-fw-target,target=/work/boards/${BOARD}/target,uid=1000,gid=1000,sharing=locked \
     bash /work/scripts/container-build.sh "${BOARD}" /home/esp/out
 
 # --- artifact ----------------------------------------------------------------
@@ -57,7 +57,7 @@ FROM toolchain AS lockfile
 ARG BOARD=lilygo-t-sim7080g-s3
 COPY --chown=esp:esp . /work
 WORKDIR /work/boards/${BOARD}
-RUN --mount=type=cache,id=pet-tracker-fw-registry,target=/home/esp/.cargo/registry,uid=1000,gid=1000,sharing=locked \
+RUN --mount=type=cache,id=internet-of-dogs-fw-registry,target=/home/esp/.cargo/registry,uid=1000,gid=1000,sharing=locked \
     source "$HOME/export-esp.sh" \
  && cargo generate-lockfile \
  && mkdir -p "$HOME/lock" && cp Cargo.lock "$HOME/lock/Cargo.lock"

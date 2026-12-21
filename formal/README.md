@@ -1,18 +1,18 @@
 # Formal model of the collar-backend upload protocol (V5)
 
-[PetTrackerProtocol.tla](PetTrackerProtocol.tla) is a TLA+ model of the
+[InternetOfDogsProtocol.tla](InternetOfDogsProtocol.tla) is a TLA+ model of the
 upload protocol between one collar and the backend (milestone V5 in
 [ROADMAP.md](../ROADMAP.md)). TLC, the TLA+ model checker, explores every
 behavior of the model within the bounds set in
-[PetTrackerProtocol.cfg](PetTrackerProtocol.cfg). It checks that no behavior
+[InternetOfDogsProtocol.cfg](InternetOfDogsProtocol.cfg). It checks that no behavior
 violates the invariants and temporal properties listed below. Eight
 deliberately broken variants show that the checks are not vacuous, and one
 more configuration reproduces a known firmware gap.
 
 | Path | Contents |
 | --- | --- |
-| `PetTrackerProtocol.tla` | The spec: constants, actions, fairness, invariants and temporal properties. |
-| `PetTrackerProtocol.cfg` | The main TLC configuration: the model bounds, every guard enabled, every property checked. |
+| `InternetOfDogsProtocol.tla` | The spec: constants, actions, fairness, invariants and temporal properties. |
+| `InternetOfDogsProtocol.cfg` | The main TLC configuration: the model bounds, every guard enabled, every property checked. |
 | `broken/*.cfg` | Eight variants, each with one guard of the real code disabled. TLC must reject each one with the violation named on its `\* EXPECT:` line. |
 | `gaps/*.cfg` | Known firmware gaps, reproduced with every guard enabled. TLC must still find each one. |
 | `scripts/check.sh` | Runs all of the above and fails unless every result is the expected one. |
@@ -65,7 +65,7 @@ row lock):
 
 `recorded_at` values are the integers `1..MaxFixes`, taken in increasing
 order. Each `Enable*` constant is one guard of the real code, and
-`PetTrackerProtocol.cfg` enables all of them.
+`InternetOfDogsProtocol.cfg` enables all of them.
 
 ## Running the checks
 
@@ -74,7 +74,7 @@ order. Each `Enable*` constant is one guard of the real code, and
 This is what CI runs. From the repository root:
 
 ```sh
-docker build -t pet-tracker-formal formal && docker run --rm pet-tracker-formal
+docker build -t internet-of-dogs-formal formal && docker run --rm internet-of-dogs-formal
 ```
 
 The container runs `scripts/check.sh`: the main model, every broken variant,
@@ -90,7 +90,7 @@ directory and pass `--summary-file`:
 
 ```sh
 mkdir -p /tmp/formal-out
-docker run --rm -v /tmp/formal-out:/out pet-tracker-formal --summary-file /out/summary.md
+docker run --rm -v /tmp/formal-out:/out internet-of-dogs-formal --summary-file /out/summary.md
 ```
 
 ### Locally
@@ -113,7 +113,7 @@ To run one configuration by hand, from `formal/`:
 
 ```sh
 java -cp "$TLA2TOOLS_JAR" tlc2.TLC -workers auto -lncheck final \
-  -config PetTrackerProtocol.cfg PetTrackerProtocol.tla
+  -config InternetOfDogsProtocol.cfg InternetOfDogsProtocol.tla
 ```
 
 This leaves TLC's `states/` directory in `formal/`. TLC v1.7.4 writes a trace
@@ -141,7 +141,7 @@ the check passed.
 
 ## Model bounds
 
-| Constant in `PetTrackerProtocol.cfg` | Value | Why |
+| Constant in `InternetOfDogsProtocol.cfg` | Value | Why |
 | --- | --- | --- |
 | `MaxFixes` | 3 | Fixes the collar takes, `recorded_at` 1 to 3. With a two-fix queue the third fix evicts the first, which is what lets a late request deliver a point older than the backend's zone and battery state (the stale-point guards). |
 | `MaxQueueLen` | 2 | The smallest queue that holds a multi-fix batch and still overflows within three fixes. |
@@ -269,7 +269,7 @@ disables.
 | `CollarRecvRejectBatch` | `flush_queue`, arm `UploadOutcome::MalformedRejected if count > 1`: `isolating = count`. | Guard `EnableMalformedIsolation`. `from_http_status` maps `400`, `413`, `415` and `422` to `MalformedRejected`; the model uses `400`. |
 | `CollarRecvRejectFix` | `flush_queue`, arm `UploadOutcome::MalformedRejected`: `pop_batch(1)`, `RtcState::dropped_malformed` plus 1. | No backoff. |
 | `CollarAckPopFails` | `flush_queue`, acknowledgement arm when `pop_batch` fails: `FlushStatus::QueueError`. | The batch stays queued; the next wake re-sends it and gets `409`. |
-| `CollarRecvTransient` | `flush_queue`, arm `UploadOutcome::TransientFailure` (every status `from_http_status` does not classify otherwise, such as `5xx` and `429`): `BackoffState::record_transient_failure`, `FlushStatus::TransientFailure`. Backend side: a rolled-back `Ingest.ingest` becomes `500` in `pet_tracker_web/controllers/telemetry_controller.ex` `ingest_error_response`. | Guard `EnableKeepOnTransient` (`KeepOnTransient`): the arm returns without popping. The request is consumed: nothing was committed. |
+| `CollarRecvTransient` | `flush_queue`, arm `UploadOutcome::TransientFailure` (every status `from_http_status` does not classify otherwise, such as `5xx` and `429`): `BackoffState::record_transient_failure`, `FlushStatus::TransientFailure`. Backend side: a rolled-back `Ingest.ingest` becomes `500` in `internet_of_dogs_web/controllers/telemetry_controller.ex` `ingest_error_response`. | Guard `EnableKeepOnTransient` (`KeepOnTransient`): the arm returns without popping. The request is consumed: nothing was committed. |
 | `CollarTimeout` | `flush_queue`: `upload` returns `Err` (no HTTP status) or `fixes_sent == Some(0)`: `record_transient_failure`, `FlushStatus::TransportError`. | Guard `EnableKeepOnTransient`. The request may still reach the backend later. |
 | `CollarPowerLoss` | A power cut loses RTC memory: on the next boot `load_rtc_state` (`board/src/rtc_mem.rs`) falls back to `RtcState::decode_or_default`, so `RtcState::backoff` is `BackoffState::IDLE`. The flash queue and `ConfigStore` survive (`storage/tests/power_loss.rs`, `storage/tests/config_power_loss.rs`). | |
 | `BackoffExpire` | Time passes until `BackoffState::is_due` (`next_attempt_s` is reached). | Delays, doubling and jitter are abstracted to a boolean. |
@@ -291,18 +291,18 @@ fault-injecting proxy of `host-sim vopr` (V4), `ProxyAction` in
 
 | Spec | Code | Notes |
 | --- | --- | --- |
-| `BackendHandle` | `pet_tracker_web/controllers/telemetry_controller.ex` `create_batch` (`POST /api/v1/telemetry/batch`): `TelemetryBatch.validate` (`pet_tracker/domain/telemetry_batch.ex`; the controller answers `400` when it fails), then `Ingest.ingest` (`pet_tracker/ingest.ex`), one `Repo.transaction` under `Devices.lock` (`pet_tracker/db/devices.ex`, `FOR NO KEY UPDATE`), with the points sorted by `TelemetryBatch.in_chronological_order`. | Guard `EnableBatchValidation`. |
-| `FirstSeen`, `Ingest` (helpers) | A point's observation is fixed when it is first stored: `Geofence.evaluate` (`pet_tracker/db/geofence.ex`, PostGIS) decides `inside`, and the point carries `battery_pct`. | See `InsideFor` in [Scope and limitations](#scope-and-limitations). |
-| `StoreAll` | `pet_tracker/ingest.ex` `store_all`: `Enum.reduce_while` over the points, oldest first, carrying the battery state; the tier is written once per upload (`Devices.save_battery_tier`). | |
-| `StorePoint` | `pet_tracker/ingest.ex` `store_point`: `Telemetry.insert` (`pet_tracker/db/telemetry.ex`, `ON CONFLICT (device_id, recorded_at) DO NOTHING`; `{:error, :conflict}` is a duplicate and is not evaluated), then `apply_evaluation` (per zone) and `apply_battery`. | Guard `EnableDedupe`. Backed by `PRIMARY KEY (device_id, recorded_at)` in migration `001`. |
-| `GeofenceDecide` | `pet_tracker/domain/geofence.ex` `decide`: `:record_initial`, `:ignore_stale` (`recorded_at` older than the zone state), `{:advance, alert}`. Applied by `pet_tracker/ingest.ex` `apply_evaluation` (`Geofence.save_state`, `Alerts.insert`). | Guard `EnableStaleGeofenceGuard`. |
-| `BatteryDecide`, `NextTier`, `BatteryAlertFor` | `pet_tracker/domain/battery.ex` `decide` (`:keep`, `{:advance, tier, alert}`), `next_tier`, `alert_for`. Applied by `pet_tracker/ingest.ex` `apply_battery`. The thresholds equal `tracker-core/src/battery.rs` (both checked against the V2 vectors). | Guard `EnableStaleBatteryGuard`. |
+| `BackendHandle` | `internet_of_dogs_web/controllers/telemetry_controller.ex` `create_batch` (`POST /api/v1/telemetry/batch`): `TelemetryBatch.validate` (`internet_of_dogs/domain/telemetry_batch.ex`; the controller answers `400` when it fails), then `Ingest.ingest` (`internet_of_dogs/ingest.ex`), one `Repo.transaction` under `Devices.lock` (`internet_of_dogs/db/devices.ex`, `FOR NO KEY UPDATE`), with the points sorted by `TelemetryBatch.in_chronological_order`. | Guard `EnableBatchValidation`. |
+| `FirstSeen`, `Ingest` (helpers) | A point's observation is fixed when it is first stored: `Geofence.evaluate` (`internet_of_dogs/db/geofence.ex`, PostGIS) decides `inside`, and the point carries `battery_pct`. | See `InsideFor` in [Scope and limitations](#scope-and-limitations). |
+| `StoreAll` | `internet_of_dogs/ingest.ex` `store_all`: `Enum.reduce_while` over the points, oldest first, carrying the battery state; the tier is written once per upload (`Devices.save_battery_tier`). | |
+| `StorePoint` | `internet_of_dogs/ingest.ex` `store_point`: `Telemetry.insert` (`internet_of_dogs/db/telemetry.ex`, `ON CONFLICT (device_id, recorded_at) DO NOTHING`; `{:error, :conflict}` is a duplicate and is not evaluated), then `apply_evaluation` (per zone) and `apply_battery`. | Guard `EnableDedupe`. Backed by `PRIMARY KEY (device_id, recorded_at)` in migration `001`. |
+| `GeofenceDecide` | `internet_of_dogs/domain/geofence.ex` `decide`: `:record_initial`, `:ignore_stale` (`recorded_at` older than the zone state), `{:advance, alert}`. Applied by `internet_of_dogs/ingest.ex` `apply_evaluation` (`Geofence.save_state`, `Alerts.insert`). | Guard `EnableStaleGeofenceGuard`. |
+| `BatteryDecide`, `NextTier`, `BatteryAlertFor` | `internet_of_dogs/domain/battery.ex` `decide` (`:keep`, `{:advance, tier, alert}`), `next_tier`, `alert_for`. Applied by `internet_of_dogs/ingest.ex` `apply_battery`. The thresholds equal `tracker-core/src/battery.rs` (both checked against the V2 vectors). | Guard `EnableStaleBatteryGuard`. |
 | `Answer` (helper) | `create_batch`: with no accepted point (`list.last(outcome.accepted)` is `Error(Nil)`) it answers `409`, otherwise `201`; both include `"config"` (`device_config.to_json(outcome.config)`). | Guard `EnableConfigOn409`. |
-| `BackendPatchConfig` | `pet_tracker_web/controllers/devices_controller.ex` `update_config` (`PATCH /api/v1/devices/:id/config`) and `pet_tracker/db/devices.ex` `update_config` (`config_version = config_version + 1`, under the device row lock). | The scenario's horizon: no patch after the last fix is taken. |
+| `BackendPatchConfig` | `internet_of_dogs_web/controllers/devices_controller.ex` `update_config` (`PATCH /api/v1/devices/:id/config`) and `internet_of_dogs/db/devices.ex` `update_config` (`config_version = config_version + 1`, under the device row lock). | The scenario's horizon: no patch after the last fix is taken. |
 
 ## Broken variants (`broken/`)
 
-Each file equals `PetTrackerProtocol.cfg` except for one guard set to `FALSE`
+Each file equals `InternetOfDogsProtocol.cfg` except for one guard set to `FALSE`
 (marked `\* BROKEN`) and the property list. A variant checks `TypeOK` and the
 one property it must break, so the TLC error can only come from that
 property. `check.sh` compares the constants to enforce the one-guard

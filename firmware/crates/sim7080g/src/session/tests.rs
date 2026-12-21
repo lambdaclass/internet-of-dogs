@@ -28,7 +28,7 @@ const DEVICE: [u8; 16] = [
 const DEVICE_TEXT: &str = "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f";
 
 const ENDPOINT: HttpEndpoint<'static> = HttpEndpoint {
-    base_url: "https://api.pet-tracker.test",
+    base_url: "https://api.internet-of-dogs.test",
     tls: TlsConfig::Tls12 {
         ca_cert_name: "ca.pem",
     },

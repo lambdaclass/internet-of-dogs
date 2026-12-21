@@ -18,7 +18,7 @@
 //! # The token never comes back out
 //!
 //! The token can be given with `--token` or, better (it stays out of the
-//! shell history), in `PET_TRACKER_DEVICE_TOKEN`. Every report, error and
+//! shell history), in `INTERNET_OF_DOGS_DEVICE_TOKEN`. Every report, error and
 //! `Debug` rendering here prints it as `<redacted, 68 chars>`; rejected
 //! arguments are named by option, never echoed.
 
@@ -48,11 +48,11 @@ pub type ConfigImage = SimNorFlash<CONFIG_IMAGE_SIZE, 4>;
 
 /// Environment variable `provision` reads the token from when `--token` is
 /// not given.
-pub const TOKEN_ENV: &str = "PET_TRACKER_DEVICE_TOKEN";
+pub const TOKEN_ENV: &str = "INTERNET_OF_DOGS_DEVICE_TOKEN";
 
 /// `provision` usage.
 pub const PROVISION_USAGE: &str = "host-sim provision --device-id <uuid> [--token <ptk_...> | env \
-     PET_TRACKER_DEVICE_TOKEN] --backend-url <url> [--apn <apn>] [--ca-cert-name <name>] \
+     INTERNET_OF_DOGS_DEVICE_TOKEN] --backend-url <url> [--apn <apn>] [--ca-cert-name <name>] \
      [--ca-pem <file>] [--mode normal|live|eco] --out <path>";
 
 /// `inspect-config` usage.

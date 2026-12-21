@@ -1,4 +1,4 @@
-// pet-tracker web app: sign-in, live map, device and safe zone management,
+// internet-of-dogs web app: sign-in, live map, device and safe zone management,
 // tracking mode and sharing controls, the community pet map, history playback
 // and alerts.
 //
@@ -27,7 +27,7 @@ const OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 const OSM_ATTRIBUTION =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
-const APP_TITLE = "pet-tracker · Live map";
+const APP_TITLE = "Internet of Dogs · Live map";
 const LIVE_TRAIL_WINDOW_MS = 6 * 60 * 60 * 1000;
 const LIVE_TRAIL_LIMIT = 5000;
 const ALERTS_PER_DEVICE = 50;
@@ -1921,14 +1921,14 @@ function simulatorCommand(deviceId, token) {
     "python3 scripts/simulate_collar.py",
     `--device-id ${shellArg(deviceId)}`,
     `--device-token ${shellArg(token)}`,
-    '--session-token "$PET_TRACKER_SESSION"',
+    '--session-token "$INTERNET_OF_DOGS_SESSION"',
     "--interval 1",
   ];
   if (location.origin !== DEFAULT_SIMULATOR_ORIGIN) parts.push(`--base-url ${shellArg(location.origin)}`);
   return parts.join(" ");
 }
 
-/** How to set PET_TRACKER_SESSION: a demo login for demo accounts, else the browser's cookie. */
+/** How to set INTERNET_OF_DOGS_SESSION: a demo login for demo accounts, else the browser's cookie. */
 function simulatorNote() {
   const email = state.owner?.email;
   if (state.demoMode && isDemoEmail(email)) {
@@ -1938,11 +1938,11 @@ function simulatorNote() {
       shellArg(`${location.origin}/api/v1/auth/demo-login`),
       `| python3 -c 'import json,sys; print(json.load(sys.stdin)["session_token"])'`,
     ].join(" ");
-    return `Set PET_TRACKER_SESSION to a session of this demo account first: export PET_TRACKER_SESSION="$(${login})"`;
+    return `Set INTERNET_OF_DOGS_SESSION to a session of this demo account first: export INTERNET_OF_DOGS_SESSION="$(${login})"`;
   }
   return (
-    "Set PET_TRACKER_SESSION to your session token first: copy the value of this site's pt_session cookie " +
-    "(browser developer tools, Application > Cookies), then run read -s PET_TRACKER_SESSION; export PET_TRACKER_SESSION. " +
+    "Set INTERNET_OF_DOGS_SESSION to your session token first: copy the value of this site's pt_session cookie " +
+    "(browser developer tools, Application > Cookies), then run read -s INTERNET_OF_DOGS_SESSION; export INTERNET_OF_DOGS_SESSION. " +
     "It signs in as you: never share it."
   );
 }

@@ -63,7 +63,7 @@ fn config(version: u32) -> DeviceConfig {
 fn provisioning(n: u8) -> ProvisioningData {
     let token = format!("ptk_{}", format!("{n:02x}").repeat(32));
     let url = if n.is_multiple_of(2) {
-        "https://api.pet-tracker.example"
+        "https://api.internet-of-dogs.example"
     } else {
         "http://10.0.0.2:8080"
     };

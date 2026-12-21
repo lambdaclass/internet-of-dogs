@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-user live simulator for the pet-tracker community map.
+"""Multi-user live simulator for the internet-of-dogs community map.
 
 Seeds five demo owners in Buenos Aires, each with two pets, and keeps their
 collars reporting so the web map shows several owners' pets moving at once:
@@ -627,7 +627,7 @@ def sharing_label(spec):
 
 
 def print_banner(base_url, verify, with_admin=False):
-    log("pet-tracker community demo")
+    log("internet-of-dogs community demo")
     log("=" * 74)
     log(f"Open {base_url.rstrip('/')}/ and pick any demo owner (one-click demo login, DEMO_MODE=true).")
     log("Demo accounts have no password; the simulator seeds them through POST /api/v1/auth/dev-session.")

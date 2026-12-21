@@ -4,7 +4,7 @@ Design rationale for `host-sim vopr`, the seeded end-to-end fault simulator of m
 
 > **Status:** design-rationale document for a delivered milestone. V4 is `Done` in [ROADMAP.md](../ROADMAP.md). This document records why the simulator looks the way it does; it is not a user guide.
 >
-> **Verification:** code facts are read from `main` at `345ec91` (`firmware/tools/host-sim/src/vopr/`, `tests/vopr_mock.rs`, `.github/workflows/ci.yml`, `.github/workflows/vopr-nightly.yml`). V4 landed in [PR #23](https://github.com/lambdaclass/pet-tracker/pull/23) (merge `5f8f646`). [PR #26](https://github.com/lambdaclass/pet-tracker/pull/26) (`178098a`) gave `host-sim` an owner session after the owner-authentication work of [PR #20](https://github.com/lambdaclass/pet-tracker/pull/20) and turned CI `vopr-e2e` green. V5 landed in [PR #28](https://github.com/lambdaclass/pet-tracker/pull/28). Timings, hashes and sweep counts are quoted from [CHANGELOG.md](../CHANGELOG.md), where they were measured locally; they are not re-measured here.
+> **Verification:** code facts are read from `main` at `345ec91` (`firmware/tools/host-sim/src/vopr/`, `tests/vopr_mock.rs`, `.github/workflows/ci.yml`, `.github/workflows/vopr-nightly.yml`). V4 landed in [PR #23](https://github.com/lambdaclass/internet-of-dogs/pull/23) (merge `5f8f646`). [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) (`178098a`) gave `host-sim` an owner session after the owner-authentication work of [PR #20](https://github.com/lambdaclass/internet-of-dogs/pull/20) and turned CI `vopr-e2e` green. V5 landed in [PR #28](https://github.com/lambdaclass/internet-of-dogs/pull/28). Timings, hashes and sweep counts are quoted from [CHANGELOG.md](../CHANGELOG.md), where they were measured locally; they are not re-measured here.
 >
 > **Related documents:**
 >
@@ -35,9 +35,9 @@ flowchart LR
 
 Before V4, the firmware's view of the backend in CI was `host-sim e2e --mock`, an in-process model written in Rust on the firmware side, and the backend's view of the collar was `simulate_collar.py`. Each side was checked against a model of the other written by the same team that wrote the code under test. V4 instead sends firmware-encoded batches (`sim7080g` encoder, `ModemSession`, `run_wake_cycle`) as real HTTP/1.1 requests over TCP into the Gleam service, which decodes them and commits them in PostgreSQL transactions. That path contains failure classes no in-process mock reproduces faithfully:
 
-- **Serialization and framing.** JSON shapes, number formatting, HTTP framing, and the piggybacked `"config"` member are parsed by the other language's real parser. [PR #13](https://github.com/lambdaclass/pet-tracker/pull/13) had to align the batch envelope (`{"device_id", "points"}`) between the two sides, which is exactly the kind of drift a same-language mock hides.
-- **Database semantics.** `PRIMARY KEY (device_id, recorded_at)` is what turns a retry into a `409`; the device row lock (`FOR NO KEY UPDATE` in `backend/src/pet_tracker/db/devices.gleam`) serializes ingestion against configuration updates; PostGIS `GEOGRAPHY` decides the geofence; the domain layer rejects `recorded_at` more than 5 minutes in the future. A mock can only restate these rules.
-- **API contract drift.** When [PR #20](https://github.com/lambdaclass/pet-tracker/pull/20) put `POST /api/v1/devices` behind an owner session while V4 was in review, `vopr-e2e` went red with `401` on `5f8f646`. The mock had no notion of owner sessions at that point (they were added to `mock_backend.rs` by [PR #26](https://github.com/lambdaclass/pet-tracker/pull/26)), so only the live job could see the change.
+- **Serialization and framing.** JSON shapes, number formatting, HTTP framing, and the piggybacked `"config"` member are parsed by the other language's real parser. [PR #13](https://github.com/lambdaclass/internet-of-dogs/pull/13) had to align the batch envelope (`{"device_id", "points"}`) between the two sides, which is exactly the kind of drift a same-language mock hides.
+- **Database semantics.** `PRIMARY KEY (device_id, recorded_at)` is what turns a retry into a `409`; the device row lock (`FOR NO KEY UPDATE`, now in `backend/lib/internet_of_dogs/db/devices.ex`) serializes ingestion against configuration updates; PostGIS `GEOGRAPHY` decides the geofence; the domain layer rejects `recorded_at` more than 5 minutes in the future. A mock can only restate these rules.
+- **API contract drift.** When [PR #20](https://github.com/lambdaclass/internet-of-dogs/pull/20) put `POST /api/v1/devices` behind an owner session while V4 was in review, `vopr-e2e` went red with `401` on `5f8f646`. The mock had no notion of owner sessions at that point (they were added to `mock_backend.rs` by [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26)), so only the live job could see the change.
 
 CI then re-checks the database with `psql`, below the API: if `GET /history` ever deduplicated on read, the oracle could be fooled, but a row count that differs from the run's report could not.
 
@@ -51,7 +51,7 @@ If the oracle reused the mock's logic, a `--mock` run would compare the mock aga
 
 ### 1.3 Why every dashboard call goes through `BackendApi`
 
-Provisioning (owner registration, device and safe-zone creation), the schedule's owner `PATCH`es, and the final `GET /history`, `GET /alerts` and `GET /config` all go through the typed `BackendApi` client. When owner sessions arrived, [PR #26](https://github.com/lambdaclass/pet-tracker/pull/26) put most of its change into `backend_api.rs` and `mock_backend.rs`. The simulator core only threaded the session through. The one exception is the proxy, which issues its own `PATCH`es so that it can place them at exact request boundaries (section 2.4), and therefore had to carry the owner session as well. The evidence that the boundary held is the trace: at #26's branch commit the five curated seeds produced the same trace hashes as before (CHANGELOG), because the session token never leaves `BackendApi` and the proxy's `Authorization` header. `vopr_different_seeds_produce_different_trace_hashes` also asserts that no trace line contains `ptk_`, `pts_` or `device_id`.
+Provisioning (owner registration, device and safe-zone creation), the schedule's owner `PATCH`es, and the final `GET /history`, `GET /alerts` and `GET /config` all go through the typed `BackendApi` client. When owner sessions arrived, [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) put most of its change into `backend_api.rs` and `mock_backend.rs`. The simulator core only threaded the session through. The one exception is the proxy, which issues its own `PATCH`es so that it can place them at exact request boundaries (section 2.4), and therefore had to carry the owner session as well. The evidence that the boundary held is the trace: at #26's branch commit the five curated seeds produced the same trace hashes as before (CHANGELOG), because the session token never leaves `BackendApi` and the proxy's `Authorization` header. `vopr_different_seeds_produce_different_trace_hashes` also asserts that no trace line contains `ptk_`, `pts_` or `device_id`.
 
 ## 2. Bit-identical determinism against a live database
 
@@ -73,8 +73,8 @@ Trace lines are ASCII, in event order, and logical only: wake numbers, time offs
 Measured consequences (CHANGELOG):
 
 - In #23, the five curated seeds gave **identical hashes against `--mock` and against the live Compose backend**.
-- [PR #26](https://github.com/lambdaclass/pet-tracker/pull/26) (harness-only auth change) left the hashes unchanged.
-- [PR #22](https://github.com/lambdaclass/pet-tracker/pull/22) changed the firmware under test (sleep after an adopted config, multi-record `ConfigStore`) and produced new hashes.
+- [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) (harness-only auth change) left the hashes unchanged.
+- [PR #22](https://github.com/lambdaclass/internet-of-dogs/pull/22) changed the firmware under test (sleep after an adopted config, multi-record `ConfigStore`) and produced new hashes.
 
 The hash therefore works as a fingerprint of firmware and backend behavior under a seed, not of the environment. The hashes are not pinned in the repository: CI gates only on the determinism re-run, so a changed hash is information for the reviewer, not a failure.
 
@@ -105,7 +105,7 @@ The anti-vacuity check is itself a test: `vopr_all_five_profiles_pass_against_mo
 
 The Home zone is a 150 m circle. Positions are generated 0 to 110 m north of `HOME` (inside) or 200 to 500 m north (outside). The oracle's geofence state machine is fed the generation-time label (`inside`) and never computes a distance. PostGIS evaluates the same points on the WGS 84 spheroid. Near the boundary, a spheroid, a sphere and a flat approximation can disagree, and a disagreement there would be a false VOPR failure that says nothing about delivery or deduplication. The 40 m and 50 m margins keep every point unambiguous for any reasonable model.
 
-The cost is that VOPR cannot find boundary bugs (inclusive versus exclusive comparisons, rounding at the edge), and it uses only the circular Home zone, not the polygon zones of [PR #29](https://github.com/lambdaclass/pet-tracker/pull/29). Boundary precision belongs to backend tests that control geometry exactly, such as `backend/test/pet_tracker/domain/geofence_test.gleam`, which generates points on polygon vertices and edges.
+The cost is that VOPR cannot find boundary bugs (inclusive versus exclusive comparisons, rounding at the edge), and it uses only the circular Home zone, not the polygon zones of [PR #29](https://github.com/lambdaclass/internet-of-dogs/pull/29). Boundary precision belongs to backend tests that control geometry exactly, such as `backend/test/internet_of_dogs/domain/geofence_test.gleam`, which generates points on polygon vertices and edges.
 
 ### 3.3 An oracle that fails closed
 
@@ -146,7 +146,7 @@ Each layer covers a weakness of another. V5 can prove a property for every inter
 
 ## Sources
 
-- In-repo, on `main` at `345ec91`: `firmware/tools/host-sim/src/vopr/` (`mod.rs`, `prng.rs`, `trace.rs`, `workload.rs`, `proxy.rs`, `oracle.rs`), `firmware/tools/host-sim/src/backend_api.rs`, `firmware/tools/host-sim/tests/vopr_mock.rs`, [ci.yml](../.github/workflows/ci.yml) (job `vopr-e2e`), [vopr-nightly.yml](../.github/workflows/vopr-nightly.yml), `backend/src/pet_tracker/db/devices.gleam`, [formal/README.md](../formal/README.md).
+- In-repo, on `main` at `345ec91`: `firmware/tools/host-sim/src/vopr/` (`mod.rs`, `prng.rs`, `trace.rs`, `workload.rs`, `proxy.rs`, `oracle.rs`), `firmware/tools/host-sim/src/backend_api.rs`, `firmware/tools/host-sim/tests/vopr_mock.rs`, [ci.yml](../.github/workflows/ci.yml) (job `vopr-e2e`), [vopr-nightly.yml](../.github/workflows/vopr-nightly.yml), `backend/src/internet_of_dogs/db/devices.gleam`, [formal/README.md](../formal/README.md).
 - [CHANGELOG.md](../CHANGELOG.md): live and mock trace hashes, sweep timings and fault counts (measured locally, quoted here).
-- Pull requests: [#13](https://github.com/lambdaclass/pet-tracker/pull/13), [#20](https://github.com/lambdaclass/pet-tracker/pull/20), [#22](https://github.com/lambdaclass/pet-tracker/pull/22), [#23](https://github.com/lambdaclass/pet-tracker/pull/23), [#26](https://github.com/lambdaclass/pet-tracker/pull/26), [#28](https://github.com/lambdaclass/pet-tracker/pull/28), [#29](https://github.com/lambdaclass/pet-tracker/pull/29).
+- Pull requests: [#13](https://github.com/lambdaclass/internet-of-dogs/pull/13), [#20](https://github.com/lambdaclass/internet-of-dogs/pull/20), [#22](https://github.com/lambdaclass/internet-of-dogs/pull/22), [#23](https://github.com/lambdaclass/internet-of-dogs/pull/23), [#26](https://github.com/lambdaclass/internet-of-dogs/pull/26), [#28](https://github.com/lambdaclass/internet-of-dogs/pull/28), [#29](https://github.com/lambdaclass/internet-of-dogs/pull/29).
 - TigerBeetle's VOPR (Viewstamped Operation Replicator), the design this simulator follows: <https://github.com/tigerbeetle/tigerbeetle>.

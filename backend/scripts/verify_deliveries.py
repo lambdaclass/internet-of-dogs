@@ -30,19 +30,19 @@ id as the idempotency key on every attempt of every channel.
 
 1. Webhook retries and HMAC-SHA256: Owner A's webhook answers 500, then 429
    with Retry-After: 0, then 200. Every attempt carries a valid
-   X-PetTracker-Signature (HMAC-SHA256 of "<timestamp>.<body>" with the
+   X-Internet-Of-Dogs-Signature (HMAC-SHA256 of "<timestamp>.<body>" with the
    secret returned at creation), a fresh timestamp, the same body, and
-   X-PetTracker-Delivery-Id equal to the alert id. The receiver processes
-   the alert exactly once, and the delivery ends "delivered" after 3
-   attempts.
+   X-Internet-Of-Dogs-Delivery-Id equal to the alert id. The receiver
+   processes the alert exactly once, and the delivery ends "delivered" after
+   3 attempts.
 2. Web Push retries, VAPID and RFC 8291: Owner A's push endpoint answers 503,
    then 201. Every attempt carries Authorization: vapid t=<JWT>, k=<key>
    with k equal to GET /api/v1/push/vapid-public-key and an ES256 JWT whose
    signature verifies and whose aud, sub and exp are right;
    Content-Encoding: aes128gcm with a well-formed 86-byte header (rs 4096,
    idlen 65, a P-256 sender key, a fresh salt and key per attempt); a TTL;
-   a Topic of at most 32 characters; and X-PetTracker-Delivery-Id equal to
-   the alert id. The receiver processes the alert exactly once, and the
+   a Topic of at most 32 characters; and X-Internet-Of-Dogs-Delivery-Id equal
+   to the alert id. The receiver processes the alert exactly once, and the
    delivery ends "delivered" after 2 attempts.
 3. Dead letter: Owner B's webhook always answers 500; the delivery ends
    "dead_letter" after DELIVERY_MAX_ATTEMPTS (3) attempts with
@@ -60,7 +60,7 @@ id as the idempotency key on every attempt of every channel.
    push token and raise an alert, which enqueues one mobile_push delivery.
    Every message is a POST of Expo JSON (to, title, body, data with the
    alert id, sound, priority, channelId) with Accept: application/json, the
-   Bearer access token and X-PetTracker-Delivery-Id. C's token gets a
+   Bearer access token and X-Internet-Of-Dogs-Delivery-Id. C's token gets a
    MessageRateExceeded ticket, then ok: delivered after 2 attempts. D's gets
    DeviceNotRegistered: dead letter after 1 attempt and the token is deleted.
    E's answers 429 with Retry-After: 2 and is deleted through the API before
@@ -92,7 +92,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-DEFAULT_SUBJECT = "mailto:alerts@pet-tracker.local"
+DEFAULT_SUBJECT = "mailto:alerts@internet-of-dogs.local"
 # RFC 8292: push services may reject tokens valid for more than 24 hours.
 MAX_JWT_LIFETIME_S = 24 * 3600
 # Webhook receivers should reject stale timestamps; so does this one.
@@ -327,7 +327,7 @@ class Receiver:
             if endpoint is None:
                 self.unexpected.append(path)
                 return 404, []
-            delivery_id = headers.get("x-pettracker-delivery-id", "")
+            delivery_id = headers.get("x-internet-of-dogs-delivery-id", "")
             if endpoint.kind == "webhook":
                 errors = validate_webhook(endpoint.secret, delivery_id, headers, body)
             else:
@@ -428,7 +428,7 @@ class ExpoReceiver:
             if path != self.path or entry is None:
                 self.unexpected.append(f"{path}: {body[:200]!r}")
                 return 400, [], b'{"errors":[{"code":"VALIDATION_ERROR","message":"unexpected message"}]}'
-            delivery_id = headers.get("x-pettracker-delivery-id", "")
+            delivery_id = headers.get("x-internet-of-dogs-delivery-id", "")
             errors = validate_expo(self.access_token, delivery_id, headers, message)
             if errors:
                 status, extra, ticket = 400, [], {"errors": [{"code": "VALIDATION_ERROR", "message": "; ".join(errors)}]}
@@ -475,7 +475,7 @@ def validate_expo(access_token, delivery_id, headers, message):
     if not isinstance(data, dict) or list(data) != EXPO_DATA_FIELDS:
         return errors + [f"data is {data!r}, expected an object with {EXPO_DATA_FIELDS}"]
     if not delivery_id or data["alert_id"] != delivery_id:
-        errors.append(f"data.alert_id {data['alert_id']!r} is not X-PetTracker-Delivery-Id {delivery_id!r}")
+        errors.append(f"data.alert_id {data['alert_id']!r} is not X-Internet-Of-Dogs-Delivery-Id {delivery_id!r}")
     if data["alert_type"] != "low_battery" or data["safe_zone_id"] is not None or not data["device_id"]:
         errors.append(f"data does not describe a low_battery alert: {data}")
     expected = {"title": "Low battery", "sound": "default", "priority": "high", "channelId": "battery_alerts"}
@@ -494,19 +494,19 @@ def validate_webhook(secret, delivery_id, headers, body):
         return ["the webhook secret is not known yet"]
     if not headers.get("content-type", "").startswith("application/json"):
         errors.append(f"Content-Type is {headers.get('content-type')!r}, not application/json")
-    raw_timestamp = headers.get("x-pettracker-timestamp", "")
-    signature = headers.get("x-pettracker-signature", "")
+    raw_timestamp = headers.get("x-internet-of-dogs-timestamp", "")
+    signature = headers.get("x-internet-of-dogs-signature", "")
     try:
         timestamp = int(raw_timestamp)
     except ValueError:
-        return errors + [f"X-PetTracker-Timestamp is not an integer: {raw_timestamp!r}"]
+        return errors + [f"X-Internet-Of-Dogs-Timestamp is not an integer: {raw_timestamp!r}"]
     if abs(time.time() - timestamp) > MAX_TIMESTAMP_SKEW_S:
-        errors.append(f"X-PetTracker-Timestamp {timestamp} is more than {MAX_TIMESTAMP_SKEW_S} s off")
+        errors.append(f"X-Internet-Of-Dogs-Timestamp {timestamp} is more than {MAX_TIMESTAMP_SKEW_S} s off")
     expected = "sha256=" + hmac.new(
         secret.encode("utf-8"), f"{timestamp}.".encode("ascii") + body, hashlib.sha256
     ).hexdigest()
     if not hmac.compare_digest(expected, signature):
-        errors.append(f"X-PetTracker-Signature {signature!r} does not verify")
+        errors.append(f"X-Internet-Of-Dogs-Signature {signature!r} does not verify")
     try:
         payload = json.loads(body)
     except ValueError:
@@ -516,7 +516,7 @@ def validate_webhook(secret, delivery_id, headers, body):
     if not delivery_id or payload.get("delivery_id") != delivery_id:
         errors.append(f"payload delivery_id {payload.get('delivery_id')!r} != header {delivery_id!r}")
     if (payload.get("alert") or {}).get("id") != delivery_id:
-        errors.append("alert.id differs from X-PetTracker-Delivery-Id")
+        errors.append("alert.id differs from X-Internet-Of-Dogs-Delivery-Id")
     if headers.get("idempotency-key") != delivery_id:
         errors.append(f"Idempotency-Key {headers.get('idempotency-key')!r} != {delivery_id!r}")
     return errors
@@ -527,7 +527,7 @@ def validate_push(vapid_public_key, origin, delivery_id, headers, body):
     when it is well formed and its VAPID token verifies."""
     errors = []
     if not delivery_id:
-        errors.append("X-PetTracker-Delivery-Id is missing")
+        errors.append("X-Internet-Of-Dogs-Delivery-Id is missing")
     # RFC 8292: Authorization: vapid t=<JWT>, k=<public key>.
     authorization = headers.get("authorization", "")
     params = {}
@@ -894,9 +894,9 @@ def scenarios(args, base_url, receiver, expo):
 
     log("1. Webhook: 500 -> 429 (Retry-After: 0) -> 200, HMAC-SHA256, exactly once")
     attempts = expect_attempts(hook_retry, alert_a, [500, 429, 200], [first_gap, second_gap])
-    ok("3 attempts, each with a valid X-PetTracker-Signature over a fresh X-PetTracker-Timestamp")
+    ok("3 attempts, each with a valid X-Internet-Of-Dogs-Signature over a fresh X-Internet-Of-Dogs-Timestamp")
     check(len({attempt.body for attempt in attempts}) == 1, "the webhook body changed between retries")
-    ok(f"every attempt carried X-PetTracker-Delivery-Id = Idempotency-Key = {alert_a} and the same body")
+    ok(f"every attempt carried X-Internet-Of-Dogs-Delivery-Id = Idempotency-Key = {alert_a} and the same body")
     check(
         hook_retry.processed == [alert_a] and hook_retry.duplicates == 0,
         f"the receiver must process the alert exactly once, processed {hook_retry.processed}",
@@ -926,7 +926,7 @@ def scenarios(args, base_url, receiver, expo):
     )
     ok("every attempt used a fresh salt and sender key")
     topics = {attempt.headers.get("topic") for attempt in attempts}
-    ok(f"Topic {topics.pop()} (32 hex digits) and X-PetTracker-Delivery-Id = {alert_a} on every attempt")
+    ok(f"Topic {topics.pop()} (32 hex digits) and X-Internet-Of-Dogs-Delivery-Id = {alert_a} on every attempt")
     check(
         push_retry.processed == [alert_a] and push_retry.duplicates == 0,
         f"the push receiver must process the alert exactly once, processed {push_retry.processed}",
@@ -1050,7 +1050,7 @@ def check_mobile_push(args, anon, expo, first_gap):
         )
     ok("every message: POST Expo JSON (to, title, body, data, sound, priority, channelId battery_alerts)")
     ok("Accept: application/json, " + ("the Bearer access token" if args.expo_access_token else "no Authorization")
-       + ", X-PetTracker-Delivery-Id = data.alert_id = the alert id")
+       + ", X-Internet-Of-Dogs-Delivery-Id = data.alert_id = the alert id")
 
     gap = expo_c.attempts[1].received_at - expo_c.attempts[0].received_at
     check(gap >= first_gap, f"the retry after MessageRateExceeded came {gap * 1000:.0f} ms later, before its backoff")

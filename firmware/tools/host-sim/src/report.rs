@@ -31,7 +31,7 @@ pub struct Summary;
 
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "pet-tracker firmware host simulator (milestone 2)")?;
+        writeln!(f, "internet-of-dogs firmware host simulator (milestone 2)")?;
         write_tracker_core(f)?;
         write_sim7080g(f)?;
         write_axp2101(f)?;

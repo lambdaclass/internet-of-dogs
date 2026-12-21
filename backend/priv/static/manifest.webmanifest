@@ -1,6 +1,6 @@
 {
-  "name": "pet-tracker",
-  "short_name": "pet-tracker",
+  "name": "Internet of Dogs",
+  "short_name": "Internet of Dogs",
   "description": "Live GPS tracking, safe zones and alerts for your pets.",
   "id": "/",
   "start_url": "/",

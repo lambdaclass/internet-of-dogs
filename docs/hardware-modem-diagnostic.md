@@ -7,7 +7,7 @@ physical LILYGO T-SIM7080G-S3 used in
 
 - **[Run 1](#run-1-indoors-before-the-bldo1-fix-2026-12-18t0347z)**
   (indoors, `2026-12-18T03:47Z`, a build that predates the BLDO1 fix). For
-  the first time, `pet-tracker` firmware read raw AXP2101 registers back,
+  the first time, `internet-of-dogs` firmware read raw AXP2101 registers back,
   powered the real SIM7080G, and exchanged AT commands with it on a live
   network. The readback caught a wrong assumption: the `axp2101` crate
   expected BLDO1, the level-shifter rail, at 3300 mV, but real silicon
@@ -45,12 +45,14 @@ comparison with `SimModem`. They do not complete M3. See
 Each run ends with its captured log: serial output from the `espflash`
 monitor, verbatim except for the privacy redactions (and, in Run 1, the
 one uncaptured stretch) listed before it. Everything outside the `text`
-blocks is commentary.
+blocks is commentary. The firmware was still named `pet-tracker` when
+these runs were captured, so its boot banner and console greeting print
+that name; the firmware now prints `internet-of-dogs`.
 
 ## Run 1: indoors, before the BLDO1 fix (`2026-12-18T03:47Z`)
 
 The commentary in this section is kept as written for the first run
-(PR [#39](https://github.com/lambdaclass/pet-tracker/pull/39)). "This
+(PR [#39](https://github.com/lambdaclass/internet-of-dogs/pull/39)). "This
 branch" in it means `feat/bench-modem-diag`, which has since been merged
 as `a575dc1`. What Run 2 changed is noted where it matters.
 

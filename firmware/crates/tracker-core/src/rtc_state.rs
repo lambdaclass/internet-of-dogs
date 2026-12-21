@@ -46,7 +46,8 @@ use crate::battery::BatteryTier;
 use crate::telemetry::{Coordinates, MicroDegrees, UnixTime};
 use crate::wire::{ByteReader, ByteWriter};
 
-/// Magic opening an encoded [`RtcState`] (`"PTRT"`: pet-tracker RTC).
+/// Magic opening an encoded [`RtcState`] (`"PTRT"`: RTC state, `PT` from the
+/// project's former name `pet-tracker`; unchanged for wire compatibility).
 pub const RTC_STATE_MAGIC: [u8; 4] = *b"PTRT";
 
 /// Layout version. Bump on any change to the wire layout.

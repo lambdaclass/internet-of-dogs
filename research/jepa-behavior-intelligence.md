@@ -1,6 +1,6 @@
 # JEPA-Based Intelligence Opportunities for a GPS Dog Tracker
 
-> **Status:** exploratory proposal / research document. Nothing described here is implemented: `pet-tracker` has no IMU pipeline, no sensor dataset collection, and no JEPA training or inference in the firmware, the backend, or the app. The collar firmware has no motion sensor today (stationary detection uses GNSS), and the rev 1 plan is a 3-axis wake-on-motion accelerometer, not the 6-axis IMU assumed below. The core GPS tracking MVP does not depend on JEPA, and this proposal is not a milestone in [ROADMAP.md](../ROADMAP.md).
+> **Status:** exploratory proposal / research document. Nothing described here is implemented: `internet-of-dogs` has no IMU pipeline, no sensor dataset collection, and no JEPA training or inference in the firmware, the backend, or the app. The collar firmware has no motion sensor today (stationary detection uses GNSS), and the rev 1 plan is a 3-axis wake-on-motion accelerometer, not the 6-axis IMU assumed below. The core GPS tracking MVP does not depend on JEPA, and this proposal is not a milestone in [ROADMAP.md](../ROADMAP.md).
 >
 > **Related documents:**
 >
@@ -177,7 +177,7 @@ This would likely require adapting an existing time-series architecture or imple
 
 For the first versions, model inference and training should run on a server or development workstation. The ESP32-S3 should focus on sensor acquisition, basic preprocessing, power management, and data transmission. On-device inference can be considered later if a small model demonstrably fits the device's memory, compute, and energy budget.
 
-In `pet-tracker` today, the device box is the ESP32-S3 firmware ([firmware-architecture.md](firmware-architecture.md)) and the backend / storage box is the Gleam + TimescaleDB + PostGIS service ([backend-and-database.md](backend-and-database.md)); the sensor-window collection and the AI layer do not exist yet.
+In `internet-of-dogs` today, the device box is the ESP32-S3 firmware ([firmware-architecture.md](firmware-architecture.md)) and the backend / storage box is the Gleam + TimescaleDB + PostGIS service ([backend-and-database.md](backend-and-database.md)); the sensor-window collection and the AI layer do not exist yet.
 
 ## 5. Data Collection Strategy
 

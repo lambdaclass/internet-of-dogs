@@ -1,6 +1,6 @@
-# pet-tracker firmware
+# Internet of Dogs firmware
 
-Rust firmware for the pet-tracker collar, targeting the **LILYGO T-SIM7080G-S3**
+Rust firmware for the Internet of Dogs collar, targeting the **LILYGO T-SIM7080G-S3**
 (ESP32-S3 + SIMCom SIM7080G LTE-M/NB-IoT/GNSS modem + X-Powers AXP2101 PMU).
 
 > **Status: Milestone 6 (M6): code complete, verified on host + Docker
@@ -35,7 +35,7 @@ Rust firmware for the pet-tracker collar, targeting the **LILYGO T-SIM7080G-S3**
 > token, backend URL, APN and the backend's CA certificate live in the
 > `config` partition. They are written from a USB-Serial console on the
 > collar or by flashing an image built with `host-sim provision`, with the
-> build-time `PET_TRACKER_*` variables as a fallback. The token never leaves
+> build-time `INTERNET_OF_DOGS_*` variables as a fallback. The token never leaves
 > the collar or the tools in clear text (see [Provisioning](#provisioning)).
 >
 > Since M4 every boot is one wake: the board runs `run_wake_cycle` once and
@@ -988,7 +988,7 @@ The APN is validated before any I/O.
 **Telemetry JSON.** The wire format is specified in
 [../protocol/README.md](../protocol/README.md) (section 3), the single source
 of truth shared with the backend. `encode_telemetry_json` writes one
-`TelemetryRequest`, matching `backend/src/pet_tracker/domain/telemetry.gleam`:
+`TelemetryRequest`, matching `backend/lib/internet_of_dogs/domain/telemetry.ex`:
 
 - **Fields:** `device_id` (UUID text), `recorded_at`, `latitude`,
   `longitude`, and optionally `altitude_m`, `accuracy_m`, `speed_mps`,
@@ -999,7 +999,7 @@ of truth shared with the backend. `encode_telemetry_json` writes one
 
 `encode_telemetry_batch_json` writes the body of
 `POST /api/v1/telemetry/batch`
-(`backend/src/pet_tracker/domain/telemetry_batch.gleam`). The device is
+(`backend/lib/internet_of_dogs/domain/telemetry_batch.ex`). The device is
 named once in the envelope:
 `{"device_id":"<uuid>","points":[{"recorded_at":...},...]}`. It packs as
 many fixes as fit in 960 B and reports the count:
@@ -1011,7 +1011,7 @@ many fixes as fit in 960 B and reports the count:
 The tests check both encoders against `serde_json`, plus property tests.
 `tests/protocol_vectors.rs` also encodes every fix in
 `protocol/vectors/telemetry_single.json` and `telemetry_batch.json` and
-requires the exact expected bytes, which the backend's `gleam test` decodes
+requires the exact expected bytes, which the backend's `mix test` decodes
 from the same files.
 
 **Config downlink.** Specified in
@@ -1356,14 +1356,14 @@ cargo run -p host-sim -- e2e --mock
 # throwaway owner in through POST /api/v1/auth/dev-session, which needs
 # DEV_AUTH_ENABLED=true (development only; production refuses it).
 cd backend
-DEV_AUTH_ENABLED=true docker compose -p pet-tracker-e2e up -d --build --wait
+DEV_AUTH_ENABLED=true docker compose -p internet-of-dogs-e2e up -d --build --wait
 cd ../firmware
 cargo run -p host-sim -- e2e --backend-url http://localhost:8080
 cd ../backend
-docker compose -p pet-tracker-e2e down -v --rmi local
+docker compose -p internet-of-dogs-e2e down -v --rmi local
 ```
 
-`backend/docker-compose.yml` pins `name: pet-tracker`. The `-p` flag gives
+`backend/docker-compose.yml` pins `name: internet-of-dogs`. The `-p` flag gives
 the run its own containers, image and database volume, so `down -v` cannot
 wipe a development database of the default project. The run exits non-zero
 on the first failed check.
@@ -1476,12 +1476,12 @@ cargo run -p host-sim -- vopr --mock --check-determinism --concurrency-check
 
 # Live, as in CI job vopr-e2e (with your own -p project and ports), with
 # DEV_AUTH_ENABLED=true for the owner's POST /api/v1/auth/dev-session.
-cd backend && DEV_AUTH_ENABLED=true docker compose -p pet-tracker-vopr up -d --build --wait && cd ..
+cd backend && DEV_AUTH_ENABLED=true docker compose -p internet-of-dogs-vopr up -d --build --wait && cd ..
 cargo run --manifest-path firmware/Cargo.toml -p host-sim -- vopr \
   --backend-url http://localhost:8080 \
   --seeds 0x5eed0000,0x5eed0001,0x5eed0002,0x5eed0003,0x5eed0004 \
   --wakes 50 --check-determinism --concurrency-check
-cd backend && docker compose -p pet-tracker-vopr down -v --rmi local && cd ..
+cd backend && docker compose -p internet-of-dogs-vopr down -v --rmi local && cd ..
 
 # Random seeds (printed first), one profile, the full trace of each run.
 cargo run -p host-sim -- vopr --mock --random-seeds 20 --wakes 60 \
@@ -1546,7 +1546,7 @@ the wake is (`src/provisioning.rs`):
    flash]`.
 2. **Build time**, only when flash holds no record, the record cannot be
    read, or it is unusable (each case is logged; nothing panics): the
-   `PET_TRACKER_*` variables of [the build-time fallback](#build-time-fallback),
+   `INTERNET_OF_DOGS_*` variables of [the build-time fallback](#build-time-fallback),
    validated by the same `ProvisioningData` rules. Shown as `[from
    build-time fallback]`.
 3. Neither: bench mode. The radio stays off and the console answers.
@@ -1586,7 +1586,7 @@ console (`storage::console::ProvisioningConsole`, served by
 ```text
 set-device 5e7a3c10-9b2d-4f61-8a07-c43e52d1960f
 set-token ptk_<64 hex digits>
-set-url https://api.pet-tracker.example
+set-url https://api.internet-of-dogs.example
 set-apn iot.1nce.net
 set-ca-name ca.pem
 begin-ca
@@ -1616,10 +1616,10 @@ builds the `config` partition image:
 
 ```sh
 cd firmware
-export PET_TRACKER_DEVICE_TOKEN=ptk_...   # or --token, which lands in the shell history
+export INTERNET_OF_DOGS_DEVICE_TOKEN=ptk_...   # or --token, which lands in the shell history
 cargo run -p host-sim -- provision \
     --device-id 5e7a3c10-9b2d-4f61-8a07-c43e52d1960f \
-    --backend-url https://api.pet-tracker.example \
+    --backend-url https://api.internet-of-dogs.example \
     --apn iot.1nce.net --ca-cert-name ca.pem --ca-pem backend-ca.pem \
     --mode normal --out config.bin
 cargo run -p host-sim -- inspect-config config.bin
@@ -1672,18 +1672,18 @@ re-provisioning force a new upload.
 
 #### Build-time fallback
 
-The `PET_TRACKER_*` variables of the **build environment** (`option_env!`
+The `INTERNET_OF_DOGS_*` variables of the **build environment** (`option_env!`
 in `src/provisioning.rs`, never from source) are used only when flash
 holds no usable provisioning record. A build without them is a generic
 image: unprovisioned until the console or a `config` image provisions it.
 
 | Variable | Required | Meaning |
 | --- | --- | --- |
-| `PET_TRACKER_DEVICE_ID` | yes | Device UUID (`id`) returned by `POST /api/v1/devices` |
-| `PET_TRACKER_DEVICE_TOKEN` | yes | Its one-time `device_token` (`ptk_` + 64 lowercase hex digits) |
-| `PET_TRACKER_BACKEND_URL` | yes | `https://host[:port]`, or `http://…` for development only |
-| `PET_TRACKER_CA_CERT_NAME` | with `https` | CA certificate file name in the modem file system |
-| `PET_TRACKER_APN` | no | Access point name; unset or empty means network-assigned |
+| `INTERNET_OF_DOGS_DEVICE_ID` | yes | Device UUID (`id`) returned by `POST /api/v1/devices` |
+| `INTERNET_OF_DOGS_DEVICE_TOKEN` | yes | Its one-time `device_token` (`ptk_` + 64 lowercase hex digits) |
+| `INTERNET_OF_DOGS_BACKEND_URL` | yes | `https://host[:port]`, or `http://…` for development only |
+| `INTERNET_OF_DOGS_CA_CERT_NAME` | with `https` | CA certificate file name in the modem file system |
+| `INTERNET_OF_DOGS_APN` | no | Access point name; unset or empty means network-assigned |
 
 Empty values count as unset. A partial or malformed set (a non-canonical
 UUID, a bad token format, an invalid URL or APN) is reported at boot,
@@ -1702,8 +1702,8 @@ host's value, so the token stays off the command line:
 ```sh
 cd firmware
 docker run --rm \
-    -e PET_TRACKER_DEVICE_ID -e PET_TRACKER_DEVICE_TOKEN -e PET_TRACKER_BACKEND_URL \
-    -e PET_TRACKER_CA_CERT_NAME -e PET_TRACKER_APN \
+    -e INTERNET_OF_DOGS_DEVICE_ID -e INTERNET_OF_DOGS_DEVICE_TOKEN -e INTERNET_OF_DOGS_BACKEND_URL \
+    -e INTERNET_OF_DOGS_CA_CERT_NAME -e INTERNET_OF_DOGS_APN \
     -v "$PWD:/work" -w /work/boards/lilygo-t-sim7080g-s3 \
     docker.io/espressif/idf-rust:esp32s3_1.95.0.0@sha256:ee04f9c2bd68543b73ffcccb34c44c328fcadaa2ce3eaf99c17b06671372793a \
     bash /work/scripts/container-build.sh lilygo-t-sim7080g-s3 /work/target/esp32s3-provisioned
@@ -1749,7 +1749,7 @@ M6 sizes (`espflash save-image`, `app0` is 3,145,728 B):
 | Image | App image | Share of `app0` |
 | --- | --- | --- |
 | Default (runtime provisioning) | 706,144 B | 22.45 % |
-| Build-time `PET_TRACKER_*` fallback | 706,752 B | 22.47 % |
+| Build-time `INTERNET_OF_DOGS_*` fallback | 706,752 B | 22.47 % |
 | `--features bench-wdt-test` | 706,752 B | 22.47 % |
 | `--features bench-ota-rollback-test` | 706,256 B | 22.45 % |
 | `--features bench-deep-sleep,bench-panic-test` | 706,672 B | 22.46 % |
@@ -1766,9 +1766,9 @@ To re-resolve the board's `Cargo.lock` inside the pinned toolchain:
 To get an interactive shell in the toolchain:
 
 ```sh
-docker build --target toolchain -t pet-tracker-fw-toolchain firmware
+docker build --target toolchain -t internet-of-dogs-fw-toolchain firmware
 docker run --rm -it -v "$PWD/firmware:/work" \
-    -w /work/boards/lilygo-t-sim7080g-s3 pet-tracker-fw-toolchain
+    -w /work/boards/lilygo-t-sim7080g-s3 internet-of-dogs-fw-toolchain
 ```
 
 BuildKit cache (including the firmware's registry and target caches) is

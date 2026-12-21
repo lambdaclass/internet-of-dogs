@@ -1,6 +1,6 @@
 # Hardware Research
 
-Phase 1 hardware research, component trade-offs, power budgets, and prototyping paths for the `pet-tracker` collar device.
+Phase 1 hardware research, component trade-offs, power budgets, and prototyping paths for the `internet-of-dogs` collar device.
 
 > **Status:** working research document. No final hardware selection has been locked in yet; figures below are datasheet typicals and first-order estimates to guide Phase 1 decisions and Phase 2 dev-kit benchmarks.
 

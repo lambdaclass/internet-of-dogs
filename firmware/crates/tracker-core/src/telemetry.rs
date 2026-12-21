@@ -1,5 +1,5 @@
 //! Validated GNSS fixes, shaped after the backend `POST /api/v1/telemetry`
-//! payload (`backend/src/pet_tracker/domain/telemetry.gleam`).
+//! payload (`backend/lib/internet_of_dogs/domain/telemetry.ex`).
 //!
 //! | Backend field  | Firmware representation                         |
 //! | -------------- | ----------------------------------------------- |

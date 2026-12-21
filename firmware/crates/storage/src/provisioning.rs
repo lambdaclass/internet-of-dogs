@@ -548,7 +548,7 @@ mod tests {
         ProvisioningData::new(
             ID,
             TOKEN,
-            "https://api.pet-tracker.example:8443",
+            "https://api.internet-of-dogs.example:8443",
             "iot.1nce.net",
             "isrg-root-x1.pem",
         )
@@ -566,7 +566,10 @@ mod tests {
         let data = sample();
         assert_eq!(data.device_id(), ID);
         assert_eq!(data.device_token(), TOKEN);
-        assert_eq!(data.backend_url(), "https://api.pet-tracker.example:8443");
+        assert_eq!(
+            data.backend_url(),
+            "https://api.internet-of-dogs.example:8443"
+        );
         assert_eq!(data.apn(), "iot.1nce.net");
         assert_eq!(data.ca_cert_name(), "isrg-root-x1.pem");
         assert!(data.is_https());

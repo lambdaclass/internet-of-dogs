@@ -1,11 +1,11 @@
 //! The collar-backend protocol vectors in `protocol/vectors/` (shared with the
-//! backend's `gleam test`), checked against `tracker-core`: `DeviceConfig`
+//! backend's `mix test`), checked against `tracker-core`: `DeviceConfig`
 //! bounds, defaults, validation and the update rule; battery tier thresholds
 //! and hysteresis; and the HTTP status to `UploadOutcome` classification.
 //!
 //! The vectors are the authority (`protocol/README.md`). A constant changed
 //! on this side only fails here; the same change on the backend side fails
-//! `backend/test/pet_tracker/protocol_vectors_test.gleam`.
+//! `backend/test/internet_of_dogs/protocol_vectors_test.exs`.
 
 #![allow(
     clippy::unwrap_used,

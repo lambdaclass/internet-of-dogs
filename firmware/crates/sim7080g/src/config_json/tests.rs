@@ -1,6 +1,6 @@
 //! `"config"` extraction and parsing tests. `serde_json` (host-only
 //! dev-dependency) is the oracle for the generated documents; the field set
-//! mirrors `to_json` in `backend/src/pet_tracker/domain/device_config.gleam`.
+//! mirrors `to_json` in `backend/lib/internet_of_dogs/domain/device_config.ex`.
 
 use std::string::{String, ToString};
 use std::vec::Vec;

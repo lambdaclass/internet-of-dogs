@@ -45,7 +45,7 @@ table yet.
   verification matrix, numbered verification gaps, five tracks of milestones
   (V, M, B, F, H) with acceptance criteria, cross-track dependencies, and
   measured-versus-quoted provenance for every number ([#9]).
-- [research/COMPARISONS.md](research/COMPARISONS.md): pet-tracker against
+- [research/COMPARISONS.md](research/COMPARISONS.md): Internet of Dogs against
   Tractive, Fi, PitPat, Whistle (service ended 2025-08-31), Garmin, and
   AirTag, with every row labelled by its basis (vendor claim, historical,
   datasheet, or target only); a three-year total cost of ownership; where
@@ -207,7 +207,7 @@ table yet.
   `backend-e2e` (Compose stack, migration checksum and schema checks,
   `simulate_collar.py --interval 0 --verify-ws`, and an API restart to confirm
   migrations are idempotent), and `firmware-host` (`check-host.sh`).
-- A backend migration runner, `backend/src/pet_tracker/db/migrations.gleam`.
+- A backend migration runner, now `backend/lib/internet_of_dogs/db/migrations.ex`.
   It applies [priv/migrations/](backend/priv/migrations/) at startup, before
   the HTTP server listens, in one transaction under `pg_advisory_xact_lock`,
   and records a SHA-256 checksum per migration in `schema_migrations`. Edited
@@ -381,7 +381,7 @@ table yet.
     lookup back the real `TelemetryQueue` and `ConfigStore` (`src/flash.rs`).
   - Real `UART1`, PWRKEY, DTR, and `SharedPmu` (`embassy-sync` mutex) wiring
     (`src/modem_hw.rs`).
-  - Optional build-time `PET_TRACKER_*` provisioning with token redaction
+  - Optional build-time `INTERNET_OF_DOGS_*` provisioning with token redaction
     (`src/provisioning.rs`).
   - In `src/main.rs`: the real `Axp2101::init_t_sim7080g_s3()`, the M3
     on-target self-tests, and a provisioned wake loop alongside a safe
@@ -419,7 +419,8 @@ table yet.
   firmware-encoded request vector to the exact expected bytes, reads every
   response and config vector, and checks its bounds, defaults, battery tiers,
   and status table; `serde_json` became a `tracker-core` dev-dependency.
-- Backend: `test/pet_tracker/protocol_vectors_test.gleam` (21 tests). The
+- Backend: `protocol_vectors_test.gleam` (21 tests; now
+  `test/internet_of_dogs/protocol_vectors_test.exs`). The
   backend decodes and validates the firmware's bytes to the same values,
   agrees on every response's `config`, and checks its bounds, defaults,
   battery thresholds and alerts, and the status codes it emits against the
@@ -428,7 +429,7 @@ table yet.
 **Hardware, dev-kit prototype enclosure** ([#19]; details in [hardware/enclosure/prototype/README.md](hardware/enclosure/prototype/README.md))
 
 - `hardware/enclosure/prototype/`: a parametric OpenSCAD draft
-  (`pet-tracker-case.scad`), a two-part shell for the LILYGO T-SIM7080G-S3
+  (`internet-of-dogs-case.scad`), a two-part shell for the LILYGO T-SIM7080G-S3
   and an 18650 cell. Its parameters compute to a 117.4 x 39.4 x 45.9 mm
   outer envelope, with USB-C, collar-strap, and GNSS-window cutouts. Also a
   concept render (`concept-render.jpg`) and a README with the parameters,
@@ -501,9 +502,9 @@ table yet.
 - Owner accounts: `POST /api/v1/auth/register`, `login`, and `logout`, and
   `GET /api/v1/auth/me`. Passwords are stored as PBKDF2-HMAC-SHA256 with
   600,000 iterations and a 16-byte salt, in PHC format, through OTP
-  `crypto:pbkdf2_hmac/5` (`pet_tracker_crypto_ffi.erl`, no third-party
-  NIFs). A login with an unknown email still costs a full derivation, so
-  timing does not reveal which emails have accounts.
+  `crypto:pbkdf2_hmac/5` (the Gleam backend's Erlang crypto FFI, no
+  third-party NIFs). A login with an unknown email still costs a full
+  derivation, so timing does not reveal which emails have accounts.
 - Sessions: a `pts_` token (32 random bytes; only its SHA-256 is stored;
   7-day expiry), returned in the body and as an HttpOnly, `SameSite=Lax`
   `pt_session` cookie (`Secure` with `COOKIE_SECURE`). Requests send
@@ -778,7 +779,7 @@ table yet.
 
 **Verification, Milestone V5** ([#28], merged as `03568b5`; details in [formal/README.md](formal/README.md))
 
-- [formal/PetTrackerProtocol.tla](formal/PetTrackerProtocol.tla): a TLA+
+- [formal/InternetOfDogsProtocol.tla](formal/InternetOfDogsProtocol.tla): a TLA+
   model of the collar-backend upload protocol.
   - The collar: a bounded drop-oldest flash queue, wakes with at most one
     GNSS fix, batched flushes limited by `max_batches_per_wake`,
@@ -797,7 +798,7 @@ table yet.
   `BatteryAlertIntegrity`) and 4 temporal properties
   (`ConfigVersionNeverDecreases`, `SettledIsStable`, and, under the fairness
   assumptions F1-F8, `EventuallyStored` and `ConfigConverges`).
-- `formal/PetTrackerProtocol.cfg`: 3 fixes, a 2-fix queue and batches, 2
+- `formal/InternetOfDogsProtocol.cfg`: 3 fixes, a 2-fix queue and batches, 2
   requests per wake, 2 messages in flight, `config_version` up to 2, 1
   malformed fix, battery readings 50, 12 and 8 %, every guard enabled.
 - `formal/broken/`: 8 variants, each disabling one guard of the real code
@@ -888,12 +889,14 @@ table yet.
   signature, `aud` the endpoint's origin, 12 h expiry) and RFC 8291
   `aes128gcm` encryption with a fresh P-256 key and salt per message,
   checked against the RFC 8291 Appendix A vector, all through OTP `crypto`
-  (`pet_tracker_crypto_ffi.erl`, no third-party NIF). `Topic` is the alert
-  id without dashes. Without VAPID keys, the API generates a pair at every
-  start outside production and disables Web Push with `APP_ENV=production`.
-- Webhooks ([#32]): every attempt carries `X-PetTracker-Timestamp`,
-  `X-PetTracker-Delivery-Id` and `Idempotency-Key` (both the alert id), and
-  `X-PetTracker-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<body>">`
+  (the Gleam backend's Erlang crypto FFI, no third-party NIF). `Topic` is
+  the alert id without dashes. Without VAPID keys, the API generates a pair
+  at every start outside production and disables Web Push with
+  `APP_ENV=production`.
+- Webhooks ([#32]): every attempt carries `X-Internet-Of-Dogs-Timestamp`,
+  `X-Internet-Of-Dogs-Delivery-Id` and `Idempotency-Key` (both the alert
+  id), and `X-Internet-Of-Dogs-Signature: sha256=<hex HMAC-SHA256 of
+  "<timestamp>.<body>">`
   keyed with the webhook's `whsec_` secret, which is returned only on
   creation and on rotation, with `Cache-Control: no-store`.
 - Owner routes ([#32]; `401` without a session, `404` across owners):
@@ -1039,8 +1042,7 @@ table yet.
   (measured on the cutover tree; [#47] quotes 38.2 MB).
 - Same wire protocol, JSON bytes, status codes, error messages, SQL,
   migrations, and environment variables as the Gleam backend, so existing
-  databases (including the `pet-tracker_timescaledb_data` volume) and
-  accounts keep working: the migration runner keeps the
+  databases and accounts keep working: the migration runner keeps the
   `schema_migrations` table, advisory lock key, checksums, and log lines.
   Each step was diffed against a running Gleam stack: [#49] quotes 179 HTTP
   requests and 46 WebSocket frames with 0 differences, and [#51] 217 API
@@ -1146,6 +1148,23 @@ table yet.
 
 ### Changed
 
+- The project and repository were renamed from `pet-tracker` to
+  `internet-of-dogs` (GitHub redirects the old URLs). The code follows:
+  the Elixir application, release, and modules (`:internet_of_dogs`,
+  `InternetOfDogs`, `InternetOfDogsWeb`, `/app/bin/internet_of_dogs`); the
+  Compose project and database defaults (`internet-of-dogs`,
+  `internet_of_dogs` / `internet_of_dogs_dev`); the webhook headers
+  (`X-Internet-Of-Dogs-*`) and `User-Agent`
+  (`internet-of-dogs-webhooks/1.0`); the default `VAPID_SUBJECT`; the web
+  app and admin console titles and manifest (`Internet of Dogs`); the
+  firmware's build-time variables (`INTERNET_OF_DOGS_*`), boot banner, and
+  console greeting; and the TLA+ module (`InternetOfDogsProtocol`). Token
+  and cookie prefixes (`ptk_`, `pts_`, `pt_session`, `whsec_`), the flash
+  magic bytes (`PT`, `PTSM`, `PTRT`), and the SQL migrations are unchanged,
+  so existing tokens, sessions, flash records, and migration checksums stay
+  valid. Webhook receivers must read the new headers, and a stack created
+  before the rename needs its old Compose project name and credentials
+  ([backend/README.md](backend/README.md#upgrading-a-stack-created-before-the-rename)).
 - CI `backend-e2e` starts the stack with `DEV_AUTH_ENABLED=true` for the
   simulators and checks that `POST /api/v1/auth/register` and `/login`
   answer `404`. It runs `scripts/verify_oauth.py` against its fake OpenID
@@ -1251,7 +1270,7 @@ table yet.
   one old interval instead of up to two. `WakeSummary::mode` still reports
   the mode the wake ran under ([#22]).
 - Board crate: provisioning is read from the `config` partition first; the
-  build-time `PET_TRACKER_*` variables became a fallback, used only when
+  build-time `INTERNET_OF_DOGS_*` variables became a fallback, used only when
   flash holds no usable record. `storage::ConfigStore` now holds several
   keyed records in that partition: the device config, provisioning, and
   the CA certificate chunks, metadata, and sync marker ([#22]).
@@ -1519,7 +1538,9 @@ external alert delivery ([#32]) 70, and location privacy P0 ([#34]) 4.
 Percentage-point deltas are computed from the byte counts, not from the
 rounded percentages.
 
-Where each number comes from:
+Where each number comes from (commands and names quoted from runs made
+before the repository was renamed from `pet-tracker` to `internet-of-dogs`
+are kept as they were run):
 
 - **TLC model checking on the V5 branch ([#28]):** measured by running
   `docker build -t pet-tracker-formal formal && docker run --rm
@@ -2070,52 +2091,52 @@ Where each number comes from:
     and a cutoff for token-less legacy collars, which still upload without
     a collar token until it is rotated (ROADMAP gap 8, milestone B2).
 
-[Unreleased]: https://github.com/lambdaclass/pet-tracker/commits/main
-[#1]: https://github.com/lambdaclass/pet-tracker/pull/1
-[#2]: https://github.com/lambdaclass/pet-tracker/pull/2
-[#3]: https://github.com/lambdaclass/pet-tracker/pull/3
-[#4]: https://github.com/lambdaclass/pet-tracker/pull/4
-[#5]: https://github.com/lambdaclass/pet-tracker/pull/5
-[#6]: https://github.com/lambdaclass/pet-tracker/pull/6
-[#7]: https://github.com/lambdaclass/pet-tracker/pull/7
-[#8]: https://github.com/lambdaclass/pet-tracker/pull/8
-[#9]: https://github.com/lambdaclass/pet-tracker/pull/9
-[#10]: https://github.com/lambdaclass/pet-tracker/pull/10
-[#11]: https://github.com/lambdaclass/pet-tracker/pull/11
-[#12]: https://github.com/lambdaclass/pet-tracker/pull/12
-[#13]: https://github.com/lambdaclass/pet-tracker/pull/13
-[#14]: https://github.com/lambdaclass/pet-tracker/pull/14
-[#15]: https://github.com/lambdaclass/pet-tracker/pull/15
-[#16]: https://github.com/lambdaclass/pet-tracker/pull/16
-[#17]: https://github.com/lambdaclass/pet-tracker/pull/17
-[#18]: https://github.com/lambdaclass/pet-tracker/pull/18
-[#19]: https://github.com/lambdaclass/pet-tracker/pull/19
-[#20]: https://github.com/lambdaclass/pet-tracker/pull/20
-[#21]: https://github.com/lambdaclass/pet-tracker/pull/21
-[#22]: https://github.com/lambdaclass/pet-tracker/pull/22
-[#23]: https://github.com/lambdaclass/pet-tracker/pull/23
-[#24]: https://github.com/lambdaclass/pet-tracker/pull/24
-[#25]: https://github.com/lambdaclass/pet-tracker/pull/25
-[#26]: https://github.com/lambdaclass/pet-tracker/pull/26
-[#27]: https://github.com/lambdaclass/pet-tracker/pull/27
-[#28]: https://github.com/lambdaclass/pet-tracker/pull/28
-[#29]: https://github.com/lambdaclass/pet-tracker/pull/29
-[#30]: https://github.com/lambdaclass/pet-tracker/pull/30
-[#31]: https://github.com/lambdaclass/pet-tracker/pull/31
-[#32]: https://github.com/lambdaclass/pet-tracker/pull/32
-[#33]: https://github.com/lambdaclass/pet-tracker/pull/33
-[#34]: https://github.com/lambdaclass/pet-tracker/pull/34
-[#35]: https://github.com/lambdaclass/pet-tracker/pull/35
-[#36]: https://github.com/lambdaclass/pet-tracker/pull/36
-[#37]: https://github.com/lambdaclass/pet-tracker/pull/37
-[#38]: https://github.com/lambdaclass/pet-tracker/pull/38
-[#39]: https://github.com/lambdaclass/pet-tracker/pull/39
-[#40]: https://github.com/lambdaclass/pet-tracker/pull/40
-[#41]: https://github.com/lambdaclass/pet-tracker/pull/41
-[#42]: https://github.com/lambdaclass/pet-tracker/pull/42
-[#43]: https://github.com/lambdaclass/pet-tracker/pull/43
-[#47]: https://github.com/lambdaclass/pet-tracker/pull/47
-[#49]: https://github.com/lambdaclass/pet-tracker/pull/49
-[#51]: https://github.com/lambdaclass/pet-tracker/pull/51
-[#53]: https://github.com/lambdaclass/pet-tracker/pull/53
-[#55]: https://github.com/lambdaclass/pet-tracker/pull/55
+[Unreleased]: https://github.com/lambdaclass/internet-of-dogs/commits/main
+[#1]: https://github.com/lambdaclass/internet-of-dogs/pull/1
+[#2]: https://github.com/lambdaclass/internet-of-dogs/pull/2
+[#3]: https://github.com/lambdaclass/internet-of-dogs/pull/3
+[#4]: https://github.com/lambdaclass/internet-of-dogs/pull/4
+[#5]: https://github.com/lambdaclass/internet-of-dogs/pull/5
+[#6]: https://github.com/lambdaclass/internet-of-dogs/pull/6
+[#7]: https://github.com/lambdaclass/internet-of-dogs/pull/7
+[#8]: https://github.com/lambdaclass/internet-of-dogs/pull/8
+[#9]: https://github.com/lambdaclass/internet-of-dogs/pull/9
+[#10]: https://github.com/lambdaclass/internet-of-dogs/pull/10
+[#11]: https://github.com/lambdaclass/internet-of-dogs/pull/11
+[#12]: https://github.com/lambdaclass/internet-of-dogs/pull/12
+[#13]: https://github.com/lambdaclass/internet-of-dogs/pull/13
+[#14]: https://github.com/lambdaclass/internet-of-dogs/pull/14
+[#15]: https://github.com/lambdaclass/internet-of-dogs/pull/15
+[#16]: https://github.com/lambdaclass/internet-of-dogs/pull/16
+[#17]: https://github.com/lambdaclass/internet-of-dogs/pull/17
+[#18]: https://github.com/lambdaclass/internet-of-dogs/pull/18
+[#19]: https://github.com/lambdaclass/internet-of-dogs/pull/19
+[#20]: https://github.com/lambdaclass/internet-of-dogs/pull/20
+[#21]: https://github.com/lambdaclass/internet-of-dogs/pull/21
+[#22]: https://github.com/lambdaclass/internet-of-dogs/pull/22
+[#23]: https://github.com/lambdaclass/internet-of-dogs/pull/23
+[#24]: https://github.com/lambdaclass/internet-of-dogs/pull/24
+[#25]: https://github.com/lambdaclass/internet-of-dogs/pull/25
+[#26]: https://github.com/lambdaclass/internet-of-dogs/pull/26
+[#27]: https://github.com/lambdaclass/internet-of-dogs/pull/27
+[#28]: https://github.com/lambdaclass/internet-of-dogs/pull/28
+[#29]: https://github.com/lambdaclass/internet-of-dogs/pull/29
+[#30]: https://github.com/lambdaclass/internet-of-dogs/pull/30
+[#31]: https://github.com/lambdaclass/internet-of-dogs/pull/31
+[#32]: https://github.com/lambdaclass/internet-of-dogs/pull/32
+[#33]: https://github.com/lambdaclass/internet-of-dogs/pull/33
+[#34]: https://github.com/lambdaclass/internet-of-dogs/pull/34
+[#35]: https://github.com/lambdaclass/internet-of-dogs/pull/35
+[#36]: https://github.com/lambdaclass/internet-of-dogs/pull/36
+[#37]: https://github.com/lambdaclass/internet-of-dogs/pull/37
+[#38]: https://github.com/lambdaclass/internet-of-dogs/pull/38
+[#39]: https://github.com/lambdaclass/internet-of-dogs/pull/39
+[#40]: https://github.com/lambdaclass/internet-of-dogs/pull/40
+[#41]: https://github.com/lambdaclass/internet-of-dogs/pull/41
+[#42]: https://github.com/lambdaclass/internet-of-dogs/pull/42
+[#43]: https://github.com/lambdaclass/internet-of-dogs/pull/43
+[#47]: https://github.com/lambdaclass/internet-of-dogs/pull/47
+[#49]: https://github.com/lambdaclass/internet-of-dogs/pull/49
+[#51]: https://github.com/lambdaclass/internet-of-dogs/pull/51
+[#53]: https://github.com/lambdaclass/internet-of-dogs/pull/53
+[#55]: https://github.com/lambdaclass/internet-of-dogs/pull/55

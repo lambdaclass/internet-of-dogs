@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end collar simulator for the pet-tracker backend.
+"""End-to-end collar simulator for the internet-of-dogs backend.
 
 Signs an owner in through the development sign-in (POST
 /api/v1/auth/dev-session, which only exists when the API runs with

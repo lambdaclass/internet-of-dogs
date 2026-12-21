@@ -1,7 +1,7 @@
 # Bench feature tests on a physical LILYGO T-SIM7080G-S3: watchdog reset, panic breaker, deep sleep
 
-This file records three bench-feature builds of `pet-tracker` firmware run
-on the same physical LILYGO T-SIM7080G-S3 as
+This file records three bench-feature builds of `internet-of-dogs` firmware
+run on the same physical LILYGO T-SIM7080G-S3 as
 [hardware-bringup-boot-log.md](hardware-bringup-boot-log.md), later the
 same day. Each build turns on one of the board crate's bench-only cargo
 features
@@ -21,7 +21,10 @@ runs did not verify" below lists what stays open.
 The three captures below are verbatim serial output from the `espflash`
 monitor. Not a character inside the `text` blocks has been edited,
 including the line fragments and runs of spaces in Capture 3 (see the
-notes before it). Everything outside those blocks is commentary.
+notes before it). Everything outside those blocks is commentary. The
+firmware was still named `pet-tracker` when these runs were captured, so
+its boot banner and console greeting print that name; the firmware now
+prints `internet-of-dogs`.
 
 ## Provenance
 
@@ -29,7 +32,7 @@ notes before it). Everything outside those blocks is commentary.
 | --- | --- |
 | Date | `2026-12-17` |
 | Firmware source commit | `ec0a009ed973fa6f226f7fcd80a9a172a24109a3`, as in the bring-up log. No file under `firmware/` changed from `ec0a009` through `65ceba9` (`main` when this file was written): PRs #36 and #37 touched only `ROADMAP.md`, `docs/`, and `research/` |
-| Builds | Three unprovisioned bench builds, one feature each: `cargo build --release --locked --features <feature>` inside the build image below. No `PET_TRACKER_*` provisioning variables; every boot logs `provisioning: none (nothing in flash, no build-time credentials)` |
+| Builds | Three unprovisioned bench builds, one feature each: `cargo build --release --locked --features <feature>` inside the build image below. No build-time provisioning variables (`PET_TRACKER_*` at the time, now `INTERNET_OF_DOGS_*`); every boot logs `provisioning: none (nothing in flash, no build-time credentials)` |
 | Target hardware | The board of the bring-up log: `ESP32-S3` chip revision `v0.2`, 16 MB SPI flash in DIO mode at 40 MHz, a real `AXP2101` PMU (chip id `0x4a`), MAC `28:84:85:39:8f:bc` (printed by `espflash` in Captures 2 and 3) |
 | Power | **Samsung 18650** cell connected, and USB-C connected throughout: every heartbeat and wake line reports `Charging (USB)` |
 | Build image | `espressif/idf-rust:esp32s3_1.95.0.0@sha256:ee04f9c2bd68543b73ffcccb34c44c328fcadaa2ce3eaf99c17b06671372793a` |

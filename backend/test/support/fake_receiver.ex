@@ -1,4 +1,4 @@
-defmodule PetTracker.FakeReceiver do
+defmodule InternetOfDogs.FakeReceiver do
   @moduledoc """
   An in-memory HTTP receiver for delivery tests, with no sockets: ported
   from the original Gleam backend's test receiver.
@@ -44,8 +44,8 @@ defmodule PetTracker.FakeReceiver do
     pid
   end
 
-  @doc "A sender (`t:PetTracker.HttpClient.sender/0`) that delivers to this receiver."
-  @spec sender(pid()) :: PetTracker.HttpClient.sender()
+  @doc "A sender (`t:InternetOfDogs.HttpClient.sender/0`) that delivers to this receiver."
+  @spec sender(pid()) :: InternetOfDogs.HttpClient.sender()
   def sender(receiver), do: fn request -> GenServer.call(receiver, {:receive, request}, 5000) end
 
   @spec report(pid()) :: report()

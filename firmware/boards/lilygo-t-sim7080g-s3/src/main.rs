@@ -1,4 +1,4 @@
-//! pet-tracker collar firmware for the LILYGO T-SIM7080G-S3.
+//! internet-of-dogs collar firmware for the LILYGO T-SIM7080G-S3.
 //!
 //! Milestone 6: field robustness. One wake per boot, deep sleep in
 //! between, the controller's [`RtcState`] kept across both in RTC slow
@@ -25,7 +25,7 @@
 //!    and the OTA layout; read `otadata` ([`ota::OtaBootGate`]): the
 //!    running slot, its sequence and state.
 //! 6. Resolve the [`provisioning`]: the `ProvisioningData` record in flash
-//!    first, the `PET_TRACKER_*` build environment as a fallback. This
+//!    first, the `INTERNET_OF_DOGS_*` build environment as a fallback. This
 //!    decides whether the wake is lean, so a flash-provisioned collar skips
 //!    the self-tests on its deep-sleep wakes exactly like a build-time one,
 //!    unless the running image is a new OTA image awaiting verification,
@@ -812,7 +812,7 @@ async fn bench_deep_sleep_wake(
 /// the static board description.
 fn log_banner(provisioning: &Provisioning, compact: bool, firmware: &FirmwareInfo) {
     info!(
-        "pet-tracker firmware v{} on LILYGO T-SIM7080G-S3 (ESP32-S3)",
+        "internet-of-dogs firmware v{} on LILYGO T-SIM7080G-S3 (ESP32-S3)",
         env!("CARGO_PKG_VERSION")
     );
     info!("firmware: {}", firmware.as_str());

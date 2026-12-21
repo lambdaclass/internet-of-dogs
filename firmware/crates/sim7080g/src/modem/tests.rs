@@ -49,7 +49,7 @@ fn transcript(sim: &SimModem) -> String {
 }
 
 const TLS: HttpEndpoint<'static> = HttpEndpoint {
-    base_url: "https://api.pet-tracker.test",
+    base_url: "https://api.internet-of-dogs.test",
     tls: TlsConfig::Tls12 {
         ca_cert_name: "ca.pem",
     },
@@ -675,11 +675,11 @@ fn https_post_runs_the_documented_sequence() {
 
     let log = transcript(&sim);
     let expected = [
-        "AT+SHCONF=\"URL\",\"https://api.pet-tracker.test\"",
+        "AT+SHCONF=\"URL\",\"https://api.internet-of-dogs.test\"",
         "AT+SHCONF=\"BODYLEN\",1024",
         "AT+SHCONF=\"HEADERLEN\",350",
         "AT+CSSLCFG=\"sslversion\",1,3",
-        "AT+CSSLCFG=\"sni\",1,\"api.pet-tracker.test\"",
+        "AT+CSSLCFG=\"sni\",1,\"api.internet-of-dogs.test\"",
         "AT+SHSSL=1,\"ca.pem\"",
         "AT+SHCONN",
         "AT+SHCHEAD",
@@ -837,7 +837,7 @@ fn invalid_requests_are_rejected_before_any_io() {
         Err(ModemError::InvalidArgument("bearer_token"))
     );
     let mismatched = HttpEndpoint {
-        base_url: "http://api.pet-tracker.test",
+        base_url: "http://api.internet-of-dogs.test",
         ..TLS
     };
     assert_eq!(
@@ -1002,7 +1002,7 @@ fn https_get_streams_a_multi_chunk_binary_body_past_the_scan_cap() {
 
     let log = transcript(&sim);
     let expected = [
-        "AT+SHCONF=\"URL\",\"https://api.pet-tracker.test\"",
+        "AT+SHCONF=\"URL\",\"https://api.internet-of-dogs.test\"",
         "AT+SHSSL=1,\"ca.pem\"",
         "AT+SHCONN",
         "AT+SHCHEAD",

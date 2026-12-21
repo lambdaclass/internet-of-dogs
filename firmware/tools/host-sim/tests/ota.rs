@@ -48,7 +48,7 @@ const OTADATA: Range<u32> = 0..OTADATA_LEN;
 const FIRMWARE_PATH: &str = "/api/v1/firmware/collar-1.6.0.bin";
 const DEVICE: [u8; 16] = [0x6d; 16];
 const ENDPOINT: HttpEndpoint<'static> = HttpEndpoint {
-    base_url: "https://api.pet-tracker.test",
+    base_url: "https://api.internet-of-dogs.test",
     tls: TlsConfig::Tls12 {
         ca_cert_name: "ca.pem",
     },
@@ -474,7 +474,7 @@ fn watchdog_and_brownout_resets_keep_rtc_state_queue_and_config() {
     let provisioning = ProvisioningData::new(
         DEVICE,
         "ptk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        "https://api.pet-tracker.test",
+        "https://api.internet-of-dogs.test",
         "iot.test",
         "ca.pem",
     )

@@ -1,5 +1,5 @@
 //! A small std-only HTTP/1.1 client over [`TcpStream`], enough to talk to
-//! the pet-tracker backend (plain `http://`, JSON bodies).
+//! the internet-of-dogs backend (plain `http://`, JSON bodies).
 //!
 //! One request per connection. The response body is framed by
 //! `Content-Length` or `Transfer-Encoding: chunked`; it is never read "to
@@ -140,7 +140,7 @@ impl HttpClient {
     ) -> Result<HttpResponse, HttpError> {
         let mut stream = self.connect()?;
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: pet-tracker-host-sim\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: internet-of-dogs-host-sim\r\n\
              Accept: application/json\r\nConnection: close\r\n",
             self.host, self.port
         );

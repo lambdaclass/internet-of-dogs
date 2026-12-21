@@ -1,6 +1,6 @@
 # Live demo guide: community map, lost reports, and safe zones
 
-This guide is a script for showing the pet-tracker web map live to a
+This guide is a script for showing the Internet of Dogs web map live to a
 manager, a teammate, or a new contributor. No collar is needed: a simulator
 drives the real backend (Elixir/Phoenix, TimescaleDB + PostGIS) with five
 demo owners and ten pets in Buenos Aires, and the browser shows the same web
@@ -244,7 +244,7 @@ Leave Coco and Lola to the simulator and use Luna for manual reports.
 Click **Add device**, enter a pet name, and click **Generate ID** and
 **Create device**. The "Device created" dialog shows the device token
 (only once) and a ready-to-copy `simulate_collar.py` command with
-`--device-id`, `--device-token`, `--session-token "$PET_TRACKER_SESSION"`
+`--device-id`, `--device-token`, `--session-token "$INTERNET_OF_DOGS_SESSION"`
 (the note under it shows the `curl` demo login that sets the variable) and
 `--interval 1` (`--base-url` is added when the page is not on
 `http://localhost:8080`). Run it from `backend/` to watch the new collar

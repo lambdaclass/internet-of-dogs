@@ -96,7 +96,7 @@ ZONE_RADIUS_M = 100.0
 # About 450 m north of the zone centre.
 OUTSIDE_ZONE = (-34.5997, -58.3816)
 
-# The operational status rule (lib/pet_tracker/domain/admin.ex).
+# The operational status rule (lib/internet_of_dogs/domain/admin.ex).
 ONLINE_FACTOR, ONLINE_FLOOR_S = 2, 600
 STALE_FACTOR, STALE_FLOOR_S = 6, 3600
 

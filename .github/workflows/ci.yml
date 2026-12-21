@@ -87,7 +87,7 @@ jobs:
 
       - name: Verify migrations and schema
         run: |
-          q() { docker compose exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          q() { docker compose exec -T db psql -U internet_of_dogs -d internet_of_dogs -tAX -v ON_ERROR_STOP=1 -c "$1"; }
           expect() {
             if [ "$2" != "$3" ]; then
               printf '::error::%s\nexpected: %s\nactual:   %s\n' "$1" "$3" "$2"
@@ -291,7 +291,7 @@ jobs:
         env:
           DEV_AUTH_ENABLED: "true"
         run: |
-          q() { docker compose exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          q() { docker compose exec -T db psql -U internet_of_dogs -d internet_of_dogs -tAX -v ON_ERROR_STOP=1 -c "$1"; }
           snapshot() { q "SELECT version || ' ' || checksum || ' ' || applied_at FROM schema_migrations ORDER BY version"; }
 
           count_before="$(q "SELECT count(*) FROM schema_migrations")"
@@ -449,7 +449,7 @@ jobs:
         env:
           GOOGLE_CLIENT_ID: ci-oauth.apps.googleusercontent.com
           GOOGLE_CLIENT_SECRET: ci-only-google-client-secret-not-a-secret
-          APPLE_CLIENT_ID: com.example.pettracker.ci
+          APPLE_CLIENT_ID: com.example.internetofdogs.ci
           APPLE_TEAM_ID: CITEAM0001
           APPLE_KEY_ID: CIKEY00001
           GOOGLE_OIDC_BASE_URL: http://host.docker.internal:19090/google
@@ -509,7 +509,7 @@ jobs:
           # without starting the API).
           output="$(docker compose run --rm --no-deps -T -e APP_ENV=production \
             -e SECRET_KEY_BASE="$strong_secret" "${valid[@]}" api \
-            eval '{:ok, config} = PetTracker.Config.load(); IO.puts("check_production: " <> inspect(PetTracker.Config.check_production(config)))' 2>&1)"
+            eval '{:ok, config} = InternetOfDogs.Config.load(); IO.puts("check_production: " <> inspect(InternetOfDogs.Config.check_production(config)))' 2>&1)"
           if ! grep -qxF "check_production: :ok" <<< "$output"; then
             printf '::error::the baseline production configuration does not pass:\n%s\n' "$output"
             exit 1
@@ -569,6 +569,23 @@ jobs:
       - name: Run host checks
         run: ./firmware/scripts/check-host.sh
 
+      # Prebuilt binary, no compile. Both audits fetch the RustSec advisory
+      # database, so a newly published advisory can fail an unrelated PR.
+      - uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit the host workspace lockfile
+        run: cargo audit --file firmware/Cargo.lock --deny warnings
+
+      # Fails on vulnerabilities only. The esp-hal 1.2.3 release train pulls in
+      # heapless 0.8.0 (RUSTSEC-2026-0574 to -0582, unsound, via esp-sync
+      # 0.3.0) and the unmaintained paste 1.0.15 (RUSTSEC-2024-0436) and
+      # unsafe-libyaml 0.2.11 (RUSTSEC-2024-0449), so --deny warnings is
+      # omitted. The esp-hal 1.3+ / esp-rtos 0.5 migration (Rust 1.100,
+      # ROADMAP.md M7) drops heapless 0.8.0 and can add --deny unsound; esp-hal
+      # 1.3.0 and esp-config 0.9.0 still use paste and unsafe-libyaml.
+      - name: Audit the board lockfile
+        run: cargo audit --file firmware/boards/lilygo-t-sim7080g-s3/Cargo.lock
+
   vopr-e2e:
     name: VOPR fault simulation (Docker Compose)
     runs-on: ubuntu-latest
@@ -608,7 +625,7 @@ jobs:
       # malformed far-future fix stored.
       - name: Check the database directly
         run: |
-          q() { docker compose -f backend/docker-compose.yml exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          q() { docker compose -f backend/docker-compose.yml exec -T db psql -U internet_of_dogs -d internet_of_dogs -tAX -v ON_ERROR_STOP=1 -c "$1"; }
           if ! backend_line="$(grep -E '^\[vopr\] BACKEND rows=[0-9]+ devices=[0-9]+' vopr.log)"; then
             echo "::error::vopr.log has no '[vopr] BACKEND rows=N devices=M' line"
             exit 1
@@ -680,11 +697,11 @@ jobs:
           context: formal
           push: false
           load: true
-          tags: pet-tracker-formal:ci
+          tags: internet-of-dogs-formal:ci
           cache-from: type=gha,scope=formal-tla
           cache-to: type=gha,mode=max,scope=formal-tla
 
-      # formal/scripts/check.sh model-checks PetTrackerProtocol.cfg (every
+      # formal/scripts/check.sh model-checks InternetOfDogsProtocol.cfg (every
       # invariant, EventuallyStored and ConfigConverges, deadlock checking
       # on), then requires every variant in formal/broken/ (one guard
       # disabled) and every known gap in formal/gaps/ to be rejected by TLC
@@ -697,7 +714,7 @@ jobs:
           out="$RUNNER_TEMP/formal-tla"
           mkdir -p "$out"
           status=0
-          docker run --rm -v "$out:/out" pet-tracker-formal:ci \
+          docker run --rm -v "$out:/out" internet-of-dogs-formal:ci \
             --summary-file /out/summary.md 2>&1 | tee formal-tla.log || status=$?
           if [ -s "$out/summary.md" ]; then
             cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"

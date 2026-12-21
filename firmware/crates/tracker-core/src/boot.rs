@@ -35,8 +35,9 @@
 use crate::rtc_state::{RtcState, RtcStateError, crc32, panic_code};
 use crate::wire::{ByteReader, ByteWriter};
 
-/// Magic opening an encoded [`SleepMeta`] (`"PTSM"`: pet-tracker sleep
-/// metadata).
+/// Magic opening an encoded [`SleepMeta`] (`"PTSM"`: sleep metadata, `PT`
+/// from the project's former name `pet-tracker`; unchanged for wire
+/// compatibility).
 pub const SLEEP_META_MAGIC: [u8; 4] = *b"PTSM";
 
 /// [`SleepMeta`] layout version. Bump on any change to the wire layout.

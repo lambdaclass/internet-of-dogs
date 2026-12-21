@@ -1,6 +1,6 @@
 [package]
 name = "host-sim"
-description = "Host-side simulator and smoke harness for the portable pet-tracker firmware crates."
+description = "Host-side simulator and smoke harness for the portable Internet of Dogs firmware crates."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

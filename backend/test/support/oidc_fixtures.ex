@@ -1,4 +1,4 @@
-defmodule PetTracker.OidcFixtures do
+defmodule InternetOfDogs.OidcFixtures do
   @moduledoc """
   Test helpers for Sign in with Google and Apple: RSA key pairs published
   as JWKs, RS256 id_tokens signed with them, and P-256 PEM keys like
@@ -57,7 +57,7 @@ defmodule PetTracker.OidcFixtures do
   public point.
   """
   def p256_pem do
-    {public, scalar} = PetTracker.Domain.P256.generate_keypair()
+    {public, scalar} = InternetOfDogs.Domain.P256.generate_keypair()
     curve = {:namedCurve, {1, 2, 840, 10045, 3, 1, 7}}
     ec_key = {:ECPrivateKey, :ecPrivkeyVer1, scalar, curve, public, :asn1_NOVALUE}
 

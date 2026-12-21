@@ -97,7 +97,8 @@ jobs:
           for version in 001_initial_schema 002_drop_redundant_telemetry_index \
             003_device_config_auth_and_battery_alerts 004_owners_sessions_and_community_map \
             005_polygon_safe_zones 006_alert_deliveries_push_and_webhooks \
-            007_community_privacy_hardening 008_admin_roles_and_audit; do
+            007_community_privacy_hardening 008_admin_roles_and_audit \
+            009_oauth_identities; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -156,6 +157,31 @@ jobs:
           expect "admin_audit_logs indexes exist" \
             "$(q "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE tablename = 'admin_audit_logs' AND indexname LIKE 'idx_%'")" \
             "idx_admin_audit_logs_created,idx_admin_audit_logs_target"
+
+          # 009: Sign in with Google and Apple. Passwords become optional, and
+          # federated identities and single-use sign-in transactions get
+          # their own tables.
+          expect "owners.password_hash is nullable" \
+            "$(q "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'owners' AND column_name = 'password_hash'")" \
+            "YES"
+          expect "owners_password_hash_check was dropped" \
+            "$(q "SELECT count(*) FROM pg_constraint WHERE conname = 'owners_password_hash_check'")" 0
+          expect "owner_identities exists with its columns" \
+            "$(q "SELECT string_agg(column_name || '=' || is_nullable, ',' ORDER BY column_name) FROM information_schema.columns WHERE table_name = 'owner_identities'")" \
+            "created_at=NO,email=YES,email_verified=NO,id=NO,owner_id=NO,provider=NO,provider_subject=NO"
+          expect "owner_identities is unique by (provider, provider_subject) and (owner_id, provider)" \
+            "$(q "SELECT string_agg(pg_get_constraintdef(oid), ' | ' ORDER BY pg_get_constraintdef(oid)) FROM pg_constraint WHERE conrelid = 'owner_identities'::regclass AND contype = 'u'")" \
+            "UNIQUE (owner_id, provider) | UNIQUE (provider, provider_subject)"
+          expect "owner_identities.owner_id cascades from owners" \
+            "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'owner_identities'::regclass AND contype = 'f' AND confdeltype = 'c'")" 1
+          expect "oauth_transactions exists with its columns" \
+            "$(q "SELECT string_agg(column_name || '=' || is_nullable, ',' ORDER BY column_name) FROM information_schema.columns WHERE table_name = 'oauth_transactions'")" \
+            "code_verifier=NO,created_at=NO,expires_at=NO,nonce=NO,provider=NO,return_to=NO,state_hash=NO"
+          expect "owner_identities and oauth_transactions indexes exist" \
+            "$(q "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE indexname IN ('idx_owner_identities_owner_id', 'idx_oauth_transactions_expires_at')")" \
+            "idx_oauth_transactions_expires_at,idx_owner_identities_owner_id"
+          expect "oauth_transactions only accepts / and /admin as return_to" \
+            "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'oauth_transactions'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%return_to%'")" 1
 
       - name: Dashboard endpoints require an owner session
         run: |
@@ -351,6 +377,76 @@ jobs:
           fi
           expect_admin_api 200 "$token"
           echo "ok: restarted without $email in ADMIN_EMAILS: still an admin (never demoted automatically)"
+
+      # Sign in with Google and Apple against scripts/verify_oauth.py's fake
+      # OpenID provider on the runner (reached from the API container as
+      # host.docker.internal:19090): PKCE, state, nonce and RS256 id_token
+      # checks, the Apple ES256 client secret (a throwaway P-256 key made
+      # here), verified-email linking, Private Relay names, unverified
+      # emails, replay/CSRF/tampering, JWK Set rotation and the ADMIN_EMAILS
+      # bootstrap. Runs last: it recreates the API with the OAuth settings.
+      # Then production must refuse the development-only switches.
+      - name: Verify Google and Apple sign-in (OpenID Connect)
+        env:
+          GOOGLE_CLIENT_ID: ci-oauth.apps.googleusercontent.com
+          GOOGLE_CLIENT_SECRET: ci-only-google-client-secret-not-a-secret
+          APPLE_CLIENT_ID: com.example.pettracker.ci
+          APPLE_TEAM_ID: CITEAM0001
+          APPLE_KEY_ID: CIKEY00001
+          GOOGLE_OIDC_BASE_URL: http://host.docker.internal:19090/google
+          APPLE_OIDC_BASE_URL: http://host.docker.internal:19090/apple
+          OAUTH_ADMIN_EMAIL: ci-oauth-admin@example.com
+        run: |
+          key_file="$RUNNER_TEMP/apple-oauth-ci.p8"
+          python3 scripts/verify_oauth.py --write-apple-key "$key_file"
+          APPLE_PRIVATE_KEY="$(base64 < "$key_file" | tr -d '\n')" \
+          ADMIN_EMAILS="ci-admin@example.com, $OAUTH_ADMIN_EMAIL" \
+            docker compose up -d --wait api
+          for attempt in $(seq 1 60); do
+            [ "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/health || true)" = 200 ] && break
+            if [ "$attempt" = 60 ]; then
+              echo "::error::/health did not return 200 after recreating the API with OAuth settings"
+              exit 1
+            fi
+            sleep 2
+          done
+
+          python3 scripts/verify_oauth.py --base-url http://localhost:8080 \
+            --idp-host host.docker.internal --idp-port 19090 \
+            --apple-private-key-file "$key_file" --admin-email "$OAUTH_ADMIN_EMAIL"
+
+          # Neither the client secret nor the Apple key reaches the logs.
+          api_logs="$(docker compose logs --no-color api)"
+          if grep -qF "$GOOGLE_CLIENT_SECRET" <<< "$api_logs" || grep -qF "PRIVATE KEY" <<< "$api_logs"; then
+            echo "::error::the API logged an OAuth secret"
+            exit 1
+          fi
+          echo "ok: no OAuth secret in the API logs"
+
+      - name: Production refuses development sign-in and OIDC overrides
+        run: |
+          strong_secret="ci-production-check-0123456789abcdef0123456789"
+          refuse() {
+            label="$1"; expected="$2"; shift 2
+            set +e
+            output="$(docker compose run --rm --no-deps -T -e APP_ENV=production \
+              -e SECRET_KEY_BASE="$strong_secret" "$@" api 2>&1)"
+            status=$?
+            set -e
+            if [ "$status" = 0 ] || ! grep -qF "Invalid configuration: $expected" <<< "$output"; then
+              printf '::error::%s: expected exit 1 with "%s", got %s:\n%s\n' "$label" "$expected" "$status" "$output"
+              exit 1
+            fi
+            echo "ok: $label -> exit $status, $expected"
+          }
+          refuse "DEV_AUTH_ENABLED=true" "DEV_AUTH_ENABLED must not be enabled when APP_ENV=production" \
+            -e DEV_AUTH_ENABLED=true
+          refuse "GOOGLE_OIDC_BASE_URL" "GOOGLE_OIDC_BASE_URL must not be set when APP_ENV=production" \
+            -e GOOGLE_OIDC_BASE_URL=https://idp.example/google
+          refuse "APPLE_OIDC_BASE_URL" "APPLE_OIDC_BASE_URL must not be set when APP_ENV=production" \
+            -e APPLE_OIDC_BASE_URL=https://idp.example/apple
+          refuse "Google with an http:// PUBLIC_BASE_URL" "PUBLIC_BASE_URL must be set to an https:// URL" \
+            -e GOOGLE_CLIENT_ID=id -e GOOGLE_CLIENT_SECRET=secret -e PUBLIC_BASE_URL=http://pets.example.com
 
       - name: Dump Docker Compose logs
         if: failure()

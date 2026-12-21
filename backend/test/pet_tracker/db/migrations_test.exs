@@ -296,7 +296,8 @@ defmodule PetTracker.DB.MigrationsTest do
              "005_polygon_safe_zones",
              "006_alert_deliveries_push_and_webhooks",
              "007_community_privacy_hardening",
-             "008_admin_roles_and_audit"
+             "008_admin_roles_and_audit",
+             "009_oauth_identities"
            ]
 
     for migration <- loaded do
@@ -311,7 +312,8 @@ defmodule PetTracker.DB.MigrationsTest do
       end
     end
 
-    [initial, drop_index, collar_protocol, owners, polygons, deliveries, privacy, admin] = loaded
+    [initial, drop_index, collar_protocol, owners, polygons, deliveries, privacy, admin, oauth] =
+      loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
     assert length(initial.statements) == 14
@@ -614,11 +616,61 @@ defmodule PetTracker.DB.MigrationsTest do
 
     assert audit_target_index ==
              "CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_target\n    ON admin_audit_logs (target_type, target_id, created_at DESC)"
+
+    # The optional password, the identities table and its owner index, the
+    # sign-in transactions table and its expiry index.
+    assert [relax_password, create_identities, identities_index, create_tx, tx_index] =
+             oauth.statements
+
+    assert relax_password ==
+             "ALTER TABLE owners\n    ALTER COLUMN password_hash DROP NOT NULL,\n" <>
+               "    DROP CONSTRAINT IF EXISTS owners_password_hash_check"
+
+    assert String.starts_with?(create_identities, "CREATE TABLE IF NOT EXISTS owner_identities (")
+
+    for fragment <- [
+          "id               UUID PRIMARY KEY DEFAULT gen_random_uuid()",
+          "owner_id         UUID NOT NULL REFERENCES owners (id) ON DELETE CASCADE",
+          "provider         TEXT NOT NULL CHECK (provider IN ('google', 'apple'))",
+          "provider_subject TEXT NOT NULL CHECK (char_length(provider_subject) BETWEEN 1 AND 255)",
+          "email            TEXT,",
+          "email_verified   BOOLEAN NOT NULL DEFAULT FALSE",
+          "created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+          "UNIQUE (provider, provider_subject)",
+          "UNIQUE (owner_id, provider)"
+        ] do
+      assert create_identities =~ fragment, fragment
+    end
+
+    assert identities_index ==
+             "CREATE INDEX IF NOT EXISTS idx_owner_identities_owner_id\n    ON owner_identities (owner_id)"
+
+    assert String.starts_with?(create_tx, "CREATE TABLE IF NOT EXISTS oauth_transactions (")
+
+    for fragment <- [
+          "state_hash    TEXT PRIMARY KEY CHECK (state_hash ~ '^[0-9a-f]{64}$')",
+          "provider      TEXT NOT NULL CHECK (provider IN ('google', 'apple'))",
+          "nonce         TEXT NOT NULL",
+          "code_verifier TEXT NOT NULL",
+          "return_to     TEXT NOT NULL CHECK (return_to IN ('/', '/admin'))",
+          "expires_at    TIMESTAMPTZ NOT NULL",
+          "created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()"
+        ] do
+      assert create_tx =~ fragment, fragment
+    end
+
+    # The return_to values the API accepts are exactly the ones the table allows.
+    for return_to <- PetTracker.OAuth.Pkce.return_to_values() do
+      assert create_tx =~ "'" <> return_to <> "'"
+    end
+
+    assert tx_index ==
+             "CREATE INDEX IF NOT EXISTS idx_oauth_transactions_expires_at\n    ON oauth_transactions (expires_at)"
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
-    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5]
+    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5]
   end
 
   test "load/1 of a missing directory" do

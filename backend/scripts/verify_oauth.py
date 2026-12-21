@@ -1,0 +1,1114 @@
+#!/usr/bin/env python3
+"""End-to-end check of Sign in with Google and Sign in with Apple.
+
+Runs a fake OpenID provider (http.server.ThreadingHTTPServer) that plays
+both Google (/google/{authorize,token,jwks}) and Apple
+(/apple/{authorize,token,jwks}), with real RS256 id_tokens signed by RSA
+keys generated here, and drives the API's sign-in flows against it the way
+a browser would (start, provider, callback, session cookie).
+
+Generate a throwaway Sign in with Apple key, then start the stack with the
+provider endpoints pointed at the fake provider (the client ids below are
+this script's defaults; it reads the same environment variables):
+
+    python3 scripts/verify_oauth.py --write-apple-key /tmp/apple-oauth.p8
+    export GOOGLE_CLIENT_ID=verify-oauth.apps.googleusercontent.com \\
+        GOOGLE_CLIENT_SECRET=verify-oauth-google-secret \\
+        APPLE_CLIENT_ID=com.example.pettracker.verify \\
+        APPLE_TEAM_ID=VRFYTEAM01 APPLE_KEY_ID=VRFYKEY001
+    APPLE_PRIVATE_KEY="$(base64 < /tmp/apple-oauth.p8 | tr -d '\\n')" \\
+    GOOGLE_OIDC_BASE_URL=http://host.docker.internal:19090/google \\
+    APPLE_OIDC_BASE_URL=http://host.docker.internal:19090/apple \\
+    ADMIN_EMAILS=ci-oauth-admin@example.com \\
+        docker compose up --build -d --wait
+    python3 scripts/verify_oauth.py --base-url http://localhost:8080 \\
+        --idp-host host.docker.internal --idp-port 19090 \\
+        --apple-private-key-file /tmp/apple-oauth.p8 \\
+        --admin-email ci-oauth-admin@example.com
+
+The API reaches the fake provider on the Docker host as host.docker.internal
+(docker-compose.yml maps it to the host gateway, on Linux too); the port is
+fixed (--idp-port) because the API needs the URL at startup. If the API's
+PUBLIC_BASE_URL is not --base-url (say, API_PORT maps another host port),
+pass it as --public-base-url.
+
+1. Routes. GET /api/v1/auth/providers lists ["google", "apple"]; other
+   methods are 405 with the right allow header; an unknown provider is 404;
+   a return_to other than / and /admin (https://evil.example,
+   //evil.example, /other) is 400. Every response is no-store.
+2. Google. /start redirects (302) to the provider with response_type=code,
+   the client id, the exact redirect_uri, scope "openid email profile",
+   256-bit state and nonce, an S256 PKCE challenge and
+   prompt=select_account, and sets pt_oauth_tx (HttpOnly, SameSite=Lax,
+   scoped to the callback path, 10 minutes) to SHA-256(state). The token
+   endpoint gets the client secret and a code_verifier matching the
+   challenge. The callback sets an HttpOnly pt_session cookie, clears
+   pt_oauth_tx and redirects (302) to /; GET /api/v1/auth/me shows the new
+   owner (role owner, the Google profile name). Signing in again reaches
+   the same owner.
+3. No password. POST /api/v1/auth/login for that Google-only account is 401
+   "Invalid email or password" (never 500).
+4. Verified-email linking. An Apple form_post callback (303) with the same
+   email (in another case, email_verified "true" as a string) signs in to
+   the same owner: no duplicate account. The Apple token request carries a
+   fresh ES256 client_secret whose signature (the --apple-private-key-file
+   key) and claims (iss team id, sub client id, aud issuer, 5-minute
+   lifetime) are checked. A second Apple identity for the same email is
+   refused with auth_error=account_conflict.
+5. Apple Private Relay. A new account with a @privaterelay.appleid.com email
+   and the first-login user JSON ("Lucía" "Gómez") is named "Lucía Gómez";
+   signing in again without user keeps the name and the owner. A relay
+   account without user is named "Pet Owner".
+6. Unverified email (email_verified false or "false"): redirected with
+   auth_error=unverified_email and no pt_session, whether the email
+   belongs to an existing owner (no takeover) or not (no account is
+   created, checked through the admin API).
+7. Replay, CSRF and tampering: a used state is auth_error=invalid_state
+   (Google and Apple); a Google callback without pt_oauth_tx, or with the
+   cookie of another sign-in, is invalid_state (and the real browser can
+   still finish); a Google state used on the Apple callback is
+   invalid_state; a wrong nonce, a tampered signature, a wrong audience or
+   an expired id_token is auth_error=provider_error; a cancelled sign-in
+   is auth_error=cancelled and keeps return_to.
+8. Key rotation. The provider switches to a second RSA key (new kid) and
+   drops the first: the API refreshes the JWK Set once on the unknown kid
+   and the sign-in succeeds (Google and Apple). Tokens naming a kid the
+   provider never published fail, and repeated ones cause no extra JWK Set
+   request (the forced refresh is rate-limited).
+9. ADMIN_EMAILS bootstrap. Signing in with --admin-email (listed in
+   ADMIN_EMAILS) and return_to=/admin redirects to /admin with an admin
+   account (GET /api/v1/admin/overview is 200); another email gets an
+   owner. (Runs right after 1: check 6 looks accounts up as this admin.)
+
+Forced JWK Set refreshes are rate-limited (one per provider per 10 s), so
+leave about 10 s between runs against the same API. Every other account is
+fresh per run. Uses only the Python 3 standard library (3.9+) and the
+sibling verify_deliveries.py (P-256 arithmetic). Exits 0 when every check
+passes and 1 on the first failure.
+"""
+
+import argparse
+import base64
+import hashlib
+import http.client
+import json
+import math
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from verify_deliveries import (  # noqa: E402
+    P256_G,
+    P256_N,
+    CheckFailed,
+    b64url_decode,
+    b64url_encode,
+    check,
+    es256_verify,
+    p256_encode,
+    p256_multiply,
+)
+
+DEFAULT_GOOGLE_CLIENT_ID = "verify-oauth.apps.googleusercontent.com"
+DEFAULT_GOOGLE_CLIENT_SECRET = "verify-oauth-google-secret"
+DEFAULT_APPLE_CLIENT_ID = "com.example.pettracker.verify"
+DEFAULT_APPLE_TEAM_ID = "VRFYTEAM01"
+DEFAULT_APPLE_KEY_ID = "VRFYKEY001"
+DEFAULT_ADMIN_EMAIL = "ci-oauth-admin@example.com"
+
+CALLBACK = {
+    "google": "/api/v1/auth/oauth/google/callback",
+    "apple": "/api/v1/auth/oauth/apple/callback",
+}
+TX_TTL_S = 600
+CLIENT_SECRET_TTL_S = 300
+REFRESH_INTERVAL_S = 10
+TOKEN_CHARS = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")
+HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
+SESSION_TOKEN = re.compile(r"\Apts_[0-9a-f]{64}\Z")
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def step(message):
+    log(f"==> {message}")
+
+
+def ok(message):
+    log(f"    ok  {message}")
+
+
+def sha256_hex(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def s256(verifier):
+    return b64url_encode(hashlib.sha256(verifier.encode()).digest())
+
+
+def jwt_parts(token):
+    header, claims, signature = token.split(".")
+    return (
+        json.loads(b64url_decode(header)),
+        json.loads(b64url_decode(claims)),
+        (header + "." + claims).encode(),
+        b64url_decode(signature),
+    )
+
+
+# RSA (RS256): key generation and PKCS #1 v1.5 signatures ------------------------------
+# Plain Python integers: a second or so per key, which is plenty here.
+
+SMALL_PRIMES = [n for n in range(3, 2000, 2) if all(n % d for d in range(3, int(n**0.5) + 1, 2))]
+SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def probable_prime(n, rounds=24):
+    for p in SMALL_PRIMES:
+        if n % p == 0:
+            return n == p
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        r += 1
+    for _ in range(rounds):
+        x = pow(secrets.randbelow(n - 3) + 2, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def random_prime(bits):
+    while True:
+        # The two top bits set, so a product of two has exactly 2 * bits bits.
+        candidate = secrets.randbits(bits) | (3 << (bits - 2)) | 1
+        if probable_prime(candidate):
+            return candidate
+
+
+class RsaKey:
+    """An RSA-2048 signing key of the fake provider, published as a JWK."""
+
+    def __init__(self, kid):
+        self.kid = kid
+        self.e = 65537
+        while True:
+            p, q = random_prime(1024), random_prime(1024)
+            phi = (p - 1) * (q - 1)
+            if p != q and math.gcd(self.e, phi) == 1:
+                break
+        self.n = p * q
+        self.d = pow(self.e, -1, phi)
+        self.size = (self.n.bit_length() + 7) // 8
+        probe = self.sign(b"self-test")
+        assert pow(int.from_bytes(probe, "big"), self.e, self.n).to_bytes(self.size, "big").endswith(
+            hashlib.sha256(b"self-test").digest()
+        )
+
+    def jwk(self):
+        return {
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": self.kid,
+            "n": b64url_encode(self.n.to_bytes(self.size, "big")),
+            "e": b64url_encode(self.e.to_bytes(3, "big")),
+        }
+
+    def sign(self, message):
+        digest_info = SHA256_DIGEST_INFO + hashlib.sha256(message).digest()
+        padded = b"\x00\x01" + b"\xff" * (self.size - len(digest_info) - 3) + b"\x00" + digest_info
+        return pow(int.from_bytes(padded, "big"), self.d, self.n).to_bytes(self.size, "big")
+
+
+def rs256_jwt(claims, key, kid=None):
+    header = {"alg": "RS256", "kid": kid or key.kid, "typ": "JWT"}
+    signing_input = b64url_encode(json.dumps(header).encode()) + "." + b64url_encode(json.dumps(claims).encode())
+    return signing_input + "." + b64url_encode(key.sign(signing_input.encode()))
+
+
+# P-256 keys in PEM (Sign in with Apple .p8) ---------------------------------------------
+
+OID_EC_PUBLIC_KEY = bytes.fromhex("06072a8648ce3d0201")
+OID_PRIME256V1 = bytes.fromhex("06082a8648ce3d030107")
+
+
+def der(tag, content):
+    length = len(content)
+    if length < 0x80:
+        encoded = bytes([length])
+    else:
+        raw = length.to_bytes((length.bit_length() + 7) // 8, "big")
+        encoded = bytes([0x80 | len(raw)]) + raw
+    return bytes([tag]) + encoded + content
+
+
+def der_items(data):
+    """The (tag, content) items of a DER sequence's content."""
+    items, index = [], 0
+    while index < len(data):
+        tag, length = data[index], data[index + 1]
+        index += 2
+        if length & 0x80:
+            count = length & 0x7F
+            length = int.from_bytes(data[index:index + count], "big")
+            index += count
+        items.append((tag, data[index:index + length]))
+        index += length
+    return items
+
+
+def p256_private_key_pem(scalar):
+    """A PKCS #8 PEM like Apple's .p8 files: an ECPrivateKey (RFC 5915) with
+    the public key, inside a PrivateKeyInfo naming the P-256 curve."""
+    public = p256_encode(p256_multiply(scalar, P256_G))
+    ec_private_key = der(
+        0x30,
+        der(0x02, b"\x01") + der(0x04, scalar.to_bytes(32, "big")) + der(0xA1, der(0x03, b"\x00" + public)),
+    )
+    algorithm = der(0x30, OID_EC_PUBLIC_KEY + OID_PRIME256V1)
+    info = der(0x30, der(0x02, b"\x00") + algorithm + der(0x04, ec_private_key))
+    body = base64.b64encode(info).decode()
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    return "-----BEGIN PRIVATE KEY-----\n" + "\n".join(lines) + "\n-----END PRIVATE KEY-----\n"
+
+
+def p256_scalar_from_pem(text):
+    """The private scalar of a P-256 PKCS #8 or SEC1 PEM (also accepted:
+    literal \\n escapes, or the PEM base64-encoded, like APPLE_PRIVATE_KEY)."""
+    text = text.strip()
+    if not text.startswith("-----BEGIN"):
+        text = base64.b64decode("".join(text.split())).decode().strip()
+    text = text.replace("\\r\\n", "\n").replace("\\n", "\n")
+    body = "".join(line for line in text.splitlines() if line and not line.startswith("-----"))
+    (tag, content), = der_items(base64.b64decode(body))
+    items = der_items(content)
+    if items[0] == (0x02, b"\x00"):  # PKCS #8: the ECPrivateKey is in an OCTET STRING.
+        check(OID_PRIME256V1 in items[1][1], "the Apple key is not a P-256 key")
+        (tag, content), = der_items(items[2][1])
+        items = der_items(content)
+    check(items[0] == (0x02, b"\x01") and items[1][0] == 0x04, "unrecognised EC private key")
+    return int.from_bytes(items[1][1], "big")
+
+
+# The fake OpenID provider -------------------------------------------------------------
+
+
+class Identity:
+    """Who signs in at the fake provider next, and how the id_token is made.
+
+    `claims` override or add id_token claims (None removes one); `kid`
+    names another key id in the header; `tamper` corrupts the signature;
+    `error` makes the provider answer the authorization with that error
+    instead of a code."""
+
+    def __init__(self, sub, email, email_verified, claims=None, kid=None, tamper=False, error=None):
+        self.sub = sub
+        self.email = email
+        self.email_verified = email_verified
+        self.claims = claims or {}
+        self.kid = kid
+        self.tamper = tamper
+        self.error = error
+
+
+class Provider:
+    """The state of one fake provider (google or apple)."""
+
+    def __init__(self, name, issuer, client_id, key):
+        self.name = name
+        self.issuer = issuer
+        self.client_id = client_id
+        self.signing_key = key
+        self.published = [key]
+        self.queue = []
+        self.jwks_requests = 0
+        # Token requests that passed every check, and why others failed.
+        self.token_grants = []
+        self.token_failures = []
+
+
+class FakeIdp:
+    def __init__(self, bind, port, host, args, apple_public_point, first_key):
+        origin = f"http://{host}:{port}"
+        self.local_origin = f"http://127.0.0.1:{port}"
+        self.origin = origin
+        self.google_secret = args.google_client_secret
+        self.apple_team_id = args.apple_team_id
+        self.apple_key_id = args.apple_key_id
+        self.apple_public_point = apple_public_point
+        self.providers = {
+            "google": Provider("google", origin + "/google", args.google_client_id, first_key),
+            "apple": Provider("apple", origin + "/apple", args.apple_client_id, first_key),
+        }
+        self.codes = {}
+        self.lock = threading.Lock()
+        idp = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                idp.handle(self, "GET")
+
+            def do_POST(self):
+                idp.handle(self, "POST")
+
+        ThreadingHTTPServer.request_queue_size = 64
+        self.server = ThreadingHTTPServer((bind, port), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def enqueue(self, provider, identity):
+        with self.lock:
+            self.providers[provider].queue.append(identity)
+
+    def rotate(self, provider, key):
+        with self.lock:
+            self.providers[provider].signing_key = key
+            self.providers[provider].published = [key]
+
+    # Requests ----------------------------------------------------------------
+
+    def handle(self, request, method):
+        path, _, query = request.path.partition("?")
+        parts = path.strip("/").split("/")
+        if len(parts) != 2 or parts[0] not in self.providers:
+            return self.reply(request, 404, {"error": "not_found"})
+        provider, endpoint = self.providers[parts[0]], parts[1]
+        try:
+            if method == "GET" and endpoint == "jwks":
+                with self.lock:
+                    provider.jwks_requests += 1
+                    keys = [key.jwk() for key in provider.published]
+                return self.reply(request, 200, {"keys": keys}, [("Cache-Control", "public, max-age=3600")])
+            if method == "GET" and endpoint == "authorize":
+                return self.authorize(request, provider, dict(urllib.parse.parse_qsl(query, keep_blank_values=True)))
+            if method == "POST" and endpoint == "token":
+                length = int(request.headers.get("Content-Length") or 0)
+                body = request.rfile.read(length).decode()
+                return self.token(request, provider, request.headers.get("Content-Type", ""), body)
+        except Exception as error:  # noqa: BLE001 - report, never hang the API
+            with self.lock:
+                provider.token_failures.append(f"{endpoint}: {error!r}")
+            return self.reply(request, 500, {"error": "server_error"})
+        return self.reply(request, 404, {"error": "not_found"})
+
+    def authorize(self, request, provider, params):
+        """The user signs in at the provider: a code bound to the request's
+        client, redirect URI, PKCE challenge and nonce."""
+        with self.lock:
+            identity = provider.queue.pop(0) if provider.queue else None
+        if identity is None:
+            return self.reply(request, 400, {"error": "no identity queued"})
+        redirect_uri, state = params.get("redirect_uri", ""), params.get("state", "")
+        if identity.error:
+            result = {"error": identity.error, "state": state}
+        else:
+            code = secrets.token_urlsafe(24)
+            with self.lock:
+                self.codes[code] = {
+                    "provider": provider.name,
+                    "client_id": params.get("client_id"),
+                    "redirect_uri": redirect_uri,
+                    "challenge": params.get("code_challenge"),
+                    "nonce": params.get("nonce"),
+                    "identity": identity,
+                }
+            result = {"code": code, "state": state}
+        if provider.name == "google":
+            location = redirect_uri + "?" + urllib.parse.urlencode(result)
+            return self.reply(request, 302, None, [("Location", location)])
+        # Apple answers with a page that auto-posts these fields to the
+        # redirect_uri (response_mode=form_post); the script posts them.
+        return self.reply(request, 200, {"redirect_uri": redirect_uri, "form": result})
+
+    def token(self, request, provider, content_type, body):
+        fields = dict(urllib.parse.parse_qsl(body, keep_blank_values=True))
+        problems = []
+        if not content_type.startswith("application/x-www-form-urlencoded"):
+            problems.append(f"content-type {content_type!r}")
+        with self.lock:
+            grant = self.codes.pop(fields.get("code", ""), None)
+        if grant is None:
+            problems.append("unknown or reused code")
+        else:
+            if grant["provider"] != provider.name:
+                problems.append("code of another provider")
+            if fields.get("grant_type") != "authorization_code":
+                problems.append(f"grant_type {fields.get('grant_type')!r}")
+            if fields.get("client_id") != provider.client_id or grant["client_id"] != provider.client_id:
+                problems.append("client_id mismatch")
+            if fields.get("redirect_uri") != grant["redirect_uri"]:
+                problems.append("redirect_uri differs from the authorization request")
+            if s256(fields.get("code_verifier", "")) != grant["challenge"]:
+                problems.append("code_verifier does not match the S256 challenge")
+        problems += self.client_authentication(provider, fields.get("client_secret", ""))
+        if problems:
+            with self.lock:
+                provider.token_failures.append("; ".join(problems))
+            return self.reply(request, 400, {"error": "invalid_grant", "error_description": "; ".join(problems)})
+        id_token = self.id_token(provider, grant)
+        with self.lock:
+            provider.token_grants.append(grant["identity"].sub)
+        return self.reply(
+            request,
+            200,
+            {"access_token": secrets.token_urlsafe(16), "token_type": "Bearer", "expires_in": 3600, "id_token": id_token},
+        )
+
+    def client_authentication(self, provider, client_secret):
+        if provider.name == "google":
+            return [] if client_secret == self.google_secret else ["wrong Google client_secret"]
+        # Apple: an ES256 JWT signed with the Sign in with Apple key.
+        try:
+            header, claims, signing_input, signature = jwt_parts(client_secret)
+        except (ValueError, TypeError) as error:
+            return [f"client_secret is not a JWT: {error}"]
+        problems = []
+        if header != {"alg": "ES256", "kid": self.apple_key_id}:
+            problems.append(f"client_secret header {header}")
+        if not es256_verify(signing_input, signature, self.apple_public_point):
+            problems.append("client_secret signature does not verify with the Apple key")
+        now = int(time.time())
+        expected = {"iss": self.apple_team_id, "sub": provider.client_id, "aud": provider.issuer}
+        for name, value in expected.items():
+            if claims.get(name) != value:
+                problems.append(f"client_secret {name} {claims.get(name)!r}, expected {value!r}")
+        iat, exp = claims.get("iat"), claims.get("exp")
+        if not isinstance(iat, int) or abs(iat - now) > 60:
+            problems.append(f"client_secret iat {iat!r} is not now")
+        elif exp != iat + CLIENT_SECRET_TTL_S:
+            problems.append(f"client_secret exp {exp!r} is not iat + {CLIENT_SECRET_TTL_S}")
+        return problems
+
+    def id_token(self, provider, grant):
+        identity = grant["identity"]
+        now = int(time.time())
+        claims = {
+            "iss": provider.issuer,
+            "aud": provider.client_id,
+            "sub": identity.sub,
+            "iat": now,
+            "exp": now + 3600,
+            "nonce": grant["nonce"],
+            "email": identity.email,
+            "email_verified": identity.email_verified,
+        }
+        if provider.name == "google":
+            claims["azp"] = provider.client_id
+        else:
+            claims["nonce_supported"] = True
+            if identity.email and identity.email.endswith("@privaterelay.appleid.com"):
+                claims["is_private_email"] = "true"
+        for name, value in identity.claims.items():
+            if value is None:
+                claims.pop(name, None)
+            else:
+                claims[name] = value
+        token = rs256_jwt(claims, provider.signing_key, identity.kid)
+        if identity.tamper:
+            head, payload, signature = token.split(".")
+            raw = bytearray(b64url_decode(signature))
+            raw[-1] ^= 0x01
+            token = ".".join([head, payload, b64url_encode(bytes(raw))])
+        return token
+
+    @staticmethod
+    def reply(request, status, payload, headers=()):
+        body = b"" if payload is None else json.dumps(payload).encode()
+        request.send_response(status)
+        for name, value in headers:
+            request.send_header(name, value)
+        if payload is not None:
+            request.send_header("Content-Type", "application/json")
+        request.send_header("Content-Length", str(len(body)))
+        request.send_header("Connection", "close")
+        request.end_headers()
+        request.wfile.write(body)
+
+
+# HTTP to the API (no redirects followed, raw Set-Cookie) ---------------------------------
+
+
+class Response:
+    def __init__(self, status, headers, body):
+        self.status = status
+        self.headers = headers
+        self.body = body
+
+    def header(self, name):
+        values = self.all(name)
+        return values[0] if values else None
+
+    def all(self, name):
+        return [value for key, value in self.headers if key.lower() == name.lower()]
+
+    def json(self):
+        return json.loads(self.body)
+
+    def cookies(self):
+        """name -> the whole Set-Cookie value."""
+        return {value.split("=", 1)[0]: value for value in self.all("Set-Cookie")}
+
+    def session_token(self):
+        cookie = self.cookies().get("pt_session")
+        if not cookie:
+            return None
+        return cookie.split(";", 1)[0].split("=", 1)[1]
+
+
+def http_request(origin, method, path, headers=None, body=None):
+    parts = urllib.parse.urlsplit(origin)
+    connection = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=30)
+    try:
+        connection.request(method, path, body=body, headers=dict(headers or {}))
+        response = connection.getresponse()
+        return Response(response.status, response.getheaders(), response.read())
+    finally:
+        connection.close()
+
+
+# Sign-in flows --------------------------------------------------------------------------
+
+
+class Run:
+    def __init__(self, args, idp):
+        self.args = args
+        self.idp = idp
+        self.base_url = args.base_url.rstrip("/")
+        self.public_base_url = (args.public_base_url or args.base_url).rstrip("/")
+        self.run_id = secrets.token_hex(4)
+        # When each provider may last have forced a JWK Set refresh.
+        self.first_sign_in = {}
+
+    def api(self, method, path, headers=None, body=None):
+        return http_request(self.base_url, method, path, headers, body)
+
+    def start(self, provider, return_to=None):
+        """GET /start: the authorization request and the pt_oauth_tx cookie."""
+        path = f"/api/v1/auth/oauth/{provider}/start"
+        if return_to is not None:
+            path += "?return_to=" + urllib.parse.quote(return_to, safe="")
+        response = self.api("GET", path)
+        check(response.status == 302, f"GET {path}: expected 302, got {response.status} {response.body[:200]!r}")
+        check(response.header("Cache-Control") == "no-store", f"GET {path}: the redirect must be no-store")
+        location = response.header("Location")
+        issuer = self.idp.providers[provider].issuer
+        check(location.startswith(issuer + "/authorize?"), f"{provider} start redirected to {location}")
+        params = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(location).query))
+        cookie = response.cookies().get("pt_oauth_tx")
+        return {"provider": provider, "location": location, "params": params, "cookie": cookie}
+
+    def authorize(self, started, identity):
+        """The browser at the provider: returns the callback request."""
+        self.idp.enqueue(started["provider"], identity)
+        local = started["location"].replace(self.idp.origin, self.idp.local_origin, 1)
+        parts = urllib.parse.urlsplit(local)
+        response = http_request(self.idp.local_origin, "GET", parts.path + "?" + parts.query)
+        if started["provider"] == "google":
+            check(response.status == 302, f"fake Google authorize: {response.status} {response.body!r}")
+            return response.header("Location")
+        check(response.status == 200, f"fake Apple authorize: {response.status} {response.body!r}")
+        return response.json()
+
+    def callback(self, provider, returned, cookie="auto", user=None, started=None):
+        """Deliver the provider's answer to the API's callback, with the
+        sign-in's pt_oauth_tx cookie (cookie="auto"), another one, or none."""
+        if cookie == "auto":
+            cookie = cookie_pair(started["cookie"]) if started and started["cookie"] else None
+        headers = {"Cookie": cookie} if cookie else {}
+        if provider == "google":
+            parts = urllib.parse.urlsplit(returned)
+            check(
+                returned.startswith(self.public_base_url + CALLBACK["google"] + "?"),
+                f"Google returned to {returned}, not the redirect_uri",
+            )
+            return self.api("GET", parts.path + "?" + parts.query, headers)
+        check(returned["redirect_uri"] == self.public_base_url + CALLBACK["apple"], f"Apple redirect_uri {returned}")
+        form = dict(returned["form"])
+        if user is not None:
+            form["user"] = user
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+        # Apple's form_post is a cross-site POST: the Origin is Apple's.
+        headers["Origin"] = "https://appleid.apple.com"
+        return self.api("POST", CALLBACK["apple"], headers, urllib.parse.urlencode(form))
+
+    def sign_in(self, provider, identity, return_to=None, user=None):
+        started = self.start(provider, return_to)
+        returned = self.authorize(started, identity)
+        response = self.callback(provider, returned, user=user, started=started)
+        self.first_sign_in.setdefault(provider, time.monotonic())
+        return response, started, returned
+
+    def expect_signed_in(self, label, response, provider, return_to="/"):
+        status = 302 if provider == "google" else 303
+        check(
+            response.status == status and response.header("Location") == return_to,
+            f"{label}: expected {status} to {return_to}, got {response.status} to {response.header('Location')} "
+            f"(failures at the provider: {self.idp.providers[provider].token_failures})",
+        )
+        check(response.header("Cache-Control") == "no-store", f"{label}: the callback must be no-store")
+        token = response.session_token()
+        check(token is not None and SESSION_TOKEN.match(token), f"{label}: no pt_session cookie set")
+        cookie = response.cookies()["pt_session"]
+        for attribute in ("HttpOnly", "SameSite=Lax", "Path=/", "Max-Age=604800"):
+            check(attribute in cookie.split("; "), f"{label}: pt_session cookie lacks {attribute}: {cookie}")
+        return token
+
+    def expect_auth_error(self, label, response, provider, code, return_to="/"):
+        status = 302 if provider == "google" else 303
+        expected = f"{return_to}?auth_error={code}"
+        check(
+            response.status == status and response.header("Location") == expected,
+            f"{label}: expected {status} to {expected}, got {response.status} to {response.header('Location')}",
+        )
+        check(response.session_token() is None, f"{label}: a failed sign-in must not set pt_session")
+        check(response.header("Cache-Control") == "no-store", f"{label}: the callback must be no-store")
+
+    def me(self, token):
+        response = self.api("GET", "/api/v1/auth/me", {"Authorization": "Bearer " + token})
+        check(response.status == 200, f"GET /api/v1/auth/me: expected 200, got {response.status}")
+        return response.json()["owner"]
+
+    def email(self, label):
+        return f"oauth-{label}-{self.run_id}@example.com"
+
+    def sub(self, label):
+        return f"{label}-{self.run_id}-{secrets.token_hex(6)}"
+
+
+def cookie_pair(set_cookie):
+    return set_cookie.split(";", 1)[0]
+
+
+# Scenarios ----------------------------------------------------------------------------
+
+
+def check_routes(run):
+    step("1. Routes, provider list, 404 and 405, return_to allowlist")
+    response = run.api("GET", "/api/v1/auth/providers")
+    check(response.status == 200, f"GET /api/v1/auth/providers: {response.status}")
+    payload = response.json()
+    check(payload.get("providers") == ["google", "apple"], f"providers: {payload}")
+    check(set(payload) == {"providers", "demo_mode", "dev_auth_enabled"}, f"providers payload: {payload}")
+    check(response.header("Cache-Control") == "no-store", "GET /api/v1/auth/providers must be no-store")
+    ok(f"GET /api/v1/auth/providers -> {json.dumps(payload)}")
+
+    for method, path, allow in [
+        ("POST", "/api/v1/auth/providers", "GET"),
+        ("POST", "/api/v1/auth/oauth/google/start", "GET"),
+        ("POST", CALLBACK["google"], "GET"),
+        ("GET", CALLBACK["apple"], "POST"),
+        ("DELETE", CALLBACK["apple"], "POST"),
+    ]:
+        response = run.api(method, path)
+        check(
+            response.status == 405 and response.header("Allow") == allow
+            and response.header("Cache-Control") == "no-store",
+            f"{method} {path}: expected 405 allow {allow} no-store, got {response.status} {response.headers}",
+        )
+    ok("other methods are 405 with the right allow header, no-store")
+
+    response = run.api("GET", "/api/v1/auth/oauth/github/start")
+    check(
+        response.status == 404 and response.json() == {"error": "OAuth provider is not configured"},
+        f"unknown provider: {response.status} {response.body!r}",
+    )
+    ok("an unknown provider is 404")
+
+    for return_to in ["https://evil.example", "//evil.example", "/other", "/admin/../x"]:
+        path = "/api/v1/auth/oauth/google/start?return_to=" + urllib.parse.quote(return_to, safe="")
+        response = run.api("GET", path)
+        check(
+            response.status == 400 and response.json() == {"error": "return_to must be / or /admin"},
+            f"return_to={return_to}: expected 400, got {response.status} {response.body!r}",
+        )
+        check(response.header("Location") is None and not response.all("Set-Cookie"), f"return_to={return_to}")
+    ok("return_to=https://evil.example, //evil.example, /other ... -> 400, no redirect")
+
+
+def check_google(run):
+    step("2. Google: PKCE + state + nonce, new account, session cookie")
+    started = run.start("google")
+    params = started["params"]
+    expected = {
+        "response_type": "code",
+        "client_id": run.args.google_client_id,
+        "redirect_uri": run.public_base_url + CALLBACK["google"],
+        "scope": "openid email profile",
+        "code_challenge_method": "S256",
+        "prompt": "select_account",
+    }
+    for name, value in expected.items():
+        check(params.get(name) == value, f"Google authorization {name}={params.get(name)!r}, expected {value!r}")
+    for name in ("state", "nonce", "code_challenge"):
+        check(TOKEN_CHARS.match(params.get(name, "")), f"Google authorization {name} is not 256-bit base64url")
+    check("code_verifier" not in params, "the PKCE verifier must never leave the server")
+    cookie = started["cookie"]
+    check(cookie is not None, "GET /start (google) must set pt_oauth_tx")
+    attributes = cookie.split("; ")
+    check(attributes[0] == "pt_oauth_tx=" + sha256_hex(params["state"]), f"pt_oauth_tx is not SHA-256(state): {cookie}")
+    for attribute in ("HttpOnly", "SameSite=Lax", "Path=" + CALLBACK["google"], f"Max-Age={TX_TTL_S}"):
+        check(attribute in attributes, f"pt_oauth_tx lacks {attribute}: {cookie}")
+    ok("302 to the provider: client_id, exact redirect_uri, scopes, S256 challenge, select_account")
+    ok("pt_oauth_tx = SHA-256(state); HttpOnly; SameSite=Lax; callback path; Max-Age=600")
+
+    run.google_email = run.email("google")
+    run.google_sub = run.sub("google")
+    identity = Identity(run.google_sub, run.google_email, True, {"name": "Gina Google"})
+    returned = run.authorize(started, identity)
+    response = run.callback("google", returned, started=started)
+    run.first_sign_in.setdefault("google", time.monotonic())
+    token = run.expect_signed_in("Google sign-in", response, "google")
+    cleared = response.cookies().get("pt_oauth_tx", "")
+    check("Max-Age=0" in cleared.split("; "), f"the callback must clear pt_oauth_tx: {cleared!r}")
+    provider = run.idp.providers["google"]
+    check(provider.token_failures == [], f"token endpoint failures: {provider.token_failures}")
+    check(run.google_sub in provider.token_grants, "the API never redeemed the code")
+    ok("token request: client secret, same redirect_uri, code_verifier matches the challenge")
+
+    owner = run.me(token)
+    check(owner["email"] == run.google_email and owner["role"] == "owner", f"/auth/me: {owner}")
+    check(owner["display_name"] == "Gina Google", f"display name from the Google profile: {owner}")
+    run.google_owner_id = owner["id"]
+    ok(f"302 to /, pt_session set, pt_oauth_tx cleared; new owner {owner['id']} (role owner)")
+
+    # The session cookie itself authenticates too.
+    response = run.api("GET", "/api/v1/auth/me", {"Cookie": "pt_session=" + token})
+    check(response.status == 200 and response.json()["owner"]["id"] == run.google_owner_id, "cookie session")
+
+    response, _, _ = run.sign_in("google", Identity(run.google_sub, run.google_email, True))
+    again = run.me(run.expect_signed_in("Google sign-in again", response, "google"))
+    check(again["id"] == run.google_owner_id, f"a second sign-in must reach the same owner: {again}")
+    ok("signing in again reaches the same owner")
+
+
+def check_no_password(run):
+    step("3. A Google-only account has no password")
+    for password in ["correct horse battery staple", "x" * 8]:
+        response = run.api(
+            "POST",
+            "/api/v1/auth/login",
+            {"Content-Type": "application/json"},
+            json.dumps({"email": run.google_email, "password": password}),
+        )
+        check(
+            response.status == 401 and response.json() == {"error": "Invalid email or password"},
+            f"password login of an OAuth-only account: expected 401, got {response.status} {response.body!r}",
+        )
+    ok("POST /api/v1/auth/login -> 401 Invalid email or password (no 500)")
+
+
+def check_apple_linking(run):
+    step("4. Apple: verified email links to the existing Google owner")
+    started = run.start("apple")
+    params = started["params"]
+    expected = {
+        "response_type": "code",
+        "response_mode": "form_post",
+        "client_id": run.args.apple_client_id,
+        "redirect_uri": run.public_base_url + CALLBACK["apple"],
+        "scope": "name email",
+        "code_challenge_method": "S256",
+    }
+    for name, value in expected.items():
+        check(params.get(name) == value, f"Apple authorization {name}={params.get(name)!r}, expected {value!r}")
+    check(TOKEN_CHARS.match(params.get("nonce", "")) and TOKEN_CHARS.match(params.get("state", "")), "Apple state/nonce")
+    check(started["cookie"] is None, "without COOKIE_SECURE no SameSite=None pt_oauth_tx cookie is set")
+    ok("302 to Apple: response_mode=form_post, scope name email, S256 challenge")
+
+    run.apple_link_sub = "001234." + secrets.token_hex(16) + ".1234"
+    shouted = run.google_email.upper()
+    identity = Identity(run.apple_link_sub, shouted, "true")
+    returned = run.authorize(started, identity)
+    grants_before = len(run.idp.providers["apple"].token_grants)
+    response = run.callback("apple", returned, started=started)
+    run.first_sign_in.setdefault("apple", time.monotonic())
+    token = run.expect_signed_in("Apple sign-in (link)", response, "apple")
+    owner = run.me(token)
+    check(owner["id"] == run.google_owner_id, f"Apple must link to the Google owner, got {owner}")
+    check(owner["email"] == run.google_email, f"the account email is unchanged: {owner}")
+    apple = run.idp.providers["apple"]
+    check(apple.token_failures == [], f"Apple token endpoint failures: {apple.token_failures}")
+    check(len(apple.token_grants) == grants_before + 1, "the Apple code was not redeemed")
+    ok("303 to /; email_verified \"true\" + same email (any case) -> same owner, no duplicate")
+    ok("Apple client_secret: ES256 signature, kid, iss/sub/aud and 5-minute lifetime verified")
+
+    response, _, _ = run.sign_in("apple", Identity(run.apple_link_sub, run.google_email, "true"))
+    check(run.me(run.expect_signed_in("Apple again", response, "apple"))["id"] == run.google_owner_id, "Apple again")
+
+    response, _, _ = run.sign_in("apple", Identity("001234." + secrets.token_hex(16) + ".9999", run.google_email, "true"))
+    run.expect_auth_error("second Apple identity", response, "apple", "account_conflict")
+    ok("another Apple identity with the same email -> auth_error=account_conflict")
+
+
+def check_private_relay(run):
+    step("5. Apple Private Relay, first-login name")
+    relay = secrets.token_hex(5) + "@privaterelay.appleid.com"
+    run.relay_sub = "001234." + secrets.token_hex(16) + ".0001"
+    run.relay_identity = (run.relay_sub, relay)
+    user = json.dumps({"name": {"firstName": "Lucía", "lastName": "Gómez"}, "email": relay}, ensure_ascii=False)
+    response, _, _ = run.sign_in("apple", Identity(run.relay_sub, relay, "true"), user=user)
+    owner = run.me(run.expect_signed_in("Apple relay sign-in", response, "apple"))
+    check(owner["email"] == relay and owner["display_name"] == "Lucía Gómez", f"relay owner: {owner}")
+    check(owner["id"] != run.google_owner_id and owner["role"] == "owner", f"relay owner: {owner}")
+    run.relay_owner_id = owner["id"]
+    ok(f"new owner {owner['id']}: {relay}, display_name 'Lucía Gómez'")
+
+    response, _, _ = run.sign_in("apple", Identity(run.relay_sub, relay, "true"))
+    again = run.me(run.expect_signed_in("Apple relay again", response, "apple"))
+    check(again["id"] == run.relay_owner_id and again["display_name"] == "Lucía Gómez", f"relay again: {again}")
+    ok("signing in again without user: same owner, name kept")
+
+    anonymous = secrets.token_hex(5) + "@privaterelay.appleid.com"
+    response, _, _ = run.sign_in("apple", Identity("001234." + secrets.token_hex(16) + ".0002", anonymous, True))
+    owner = run.me(run.expect_signed_in("Apple relay without a name", response, "apple"))
+    check(owner["display_name"] == "Pet Owner", f"a relay account without a name: {owner}")
+    ok("a relay account without user JSON is named 'Pet Owner' (never the random local part)")
+
+
+def owners_matching(run, email):
+    response = run.api("GET", "/api/v1/admin/owners?q=" + urllib.parse.quote(email), {"Authorization": "Bearer " + run.admin_token})
+    check(response.status == 200, f"GET /api/v1/admin/owners: {response.status}")
+    return response.json()["total"]
+
+
+def check_unverified(run):
+    step("6. Unverified emails never create or take over accounts")
+    for provider, verified in [("google", False), ("apple", "false")]:
+        response, _, _ = run.sign_in(provider, Identity(run.sub("takeover"), run.google_email, verified))
+        run.expect_auth_error(f"{provider} unverified takeover", response, provider, "unverified_email")
+    ok("email_verified false / \"false\" with an existing owner's email -> unverified_email, no session")
+
+    for provider, verified in [("google", False), ("apple", "false"), ("google", None)]:
+        email = run.email(f"unverified-{provider}-{secrets.token_hex(2)}")
+        claims = {"email_verified": None} if verified is None else {}
+        response, _, _ = run.sign_in(provider, Identity(run.sub("unverified"), email, verified, claims))
+        run.expect_auth_error(f"{provider} unverified new", response, provider, "unverified_email")
+        check(owners_matching(run, email) == 0, f"an account was created for the unverified {email}")
+    ok("unverified (or missing email_verified) new emails -> unverified_email, no account created")
+
+    response, _, _ = run.sign_in("google", Identity(run.sub("noemail"), None, True, {"email": None}))
+    run.expect_auth_error("no email", response, "google", "unverified_email")
+    ok("an id_token without email -> unverified_email")
+
+
+def check_replay_and_tampering(run):
+    step("7. Replay, CSRF and tampering")
+    # A used state (Google).
+    started = run.start("google")
+    returned = run.authorize(started, Identity(run.google_sub, run.google_email, True))
+    run.expect_signed_in("Google", run.callback("google", returned, started=started), "google")
+    run.expect_auth_error("replayed Google state", run.callback("google", returned, started=started), "google", "invalid_state")
+    ok("replaying a used Google callback -> invalid_state")
+
+    # A used state (Apple).
+    started = run.start("apple")
+    returned = run.authorize(started, Identity(run.relay_sub, run.relay_identity[1], "true"))
+    run.expect_signed_in("Apple", run.callback("apple", returned, started=started), "apple")
+    run.expect_auth_error("replayed Apple state", run.callback("apple", returned, started=started), "apple", "invalid_state")
+    ok("replaying a used Apple form_post -> invalid_state")
+
+    # No cookie, someone else's cookie; the real browser still finishes.
+    started = run.start("google", "/admin")
+    other = run.start("google")
+    returned = run.authorize(started, Identity(run.google_sub, run.google_email, True))
+    run.expect_auth_error("no pt_oauth_tx", run.callback("google", returned, cookie=None), "google", "invalid_state")
+    run.expect_auth_error(
+        "another sign-in's pt_oauth_tx",
+        run.callback("google", returned, cookie=cookie_pair(other["cookie"])),
+        "google",
+        "invalid_state",
+    )
+    run.expect_signed_in(
+        "Google with its own cookie", run.callback("google", returned, started=started), "google", "/admin"
+    )
+    ok("Google callback without pt_oauth_tx / with another sign-in's -> invalid_state; the owner's browser finishes")
+
+    # A Google state on the Apple callback.
+    started = run.start("google")
+    response = run.api(
+        "POST",
+        CALLBACK["apple"],
+        {"Content-Type": "application/x-www-form-urlencoded"},
+        urllib.parse.urlencode({"state": started["params"]["state"], "code": "x"}),
+    )
+    run.expect_auth_error("Google state at Apple", response, "apple", "invalid_state")
+    ok("a Google state posted to the Apple callback -> invalid_state")
+
+    for label, identity in [
+        ("wrong nonce", Identity(run.google_sub, run.google_email, True, {"nonce": "not-the-nonce"})),
+        ("tampered signature", Identity(run.google_sub, run.google_email, True, tamper=True)),
+        ("wrong audience", Identity(run.google_sub, run.google_email, True, {"aud": "someone-else"})),
+        ("wrong issuer", Identity(run.google_sub, run.google_email, True, {"iss": "https://accounts.google.com"})),
+        ("expired", Identity(run.google_sub, run.google_email, True, {"exp": int(time.time()) - 600})),
+        ("issued in the future", Identity(run.google_sub, run.google_email, True, {"iat": int(time.time()) + 600})),
+    ]:
+        response, _, _ = run.sign_in("google", identity)
+        run.expect_auth_error(label, response, "google", "provider_error")
+    response, _, _ = run.sign_in("apple", Identity(run.relay_sub, run.relay_identity[1], "true", tamper=True))
+    run.expect_auth_error("Apple tampered", response, "apple", "provider_error")
+    ok("wrong nonce / tampered signature / wrong aud or iss / expired / future iat -> provider_error")
+
+    response, _, _ = run.sign_in("google", Identity(run.google_sub, run.google_email, True, error="access_denied"), "/admin")
+    run.expect_auth_error("cancelled", response, "google", "cancelled", "/admin")
+    response, _, _ = run.sign_in("apple", Identity(run.relay_sub, None, "true", error="user_cancelled_authorize"))
+    run.expect_auth_error("Apple cancelled", response, "apple", "cancelled")
+    ok("cancelling at the provider -> auth_error=cancelled, return_to kept")
+
+
+def check_key_rotation(run):
+    step("8. JWK Set key rotation")
+    # Forced refreshes are rate-limited: give this run's first sign-ins (which
+    # may have forced one, after an earlier run's keys) time to age out.
+    for provider in ("google", "apple"):
+        wait = run.first_sign_in[provider] + REFRESH_INTERVAL_S + 1 - time.monotonic()
+        if wait > 0:
+            log(f"    ..  waiting {wait:.1f} s for the {provider} JWK Set refresh budget")
+            time.sleep(wait)
+
+    new_key = RsaKey("verify-oauth-rotated-" + secrets.token_hex(4))
+    for provider, identity, label in [
+        ("google", Identity(run.google_sub, run.google_email, True), "google"),
+        ("apple", Identity(run.relay_sub, run.relay_identity[1], "true"), "apple"),
+    ]:
+        state = run.idp.providers[provider]
+        run.idp.rotate(provider, new_key)
+        before = state.jwks_requests
+        response, _, _ = run.sign_in(provider, identity)
+        owner = run.me(run.expect_signed_in(f"{label} after rotation", response, provider))
+        expected_owner = run.google_owner_id if provider == "google" else run.relay_owner_id
+        check(owner["id"] == expected_owner, f"{label} after rotation reached {owner}")
+        check(state.jwks_requests == before + 1, f"{label}: expected one JWK Set fetch, got {state.jwks_requests - before}")
+        ok(f"{label}: new kid {new_key.kid}, old key gone -> one JWK Set refresh, signed in")
+
+    # A kid nobody published: refused; repeated, no further JWK Set requests.
+    state = run.idp.providers["google"]
+    for attempt in range(3):
+        before = state.jwks_requests
+        response, _, _ = run.sign_in("google", Identity(run.google_sub, run.google_email, True, kid="never-published"))
+        run.expect_auth_error("unpublished kid", response, "google", "provider_error")
+        if attempt > 0:
+            check(state.jwks_requests == before, "forced JWK Set refreshes must be rate-limited")
+    ok("an unpublished kid -> provider_error; repeated attempts fetch nothing (rate-limited)")
+
+
+def check_admin_bootstrap(run):
+    step("9. ADMIN_EMAILS bootstrap through Google sign-in")
+    email = run.args.admin_email.strip().lower()
+    # A stable subject, so re-runs sign in to the same identity.
+    sub = "verify-oauth-admin-" + hashlib.sha256(email.encode()).hexdigest()[:20]
+    response, _, _ = run.sign_in("google", Identity(sub, email, True, {"name": "OAuth Admin"}), "/admin")
+    run.admin_token = run.expect_signed_in("admin sign-in", response, "google", "/admin")
+    owner = run.me(run.admin_token)
+    check(owner["email"] == email and owner["role"] == "admin", f"{email} must be an admin: {owner}")
+    overview = run.api("GET", "/api/v1/admin/overview", {"Authorization": "Bearer " + run.admin_token})
+    check(overview.status == 200, f"GET /api/v1/admin/overview as the OAuth admin: {overview.status}")
+    ok(f"{email} (in ADMIN_EMAILS) -> 302 to /admin, role admin, /api/v1/admin/overview 200")
+
+    response, _, _ = run.sign_in("google", Identity(run.sub("plain"), run.email("plain"), True))
+    check(run.me(run.expect_signed_in("plain", response, "google"))["role"] == "owner", "a non-listed email")
+    ok("an email not in ADMIN_EMAILS -> role owner")
+
+
+def scenarios(run):
+    health = run.api("GET", "/health")
+    check(health.status == 200, f"GET /health: {health.status}")
+    log(
+        f"Fake OpenID provider on {run.args.idp_bind}:{run.args.idp_port}, reached by the API at {run.idp.origin}; "
+        f"run id {run.run_id}"
+    )
+    check_routes(run)
+    # The admin session is used by later checks to look accounts up.
+    check_admin_bootstrap(run)
+    check_google(run)
+    check_no_password(run)
+    check_apple_linking(run)
+    check_private_relay(run)
+    check_unverified(run)
+    check_replay_and_tampering(run)
+    check_key_rotation(run)
+    for name, provider in run.idp.providers.items():
+        check(not provider.token_failures, f"{name} token endpoint failures: {provider.token_failures}")
+    log("All Sign in with Google / Apple checks passed.")
+
+
+def load_apple_key(args):
+    if args.apple_private_key_file:
+        with open(args.apple_private_key_file, encoding="utf-8") as handle:
+            return p256_scalar_from_pem(handle.read())
+    if os.environ.get("APPLE_PRIVATE_KEY"):
+        return p256_scalar_from_pem(os.environ["APPLE_PRIVATE_KEY"])
+    raise CheckFailed("pass --apple-private-key-file (the key the API's APPLE_PRIVATE_KEY holds)")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--base-url", default="http://localhost:8080")
+    parser.add_argument("--public-base-url", help="the API's PUBLIC_BASE_URL (default: --base-url)")
+    parser.add_argument("--idp-host", default="host.docker.internal", help="host the API reaches the fake provider at")
+    parser.add_argument("--idp-port", type=int, default=19090)
+    parser.add_argument("--idp-bind", default="0.0.0.0")
+    parser.add_argument("--google-client-id", default=os.environ.get("GOOGLE_CLIENT_ID") or DEFAULT_GOOGLE_CLIENT_ID)
+    parser.add_argument(
+        "--google-client-secret", default=os.environ.get("GOOGLE_CLIENT_SECRET") or DEFAULT_GOOGLE_CLIENT_SECRET
+    )
+    parser.add_argument("--apple-client-id", default=os.environ.get("APPLE_CLIENT_ID") or DEFAULT_APPLE_CLIENT_ID)
+    parser.add_argument("--apple-team-id", default=os.environ.get("APPLE_TEAM_ID") or DEFAULT_APPLE_TEAM_ID)
+    parser.add_argument("--apple-key-id", default=os.environ.get("APPLE_KEY_ID") or DEFAULT_APPLE_KEY_ID)
+    parser.add_argument("--apple-private-key-file")
+    parser.add_argument("--admin-email", default=DEFAULT_ADMIN_EMAIL, help="an email listed in ADMIN_EMAILS")
+    parser.add_argument(
+        "--write-apple-key",
+        metavar="PATH",
+        help="write a fresh P-256 PKCS #8 PEM (a throwaway Sign in with Apple .p8 key) to PATH and exit",
+    )
+    args = parser.parse_args()
+
+    if args.write_apple_key:
+        scalar = secrets.randbelow(P256_N - 1) + 1
+        with open(args.write_apple_key, "w", encoding="utf-8") as handle:
+            handle.write(p256_private_key_pem(scalar))
+        log(f"Wrote a throwaway P-256 Sign in with Apple key to {args.write_apple_key}")
+        return 0
+
+    try:
+        apple_public = p256_multiply(load_apple_key(args), P256_G)
+        log("Generating the fake provider's RSA-2048 key ...")
+        first_key = RsaKey("verify-oauth-" + secrets.token_hex(4))
+        idp = FakeIdp(args.idp_bind, args.idp_port, args.idp_host, args, apple_public, first_key)
+        idp.start()
+        try:
+            scenarios(Run(args, idp))
+        finally:
+            idp.stop()
+    except CheckFailed as error:
+        log(f"FAIL: {error}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

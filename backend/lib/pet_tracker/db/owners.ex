@@ -74,8 +74,13 @@ defmodule PetTracker.DB.Owners do
     end
   end
 
-  @doc "The owner with this (normalised) email and its password hash."
-  @spec find_credentials(String.t()) :: {:ok, {Owner.t(), String.t()}} | {:error, DB.error()}
+  @doc """
+  The owner with this (normalised) email and its password hash, which is
+  `nil` for accounts created through Google or Apple sign-in (they have no
+  password, so no password ever matches them).
+  """
+  @spec find_credentials(String.t()) ::
+          {:ok, {Owner.t(), String.t() | nil}} | {:error, DB.error()}
   def find_credentials(email) do
     sql = "SELECT " <> @columns <> ", password_hash FROM owners WHERE email = $1"
 

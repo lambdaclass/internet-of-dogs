@@ -593,6 +593,86 @@ defmodule PetTrackerWeb.RouterTest do
     assert error_message(conn) == "email must be a valid email address"
   end
 
+  # Sign in with Google and Apple ----------------------------------------------------
+  # No provider is configured in unit tests (see OAuthControllerTest for the
+  # configured paths).
+
+  @oauth_routes [
+    {"/api/v1/auth/providers", "GET"},
+    {"/api/v1/auth/oauth/google/start", "GET"},
+    {"/api/v1/auth/oauth/apple/start", "GET"},
+    {"/api/v1/auth/oauth/facebook/start", "GET"},
+    {"/api/v1/auth/oauth/google/callback", "GET"},
+    {"/api/v1/auth/oauth/apple/callback", "POST"}
+  ]
+
+  test "sign-in routes answer 405 with their allow header, not cacheable" do
+    for {path, allow} <- @oauth_routes,
+        method <-
+          [:get, :post, :put, :patch, :delete, :options] --
+            [String.to_atom(String.downcase(allow))],
+        headers <- [[], [@session_cookie]] do
+      label = "#{method} #{path} #{inspect(headers)}"
+      conn = send_request(method, path, headers)
+      assert conn.status == 405, label
+      assert get_resp_header(conn, "allow") == [allow], label
+      assert error_message(conn) == "Method not allowed", label
+      assert_no_store(conn, label)
+    end
+  end
+
+  test "GET /api/v1/auth/providers lists no provider when none is configured" do
+    conn = send_request(:get, "/api/v1/auth/providers")
+    assert conn.status == 200
+    assert get_resp_header(conn, "content-type") == [@json]
+    assert conn.resp_body == ~s({"providers":[],"demo_mode":false,"dev_auth_enabled":false})
+    assert_no_store(conn, "providers")
+    assert send_request(:head, "/api/v1/auth/providers").status == 200
+  end
+
+  test "sign-in of an unconfigured or unknown provider is 404, not cacheable" do
+    for {method, path} <- [
+          {:get, "/api/v1/auth/oauth/google/start"},
+          {:get, "/api/v1/auth/oauth/apple/start?return_to=/admin"},
+          {:get, "/api/v1/auth/oauth/facebook/start"},
+          {:get, "/api/v1/auth/oauth/Google/start"},
+          # Before return_to is even looked at.
+          {:get, "/api/v1/auth/oauth/google/start?return_to=https://evil.example"},
+          {:get, "/api/v1/auth/oauth/google/callback?code=c&state=s"},
+          {:post, "/api/v1/auth/oauth/apple/callback"}
+        ] do
+      label = "#{method} #{path}"
+      conn = send_request(method, path)
+      assert conn.status == 404, label
+      assert error_message(conn) == "OAuth provider is not configured", label
+      assert_no_store(conn, label)
+      assert get_resp_header(conn, "set-cookie") == [], label
+    end
+  end
+
+  test "other sign-in paths are plain 404s" do
+    for path <- [
+          "/api/v1/auth/oauth",
+          "/api/v1/auth/oauth/google",
+          "/api/v1/auth/oauth/google/start/extra",
+          "/api/v1/auth/oauth/facebook/callback",
+          "/api/v1/auth/oauth/google/callback/extra",
+          "/api/v1/auth/providers/google"
+        ] do
+      conn = send_request(:get, path)
+      assert conn.status == 404, path
+      assert error_message(conn) == "Not found", path
+    end
+  end
+
+  test "an account without a password cannot sign in with one before the database" do
+    # A password outside the length rules is refused before the lookup (the
+    # passwordless case itself needs a database: scripts/verify_oauth.py).
+    conn = send_json(:post, "/api/v1/auth/login", ~s({"email":"oauth@example.com","password":""}))
+    assert conn.status == 401
+    assert error_message(conn) == "Invalid email or password"
+  end
+
   # Health ------------------------------------------------------------------------
 
   test "GET /health without a database is 503 degraded" do

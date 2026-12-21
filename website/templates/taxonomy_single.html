@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+
+{% block content %}
+<section class="page-hero" aria-labelledby="term-title">
+  <div class="container container--narrow">
+    <p class="crumb"><a href="{{ get_url(path="tags/", lang=lang, trailing_slash=true) }}">← {{ trans(key="all_tags", lang=lang) }}</a></p>
+    <h1 id="term-title">{{ trans(key="posts_tagged", lang=lang) }} #{{ term.name }}</h1>
+  </div>
+</section>
+<section class="section section--compact" aria-label="{{ trans(key="posts_label", lang=lang) }}">
+  <div class="container container--narrow">
+    <div class="post-list">
+      {% for p in term.pages %}
+      {{ <post_entry page={p} heading="h2" /> }}
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endblock content %}

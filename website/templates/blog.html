@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+
+{% block content %}
+{%- if paginator -%}{%- set posts = paginator.pages -%}{%- else -%}{%- set posts = section.pages -%}{%- endif -%}
+<section class="page-hero" aria-labelledby="blog-title">
+  <div class="container container--narrow">
+    <h1 id="blog-title">{{ section.title }}</h1>
+    {% if section.content %}<div class="page-hero__lede">{{ section.content | safe }}</div>{% endif %}
+    <p class="page-hero__links">
+      <a href="{{ get_url(path="atom.xml", lang=lang, trailing_slash=false) }}">{{ trans(key="feed_atom", lang=lang) }}</a>
+      <span aria-hidden="true">·</span>
+      <a href="{{ get_url(path="rss.xml", lang=lang, trailing_slash=false) }}">{{ trans(key="feed_rss", lang=lang) }}</a>
+      <span aria-hidden="true">·</span>
+      <a href="{{ get_url(path="tags/", lang=lang, trailing_slash=true) }}">{{ trans(key="all_tags", lang=lang) }}</a>
+    </p>
+  </div>
+</section>
+
+<section class="section section--compact" aria-label="{{ trans(key="posts_label", lang=lang) }}">
+  <div class="container container--narrow">
+    {% if posts %}
+    <div class="post-list">
+      {% for p in posts %}
+      {{ <post_entry page={p} heading="h2" /> }}
+      {% endfor %}
+    </div>
+    {% else %}
+    <p>{{ trans(key="no_posts", lang=lang) }}</p>
+    {% endif %}
+
+    {% if paginator and paginator.number_pagers > 1 %}
+    <nav class="pager" aria-label="{{ trans(key="pagination", lang=lang) }}">
+      {% if paginator.previous %}<a class="btn btn--secondary" href="{{ paginator.previous | safe }}" rel="prev">← {{ trans(key="newer_posts", lang=lang) }}</a>{% else %}<span></span>{% endif %}
+      <span class="pager__count">{{ trans(key="page_label", lang=lang) }} {{ paginator.current_index }} {{ trans(key="page_of", lang=lang) }} {{ paginator.number_pagers }}</span>
+      {% if paginator.next %}<a class="btn btn--secondary" href="{{ paginator.next | safe }}" rel="next">{{ trans(key="older_posts", lang=lang) }} →</a>{% else %}<span></span>{% endif %}
+    </nav>
+    {% endif %}
+  </div>
+</section>
+{% endblock content %}

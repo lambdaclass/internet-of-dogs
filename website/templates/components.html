@@ -1,0 +1,94 @@
+{# Reusable Tera 2 components. Zola registers components globally, so no import is needed. #}
+
+{# Brand mark: a location pin with a paw print. Decorative unless a title is given. #}
+{% component logo(size=32, title="") %}
+<svg class="brand-mark" width="{{ size }}" height="{{ size }}" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" {% if title %}role="img" aria-label="{{ title }}"{% else %}aria-hidden="true" focusable="false"{% endif %}>
+  <path class="brand-mark__pin" d="M16 1.5C9.9 1.5 5 6.3 5 12.3c0 8.1 9.6 17.3 10.1 17.7a1.3 1.3 0 0 0 1.8 0C17.4 29.6 27 20.4 27 12.3 27 6.3 22.1 1.5 16 1.5Z"/>
+  <g class="brand-mark__paw">
+    <ellipse cx="16" cy="15.4" rx="3.6" ry="3"/>
+    <ellipse cx="11.6" cy="11.3" rx="1.55" ry="1.9" transform="rotate(-18 11.6 11.3)"/>
+    <ellipse cx="14.4" cy="8.6" rx="1.55" ry="1.95"/>
+    <ellipse cx="17.6" cy="8.6" rx="1.55" ry="1.95"/>
+    <ellipse cx="20.4" cy="11.3" rx="1.55" ry="1.9" transform="rotate(18 20.4 11.3)"/>
+  </g>
+</svg>
+{% endcomponent logo %}
+
+{# Date, reading time and tags shared by post cards and article headers.
+   Strings and links follow the post's own language (`page.lang`): the date uses a
+   UTS-35 pattern from the `date_format` translation, such as "December 21, 2026"
+   or "21 de diciembre de 2026". #}
+{% component post_meta(page, with_tags=true) %}
+<p class="post-meta">
+  {%- if page.date %}<time datetime="{{ page.date }}">{{ page.date | date(format=trans(key="date_format", lang=page.lang), locale=page.lang) }}</time>{% endif -%}
+  <span class="post-meta__sep" aria-hidden="true">·</span>
+  <span>{{ page.reading_time }} {{ trans(key="min_read", lang=page.lang) }}</span>
+</p>
+{% if with_tags and page.taxonomies.tags %}
+<ul class="tag-list" aria-label="{{ trans(key="tags", lang=page.lang) }}">
+  {% for tag in page.taxonomies.tags %}
+  <li><a class="tag" href="{{ get_taxonomy_url(kind="tags", term=tag, lang=page.lang) }}">#{{ tag }}</a></li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endcomponent post_meta %}
+
+{# One row of a post list (landing page, blog index, tag pages): the ISO date and
+   reading time in a monospace column, then the title, the description, and
+   optionally the tags. The title comes first in the source so headings lead;
+   CSS places the date column to its left. #}
+{% component post_entry(page, heading="h3", with_tags=true) %}
+<article class="post-entry">
+  <{{ heading }} class="post-entry__title"><a href="{{ page.permalink | safe }}">{{ page.title }}</a></{{ heading }}>
+  <p class="post-entry__meta">
+    {%- if page.date %}<time datetime="{{ page.date }}">{{ page.date | date(format="%Y-%m-%d") }}</time>{% endif -%}
+    <span>{{ page.reading_time }} {{ trans(key="min_read", lang=page.lang) }}</span>
+  </p>
+  <p class="post-entry__summary">
+    {%- if page.description -%}
+      {{ page.description }}
+    {%- elif page.summary -%}
+      {{ page.summary | striptags | truncate(length=220) }}
+    {%- endif -%}
+  </p>
+  {% if with_tags and page.taxonomies.tags %}
+  <ul class="tag-list" aria-label="{{ trans(key="tags", lang=page.lang) }}">
+    {% for tag in page.taxonomies.tags %}
+    <li><a class="tag" href="{{ get_taxonomy_url(kind="tags", term=tag, lang=page.lang) }}">#{{ tag }}</a></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</article>
+{% endcomponent post_entry %}
+
+{# Flag of a site language for the navbar switcher: inline SVG, so it looks the
+   same on every platform (emoji flags do not render on Windows). 3:2, decorative;
+   the link around it carries the accessible name. Spanish uses the flag of Spain
+   without the coat of arms; English uses the US flag, matching the site's
+   American spelling and its en_US locale. #}
+{% component flag(code) %}
+<span class="flag" aria-hidden="true">
+  <svg width="21" height="14" viewBox="0 0 39 26" xmlns="http://www.w3.org/2000/svg" focusable="false">
+    {%- if code == "es" %}
+    <rect width="39" height="26" fill="#aa151b"/>
+    <rect y="6.5" width="39" height="13" fill="#f1bf00"/>
+    {%- else %}
+    <rect width="39" height="26" fill="#b22234"/>
+    <path fill="#fff" d="M0 2h39v2H0zM0 6h39v2H0zM0 10h39v2H0zM0 14h39v2H0zM0 18h39v2H0zM0 22h39v2H0z"/>
+    <rect width="16" height="14" fill="#3c3b6e"/>
+    <g fill="#fff">
+      <circle cx="2.7" cy="1.8" r=".9"/><circle cx="8" cy="1.8" r=".9"/><circle cx="13.3" cy="1.8" r=".9"/>
+      <circle cx="5.35" cy="4.4" r=".9"/><circle cx="10.65" cy="4.4" r=".9"/>
+      <circle cx="2.7" cy="7" r=".9"/><circle cx="8" cy="7" r=".9"/><circle cx="13.3" cy="7" r=".9"/>
+      <circle cx="5.35" cy="9.6" r=".9"/><circle cx="10.65" cy="9.6" r=".9"/>
+      <circle cx="2.7" cy="12.2" r=".9"/><circle cx="8" cy="12.2" r=".9"/><circle cx="13.3" cy="12.2" r=".9"/>
+    </g>
+    {%- endif %}
+  </svg>
+</span>
+{% endcomponent flag %}
+
+{# GitHub mark (16x16 viewBox, currentColor). Decorative: the link around it has a text label. #}
+{% component github_mark(size=16) %}
+<svg class="gh-mark" width="{{ size }}" height="{{ size }}" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+{% endcomponent github_mark %}

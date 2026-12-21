@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+
+{% block content %}
+{%- set blog = get_section(path="blog/_index.md", lang=lang, metadata_only=true) -%}
+<article class="article" aria-labelledby="post-title">
+  <header class="article__header">
+    <div class="container container--narrow">
+      <p class="crumb"><a href="{{ blog.permalink | safe }}">← {{ trans(key="nav_blog", lang=lang) }}</a></p>
+      <h1 id="post-title" class="article__title">{{ page.title }}</h1>
+      {% if page.description %}<p class="article__lede">{{ page.description }}</p>{% endif %}
+      {{ <post_meta page={page} with_tags={true} /> }}
+    </div>
+  </header>
+
+  <div class="container container--narrow">
+    <div class="prose article__body">
+      {{ page.content | safe }}
+    </div>
+
+    <footer class="article__footer">
+      <p class="article__discuss">{{ trans(key="discuss_prompt", lang=lang) }} <a href="{{ config.extra.issues_url }}" rel="noopener">{{ trans(key="discuss_link", lang=lang) }}</a>.</p>
+      {#- With sort_by = "date", Zola's `page.higher` is the older post and `page.lower` the newer one.
+          Both stay within the page's language. -#}
+      {% if page.lower or page.higher %}
+      <nav class="post-nav" aria-label="{{ trans(key="more_posts", lang=lang) }}">
+        {% if page.higher %}
+        <a class="post-nav__link post-nav__link--older" href="{{ page.higher.permalink | safe }}" rel="prev">
+          <span class="post-nav__label">← {{ trans(key="older_post", lang=lang) }}</span>
+          <span class="post-nav__title">{{ page.higher.title }}</span>
+        </a>
+        {% else %}<span></span>{% endif %}
+        {% if page.lower %}
+        <a class="post-nav__link post-nav__link--newer" href="{{ page.lower.permalink | safe }}" rel="next">
+          <span class="post-nav__label">{{ trans(key="newer_post", lang=lang) }} →</span>
+          <span class="post-nav__title">{{ page.lower.title }}</span>
+        </a>
+        {% else %}<span></span>{% endif %}
+      </nav>
+      {% endif %}
+      <p class="article__back"><a href="{{ blog.permalink | safe }}">← {{ trans(key="back_to_blog", lang=lang) }}</a></p>
+    </footer>
+  </div>
+</article>
+{% endblock content %}

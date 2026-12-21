@@ -1,0 +1,205 @@
+# Zola configuration for the Internet of Dogs website (landing page + blog).
+# Built and checked with Zola 0.23.6: `zola build && zola check`.
+#
+# The site is bilingual. English is the default language and lives at `/`;
+# Spanish lives at `/es/`. A Spanish page is the English file name with `.es`
+# before `.md` (for example `content/blog/post.es.md`), and Zola links the two
+# as translations of each other.
+
+base_url = "https://lambdaclass.github.io/internet-of-dogs"
+title = "Internet of Dogs"
+description = "Open-source hardware and app for real-time GPS pet tracking: a Rust collar firmware, an Elixir backend on TimescaleDB + PostGIS, and an OpenStreetMap web app, with no mandatory subscription and no lock-in."
+default_language = "en"
+author = "Internet of Dogs contributors"
+
+compile_sass = false
+minify_html = false
+build_search_index = false
+generate_robots_txt = true
+generate_sitemap = true
+
+# Atom and RSS feeds of every English blog post (Spanish feeds: see [languages.es]).
+generate_feeds = true
+feed_filenames = ["atom.xml", "rss.xml"]
+
+taxonomies = [
+  { name = "tags" },
+]
+
+[markdown]
+smart_punctuation = true
+external_links_no_referrer = true
+
+# Syntax highlighting for fenced code blocks (giallo). With both themes set,
+# Zola emits CSS `light-dark()` colors, so code follows the reader's color scheme.
+[markdown.highlighting]
+light_theme = "github-light"
+dark_theme = "github-dark"
+
+[link_checker]
+# `zola check` also fetches external links found in Markdown content.
+internal_level = "error"
+external_level = "error"
+
+[extra]
+repo_url = "https://github.com/lambdaclass/internet-of-dogs"
+issues_url = "https://github.com/lambdaclass/internet-of-dogs/issues"
+license_url = "https://github.com/lambdaclass/internet-of-dogs#license"
+og_image = "images/concept-render.jpg"
+
+# ---------------------------------------------------------------------------
+# Spanish (served under /es/). The project name is a brand and stays untranslated.
+# ---------------------------------------------------------------------------
+[languages.es]
+title = "Internet of Dogs"
+description = "Hardware y aplicación de código abierto para rastrear mascotas por GPS en tiempo real: firmware del collar en Rust, un backend en Elixir sobre TimescaleDB + PostGIS y una aplicación web con OpenStreetMap, sin suscripción obligatoria y sin ataduras."
+generate_feeds = true
+feed_filenames = ["atom.xml", "rss.xml"]
+taxonomies = [
+  { name = "tags" },
+]
+
+# ---------------------------------------------------------------------------
+# UI strings, read in templates with `trans(key="...", lang=lang)`.
+# Every key must exist in both tables: a missing key fails the build.
+# Arrows and punctuation around a string stay in the template.
+# ---------------------------------------------------------------------------
+[translations]
+# Language switcher. A page links to the other language with that language's
+# own strings, so these describe the language they belong to.
+lang_code = "EN"
+lang_name = "English"
+lang_switch_to = "Switch to English"
+og_locale = "en_US"
+date_format = "MMMM d, y"
+
+# Header and footer
+skip_to_content = "Skip to content"
+nav_main_label = "Main"
+nav_menu = "Menu"
+nav_home = "Home"
+nav_features = "Features"
+nav_architecture = "Architecture"
+nav_blog = "Blog"
+footer_nav_label = "Footer"
+footer_tagline = "Open-source hardware and app for real-time GPS pet tracking. An active prototype: hardware bring-up is underway and field validation is pending."
+footer_license = "MIT License"
+footer_feed = "Feed"
+footer_legal = "Internet of Dogs contributors. Code, firmware, and hardware design files are released under the MIT License."
+feed_atom = "Atom feed"
+feed_rss = "RSS feed"
+og_image_alt = "Concept render (not a photograph) of the dev-kit prototype enclosure for the LILYGO T-SIM7080G-S3 and an 18650 cell"
+
+# Landing page
+status_label = "Status"
+explore_architecture = "Explore the architecture"
+read_blog = "Read the blog"
+view_github = "View on GitHub"
+technology = "Technology"
+col_component = "Component"
+col_responsibility = "Responsibility"
+col_implementation = "Current implementation"
+col_source = "In the repo"
+read_spec = "Read the spec"
+works_today = "Works today"
+still_pending = "Still pending"
+try_simulation = "Try the live simulation"
+latest_posts = "Latest posts"
+open_issue = "Open an issue"
+browse_code = "Browse the code"
+
+# Blog, posts, and tags
+all_posts = "All posts"
+no_posts = "No posts yet."
+posts_label = "Posts"
+pagination = "Pagination"
+newer_posts = "Newer posts"
+older_posts = "Older posts"
+page_label = "Page"
+page_of = "of"
+older_post = "Older post"
+newer_post = "Newer post"
+more_posts = "More posts"
+back_to_blog = "Back to all posts"
+discuss_prompt = "Questions or ideas?"
+discuss_link = "Open an issue on GitHub"
+min_read = "min read"
+anchor_link = "Link to this section"
+tags = "Tags"
+all_tags = "All tags"
+tags_description = "Every tag used on the Internet of Dogs blog."
+posts_tagged = "Posts tagged"
+posts_tagged_description = "Internet of Dogs blog posts tagged"
+
+# 404 page
+not_found_title = "Page not found"
+not_found_heading = "This trail went cold"
+not_found_lede = "The page you were looking for does not exist or has moved."
+back_home = "Back to home"
+
+[languages.es.translations]
+lang_code = "ES"
+lang_name = "Español"
+lang_switch_to = "Cambiar a español"
+og_locale = "es_ES"
+date_format = "d 'de' MMMM 'de' y"
+
+skip_to_content = "Saltar al contenido"
+nav_main_label = "Principal"
+nav_menu = "Menú"
+nav_home = "Inicio"
+nav_features = "Características"
+nav_architecture = "Arquitectura"
+nav_blog = "Blog"
+footer_nav_label = "Pie de página"
+footer_tagline = "Hardware y aplicación de código abierto para rastrear mascotas por GPS en tiempo real. Un prototipo activo: la puesta en marcha del hardware está en curso y la validación en campo, pendiente."
+footer_license = "Licencia MIT"
+footer_feed = "Feed"
+footer_legal = "Colaboradores de Internet of Dogs. El código, el firmware y los archivos de diseño de hardware se publican bajo la Licencia MIT."
+feed_atom = "Feed Atom"
+feed_rss = "Feed RSS"
+og_image_alt = "Render conceptual (no una fotografía) de la caja del prototipo para el kit de desarrollo LILYGO T-SIM7080G-S3 y una celda 18650"
+
+status_label = "Estado"
+explore_architecture = "Explorar la arquitectura"
+read_blog = "Leer el blog"
+view_github = "Ver en GitHub"
+technology = "Tecnología"
+col_component = "Componente"
+col_responsibility = "Responsabilidad"
+col_implementation = "Implementación actual"
+col_source = "En el repo"
+read_spec = "Leer la especificación"
+works_today = "Funciona hoy"
+still_pending = "Todavía pendiente"
+try_simulation = "Prueba la simulación en vivo"
+latest_posts = "Últimos artículos"
+open_issue = "Abrir un issue"
+browse_code = "Explorar el código"
+
+all_posts = "Todos los artículos"
+no_posts = "Todavía no hay artículos."
+posts_label = "Artículos"
+pagination = "Paginación"
+newer_posts = "Artículos más recientes"
+older_posts = "Artículos anteriores"
+page_label = "Página"
+page_of = "de"
+older_post = "Artículo anterior"
+newer_post = "Artículo siguiente"
+more_posts = "Más artículos"
+back_to_blog = "Volver a todos los artículos"
+discuss_prompt = "¿Preguntas o ideas?"
+discuss_link = "Abre un issue en GitHub"
+min_read = "min de lectura"
+anchor_link = "Enlace a esta sección"
+tags = "Etiquetas"
+all_tags = "Todas las etiquetas"
+tags_description = "Todas las etiquetas usadas en el blog de Internet of Dogs."
+posts_tagged = "Artículos con la etiqueta"
+posts_tagged_description = "Artículos del blog de Internet of Dogs con la etiqueta"
+
+not_found_title = "Página no encontrada"
+not_found_heading = "Se perdió el rastro"
+not_found_lede = "La página que buscas no existe o cambió de lugar."
+back_home = "Volver al inicio"

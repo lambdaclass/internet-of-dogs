@@ -1,0 +1,254 @@
+{%- set other_lang = "es" -%}
+{%- if lang == "es" -%}{%- set other_lang = "en" -%}{%- endif -%}
+{%- set home_url = get_url(path="@/_index.md", lang=lang) -%}
+{%- set blog_url = get_url(path="@/blog/_index.md", lang=lang) -%}
+{%- set home_path = "/" -%}
+{%- if lang != config.default_language -%}{%- set home_path = "/" ~ lang ~ "/" -%}{%- endif -%}
+{%- set path_now = current_path | default(value="") -%}
+
+{#- The same content in the other language. `alt_exact` is true only for a real
+    translation of this page; otherwise `alt_url` is the closest equivalent: the
+    other tag index for a tag page, the other blog index for an untranslated
+    post, and the other home page for anything else (such as the 404 page). -#}
+{%- set alt_url = "" -%}
+{%- if page -%}
+  {%- set alt_url -%}{% for t in page.translations %}{% if t.lang == other_lang %}{{ t.permalink | safe }}{% endif %}{% endfor %}{%- endset -%}
+{%- elif section -%}
+  {%- set alt_url -%}{% for t in section.translations %}{% if t.lang == other_lang %}{{ t.permalink | safe }}{% endif %}{% endfor %}{%- endset -%}
+{%- elif taxonomy and not term -%}
+  {%- set alt_url = get_url(path=taxonomy.name ~ "/", lang=other_lang, trailing_slash=true) -%}
+{%- endif -%}
+{%- set alt_exact = alt_url != "" -%}
+{#- Later pages of a paginated list have no page-for-page translation. -#}
+{%- if paginator and paginator.current_index > 1 -%}{%- set alt_exact = false -%}{%- endif -%}
+{%- if alt_url == "" -%}
+  {%- if term -%}
+    {%- set alt_url = get_url(path=taxonomy.name ~ "/", lang=other_lang, trailing_slash=true) -%}
+  {%- elif page and page.relative_path is starting_with(pat="blog/") -%}
+    {%- set alt_url = get_url(path="@/blog/_index.md", lang=other_lang) -%}
+  {%- else -%}
+    {%- set alt_url = get_url(path="@/_index.md", lang=other_lang) -%}
+  {%- endif -%}
+{%- endif -%}
+{#- Site-relative paths for the language auto-detection script, which adds the
+    deployment's base path at run time (`/` locally, `/internet-of-dogs/` on Pages). -#}
+{%- set auto_path = "" -%}
+{%- set auto_alt_path = "" -%}
+{%- if alt_exact and current_path and alt_url is starting_with(pat=config.base_url) -%}
+  {%- set auto_path = current_path -%}
+  {%- set auto_alt_path = alt_url | replace(from=config.base_url, to="") -%}
+  {%- if auto_alt_path is not starting_with(pat="/") -%}{%- set auto_alt_path = "/" ~ auto_alt_path -%}{%- endif -%}
+{%- endif -%}
+
+{#- Page title, description and Open Graph type from the page or section context. -#}
+{%- set meta_title = config.title -%}
+{%- set meta_desc = config.description -%}
+{%- set og_type = "website" -%}
+{%- if page -%}
+  {%- set meta_title = page.title ~ " | " ~ config.title -%}
+  {%- set og_type = "article" -%}
+  {%- if page.description -%}{%- set meta_desc = page.description -%}{%- endif -%}
+{%- elif section -%}
+  {%- if section.relative_path is not starting_with(pat="_index.") and section.title -%}{%- set meta_title = section.title ~ " | " ~ config.title -%}{%- endif -%}
+  {%- if section.description -%}{%- set meta_desc = section.description -%}{%- endif -%}
+{%- elif term -%}
+  {%- set meta_title = trans(key="posts_tagged", lang=lang) ~ " #" ~ term.name ~ " | " ~ config.title -%}
+  {%- set meta_desc = trans(key="posts_tagged_description", lang=lang) ~ " #" ~ term.name ~ "." -%}
+{%- elif taxonomy -%}
+  {%- set meta_title = trans(key="tags", lang=lang) ~ " | " ~ config.title -%}
+  {%- set meta_desc = trans(key="tags_description", lang=lang) -%}
+{%- endif -%}
+<!DOCTYPE html>
+<html lang="{{ lang }}"{% if auto_alt_path %} data-path="{{ auto_path }}" data-alt-path="{{ auto_alt_path }}"{% endif %}>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script>
+    // Language selection, before anything renders (so there is no flash of the
+    // wrong language). A choice made with the navbar switcher is stored in
+    // localStorage ("iod_lang") and always wins. Without one, a visitor who
+    // arrives from outside the site on a page whose translation exists, and
+    // whose browser prefers the other language, is sent to that translation.
+    (function () {
+      var KEY = "iod_lang";
+      var root = document.documentElement;
+      var store;
+      try {
+        store = window.localStorage;
+        store.getItem(KEY);
+      } catch (e) {
+        return; // No storage: a manual choice could not stick, so never redirect.
+      }
+      function remember(event) {
+        if (event.type === "auxclick" && event.button !== 1) return;
+        var link = event.target && event.target.closest ? event.target.closest("[data-lang-switch]") : null;
+        if (!link) return;
+        try {
+          store.setItem(KEY, link.getAttribute("data-lang-switch"));
+        } catch (e) {}
+      }
+      document.addEventListener("click", remember);
+      document.addEventListener("auxclick", remember); // middle-click: new tab
+
+      if (store.getItem(KEY)) return;
+      var here = root.getAttribute("data-path"); // e.g. "/blog/"
+      var there = root.getAttribute("data-alt-path"); // e.g. "/es/blog/", only for exact translations
+      if (!here || !there) return;
+      if (/bot|crawler|spider|slurp|lighthouse/i.test(navigator.userAgent)) return;
+      try {
+        if (document.referrer && new URL(document.referrer).origin === location.origin) return;
+      } catch (e) {}
+      var prefs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ""];
+      var wanted = "";
+      for (var i = 0; i < prefs.length && !wanted; i++) {
+        var primary = String(prefs[i]).toLowerCase().split("-")[0];
+        if (primary === "es" || primary === "en") wanted = primary;
+      }
+      if (!wanted || wanted === root.lang) return;
+      // The base path is whatever precedes this page's site-relative path.
+      var path = location.pathname.replace(/index\.html$/, "");
+      try {
+        path = decodeURI(path);
+      } catch (e) {}
+      if (path.slice(-here.length) !== here) return;
+      root.style.visibility = "hidden";
+      setTimeout(function () { root.style.visibility = ""; }, 3000);
+      location.replace(path.slice(0, path.length - here.length) + there + location.search + location.hash);
+    })();
+  </script>
+  <title>{% block title %}{{ meta_title }}{% endblock title %}</title>
+  <meta name="description" content="{{ meta_desc }}">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f6f4ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#131615" media="(prefers-color-scheme: dark)">
+  {%- if current_url %}
+  <link rel="canonical" href="{{ current_url | safe }}">
+  {%- endif %}
+  {%- if alt_exact and current_url %}
+  <link rel="alternate" hreflang="{{ lang }}" href="{{ current_url | safe }}">
+  <link rel="alternate" hreflang="{{ other_lang }}" href="{{ alt_url | safe }}">
+  <link rel="alternate" hreflang="x-default" href="{% if lang == config.default_language %}{{ current_url | safe }}{% else %}{{ alt_url | safe }}{% endif %}">
+  {%- endif %}
+  <link rel="icon" href="{{ get_url(path="favicon.svg") }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ get_url(path="css/style.css", cachebust=true) }}">
+  <link rel="alternate" type="application/atom+xml" title="{{ config.title }} — {{ trans(key="feed_atom", lang=lang) }}" href="{{ get_url(path="atom.xml", lang=lang, trailing_slash=false) }}">
+  <link rel="alternate" type="application/rss+xml" title="{{ config.title }} — {{ trans(key="feed_rss", lang=lang) }}" href="{{ get_url(path="rss.xml", lang=lang, trailing_slash=false) }}">
+
+  {# Open Graph / social cards #}
+  <meta property="og:site_name" content="{{ config.title }}">
+  <meta property="og:type" content="{{ og_type }}">
+  <meta property="og:title" content="{% if page %}{{ page.title }}{% else %}{{ meta_title }}{% endif %}">
+  <meta property="og:description" content="{{ meta_desc }}">
+  {%- if current_url %}
+  <meta property="og:url" content="{{ current_url | safe }}">
+  {%- endif %}
+  <meta property="og:image" content="{{ get_url(path=config.extra.og_image) }}">
+  <meta property="og:image:alt" content="{{ trans(key="og_image_alt", lang=lang) }}">
+  <meta property="og:image:width" content="1792">
+  <meta property="og:image:height" content="1008">
+  <meta property="og:locale" content="{{ trans(key="og_locale", lang=lang) }}">
+  {%- if alt_exact %}
+  <meta property="og:locale:alternate" content="{{ trans(key="og_locale", lang=other_lang) }}">
+  {%- endif %}
+  <meta name="twitter:card" content="summary_large_image">
+  {%- if page and page.date %}
+  <meta property="article:published_time" content="{{ page.date }}">
+  {%- endif %}
+  {%- if page and page.taxonomies.tags %}{% for tag in page.taxonomies.tags %}
+  <meta property="article:tag" content="{{ tag }}">
+  {%- endfor %}{% endif %}
+</head>
+<body>
+  <a class="skip-link" href="#main">{{ trans(key="skip_to_content", lang=lang) }}</a>
+
+  <header class="site-header">
+    <div class="container site-header__inner">
+      <a class="brand" href="{{ home_url }}">
+        {{ <logo size={34} /> }}
+        <span class="brand__name">Internet <span class="brand__of">of</span> Dogs</span>
+      </a>
+
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav" hidden>
+        <span class="nav-toggle__bars" aria-hidden="true"></span>
+        <span class="visually-hidden">{{ trans(key="nav_menu", lang=lang) }}</span>
+      </button>
+
+      <nav id="site-nav" class="site-nav" aria-label="{{ trans(key="nav_main_label", lang=lang) }}">
+        <ul class="site-nav__list">
+          <li><a href="{{ home_url }}"{% if path_now == home_path %} aria-current="page"{% endif %}>{{ trans(key="nav_home", lang=lang) }}</a></li>
+          <li><a href="{{ home_url }}#features">{{ trans(key="nav_features", lang=lang) }}</a></li>
+          <li><a href="{{ home_url }}#architecture">{{ trans(key="nav_architecture", lang=lang) }}</a></li>
+          <li><a href="{{ blog_url }}"{% if path_now is starting_with(pat=home_path ~ "blog/") %} aria-current="page"{% endif %}>{{ trans(key="nav_blog", lang=lang) }}</a></li>
+          <li>
+            <a class="site-nav__github" href="{{ config.extra.repo_url }}" rel="noopener">
+              {{ <github_mark size={16} /> }}
+              <span>GitHub</span>
+            </a>
+          </li>
+        </ul>
+      </nav>
+
+      {# Outside the collapsible nav so it stays visible next to the menu button on small screens. #}
+      <a class="lang-switch" href="{{ alt_url | safe }}" hreflang="{{ other_lang }}" lang="{{ other_lang }}"{% if alt_exact %} rel="alternate"{% endif %}
+         data-lang-switch="{{ other_lang }}" aria-label="{{ trans(key="lang_switch_to", lang=other_lang) }}" title="{{ trans(key="lang_switch_to", lang=other_lang) }}">
+        {{ <flag code={other_lang} /> }}
+        <span class="lang-switch__code">{{ trans(key="lang_code", lang=other_lang) }}</span>
+      </a>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    {% block content %}{% endblock content %}
+  </main>
+
+  <footer class="site-footer">
+    <div class="container site-footer__inner">
+      <div class="site-footer__brand">
+        <a class="brand brand--footer" href="{{ home_url }}">
+          {{ <logo size={28} /> }}
+          <span class="brand__name">Internet <span class="brand__of">of</span> Dogs</span>
+        </a>
+        <p>{{ trans(key="footer_tagline", lang=lang) }}</p>
+      </div>
+      <nav class="site-footer__links" aria-label="{{ trans(key="footer_nav_label", lang=lang) }}">
+        <ul>
+          <li><a href="{{ config.extra.license_url }}" rel="noopener">{{ trans(key="footer_license", lang=lang) }}</a></li>
+          <li><a href="{{ config.extra.repo_url }}" rel="noopener">GitHub</a></li>
+          <li><a href="{{ blog_url }}">{{ trans(key="nav_blog", lang=lang) }}</a></li>
+          <li><a href="{{ get_url(path="atom.xml", lang=lang, trailing_slash=false) }}">{{ trans(key="footer_feed", lang=lang) }}</a></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="container site-footer__legal">
+      <p>© {{ now() | date(format="%Y") }} {{ trans(key="footer_legal", lang=lang) }}</p>
+    </div>
+  </footer>
+
+  <script>
+    // Progressive enhancement: without JavaScript the navigation stays visible.
+    (function () {
+      var toggle = document.querySelector(".nav-toggle");
+      var nav = document.getElementById("site-nav");
+      if (!toggle || !nav) return;
+      document.documentElement.classList.add("js");
+      toggle.hidden = false;
+      function setOpen(open) {
+        toggle.setAttribute("aria-expanded", open ? "true" : "false");
+        nav.classList.toggle("is-open", open);
+      }
+      toggle.addEventListener("click", function () {
+        setOpen(toggle.getAttribute("aria-expanded") !== "true");
+      });
+      nav.addEventListener("click", function (event) {
+        if (event.target.closest("a")) setOpen(false);
+      });
+      document.addEventListener("keydown", function (event) {
+        if (event.key === "Escape" && toggle.getAttribute("aria-expanded") === "true") {
+          setOpen(false);
+          toggle.focus();
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

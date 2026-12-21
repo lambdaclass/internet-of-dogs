@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+
+{#- Zola renders a single 404.html, served for every missing URL in either
+    language, so the message is shown in both: the site default first, then the
+    other language with its own `lang` attribute and links. -#}
+{% block title %}{{ trans(key="not_found_title", lang=lang) }} | {{ config.title }}{% endblock title %}
+
+{% block content %}
+{%- set langs = ["en", "es"] -%}
+{%- if lang == "es" -%}{%- set langs = ["es", "en"] -%}{%- endif -%}
+<section class="page-hero page-hero--center" aria-labelledby="nf-title-{{ lang }}">
+  <div class="container container--narrow">
+    <p class="crumb">404</p>
+    {%- for l in langs %}
+    <div class="not-found{% if not loop.first %} not-found--alt{% endif %}" lang="{{ l }}">
+      {% if loop.first -%}
+      <h1 id="nf-title-{{ l }}">{{ trans(key="not_found_heading", lang=l) }}</h1>
+      {%- else -%}
+      <h2 id="nf-title-{{ l }}">{{ trans(key="not_found_heading", lang=l) }}</h2>
+      {%- endif %}
+      <p class="page-hero__lede">{{ trans(key="not_found_lede", lang=l) }}</p>
+      <div class="hero__actions hero__actions--center">
+        <a class="btn btn--primary" href="{{ get_url(path="@/_index.md", lang=l) }}">{{ trans(key="back_home", lang=l) }}</a>
+        <a class="btn btn--secondary" href="{{ get_url(path="@/blog/_index.md", lang=l) }}">{{ trans(key="read_blog", lang=l) }}</a>
+      </div>
+    </div>
+    {%- endfor %}
+  </div>
+</section>
+{% endblock content %}

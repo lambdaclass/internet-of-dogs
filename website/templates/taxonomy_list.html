@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+
+{% block content %}
+<section class="page-hero" aria-labelledby="tags-title">
+  <div class="container container--narrow">
+    <p class="eyebrow"><a href="{{ get_url(path="@/blog/_index.md", lang=lang) }}">← {{ trans(key="nav_blog", lang=lang) }}</a></p>
+    <h1 id="tags-title">{{ trans(key="tags", lang=lang) }}</h1>
+  </div>
+</section>
+<section class="section section--compact" aria-label="{{ trans(key="all_tags", lang=lang) }}">
+  <div class="container container--narrow">
+    <ul class="tag-cloud">
+      {% for term in terms %}
+      <li><a class="tag tag--large" href="{{ term.permalink | safe }}">#{{ term.name }} <span class="tag__count">{{ term.pages | length }}</span></a></li>
+      {% endfor %}
+    </ul>
+  </div>
+</section>
+{% endblock content %}

@@ -386,7 +386,8 @@
               </div>
             </header>
             <form id="zone-form" class="zone-form" novalidate>
-              <div class="input-group">
+              <!-- Hidden while POLYGON_DRAWING_ENABLED is false in zone-editor.js, which also toggles it. -->
+              <div class="input-group" hidden>
                 <span id="zone-shape-label">Shape</span>
                 <div id="zone-shape" class="segmented segmented--shape" role="group" aria-labelledby="zone-shape-label">
                   <button type="button" data-shape="circle" aria-pressed="true">Circle</button>

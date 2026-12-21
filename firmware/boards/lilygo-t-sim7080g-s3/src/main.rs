@@ -1,6 +1,7 @@
 //! internet-of-dogs collar firmware for the LILYGO T-SIM7080G-S3.
 //!
-//! Milestone 6: field robustness. One wake per boot, deep sleep in
+//! Milestone 6: field robustness. One wake per boot (in Live mode, a chain
+//! of wake cycles with the modem kept warm, see [`run_wake`]), deep sleep in
 //! between, the controller's [`RtcState`] kept across both in RTC slow
 //! memory, the collar's identity read from flash, two hardware watchdogs
 //! and dual-slot OTA updates with automatic rollback.
@@ -55,9 +56,14 @@
 //!       one `tracker_core::run_wake_cycle` runs with the real PMU battery
 //!       reader, the real SIM7080G ([`modem_hw`]) through
 //!       `sim7080g::ModemSession`, and the flash-backed queue and config
-//!       store; the modem is powered off (rails cut directly if it does not
-//!       confirm); a configuration update is persisted (and already sized
-//!       this very sleep); the modem pins are isolated; then
+//!       store; a configuration update is persisted (and already sized
+//!       this very sleep). In Live mode, while the cycle got a fix and
+//!       `tracker_core::live_warm_decision` allows it, the modem is parked
+//!       idle with `DC3` on instead (GNSS antenna off, data session
+//!       detached), the chip waits out the rest of the interval and runs the
+//!       next cycle in the same boot with a hot GNSS start. Then the modem
+//!       is powered off (rails cut directly if it does not confirm); the
+//!       modem pins are isolated; then
 //!       [`sleep::enter_deep_sleep`] for the controller's `next_sleep_s`
 //!       (the stack high-water mark logged and both watchdogs disabled
 //!       right before the sleep).
@@ -105,12 +111,13 @@ use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Input, Pin};
 use esp_hal::i2c::master::{Config as I2cConfig, I2c};
 use esp_hal::peripherals::{GPIO7, GPIO15, I2C0};
-use esp_hal::rtc_cntl::Rtc;
 use esp_hal::rtc_cntl::sleep::LowPower;
+use esp_hal::rtc_cntl::{Rtc, Rwdt};
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::ConfigError;
 use esp_storage::FlashStorage;
 use log::{error, info, warn};
+use sim7080g::state::StateKind;
 use sim7080g::{
     CellularConfig, Modem, ModemControl, ModemSession, ModemSlot, SessionSettings, Transport,
 };
@@ -122,8 +129,9 @@ use storage::{
 use tracker_core::cycle::FlushStatus;
 use tracker_core::ports::{BatteryReader, WakeClock};
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, BatteryTier, DeviceConfig, ResetCause, RtcState, TrackingMode,
-    WakePorts, WakeSummary, classify_battery_tier_with_hysteresis, effective_mode, run_wake_cycle,
+    BatteryPercent, BatterySnapshot, BatteryTier, DeviceConfig, LiveWarmDecision, ResetCause,
+    RtcState, TrackingMode, WakePorts, WakeSummary, classify_battery_tier_with_hysteresis,
+    effective_mode, live_warm_decision, run_wake_cycle,
 };
 
 use crate::ca_sync::CaSync;
@@ -323,13 +331,17 @@ async fn main(_spawner: Spawner) -> ! {
             }
             let config = boot_config(stored_config, &credentials);
             let wake = run_wake(
-                &credentials,
-                &mut stores,
-                pmu,
-                &mut modem_pins,
-                &mut rtc,
+                Wake {
+                    credentials: &credentials,
+                    stores: &mut stores,
+                    pmu,
+                    modem_pins: &mut modem_pins,
+                    rtc: &mut rtc,
+                    watchdogs: &watchdogs,
+                    wake_pins: &wake_pins,
+                    ceiling: &mut rtc_timer.rwdt,
+                },
                 config,
-                &watchdogs,
             )
             .await;
             match wake {
@@ -432,26 +444,67 @@ async fn main(_spawner: Spawner) -> ! {
 // Collar wake (provisioned builds)
 // ---------------------------------------------------------------------------
 
-/// One provisioned wake: the CA certificate synced if it changed,
-/// [`run_wake_cycle`] over the real radio, the modem powered off, and a
-/// configuration update persisted. Returns the sleep the controller chose
-/// (already sized by a downlinked mode change). The modem drivers are
-/// dropped on return, so the pins are back in `modem_pins`.
+/// What a provisioned wake runs on.
+struct Wake<'a, 'f, 'd> {
+    credentials: &'a RuntimeCredentials,
+    stores: &'a mut Stores<'f, 'd>,
+    pmu: &'a SharedPmu,
+    modem_pins: &'a mut ModemPins,
+    rtc: &'a mut RtcState,
+    watchdogs: &'a Watchdogs,
+    /// The user button ends a warm Live wait early.
+    wake_pins: &'a WakePins,
+    /// The wake ceiling (`Rtc::rwdt`). Only the warm loop of [`run_wake`]
+    /// feeds it, between two cycles
+    /// ([`Watchdogs::feed_between_live_cycles`]); it is never passed to
+    /// [`run_wake_cycle`], [`ModemPins::attach`] or [`sync_ca_cert`].
+    ceiling: &'a mut Rwdt,
+}
+
+/// One provisioned wake: the CA certificate synced if it changed, then
+/// [`run_wake_cycle`] over the real radio, with every configuration update
+/// persisted as it arrives; finally the modem powered off. Returns the
+/// sleep the controller chose (already sized by a downlinked mode change).
+/// The modem drivers are dropped on return, so the pins are back in
+/// `modem_pins`.
 ///
-/// The wake ceiling is not fed in here: the whole wake must end within it.
+/// # Live mode: warm cycles
+///
+/// After each cycle, [`live_warm_decision`] picks between deep sleep and a
+/// warm stay. A warm stay ([`LiveWarmDecision::StayWarm`]: Live mode, a fix,
+/// nothing wrong, fewer than `MAX_LIVE_WARM_CYCLES` so far) parks the
+/// modem idle with `DC3` still on (`ModemSession::park_idle`: GNSS antenna
+/// `BLDO2` off, data session detached), waits out the rest of the interval
+/// in 1 s ticks, and runs the next cycle in the same boot, where the
+/// SIM7080G hot-starts GNSS (its ephemeris and time survive in the powered
+/// modem). The first field walk measured 71 to 86 s between Live fixes with
+/// a deep sleep (and a `DC3` cut) after every cycle, for a 30 s interval.
+///
+/// Between two cycles the RTC clock is set to the time really elapsed and
+/// the state saved to RTC memory ([`save_warm_rtc_state`]), so a reset in
+/// the next cycle keeps the boot count, the anchor, the backoff and the
+/// counters. A park that fails or needs a hard reset, a modem not idle
+/// after the park, or the user button pressed during the wait ends the
+/// chain with a deep sleep.
+///
+/// The wake ceiling is not fed inside a cycle: each cycle (with the park
+/// after it) must end within it. The warm loop feeds it only at the
+/// boundary between cycles (see [`crate::watchdog`]).
 ///
 /// # Errors
 ///
 /// The modem UART rejected its configuration (nothing was powered).
-async fn run_wake(
-    credentials: &RuntimeCredentials,
-    stores: &mut Stores<'_, '_>,
-    pmu: &SharedPmu,
-    modem_pins: &mut ModemPins,
-    rtc: &mut RtcState,
-    config: DeviceConfig,
-    watchdogs: &Watchdogs,
-) -> Result<u32, ConfigError> {
+async fn run_wake(wake: Wake<'_, '_, '_>, config: DeviceConfig) -> Result<u32, ConfigError> {
+    let Wake {
+        credentials,
+        stores,
+        pmu,
+        modem_pins,
+        rtc,
+        watchdogs,
+        wake_pins,
+        ceiling,
+    } = wake;
     info!(
         "collar wake: config v{} {:?} for device {}",
         config.config_version,
@@ -478,26 +531,95 @@ async fn run_wake(
         )
         .await;
     }
-    let summary = run_wake_cycle(
-        rtc,
-        &config,
-        WakePorts {
-            gnss: &mut session.position_source(),
-            uplink: &mut session.uplink(),
-            queue: &mut stores.queue,
-            battery: &mut PmuBattery(Some(pmu)),
-            clock: &mut UptimeClock(Instant::now()),
-        },
-    )
-    .await;
-    watchdogs.feed();
+
+    let mut active_config = config;
+    let mut warm_cycles: u16 = 0;
+    // The session's hard resets already added to `rtc.modem_hard_resets`
+    // (its counter runs over every cycle of this boot).
+    let mut accounted_hard_resets: u16 = 0;
+    let next_sleep_s = loop {
+        let cycle_start = Instant::now();
+        let wake_start_mono = rtc.monotonic_secs;
+        let prev_hard_resets = session.stats().hard_resets;
+        let summary = run_wake_cycle(
+            rtc,
+            &active_config,
+            WakePorts {
+                gnss: &mut session.position_source(),
+                uplink: &mut session.uplink(),
+                queue: &mut stores.queue,
+                battery: &mut PmuBattery(Some(pmu)),
+                clock: &mut UptimeClock(cycle_start),
+            },
+        )
+        .await;
+        watchdogs.feed();
+
+        if let Some(update) = summary.config_update {
+            save_config_update(&mut stores.config, &update).await;
+            active_config = update;
+        }
+        let stats = session.stats();
+        log_wake(&summary, &stats);
+        account_hard_resets(rtc, stats.hard_resets, &mut accounted_hard_resets);
+
+        let cycle_elapsed_s = elapsed_s(cycle_start);
+        let had_hard_reset = stats.hard_resets > prev_hard_resets;
+        let wait_s = match live_warm_decision(
+            &summary,
+            &active_config,
+            cycle_elapsed_s,
+            warm_cycles,
+            had_hard_reset,
+        ) {
+            LiveWarmDecision::DeepSleep => break summary.next_sleep_s,
+            LiveWarmDecision::StayWarm { wait_s } => wait_s,
+        };
+
+        let parked = session.park_idle().await;
+        watchdogs.feed();
+        let park_hard_resets = session.stats().hard_resets;
+        account_hard_resets(rtc, park_hard_resets, &mut accounted_hard_resets);
+        let parked_state = slot.try_borrow().ok().and_then(|slot| slot.state());
+        if let Err(error) = parked {
+            warn!("live warm-stay: parking the modem failed ({error}); deep sleep instead");
+            break project_next_wake(rtc, wake_start_mono, cycle_start, summary.next_sleep_s);
+        }
+        if park_hard_resets > stats.hard_resets || parked_state != Some(StateKind::Idle) {
+            warn!(
+                "live warm-stay: modem {:?} after the park ({} hard reset(s)); deep sleep instead",
+                parked_state,
+                park_hard_resets.saturating_sub(stats.hard_resets)
+            );
+            break project_next_wake(rtc, wake_start_mono, cycle_start, summary.next_sleep_s);
+        }
+        info!(
+            "live warm-stay: cycle #{} finished in {}s; parking modem Idle for {}s (DC3 on, \
+             BLDO2 off)",
+            warm_cycles.saturating_add(1),
+            cycle_elapsed_s,
+            wait_s
+        );
+        watchdogs.feed_between_live_cycles(ceiling);
+        if !wait_between_live_cycles(wait_s, watchdogs, ceiling, &wake_pins.button).await {
+            info!("live warm-stay interrupted by user button; powering off modem");
+            break project_next_wake(rtc, wake_start_mono, cycle_start, summary.next_sleep_s);
+        }
+
+        // The cycle projected the clock to `end + next_sleep_s`; the next
+        // cycle starts now instead.
+        rtc.monotonic_secs = wake_start_mono.saturating_add(elapsed_s(cycle_start));
+        save_warm_rtc_state(rtc);
+        watchdogs.feed_between_live_cycles(ceiling);
+        warm_cycles = warm_cycles.saturating_add(1);
+    };
+    if warm_cycles > 0 {
+        info!("live warm-stay: {warm_cycles} warm cycle(s) this boot; powering the modem off");
+    }
 
     // Whatever happened, the radio is off before the collar sleeps.
     let shutdown = session.power_off().await;
-    let stats = session.stats();
-    rtc.modem_hard_resets = rtc
-        .modem_hard_resets
-        .saturating_add(u32::from(stats.hard_resets));
+    account_hard_resets(rtc, session.stats().hard_resets, &mut accounted_hard_resets);
     match shutdown {
         Ok(report) if report.rails_off => {
             if !report.graceful {
@@ -513,21 +635,95 @@ async fn run_wake(
             cut_modem_rails(pmu).await;
         }
     }
-    log_wake(&summary, &stats);
+    Ok(next_sleep_s)
+}
 
-    if let Some(update) = summary.config_update {
-        match stores.config.save(&update).await {
-            Ok(()) => info!(
-                "config v{} ({:?}) adopted and saved",
-                update.config_version, update.tracking_mode
-            ),
-            Err(error) => error!(
-                "config v{} adopted but not saved ({error}); the backend resends it",
-                update.config_version
-            ),
-        }
+/// Persists a configuration update the wake adopted.
+async fn save_config_update<F: MultiwriteNorFlash>(
+    store: &mut ConfigStore<F>,
+    update: &DeviceConfig,
+) {
+    match store.save(update).await {
+        Ok(()) => info!(
+            "config v{} ({:?}) adopted and saved",
+            update.config_version, update.tracking_mode
+        ),
+        Err(error) => error!(
+            "config v{} adopted but not saved ({error}); the backend resends it",
+            update.config_version
+        ),
     }
-    Ok(summary.next_sleep_s)
+}
+
+/// Adds the session's hard resets not counted yet to
+/// [`RtcState::modem_hard_resets`]; `accounted` is what was added so far.
+fn account_hard_resets(rtc: &mut RtcState, session_total: u16, accounted: &mut u16) {
+    let new = session_total.saturating_sub(*accounted);
+    rtc.modem_hard_resets = rtc.modem_hard_resets.saturating_add(u32::from(new));
+    *accounted = session_total;
+}
+
+/// Whole seconds since `start`, saturating.
+fn elapsed_s(start: Instant) -> u32 {
+    u32::try_from(start.elapsed().as_secs()).unwrap_or(u32::MAX)
+}
+
+/// Ends a warm Live stay before its wait is over: projects the clock to the
+/// next wake from now (the cycle projected it from its own end) and returns
+/// `sleep_s`.
+fn project_next_wake(
+    rtc: &mut RtcState,
+    wake_start_mono: u32,
+    cycle_start: Instant,
+    sleep_s: u32,
+) -> u32 {
+    rtc.monotonic_secs = wake_start_mono
+        .saturating_add(elapsed_s(cycle_start))
+        .saturating_add(sleep_s);
+    sleep_s
+}
+
+/// The idle wait between two warm Live cycles: `wait_s` ticks of 1 s, each
+/// feeding both watchdogs ([`Watchdogs::feed_between_live_cycles`]).
+/// Returns `false` as soon as the user button is pressed.
+async fn wait_between_live_cycles(
+    wait_s: u32,
+    watchdogs: &Watchdogs,
+    ceiling: &mut Rwdt,
+    button: &Input<'_>,
+) -> bool {
+    for _ in 0..wait_s {
+        if button.is_low() {
+            return false;
+        }
+        Timer::after(Duration::from_secs(1)).await;
+        watchdogs.feed_between_live_cycles(ceiling);
+    }
+    !button.is_low()
+}
+
+/// Saves `rtc` to RTC slow memory between two warm Live cycles, so a reset
+/// during the next cycle keeps the boot count, the stationary anchor and
+/// streak, the last fix time, the backoff and the counters.
+///
+/// The clock is saved as of the start of this boot (`monotonic_secs` minus
+/// the uptime), which is what the panic handler expects: it adds its
+/// uptime to the saved clock (`rtc_mem::record_panic_in_rtc`), so a panic
+/// lands at its real time. A watchdog or brown-out reset is recorded at
+/// that boot-start clock instead, behind real time by up to the length of
+/// the warm chain; that can only make an upload backoff or a boot-loop
+/// window last longer, never expire early (as with any reset mid-wake).
+fn save_warm_rtc_state(rtc: &RtcState) {
+    let uptime_s = u32::try_from(
+        esp_hal::time::Instant::now()
+            .duration_since_epoch()
+            .as_secs(),
+    )
+    .unwrap_or(u32::MAX);
+    rtc_mem::save_rtc_state(&RtcState {
+        monotonic_secs: rtc.monotonic_secs.saturating_sub(uptime_s),
+        ..*rtc
+    });
 }
 
 /// Before the wake cycle: uploads the CA certificate stored in flash to the
@@ -617,6 +813,8 @@ async fn cut_modem_rails(pmu: &SharedPmu) {
     }
 }
 
+/// Logs one wake cycle. `stats` are the session's counters, which add up
+/// over every cycle of this boot (several in a warm Live chain).
 fn log_wake(summary: &WakeSummary, stats: &sim7080g::session::SessionStats) {
     info!(
         "wake #{}: tier={:?} mode={:?} battery={} gnss={:?} queue={:?} flush={:?} \

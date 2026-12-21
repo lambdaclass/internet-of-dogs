@@ -4,7 +4,8 @@
 //! `DC3`, `BLDO2` and PWRKEY timing on a virtual clock, and injects faults:
 //! hung firmware, per-command `ERROR` / `+CME ERROR` / silence / overlong
 //! lines, byte-at-a-time reads, boot garbage, interleaved URCs, slow network
-//! registration, a missing SIM and a PDP drop mid-request. It keeps the GNSS
+//! registration, a signal strength not known yet right after registration
+//! (`+CSQ: 99,99`), a missing SIM and a PDP drop mid-request. It keeps the GNSS
 //! engine's constellation setting (`AT+CGNSMOD`, refusing more extra
 //! constellations than configured), its XTRA state (`AT+CGNSXTRA`,
 //! `AT+CGNSCPY`, the stalled `+CGNSXTRA: -2` of firmware `1951B17SIM7080`,
@@ -220,6 +221,11 @@ pub struct SimConfig {
     pub registration_stat: u8,
     /// `+CSQ` rssi code.
     pub csq: u8,
+    /// `AT+CSQ` queries answering `+CSQ: 99,99` (signal not known yet)
+    /// before [`Self::csq`], counted from each boot and each
+    /// `AT+CFUN=0`. Models a fast warm attach on `1951B17SIM7080`, which
+    /// answered `99,99` right after registering. `0`: known at once.
+    pub csq_unknown_polls: u32,
     /// `+CGNSINF` bodies returned in turn once GNSS runs with the antenna
     /// powered and cellular RF off (`AT+CFUN=0`); the last one repeats.
     pub gnss_reports: &'static [&'static str],
@@ -293,6 +299,7 @@ impl SimConfig {
         registration_polls: 1,
         registration_stat: 1,
         csq: 20,
+        csq_unknown_polls: 0,
         gnss_reports: &[SAMPLE_CGNSINF],
         http_status: 201,
         http_body: b"{\"status\":\"stored\"}",
@@ -504,6 +511,8 @@ struct SimCore {
     /// Method of the last answered `AT+SHREQ`.
     http_method: Option<HttpMethod>,
     cereg_polls: u32,
+    /// `AT+CSQ` queries since the last boot or `AT+CFUN=0`.
+    csq_polls: u32,
     gnss_index: usize,
     input: Input,
     rx: RxQueue,
@@ -549,6 +558,7 @@ impl SimCore {
             xtra_downloaded: false,
             http_method: None,
             cereg_polls: 0,
+            csq_polls: 0,
             gnss_index: 0,
             input: Input::Command,
             rx: RxQueue::new(),
@@ -624,6 +634,7 @@ impl SimCore {
         self.pdp_active = false;
         self.http_connected = false;
         self.cereg_polls = 0;
+        self.csq_polls = 0;
         self.input = Input::Command;
         self.cmd_len = 0;
         self.cmd_overflow = false;
@@ -964,7 +975,12 @@ impl SimCore {
                 self.ok();
             }
             "AT+CSQ" => {
-                let csq = self.config.csq;
+                let csq = if self.csq_polls < self.config.csq_unknown_polls {
+                    99
+                } else {
+                    self.config.csq
+                };
+                self.csq_polls = self.csq_polls.saturating_add(1);
                 self.info(format_args!("+CSQ: {csq},99"));
                 self.ok();
             }
@@ -1085,6 +1101,7 @@ impl SimCore {
         }
         self.cfun = 0;
         self.cereg_polls = 0;
+        self.csq_polls = 0;
         self.http_connected = false;
         let pdp_was_active = core::mem::replace(&mut self.pdp_active, false);
         self.info(format_args!("+CPIN: NOT READY"));

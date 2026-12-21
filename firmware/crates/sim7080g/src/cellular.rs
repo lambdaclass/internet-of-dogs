@@ -13,9 +13,20 @@
 //!    `+CME ERROR` (`10` SIM not inserted, `14` SIM busy), all retried;
 //! 3. `AT+CNMP=38` (LTE only) and `AT+CMNB=<1|2|3>` (Cat-M, NB-IoT, both);
 //! 4. `AT+CEREG?` until registered at home (`1`) or roaming (`5`);
-//! 5. `AT+CSQ` for the signal strength reported with each fix;
-//! 6. `AT+CNCFG=0,1,"<apn>"` and `AT+CNACT=0,1`, confirmed by
-//!    `+APP PDP: 0,ACTIVE` (or `AT+CNACT?`).
+//! 5. PDP activation: `AT+CNACT?` first, and a context that is already
+//!    active is reused; otherwise `AT+CNCFG=0,1,"<apn>"` and
+//!    `AT+CNACT=0,1`, confirmed by `+APP PDP: 0,ACTIVE` (or `AT+CNACT?`);
+//! 6. `AT+CSQ` for the signal strength the session stamps on the fixes it
+//!    uploads ([`AttachInfo::rssi_dbm`]). It comes last because right after
+//!    registration a fast warm attach is not done settling: on the bench
+//!    (firmware `1951B17SIM7080`, LTE Cat-M1 registered in about 1.7 s,
+//!    `docs/hardware-modem-diagnostic.md`, Run 2) `AT+CSQ` asked straight
+//!    after `AT+CEREG?` answered `+CSQ: 99,99` (not known), and on the
+//!    first field walk all 9 fixes were stored without a signal strength.
+//!    That the answer is known once the PDP context is up is expected, not
+//!    yet observed on hardware. An unknown answer is asked once more
+//!    [`ATTACH_CSQ_RETRY_MS`] later; a known one costs no extra command.
+//!    The reading is diagnostic: it never fails the attach.
 //!
 //! With the data session up, [`Modem::refresh_xtra`] downloads Qualcomm's
 //! XTRA assistance file into the modem and loads it into the GNSS engine.
@@ -33,6 +44,10 @@ use crate::urc::{HttpResult, RegistrationStatus, Urc, parse_cereg_query};
 
 /// Longest APN accepted.
 pub const MAX_APN_LEN: usize = 63;
+
+/// Wait before the attach asks `AT+CSQ` a second time after a
+/// `+CSQ: 99,99` (signal not known yet), milliseconds.
+pub const ATTACH_CSQ_RETRY_MS: u32 = 250;
 
 /// Where `AT+HTTPTOFS` stores the XTRA file: the file `AT+CGNSCPY` copies
 /// into the GNSS engine, per SIMCom's GNSS application note. The SIM7080
@@ -303,27 +318,37 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
         )
         .await?;
         let registration = self.wait_registered(config).await?;
-        // Signal quality is diagnostic: a failed read does not fail the attach.
-        let rssi_dbm = self.signal_quality().await.unwrap_or(None);
 
-        if self.pdp_context_active().await? {
-            return Ok(AttachInfo {
-                rssi_dbm,
-                registration,
-            });
+        if !self.pdp_context_active().await? {
+            self.exec_fmt(timeout_ms, format_args!("AT+CNCFG=0,1,\"{}\"", config.apn))
+                .await?;
+            let urcs = self.at.urcs_mut();
+            urcs.pdp_active = None;
+            urcs.pdp_deactivated = false;
+            *pdp_requested = true;
+            self.exec_ok(b"AT+CNACT=0,1").await?;
+            self.await_pdp_active(config.pdp_timeout_ms).await?;
         }
-        self.exec_fmt(timeout_ms, format_args!("AT+CNCFG=0,1,\"{}\"", config.apn))
-            .await?;
-        let urcs = self.at.urcs_mut();
-        urcs.pdp_active = None;
-        urcs.pdp_deactivated = false;
-        *pdp_requested = true;
-        self.exec_ok(b"AT+CNACT=0,1").await?;
-        self.await_pdp_active(config.pdp_timeout_ms).await?;
+        // Signal quality is diagnostic: a failed read does not fail the attach.
+        let rssi_dbm = self.read_attach_rssi().await;
         Ok(AttachInfo {
             rssi_dbm,
             registration,
         })
+    }
+
+    /// Step 6 of the attach: `AT+CSQ` once the data session is up. A known
+    /// signal returns at once; `+CSQ: 99,99` is asked once more
+    /// [`ATTACH_CSQ_RETRY_MS`] later; any error gives `None`.
+    async fn read_attach_rssi(&mut self) -> Option<i16> {
+        match self.signal_quality().await {
+            Ok(Some(dbm)) => Some(dbm),
+            Ok(None) => {
+                self.control.delay_ms(ATTACH_CSQ_RETRY_MS).await;
+                self.signal_quality().await.ok().flatten()
+            }
+            Err(_) => None,
+        }
     }
 
     /// Polls `AT+CPIN?` until `+CPIN: READY`. Every other answer is retried

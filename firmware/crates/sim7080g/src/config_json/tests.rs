@@ -22,7 +22,7 @@ const BACKEND_CONFIG: &str = concat!(
     r#"{"device_id":"5e7a3c10-9b2d-4f61-8a07-c43e52d1960f","config_version":2,"#,
     r#""tracking_mode":"live","normal_interval_s":300,"live_interval_s":30,"#,
     r#""eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,"#,
-    r#""gnss_timeout_warm_s":45,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}"#
+    r#""gnss_timeout_warm_s":75,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}"#
 );
 
 fn expected() -> DeviceConfig {
@@ -77,7 +77,7 @@ fn parses_the_backend_config_byte_for_byte() {
 #[test]
 fn whitespace_key_order_unknown_keys_and_upper_case_uuid_are_accepted() {
     let text = r#"
-      { "max_batches_per_wake" : 8, "gnss_timeout_cold_s":90 ,"gnss_timeout_warm_s":45,
+      { "max_batches_per_wake" : 8, "gnss_timeout_cold_s":90 ,"gnss_timeout_warm_s":75,
         "future_flag": {"nested": [1, 2.5e3, -0.0, "x\"y", true, false, null, {}]},
         "stationary_radius_m":25,"stationary_max_interval_s":1800,"eco_interval_s":900,
         "live_interval_s":30,"normal_interval_s":300,"tracking_mode":"live",
@@ -191,7 +191,7 @@ fn values_must_pass_validate() {
         parse_device_config_json(text.as_bytes()),
         Err(ConfigParseError::Invalid(ConfigError::OutOfRange { .. }))
     ));
-    let text = BACKEND_CONFIG.replace("\"gnss_timeout_warm_s\":45", "\"gnss_timeout_warm_s\":95");
+    let text = BACKEND_CONFIG.replace("\"gnss_timeout_warm_s\":75", "\"gnss_timeout_warm_s\":95");
     assert!(matches!(
         parse_device_config_json(text.as_bytes()),
         Err(ConfigParseError::Invalid(_))

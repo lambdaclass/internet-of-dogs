@@ -10,7 +10,9 @@
 //!   with hysteresis.
 //! - [`config`]: the validated, backend-tunable [`DeviceConfig`].
 //! - [`backoff`]: upload outcomes and the jittered exponential backoff.
-//! - [`policy`]: movement detection and the adaptive duty cycle.
+//! - [`policy`]: movement detection, the adaptive duty cycle, and whether a
+//!   Live collar keeps its modem warm between cycles
+//!   ([`live_warm_decision`]).
 //! - [`rtc_state`]: CRC32-protected state retained across deep sleep, the
 //!   boot-loop breaker, sleep reconciliation and the panic-code conventions.
 //! - [`boot`]: the boot path around deep sleep: the [`SleepMeta`] record,
@@ -46,5 +48,8 @@ pub use cycle::{
     CycleAction, TrackingMode, WakePorts, WakeSummary, effective_mode, run_wake_cycle,
 };
 pub use error::FirmwareError;
+pub use policy::{
+    LiveWarmDecision, MAX_LIVE_WARM_CYCLES, MIN_LIVE_WARM_WAIT_S, live_warm_decision,
+};
 pub use rtc_state::{RtcState, RtcStateError, panic_code, panic_location_code};
 pub use telemetry::{Coordinates, FixError, MicroDegrees, TelemetryFix, UnixTime};

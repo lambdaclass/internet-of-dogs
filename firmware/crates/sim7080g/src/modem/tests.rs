@@ -10,7 +10,8 @@ use tracker_core::UploadOutcome;
 
 use crate::at::Info;
 use crate::cellular::{
-    CellularConfig, DEFAULT_XTRA_URL, MAX_XTRA_URL_LEN, NetworkMode, XTRA_FILE_PATH, XtraRefresh,
+    ATTACH_CSQ_RETRY_MS, CellularConfig, DEFAULT_XTRA_URL, MAX_XTRA_URL_LEN, NetworkMode,
+    XTRA_FILE_PATH, XtraRefresh,
 };
 use crate::error::ModemError;
 use crate::gnss::XtraStatus;
@@ -351,18 +352,83 @@ fn attach_registers_reads_signal_and_activates_pdp() {
     assert!(sim.snapshot().pdp_active);
     assert_eq!(sim.snapshot().cfun, 1);
     let log = transcript(&sim);
+    // In this order: the signal is read once the data session is up.
+    let mut from = 0;
     for command in [
         "AT+CFUN=1",
         "AT+CPIN?",
         "AT+CNMP=38",
         "AT+CMNB=1",
         "AT+CEREG?",
-        "AT+CSQ",
         "AT+CNCFG=0,1,\"iot.1nce.net\"",
         "AT+CNACT=0,1",
+        "AT+CSQ",
     ] {
-        assert!(log.contains(command), "{command} missing from\n{log}");
+        let at = log[from..]
+            .find(command)
+            .unwrap_or_else(|| panic!("{command} missing after byte {from} of\n{log}"));
+        from += at + command.len();
     }
+}
+
+/// Virtual milliseconds and `AT+CSQ` commands one attach from `Idle` takes.
+fn attach_cost(config: SimConfig) -> (Option<i16>, u64, usize) {
+    let sim = SimModem::new(config);
+    let modem = idle(&sim);
+    sim.clear_transcript();
+    let start_ms = sim.snapshot().now_ms;
+    let (_modem, info) = block_on(modem.attach_cellular(&CellularConfig::new("iot.test"))).unwrap();
+    let log = transcript(&sim);
+    // Never before the PDP context is confirmed.
+    let csq = log.find("AT+CSQ").unwrap();
+    assert!(log.find("AT+CNACT=0,1").unwrap() < csq, "{log}");
+    (
+        info.rssi_dbm,
+        sim.snapshot().now_ms - start_ms,
+        log.matches("AT+CSQ").count(),
+    )
+}
+
+#[test]
+fn attach_reads_the_signal_after_pdp_activation() {
+    // A fast warm attach (firmware `1951B17SIM7080`, bench Run 2) answered
+    // `+CSQ: 99,99` right after registering. Asked after the PDP context
+    // is up, a known signal costs one command and no wait.
+    let (rssi, known_ms, commands) = attach_cost(SimConfig::DEFAULT);
+    assert_eq!((rssi, commands), (Some(-73), 1));
+
+    // Not known yet: asked once more, ATTACH_CSQ_RETRY_MS later.
+    let (rssi, retried_ms, commands) = attach_cost(SimConfig {
+        csq_unknown_polls: 1,
+        ..SimConfig::DEFAULT
+    });
+    assert_eq!((rssi, commands), (Some(-73), 2));
+    assert!(
+        retried_ms >= known_ms + u64::from(ATTACH_CSQ_RETRY_MS),
+        "{retried_ms} vs {known_ms}"
+    );
+
+    // Still not known: no third try, and the attach succeeds anyway.
+    let (rssi, _, commands) = attach_cost(SimConfig {
+        csq_unknown_polls: 2,
+        ..SimConfig::DEFAULT
+    });
+    assert_eq!((rssi, commands), (None, 2));
+}
+
+#[test]
+fn a_failed_signal_read_never_fails_the_attach() {
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+CSQ", SimReply::Error)],
+        ..SimConfig::DEFAULT
+    });
+    let (modem, info) =
+        block_on(idle(&sim).attach_cellular(&CellularConfig::new("iot.test"))).unwrap();
+    assert_eq!(modem.state(), StateKind::CellularActive);
+    assert_eq!(info.rssi_dbm, None);
+    // An error is not retried (only `99,99` is).
+    assert_eq!(transcript(&sim).matches("AT+CSQ").count(), 1);
+    assert!(sim.snapshot().pdp_active);
 }
 
 #[test]
@@ -440,8 +506,15 @@ fn attach_reuses_an_already_active_pdp_context() {
     // where the board rebuilds the handle in Idle) is reused, not re-opened.
     sim.clear_transcript();
     let idle: SimHandle<'_, Idle> = modem.into_state();
-    let (_modem, _) = block_on(idle.attach_cellular(&CellularConfig::new("iot.test"))).unwrap();
-    assert!(!transcript(&sim).contains("AT+CNACT=0,1"));
+    let (_modem, info) = block_on(idle.attach_cellular(&CellularConfig::new("iot.test"))).unwrap();
+    let log = transcript(&sim);
+    assert!(!log.contains("AT+CNACT=0,1"));
+    // The signal is still read, after the context was found active.
+    assert_eq!(info.rssi_dbm, Some(-73));
+    assert!(
+        log.find("AT+CNACT?").unwrap() < log.find("AT+CSQ").unwrap(),
+        "{log}"
+    );
 }
 
 #[test]

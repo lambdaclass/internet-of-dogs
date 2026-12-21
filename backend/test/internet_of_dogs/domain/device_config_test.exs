@@ -45,7 +45,7 @@ defmodule InternetOfDogs.Domain.DeviceConfigTest do
                eco_interval_s: 900,
                stationary_max_interval_s: 1800,
                stationary_radius_m: 25,
-               gnss_timeout_warm_s: 45,
+               gnss_timeout_warm_s: 75,
                gnss_timeout_cold_s: 90,
                max_batches_per_wake: 8
              }
@@ -363,7 +363,7 @@ defmodule InternetOfDogs.Domain.DeviceConfigTest do
 
   test "to_json shape" do
     assert Jason.encode!(DeviceConfig.to_json(defaults())) ==
-             ~s({"device_id":"0f8fad5b-d9cb-469f-a165-70867728950e","config_version":1,"tracking_mode":"normal","normal_interval_s":300,"live_interval_s":30,"eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,"gnss_timeout_warm_s":45,"gnss_timeout_cold_s":90,"max_batches_per_wake":8})
+             ~s({"device_id":"0f8fad5b-d9cb-469f-a165-70867728950e","config_version":1,"tracking_mode":"normal","normal_interval_s":300,"live_interval_s":30,"eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,"gnss_timeout_warm_s":75,"gnss_timeout_cold_s":90,"max_batches_per_wake":8})
   end
 
   test "json round trip" do

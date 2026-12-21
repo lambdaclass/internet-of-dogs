@@ -11,8 +11,10 @@
 //!   `Modem` typestate over the simulated SIM7080G ([`SimModem`]).
 //!
 //! The simulated modem has no network, so each upload is **bridged**: the
-//! batch body (`encode_telemetry_batch_json`, the same bytes the modem will
-//! send) is POSTed to the backend over a real TCP connection with the
+//! batch body (`encode_telemetry_batch_json` over the fixes with the
+//! simulated modem's signal strength stamped on as the uplink does,
+//! [`SIM_SESSION_RSSI_DBM`]: the same bytes the modem will send) is POSTed
+//! to the backend over a real TCP connection with the
 //! device's bearer token, the backend's real status and body are loaded
 //! into the simulated modem, and then the adapter runs the full AT sequence
 //! (`AT+SHBOD`, `AT+SHREQ`, chunked `AT+SHREAD=<offset>,<len>`) and parses
@@ -39,11 +41,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use embassy_futures::block_on;
 use serde_json::json;
+use sim7080g::cellular::csq_to_dbm;
 use sim7080g::sim::{NO_FIX_CGNSINF, SimConfig, SimControl, SimModem, SimUart};
 use sim7080g::{
     CellularConfig, HttpEndpoint, MAX_HTTP_BODY_BYTES, Modem, ModemSession, ModemSlot,
     SAFE_BATCH_BODY_BYTES, SessionSettings, TlsConfig, encode_telemetry_batch_json,
-    format_rfc3339_utc,
+    format_rfc3339_utc, with_session_rssi,
 };
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash, Tear};
 use storage::{ConfigStore, StorageError, TelemetryQueue};
@@ -1038,6 +1041,20 @@ struct BridgedUplink<'s, 'a> {
     fatal: Option<String>,
 }
 
+/// The signal strength the simulated modem reports (`+CSQ` code
+/// `SimConfig::DEFAULT.csq`), which `ModemUplink` stamps on every fix
+/// without one once it has attached.
+pub const SIM_SESSION_RSSI_DBM: Option<i16> = csq_to_dbm(SimConfig::DEFAULT.csq);
+
+/// `batch` as `ModemUplink` sends it over the simulated modem: the session's
+/// signal strength on every fix without one ([`with_session_rssi`]).
+pub fn stamp_like_the_uplink(batch: &[TelemetryFix]) -> Vec<TelemetryFix> {
+    batch
+        .iter()
+        .map(|fix| with_session_rssi(*fix, SIM_SESSION_RSSI_DBM))
+        .collect()
+}
+
 impl BridgedUplink<'_, '_> {
     fn harness_error(&mut self, message: String) -> BridgeError {
         self.fatal.get_or_insert(message);
@@ -1051,7 +1068,8 @@ impl TelemetryUplink for BridgedUplink<'_, '_> {
 
     async fn upload(&mut self, batch: &[TelemetryFix]) -> Result<UplinkResponse, BridgeError> {
         let mut buf = [0_u8; SAFE_BATCH_BODY_BYTES];
-        let (len, packed) = encode_telemetry_batch_json(&self.device_id, batch, &mut buf)
+        let stamped = stamp_like_the_uplink(batch);
+        let (len, packed) = encode_telemetry_batch_json(&self.device_id, &stamped, &mut buf)
             .map_err(|error| self.harness_error(format!("encoding the batch: {error}")))?;
         let body = buf.get(..len).unwrap_or_default();
 

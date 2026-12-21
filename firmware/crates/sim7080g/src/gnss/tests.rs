@@ -565,9 +565,9 @@ fn acquisition_on_the_run5_sequence_settles_to_30_9_m() {
     assert_eq!(fix.coordinates(), sample_point());
 
     // The same 7 polls with the timeout the wake cycle uses for a cold start
-    // (90 s) or a warm one (45 s): the settle window, not the timeout, ends
+    // (90 s) or a warm one (75 s): the settle window, not the timeout, ends
     // the acquisition.
-    for timeout_ms in [45_000, 90_000] {
+    for timeout_ms in [75_000, 90_000] {
         let (result, polls) = acquire(&RUN5_FIXES, &GnssCriteria::DEFAULT, timeout_ms);
         assert_eq!(polls, 7, "{timeout_ms}");
         assert_eq!(result.unwrap().accuracy_m(), Some(30.9), "{timeout_ms}");

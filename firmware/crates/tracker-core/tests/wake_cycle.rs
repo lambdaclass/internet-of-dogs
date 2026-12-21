@@ -343,7 +343,7 @@ fn warm_timeout_once_a_fix_is_known() {
     rig.next_fix(fix_at(500, 0, 2));
     let summary = rig.wake();
     assert_eq!(summary.boot_count, 2);
-    assert_eq!(summary.gnss, GnssOutcome::Fixed { timeout_s: 45 });
+    assert_eq!(summary.gnss, GnssOutcome::Fixed { timeout_s: 75 });
 }
 
 #[test]

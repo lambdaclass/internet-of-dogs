@@ -224,13 +224,19 @@ backend's emission order:
 | `eco_interval_s` | integer | 900 | 300..=7200 | `normal <= eco` |
 | `stationary_max_interval_s` | integer | 1800 | 60..=7200 | `normal <= stationary_max` |
 | `stationary_radius_m` | integer | 25 | 5..=500 | |
-| `gnss_timeout_warm_s` | integer | 45 | 10..=300 | `warm <= cold` |
+| `gnss_timeout_warm_s` | integer | 75 | 10..=300 | `warm <= cold` |
 | `gnss_timeout_cold_s` | integer | 90 | 10..=300 | `warm <= cold` |
 | `max_batches_per_wake` | integer | 8 | 1..=32 | |
 
 - The backend starts every device at `config_version` 1, so the first
   configuration a freshly provisioned collar (still at its default 0)
   receives is newer and is applied.
+- The `gnss_timeout_warm_s` default was 45 until the first field walk
+  ([docs/hardware-field-walk.md](../docs/hardware-field-walk.md)): after a
+  deep sleep with the modem supply (`DC3`) off, the SIM7080G took about 33
+  to 48 s to a fix, so 45 s cost whole wakes. It is 75 since. Devices the
+  backend created earlier keep their stored value (migration `011` changes
+  only the column default) until an owner patches it.
 - A configuration is valid when every static bound and every cross-field
   rule holds. The firmware folds the cross-field rules into each field's
   lower bound (`DeviceConfig::validate`); the backend reports them

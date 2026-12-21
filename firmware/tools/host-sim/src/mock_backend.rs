@@ -422,7 +422,7 @@ const INT_FIELDS: [(&str, u64, u64, u64); 8] = [
     ("eco_interval_s", 900, 300, 7200),
     ("stationary_max_interval_s", 1800, 60, 7200),
     ("stationary_radius_m", 25, 5, 500),
-    ("gnss_timeout_warm_s", 45, 10, 300),
+    ("gnss_timeout_warm_s", 75, 10, 300),
     ("gnss_timeout_cold_s", 90, 10, 300),
     ("max_batches_per_wake", 8, 1, 32),
 ];

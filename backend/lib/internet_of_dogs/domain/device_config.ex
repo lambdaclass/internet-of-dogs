@@ -88,9 +88,10 @@ defmodule InternetOfDogs.Domain.DeviceConfig do
 
   @doc """
   Factory defaults, matching `DeviceConfig::DEFAULT` in tracker-core and the
-  column defaults of migration 003. The backend starts at version 1, so the
-  first configuration a collar receives is newer than its unprovisioned
-  version 0.
+  column defaults of migration 003 (`gnss_timeout_warm_s` since migration
+  011: 75 s, raised from 45 s after the first field walk). The backend
+  starts at version 1, so the first configuration a collar receives is newer
+  than its unprovisioned version 0.
   """
   @spec default(Uuid.t()) :: t()
   def default(device_id) do
@@ -103,7 +104,7 @@ defmodule InternetOfDogs.Domain.DeviceConfig do
       eco_interval_s: 900,
       stationary_max_interval_s: 1800,
       stationary_radius_m: 25,
-      gnss_timeout_warm_s: 45,
+      gnss_timeout_warm_s: 75,
       gnss_timeout_cold_s: 90,
       max_batches_per_wake: 8
     }

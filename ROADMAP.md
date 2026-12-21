@@ -13,7 +13,10 @@ web/companion app, and the verification infrastructure that ties them together.
   one LILYGO T-SIM7080G-S3 in
   [docs/hardware-bringup-boot-log.md](docs/hardware-bringup-boot-log.md),
   [docs/hardware-bench-tests.md](docs/hardware-bench-tests.md), and
-  [docs/hardware-modem-diagnostic.md](docs/hardware-modem-diagnostic.md).
+  [docs/hardware-modem-diagnostic.md](docs/hardware-modem-diagnostic.md),
+  and the first untethered field walk of the same board on the production
+  backend, reconstructed from the stored telemetry, in
+  [docs/hardware-field-walk.md](docs/hardware-field-walk.md).
 - **Why the design looks the way it does:**
   [research/hardware-research.md](research/hardware-research.md) (collar
   hardware, radios, GNSS comparison),
@@ -82,11 +85,12 @@ executable check exercises it; the column says whether that check runs in CI.
 | **Backend** (Elixir/Phoenix + TimescaleDB + PostGIS; Gleam until the cutover, see [Track 2](#track-2-backend-backend-elixir-and-phoenix-on-the-beam--timescaledb--postgis)) | `mix compile --warnings-as-errors` (including the Elixir compiler's gradual type checks) and `mix format --check-formatted`. Schema constraints in [001_initial_schema.sql](backend/priv/migrations/001_initial_schema.sql): coordinate and `battery_pct` range checks, `radius_m > 0`, `PRIMARY KEY (device_id, recorded_at)` (the basis of `409` deduplication), foreign-key cascades. [003_device_config_auth_and_battery_alerts.sql](backend/priv/migrations/003_device_config_auth_and_battery_alerts.sql): `DeviceConfig` field bounds and cross-field `CHECK` constraints (live <= normal <= eco, normal <= stationary max, warm <= cold timeout), `token_hash` format, `tracking_mode` and `battery_tier` domains, `alert_type` check extended with the battery alerts. [004_owners_sessions_and_community_map.sql](backend/priv/migrations/004_owners_sessions_and_community_map.sql) ([#20]): `owners` (unique, trimmed, lowercased `email`; `display_name` of 1 to 60 characters), `owner_sessions` (`token_hash` as 64 lowercase hex characters, cascading from its owner), `devices.owner_id`, the `map_visibility` domain (`community`, `private`, `lost_only`), `approximate_location`, and range checks on the device's last position. Devices created before `004` keep `owner_id = NULL`: their collars can still upload, but every owner route treats them as nonexistent. [005_polygon_safe_zones.sql](backend/priv/migrations/005_polygon_safe_zones.sql) ([#29]): `safe_zones.shape` (`circle` or `polygon`), `boundary GEOGRAPHY(POLYGON, 4326)` with a partial GiST index, and `safe_zones_shape_fields_check`, which requires exactly the circle columns for a circle and exactly `boundary` for a polygon. [006_alert_deliveries_push_and_webhooks.sql](backend/priv/migrations/006_alert_deliveries_push_and_webhooks.sql) ([#32]): `push_subscriptions` (unique per owner and endpoint), `webhooks` (a secret of at least 32 characters), and the `alert_deliveries` outbox (`UNIQUE (alert_id, channel, target_id)`, `status` in `pending`, `delivered`, `dead_letter`), each cascading from its owner. [007_community_privacy_hardening.sql](backend/priv/migrations/007_community_privacy_hardening.sql) ([#34]): `map_visibility` defaults to `lost_only`; an explicit lost report (`is_lost`, `lost_since`, `lost_expires_at`, kept consistent by `devices_lost_state`); the materialized public projection (`community_lat`, `community_lng`, `community_location`, `community_recorded_at`, `community_is_lost`, `community_is_approximate`, `community_radius_m`), which `devices_community_projection_consistent` keeps all set or all empty, `devices_private_never_published` keeps empty for a `private` device, and `devices_lost_only_guard` keeps empty for a `lost_only` device that is not lost, with its own partial GiST index `idx_devices_published_location_gist` in place of `idx_devices_community_location_gist` on the real `last_location`; and `owners.community_handle` (`NULL`, or 1 to 40 trimmed characters). Fixed in code rather than by the compiler or a constraint, and unit-tested (next column): no passwords: owners sign in only with Google or Apple (since [#55] and its follow-ups), through the OpenID Connect code flow with PKCE, a single-use `state`, and id_tokens checked for their RS256 signature, issuer, audience, expiry, and nonce ([oauth.ex](backend/lib/internet_of_dogs/oauth.ex)); owner sessions as an HttpOnly `pt_session` cookie or `Authorization: Bearer pts_...`, of which only the SHA-256 is stored; `403` for a cookie-authenticated write whose `Origin` does not match its `Host`, and for any WebSocket upgrade with a mismatched `Origin`; with `APP_ENV=production`, the API refuses to start if `SECRET_KEY_BASE` is unset, shorter than 32 characters, or the development value ([#20]), if `DEMO_MODE=true` ([#25]), or (since [#55] and its follow-ups) without a Google or Apple provider, without an `https://` `PUBLIC_BASE_URL`, or with `DEV_AUTH_ENABLED=true` or an OIDC endpoint override; a polygon ring is validated twice before it is stored, in pure Elixir (`domain/polygon.ex`: closed, 4 to 256 entries, no repeated vertex, no self-intersection, non-zero area, less than 180 degrees of longitude, a ring across the antimeridian unwrapped first) and then by PostGIS (`ST_IsValid`, stored counter-clockwise, smaller than half the Earth), and either failure returns `400` ([#29]); an alert's deliveries are inserted in the same transaction as the alert (a transactional outbox); webhooks are signed with HMAC-SHA256 over the timestamp and body, and Web Push messages are encrypted per RFC 8291 (`aes128gcm`) and authorized with RFC 8292 VAPID ES256 JWTs, all through OTP `crypto` with no third-party NIF; delivery URLs must be `https://` unless `ALLOW_INSECURE_DELIVERY_URLS` is set (its default outside `APP_ENV=production`), carry no credentials or fragment, and are never redirected ([#32]); the community read path selects and filters only the `community_*` columns, so its SQL `LIMIT` never sees a real position (V1 in [research/location-privacy.md](research/location-privacy.md)); an approximate position is a static anchor within 150 m of the fix, keyed per owner and cell with `HMAC-SHA256(SECRET_KEY_BASE, "community-location-v1")`, with no time bucket; a fix that leaves the published state unchanged sends no WebSocket frame; Lost is reported only through `POST` and `DELETE /api/v1/devices/:id/lost` (24 h by default), and `tracking_mode = "live"` never changes what the community map shows; and the map names the owner only by the optional handle set with `PATCH /api/v1/auth/me` ([#34]). | CI `backend-unit`: ExUnit suite (`mix test --warnings-as-errors`, no database), including the shared protocol vectors (`protocol_vectors_test.exs`, V2, [#16]) and, as an auxiliary check, the 45,360-config grid against a hand-written port of the firmware's `DeviceConfig` rules. Since [#20] it also runs `router_test`, which needs no database: every owner route in a hand-written list returns `401` without a session, a collar `ptk_` token is not a session, a cookie write from another origin gets `403`, and the public routes stay public; since [#21] it also checks that `/api/v1/auth/demo-accounts` returns `404` outside `DEMO_MODE`. `config_test` covers the refusals of the production startup guard (the `SECRET_KEY_BASE` checks from [#20], `DEMO_MODE=true` from [#25], and the sign-in checks since [#55] and its follow-ups), and `session_token_test`, `community_test`, and `events_test` (`pubsub_test` before the Elixir cutover) cover session tokens, the community projection (since [#34]: static owner-keyed anchors within 150 m, repeated fixes in one cell converging to one anchor, change detection, lost reports and their expiry, and Live decoupled from Lost), and per-owner WebSocket filters. Since [#29], `polygon_test` and `safe_zone_test` cover ring validation and the circle and polygon payloads, and `geofence_test` runs a 240-trial seeded property test: random point sequences, with out-of-order and duplicate timestamps, over concave and antimeridian rings in both orientations must raise exactly the alerts of a reference model. Since [#32], `vapid_test`, `web_push_test` (including the RFC 8291 Appendix A vector), `webhook_test`, `push_subscription_test`, and `delivery_test` cover the signatures, the encryption, the retry, backoff and dead-letter rules, and, against an in-memory fake receiver, retries, a lost response, and each alert id processed once; `router_test` adds the 10 new owner routes. CI `backend-e2e`: real Compose stack, migration checksums and schema checks (including the `004` tables and columns, the `005` columns, constraint and index, the `006` tables, indexes and unique key, and, since [#34], the `007` `lost_only` default, `community_handle`, the ten lost-report and projection columns, and the swapped GiST index), unauthenticated `GET` of `/api/v1/devices`, `/api/v1/community/pets`, and `/api/v1/auth/me` returning `401` before and after the API restart ([#20]), `/api/v1/auth/demo-accounts` returning `404` without `DEMO_MODE` ([#21]), [`simulate_collar.py`](backend/scripts/simulate_collar.py) `--verify-ws` (token provisioning and `401`/`403` checks, geofence exit and re-entry, Live-mode config piggybacked on upload responses, battery-tier alerts, `POST /api/v1/telemetry/batch`, safe-zone `PATCH`, alert `ack`, token rotation, WebSocket fan-out and per-device isolation; since [#20] also owner sign-in (registration and login until the password removal, development sessions since), `401` on REST and on the WebSocket handshake, a cross-origin cookie logout refused with `403`, a second owner getting `404` on 14 REST calls and the WebSocket of the first owner's device, and the community map rules; since [#29] also 13 invalid polygons refused with `400`, and a concave L and a ring across the antimeridian near Fiji, each submitted in both orientations, evaluated by PostGIS through exit, a late out-of-order point, and re-entry), [`simulate_community.py`](backend/scripts/simulate_community.py) `--verify` ([#21]: 5 owners and 10 pets; tenant isolation, visibility rules, the ~150 m approximation, and the Lost Pet transition, checked as every owner), [`verify_deliveries.py`](backend/scripts/verify_deliveries.py) ([#32]: a fake receiver on the runner checks webhook HMAC-SHA256 signatures and retries, VAPID and RFC 8291 Web Push and retries, each alert processed exactly once, a dead letter after the last attempt, a push subscription deleted after `410`, and tenant isolation of the new routes), [`privacy_probe.py`](backend/scripts/privacy_probe.py) `--verify` ([#34]: a victim, a Sybil, and an attacker account; T1a, byte-identical community responses whatever the victim's real fix; T1b, a `limit=1` binary search over boxes and circles that converges only to the published anchor; T5, `tracking_mode = live` publishing nothing; T6, new devices `lost_only`; T7, one frame for a pet resting in one cell), API restart idempotency followed by a new session that reads the devices back, and, since [#55], [`verify_oauth.py`](backend/scripts/verify_oauth.py) (Google and Apple sign-in against a fake OpenID provider). CI `vopr-e2e` (V4, [#23]): firmware-encoded batches against the same stack under seeded loss, delay, reordering and duplication: deduplication on `(device_id, recorded_at)`, `400` for future-dated points, stale points ignored by the geofence and battery tiers, `PATCH /config` interleaved with uploads, and a 10-round smoke test of `PATCH` racing `POST` under the device row lock. Since [#26], `host-sim` signs in as an owner for these calls. Against a live database, concurrent startup, legacy-database upgrade, and checksum-mismatch rejection were verified by hand in [#5], and the `002` to `003` upgrade in [#7], **not in CI** (the mismatch detection logic itself is unit-tested). | The rest of B2 (gap 8): no rate limiting (nothing returns `429` with `Retry-After`); no explicit CORS allowlist; no cutoff for token-less legacy collars, which still upload without a token until it is rotated. `router_test` lists the owner routes by hand rather than reading the router's route table, so a new route added without auth would not fail CI. The Elixir backend is dynamically typed: the compiler's gradual type checks and the unit tests replace the static typing Gleam gave. The polygon property test ([#29]) runs over the pure Elixir `Polygon.contains?`, whose edges are straight lines in longitude and latitude, not over PostGIS `ST_Covers` on great-circle edges (near an edge the two can differ by centimetres); PostGIS is checked only on `simulate_collar.py`'s fixed shapes. Delivery URLs ([#32]) are not checked against private, loopback, or link-local addresses, so an owner can aim a webhook or push endpoint at hosts on the server's own network (server-side request forgery). Web Push has been exercised only against the fake receivers, never a real push service. Delivery is at least once, so a receiver that ignores the alert id can process an alert twice. Community map privacy beyond P0 (B5): no home privacy zone, Home Guard, hexagonal grid, or publication delay (P1), so a pet shared near home is still published within about 150 m of it; and no neighborhood roster, viewport scoping, freshness cutoff, or rate limit on community reads (P2). `privacy_probe.py` covers T1a, T1b, T5, T6, and T7 only; the 5 deliberately broken server builds that [#34] reports it caught were run by hand, not in CI. Behavior under load. Production deployment and TLS. Retention and compression. |
 | **Web map** (`backend/priv/static/`: `index.html`, `styles.css`, `app.js`, `auth.js`, `community.js`, `api.js`, `dom.js`, `format.js`, `zone-editor.js`, `polygon.js`, `history.js`, `notify.js`, `manifest.webmanifest`) | Content Security Policy (a `<meta>` tag in `index.html`) limits scripts, styles, and images to the server, unpkg (Leaflet pinned with SRI), and the OSM tile server. | Since [#21], CI `backend-unit` fails if any file in `backend/priv/static/` contains `innerHTML`, `outerHTML`, or `insertAdjacentHTML` (before, a convention checked by a grep in [#7]). The CI grep covers only those three sinks; `eval` and inline handlers are left to the CSP, whose `script-src` allows neither. **No automated browser test in CI**, and no CI step requests `/` or the static assets (`backend-e2e` exercises the API and WebSockets only). [#7]'s 82 headless Chromium checks (1440, 1280, and 390 px) and [#21]'s 22 headless browser assertions ran locally, not in CI. Since [#29], the safe-zone editor draws polygons (`L.polygon`), and `polygon.js`, a DOM-free module that mirrors the server's ring rules, refuses an invalid shape in the browser before it is sent; the server checks it again. [#29] reports 31 fixtures run against `polygon.js` and 14 headless browser checks (Brave over CDP) of the editor, both run locally and neither checked in. Since [#34], the inspector has a **Report Lost** control (with a confirmation) and **Mark as Found**, separate from the private `Live` tracking mode; the account bar sets an optional **Community handle**; a new pet is `Lost only`; and another owner's pet is labeled with its name alone unless that owner set a handle. [#34] reports no browser check of these controls; the CI grep covers the new code. | Cross-browser behavior; accessibility. That `polygon.js` and the server agree on every ring: the two rule sets are kept in sync by hand. Offline behavior: there is a manifest but no service worker (F2, paused). Notifications with the tab closed: since [#32] the backend sends Web Push, but the page never subscribes (no service worker and no `PushManager` call; F2, paused). That sign-in, sign-out, session expiry, and the demo user switcher never show one owner's data to another in the browser: the API side is checked in CI, the UI side by no test. |
 | **Collar-backend protocol** | One contract, [protocol/README.md](protocol/README.md), with golden vectors in `protocol/vectors/*.json` (V2, [#16]). Nothing is generated from it: Rust `TelemetryFix` / `DeviceConfig`, the `sim7080g` JSON encoders and `"config"` parser, and the Gleam domain modules are still written by hand, in two languages, and tests hold both to the same vector files. | CI `firmware-host` (`cargo test`): the firmware encodes every single and batch request vector to the exact expected bytes; `ConfigExtractor` and `parse_device_config_json` read every upload-response and config vector; `DeviceConfig` bounds, defaults, validation and updates, battery thresholds and hysteresis, and the status classification are checked against the same files. CI `backend-unit` (`gleam test`): the backend decodes and validates the same request bytes to the same values, agrees on every response's `config` (byte for byte where canonical), and checks the same bounds, rules, thresholds, battery alerts, and the status codes it emits. Changing a protocol constant on one side only fails that side's job; this was shown by hand for the maximum `stationary_radius_m` on each side in V2. [#13] aligned the batch envelope (`{"device_id", "points"}`). It then verified, locally, that real firmware-encoded batch requests and the piggybacked `"config"` responses work end to end against the Dockerized backend through `host-sim e2e` (19 wakes, 16/16 fixes reconciled). **That run is not in CI.** CI `firmware-host` runs `host-sim e2e --mock`, against an in-process model of the backend written on the firmware side. Since V4 ([#23]), CI `vopr-e2e` does run real firmware-encoded batches and the piggybacked `"config"` against the Compose backend, through seeded faults, and checks exactly-once storage, no fabricated rows, `config_version` monotonicity and bounded convergence, and one alert per real transition (green on `main` from [#26] through `cf0e034`, and from `0f9bf2d` through `5524664`; on `6edd88a` a Docker Hub pull failed before the job ran). Since V5 ([#28]), CI `formal-tla` runs TLC on [formal/InternetOfDogsProtocol.tla](formal/InternetOfDogsProtocol.tla), a model of one collar, a network that loses, duplicates, delays and reorders messages, and the backend. Within the bounds of `formal/InternetOfDogsProtocol.cfg` (189,295 distinct states), it checks every behavior for duplicate or fabricated rows, a discarded valid fix, a decreasing `config_version` and more than one alert per zone or battery transition, and, under stated fairness, that every fix is eventually stored (unless evicted or malformed) and the config converges. Eight variants, each with one guard of the code disabled, must be rejected with their expected violation, and gap 6 must still be reproduced ([formal/README.md](formal/README.md)). `formal-tla` is green on GitHub Actions on every merge commit from the [#28] merge commit `03568b5` through `5524664`; on `03568b5` it reproduced every locally measured count of distinct states and depth ([CHANGELOG.md](CHANGELOG.md)). | No CI job proves that a one-sided change fails (V3 automates the V2 demonstration). At-least-once upload plus deduplication under loss, duplication and reordering is model-checked by V5 ([#28]) only within its bounds (3 fixes, a 2-fix queue and batches, 2 messages in flight, one owner config change, one malformed fix), for one collar and one safe zone, with time abstracted away; beyond those bounds only V4's seeds ([#23]) test it. Its liveness results assume that faults eventually stop. The model matches the Rust and Gleam code only through a hand-maintained mapping table in [formal/README.md](formal/README.md): it is not refined against or generated from the code. Protocol versioning: none; deployed collars ignore unknown `config` keys, and nothing else is negotiated. |
-| **RF, power, field** | n/a | By hand on one bench board, **not in CI** ([docs/hardware-modem-diagnostic.md](docs/hardware-modem-diagnostic.md)): two `bench-modem-test` runs on 2026-12-18 observed the AXP2101 bring-up registers, LTE Cat-M1 registration on one Movistar Argentina SIM (36.6 s indoors, 1.7 s outdoors), a PDP context activated and closed, the AT timings of boot, SIM, registration, PDP, and GNSS power, and one outdoor GNSS fix (TTFF 28.0 s). The M2 and M3 HTTP/TLS sequences and the production modem path have not run on hardware. | Cellular attach beyond one SIM at one site, and roaming in the target region; TLS and any data over the modem; TTFF beyond a single outdoor sample; current draw (including the M4 deep-sleep floor), battery life. All figures in [research/hardware-research.md](research/hardware-research.md) are datasheet-derived estimates, and [research/power-budget.md](research/power-budget.md) is a first-order model built from firmware constants, datasheets, vendor references, and engineering assumptions, with no hardware measurement behind it. |
+| **RF, power, field** | n/a | By hand on one bench board, **not in CI** ([docs/hardware-modem-diagnostic.md](docs/hardware-modem-diagnostic.md)): two `bench-modem-test` runs on 2026-12-18 observed the AXP2101 bring-up registers, LTE Cat-M1 registration on one Movistar Argentina SIM (36.6 s indoors, 1.7 s outdoors), a PDP context activated and closed, the AT timings of boot, SIM, registration, PDP, and GNSS power, and one outdoor GNSS fix (TTFF 28.0 s). On 2026-12-21 a 34-minute untethered field walk on battery ([docs/hardware-field-walk.md](docs/hardware-field-walk.md)) ran the default provisioned image of `b87e796` in Live mode: the production `acquire_fix` took 9 fixes (HPA 3.5 to 8.3 m), and `ModemSession` uploaded all 9 over LTE Cat-M1 and HTTPS (TLS 1.2) to the production backend, each stored with `201`. No serial log was taken during the walk, so there is no AT transcript, HTTP exchange, or HTTP/TLS timing from it. | Cellular attach beyond one SIM in one area, and roaming in the target region; the HTTP/TLS AT timings; TTFF beyond one outdoor bench sample and the 9 fixes of one walk (whose TTFF was not logged); current draw (including the M4 deep-sleep floor), battery life. All figures in [research/hardware-research.md](research/hardware-research.md) are datasheet-derived estimates, and [research/power-budget.md](research/power-budget.md) is a first-order model built from firmware constants, datasheets, vendor references, and engineering assumptions, with no hardware measurement behind it. |
 
 ### Current verification gaps
 
-1. **Bench runs on one physical board, no hardware run beyond them.** Until
+1. **Bench runs and one field walk on one physical board, nothing beyond
+   them.** Until
    2026-12-17 every firmware claim on `main` came from host tests (including
    the host-to-backend `host-sim e2e` run) or a Docker cross-compile, as
    [#4], [#6], [#8], [#13], [#18], [#22], and [#27] each say. The first
@@ -120,17 +124,32 @@ executable check exercises it; the column says whether that check runs in CI.
    PASS` before and after the modem session, registered in 1.7 s, and saw
    the first real GNSS fix (TTFF 28.0 s, 6 satellites in view, HPA down to
    15.9 m). It showed that the SIM7080G sends an 18-field `+CGNSINF` line,
-   not the 21-field one the parser read (fixed since). Still not run on
-   hardware: a fix taken by the production `acquire_fix`, any data over the
-   PDP context or a `201` upload over
-   cellular (HTTP/TLS), the production `sim7080g::Modem` and `ModemSession`
-   path on the real modem, power cuts during flash writes, the 1,000-wake
+   not the 21-field one the parser read (fixed since). On 2026-12-21 the
+   same board ran the default provisioned image of `b87e796` untethered,
+   on battery, for a 34-minute walk in Live mode against the production
+   backend ([docs/hardware-field-walk.md](docs/hardware-field-walk.md)).
+   The production wake loop, `sim7080g::Modem`'s `acquire_fix`, and
+   `ModemSession` took 9 fixes (HPA 3.5 to 8.3 m) and uploaded all 9 over
+   the PDP context with HTTPS (TLS 1.2), each stored with `201` 7 to 9 s
+   after it was taken, with a `config v2` adopted over the air kept across
+   every deep sleep and a clean recovery after about 20 minutes indoors.
+   No serial log was taken, so the walk's figures come from the stored
+   telemetry rows. It found three gaps, fixed on host since and not yet
+   re-measured: a 45 s warm GNSS timeout too short after the modem supply
+   is cut for deep sleep (75 s now), a Live cadence of 71 to 86 s instead
+   of 30 s (a Live collar now keeps its modem warm between cycles), and a
+   `NULL` `signal_rssi` on every fix (the uplink now reads `AT+CSQ` after
+   PDP activation and stamps it). Still not run on hardware: a verbatim AT
+   transcript and HTTP exchange of an upload, the HTTP/TLS AT timings,
+   a second walk that measures those three fixes, power cuts during flash
+   writes, the 1,000-wake
    soak, a `GPIO6` (PMU IRQ) or `GPIO3`
    (modem RI) wake, the end of the 900 s boot-loop sleep and the recovery
    after it, the queue and config across a watchdog reset (both were
    empty), the 300 s RWDT ceiling firing, any provisioning over the USB
    console (only `reboot` was used), any brown-out reset, any OTA update or
-   rollback, any power measurement, the 72 h soak, and any field run.
+   rollback, any power measurement, the 72 h soak, and any field run beyond
+   that one walk.
 2. **Closed by V2 ([#16]): the protocol contract was duplicated by hand.**
    (The number is kept so references to later gaps stay valid.)
    `tracker-core` and `sim7080g` (Rust) and the backend's Gleam domain
@@ -278,11 +297,21 @@ executable check exercises it; the column says whether that check runs in CI.
 
    [backend/README.md](backend/README.md) states the current behavior. Fixed
    by B2.
-9. **No field data.** Battery life, PSM current, TTFF, and coverage are
-   estimates (one outdoor bench fix with a 28.0 s TTFF,
+9. **Almost no field data.** Battery life, PSM current, TTFF, and coverage
+   are estimates (one outdoor bench fix with a 28.0 s TTFF,
    [docs/hardware-modem-diagnostic.md](docs/hardware-modem-diagnostic.md),
    is a single sample; first-order model:
-   [research/power-budget.md](research/power-budget.md)). The chosen board's
+   [research/power-budget.md](research/power-budget.md)). The only field
+   data is one 34-minute walk on 2026-12-21
+   ([docs/hardware-field-walk.md](docs/hardware-field-walk.md)): one
+   board, one SIM, one carrier, one area, no serial log, and no power
+   profiler. It gives 9 fixes uploaded out of 9 (HPA 3.5 to 8.3 m), an
+   interval between Live fixes of 71 to 86 s outdoors (configured: 30 s),
+   a fuel-gauge battery drop from 92 % to 90 %, and a time to fix after a
+   deep sleep estimated at 33 to 48 s from those intervals, not logged.
+   The fixes it prompted (a 75 s warm timeout, a warm modem in Live mode,
+   `signal_rssi` on uploaded fixes) have not been measured on a second
+   walk, and the battery cost of the warm Live wait is unknown. The chosen board's
    SIM7080G supports LTE-M/NB-IoT only, which
    [research/hardware-research.md](research/hardware-research.md) (section 2, regional
    coverage caveat) flags as uneven in Latin America.
@@ -593,9 +622,12 @@ Status: the software and ESP32-S3 wiring work landed in [#13]:
 The item stays `Next` because only two acceptance criteria below, the
 board bring-up boot log and the PMU register readback, are backed by
 artifacts. The rest of the physical bring-up (flash power cuts, the
-cellular upload of a real fix, the HTTP half of the AT timings) is still
-open; a first outdoor GNSS fix is captured but not yet uploaded. So is the
-CI `make e2e` run, which waits on V1 (the wire format it must use is now
+captured AT transcript and HTTP exchange of a cellular upload, the HTTP
+half of the AT timings) is still open. Real fixes have been uploaded and
+stored with `201` on a field walk
+([docs/hardware-field-walk.md](docs/hardware-field-walk.md)), but the
+walk ran untethered, without the transcript the upload criterion asks
+for. So is the CI `make e2e` run, which waits on V1 (the wire format it must use is now
 pinned by the V2 vectors, [#16]). Each criterion notes
 what landed in [#13] and what remains.
 
@@ -679,10 +711,28 @@ Acceptance criteria:
     the field count picks the layout, the satellite gate falls back to
     satellites in view, and host tests replay the captured lines (the
     35.8 m first fix is rejected, the 15.9 m one returned).
-  - *Open:* any data over the PDP context, and the first HTTP/TLS upload
-    accepted with `201` through `ModemSession`, with its AT transcript and
-    HTTP exchange committed; a fix taken by the production `acquire_fix` on
-    the real modem.
+  - *On hardware (field walk, 2026-12-21):*
+    [docs/hardware-field-walk.md](docs/hardware-field-walk.md). The default
+    provisioned image of `b87e796`, untethered on a Samsung 18650,
+    took 9 real GNSS fixes over 34.2 min with the production `acquire_fix`
+    (HPA 3.5 to 8.3 m) and uploaded every one through `ModemSession` over
+    Movistar Argentina LTE Cat-M1 and HTTPS (TLS 1.2, the modem verifying
+    the server against the provisioned `ISRG Root X1`). The production
+    backend answered `201 Created` to all 9 (no error, no duplicate) and
+    stored each 7 to 9 s after it was taken. The collar ran the `config v2`
+    (Live, `live_interval_s = 30`) it had adopted over the air, kept it
+    across every deep sleep, and recovered on its own after about 20
+    minutes indoors. The walk also found three gaps, fixed since on host
+    and not yet re-measured: the warm GNSS timeout (45 s, now 75 s), the
+    Live cadence (71 to 86 s instead of 30 s; a Live collar now keeps its
+    modem warm between cycles), and `signal_rssi` (`NULL` on every fix; the
+    uplink now reads `AT+CSQ` after PDP activation and stamps it on the
+    batch).
+  - *Open:* the AT transcript and the HTTP exchange of a `201` upload,
+    committed with credentials redacted. The walk ran untethered on
+    battery, with no serial log, so this needs a wired bench capture of one
+    provisioned wake (`AT+SHCONN`, `AT+SHREQ`, the chunked `AT+SHREAD`, and
+    the `201` answer).
 - AT command timings measured on hardware are compared with the `SimModem`
   defaults, and `SimModem` is updated to match what was observed.
   - *On hardware:* the measured timing table in
@@ -694,7 +744,10 @@ Acceptance criteria:
     within about 100 ms), but
     registered in 1.73 s instead of 36.6 s, activated PDP in 442 ms (369 ms
     before), and reached a first GNSS fix after 28.0 s, where `SimModem`
-    returns a good fix on the first poll.
+    returns a good fix on the first poll. The field walk
+    ([docs/hardware-field-walk.md](docs/hardware-field-walk.md)) logged no
+    AT timing: it only bounds a whole wake, 71 to 86 s from one fix to the
+    next, with each fix stored 7 to 9 s after it was taken.
   - *Open:* the HTTP/TLS timings (`AT+SHCONN`, `AT+SHREQ`, `AT+SHREAD`) and
     updating the `SimModem` defaults (a registration time anywhere from
     1.7 s to 36.6 s, a GNSS fix after several polls, 18-field `+CGNSINF`
@@ -703,7 +756,9 @@ Acceptance criteria:
 #### M4: Deep sleep, RTC memory, wake sources, measured power. `Planned`
 
 Status: the software half landed in [#18]: one `run_wake_cycle` per boot
-followed by deep sleep; `RtcState` and `SleepMeta` in RTC slow memory (80 B,
+followed by deep sleep (since the field walk, a Live collar that got a fix
+may chain several cycles in one boot with the modem kept warm, see
+[firmware/README.md](firmware/README.md)); `RtcState` and `SleepMeta` in RTC slow memory (80 B,
 no `unsafe`), with the clock reconciled against the RTC timer on every wake;
 timer, GPIO0, GPIO6, and GPIO3 wake sources with an anti-wake-storm guard;
 AXP2101 interrupt enable and clear; a custom panic handler that feeds the
@@ -802,7 +857,17 @@ Acceptance criteria:
     (battery protection still applies), so Live starts within one old
     interval instead of up to two; `tracker-core/tests/wake_cycle.rs` and
     `host-sim e2e --mock` check it.
-  - *Open:* doing it over cellular and measuring the latency.
+  - *On hardware (field walk, 2026-12-21):*
+    [docs/hardware-field-walk.md](docs/hardware-field-walk.md). The collar
+    ran a Live `config v2` it had adopted over the air before the walk and
+    kept it across every deep sleep, but the Live fixes came every 71 to
+    86 s outdoors, not every 30 s, because every wake restarted GNSS from
+    scratch after `DC3` was cut. Since then a Live collar that got a fix
+    keeps its modem warm between cycles within one boot
+    (`tracker_core::live_warm_decision`, `ModemSession::park_idle`, the
+    board's `run_wake` loop); this has not run on hardware yet.
+  - *Open:* the latency from a `PATCH` over cellular, and a Live cadence
+    close to `live_interval_s` measured on hardware.
 - Accepted configuration is persisted through `ConfigStore` and survives a
   power cycle. Stale, invalid, or misaddressed updates are rejected on the
   hardware path, checked with the V2 vectors.

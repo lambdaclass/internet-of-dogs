@@ -191,7 +191,7 @@ defmodule PetTrackerWeb.Router do
   match :*, "/api/v1/devices/:id/alerts/:alert_id/ack", ErrorController, :method_not_allowed,
     assigns: %{allow: "POST"}
 
-  # Alert delivery: Web Push, webhooks and the delivery log.
+  # Alert delivery: Web Push, mobile push, webhooks and the delivery log.
   get "/api/v1/push/vapid-public-key", PushController, :vapid_public_key
 
   match :*, "/api/v1/push/vapid-public-key", ErrorController, :method_not_allowed,
@@ -206,6 +206,17 @@ defmodule PetTrackerWeb.Router do
   delete "/api/v1/push/subscriptions/:id", PushController, :delete
 
   match :*, "/api/v1/push/subscriptions/:id", ErrorController, :method_not_allowed,
+    assigns: %{allow: "DELETE"}
+
+  get "/api/v1/push/mobile-tokens", PushController, :index_mobile_tokens
+  post "/api/v1/push/mobile-tokens", PushController, :create_mobile_token
+
+  match :*, "/api/v1/push/mobile-tokens", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, POST"}
+
+  delete "/api/v1/push/mobile-tokens/:id", PushController, :delete_mobile_token
+
+  match :*, "/api/v1/push/mobile-tokens/:id", ErrorController, :method_not_allowed,
     assigns: %{allow: "DELETE"}
 
   get "/api/v1/webhooks", WebhooksController, :index

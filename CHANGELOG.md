@@ -825,7 +825,7 @@ table yet.
   the firmware and backend code, the variants with their measured counts,
   and the limitations.
 
-**Backend and web app, Milestone B3 (polygon safe zones and external alert delivery)** ([#29], [#32]; details in [backend/README.md](backend/README.md#alert-delivery-web-push-and-webhooks))
+**Backend and web app, Milestone B3 (polygon safe zones and external alert delivery)** ([#29], [#32]; details in [backend/README.md](backend/README.md#alert-delivery-web-push-mobile-push-and-webhooks))
 
 - Migration `005_polygon_safe_zones.sql` ([#29]): `safe_zones.shape`
   (`circle`, the default, or `polygon`), `boundary GEOGRAPHY(POLYGON, 4326)`

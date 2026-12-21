@@ -49,7 +49,7 @@ const STATUS_LABEL = { online: "Online", stale: "Stale", offline: "Offline", nev
 const TIER_LABEL = { normal: "Normal", low: "Low", critical: "Critical" };
 const MODE_LABEL = { normal: "Normal", live: "Live", eco: "Eco" };
 const VISIBILITY_LABEL = { community: "Community", lost_only: "Lost only", private: "Private" };
-const CHANNEL_LABEL = { webhook: "Webhook", web_push: "Web Push" };
+const CHANNEL_LABEL = { webhook: "Webhook", web_push: "Web Push", mobile_push: "Mobile push" };
 const DELIVERY_LABEL = { pending: "Pending", delivered: "Delivered", dead_letter: "Dead letter" };
 const ALERT_LABEL = {
   exited_safe_zone: "Left safe zone",

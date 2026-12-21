@@ -1,7 +1,8 @@
 defmodule PetTracker.DB.Deliveries do
   @moduledoc """
   The `alert_deliveries` outbox (see `PetTracker.Domain.Delivery`). SQL
-  identical to the original Gleam backend's.
+  identical to the original Gleam backend's, plus the `mobile_push` channel
+  (`mobile_push_tokens` targets).
 
   `enqueue_for_alert/3` runs inside the telemetry transaction that stores
   the alert. The delivery worker then repeatedly `claim_due/2`s a batch and
@@ -17,7 +18,7 @@ defmodule PetTracker.DB.Deliveries do
 
   alias PetTracker.DB
   alias PetTracker.DB.Alerts
-  alias PetTracker.Domain.Delivery
+  alias PetTracker.Domain.{Delivery, MobilePushToken}
 
   # The delivery columns `decode/1` reads, qualified with the alias `d`.
   @columns "d.id::text, d.owner_id::text, d.alert_id::text, d.channel,\n  d.target_id::text, d.idempotency_key, d.status, d.attempts, d.max_attempts,\n  d.next_attempt_at, d.last_status_code, d.last_error, d.created_at,\n  d.delivered_at, d.dead_lettered_at"
@@ -29,7 +30,7 @@ defmodule PetTracker.DB.Deliveries do
                @columns <>
                ", " <>
                Alerts.qualified_columns("a") <>
-               ",\n              w.url, w.secret, w.active, ps.endpoint, ps.p256dh, ps.auth\n       FROM claimed d\n       JOIN alerts a ON a.id = d.alert_id\n       LEFT JOIN webhooks w\n         ON d.channel = 'webhook' AND w.id = d.target_id AND w.owner_id = d.owner_id\n       LEFT JOIN push_subscriptions ps\n         ON d.channel = 'web_push' AND ps.id = d.target_id AND ps.owner_id = d.owner_id\n       ORDER BY d.created_at, d.id"
+               ",\n              w.url, w.secret, w.active, ps.endpoint, ps.p256dh, ps.auth,\n              mpt.provider, mpt.platform, mpt.token\n       FROM claimed d\n       JOIN alerts a ON a.id = d.alert_id\n       LEFT JOIN webhooks w\n         ON d.channel = 'webhook' AND w.id = d.target_id AND w.owner_id = d.owner_id\n       LEFT JOIN push_subscriptions ps\n         ON d.channel = 'web_push' AND ps.id = d.target_id AND ps.owner_id = d.owner_id\n       LEFT JOIN mobile_push_tokens mpt\n         ON d.channel = 'mobile_push' AND mpt.id = d.target_id AND mpt.owner_id = d.owner_id\n       ORDER BY d.created_at, d.id"
 
   @dead_letter_sql "UPDATE alert_deliveries\n     SET status = 'dead_letter', dead_lettered_at = NOW(), last_error = $2\n     WHERE id = $1 AND status = 'pending'"
 
@@ -42,15 +43,15 @@ defmodule PetTracker.DB.Deliveries do
   @typedoc """
   The outcome of `claim_due/2`: leased deliveries to attempt now, oldest
   first, and how many claimed deliveries were dead lettered instead because
-  their webhook or push subscription was deleted, or their webhook
-  deactivated, since they were enqueued.
+  their webhook, push subscription or mobile push token was deleted, or
+  their webhook deactivated, since they were enqueued.
   """
   @type claim :: %{ready: [Delivery.claimed()], dead_lettered: non_neg_integer()}
 
   @doc """
-  Enqueue one delivery of an alert per push subscription and active webhook
-  of `owner_id`, in the caller's transaction. The alert id is the
-  idempotency key. Returns how many deliveries were enqueued.
+  Enqueue one delivery of an alert per push subscription, active webhook and
+  mobile push token of `owner_id`, in the caller's transaction. The alert id
+  is the idempotency key. Returns how many deliveries were enqueued.
   """
   @spec enqueue_for_alert(String.t(), String.t(), pos_integer()) ::
           {:ok, non_neg_integer()} | {:error, DB.error()}
@@ -65,6 +66,10 @@ defmodule PetTracker.DB.Deliveries do
          SELECT $1::uuid, $2::uuid, 'webhook', w.id, $3::text, $4::int
          FROM webhooks w
          WHERE w.owner_id = $1::uuid AND w.active
+         UNION ALL
+         SELECT $1::uuid, $2::uuid, 'mobile_push', mpt.id, $3::text, $4::int
+         FROM mobile_push_tokens mpt
+         WHERE mpt.owner_id = $1::uuid
          ON CONFLICT (alert_id, channel, target_id) DO NOTHING\
     """
 
@@ -110,8 +115,8 @@ defmodule PetTracker.DB.Deliveries do
   @doc """
   Store the outcome of an attempt: `attempts` counts it. A retry becomes due
   `delay_ms` from now; a dead letter caused by a push service reporting the
-  subscription gone also deletes that subscription. Only pending deliveries
-  change, so a late result never reopens a final one.
+  subscription or mobile push token gone also deletes it. Only pending
+  deliveries change, so a late result never reopens a final one.
   """
   @spec record_result(Delivery.t(), pos_integer(), Delivery.decision(), Delivery.outcome()) ::
           :ok | {:error, DB.error()}
@@ -137,23 +142,32 @@ defmodule PetTracker.DB.Deliveries do
     result =
       DB.transaction(fn ->
         with {:ok, _} <- DB.query(@record_sql, params) do
-          if remove_subscription and attempted.channel == :web_push do
-            sql = "DELETE FROM push_subscriptions WHERE id = $1 AND owner_id = $2"
+          case remove_target_sql(remove_subscription, attempted.channel) do
+            nil ->
+              {:ok, nil}
 
-            with {:ok, _} <-
-                   DB.query(sql, [
-                     DB.uuid_param(attempted.target_id),
-                     DB.uuid_param(attempted.owner_id)
-                   ]),
-                 do: {:ok, nil}
-          else
-            {:ok, nil}
+            sql ->
+              with {:ok, _} <-
+                     DB.query(sql, [
+                       DB.uuid_param(attempted.target_id),
+                       DB.uuid_param(attempted.owner_id)
+                     ]),
+                   do: {:ok, nil}
           end
         end
       end)
 
     with {:ok, _} <- result, do: :ok
   end
+
+  # The statement that deletes a target its push service reported gone.
+  defp remove_target_sql(true, :web_push),
+    do: "DELETE FROM push_subscriptions WHERE id = $1 AND owner_id = $2"
+
+  defp remove_target_sql(true, :mobile_push),
+    do: "DELETE FROM mobile_push_tokens WHERE id = $1 AND owner_id = $2"
+
+  defp remove_target_sql(_remove, _channel), do: nil
 
   @doc """
   An owner's deliveries, newest first, optionally only for one alert or in
@@ -223,13 +237,17 @@ defmodule PetTracker.DB.Deliveries do
   # A claimed delivery, its alert, and its target or why it has none.
   defp decode_claimed(row) do
     {delivery_columns, rest} = Enum.split(row, @column_count)
-    {alert_columns, [url, secret, active, endpoint, p256dh, auth]} = Enum.split(rest, 10)
+
+    {alert_columns, [url, secret, active, endpoint, p256dh, auth, provider, platform, token]} =
+      Enum.split(rest, 10)
+
     delivery = decode(delivery_columns)
 
     target =
       case delivery.channel do
         :webhook -> webhook_target(url, secret, active)
         :web_push -> push_target(endpoint, p256dh, auth)
+        :mobile_push -> mobile_push_target(provider, platform, token)
       end
 
     {delivery, Alerts.decode_row(alert_columns), target}
@@ -248,4 +266,17 @@ defmodule PetTracker.DB.Deliveries do
        do: {:ok, {:push, endpoint, p256dh, auth}}
 
   defp push_target(_endpoint, _p256dh, _auth), do: {:error, "the push subscription was deleted"}
+
+  defp mobile_push_target(provider, platform, token)
+       when is_binary(provider) and is_binary(platform) and is_binary(token) do
+    with {:ok, provider} <- MobilePushToken.provider_from_string(provider),
+         {:ok, platform} <- MobilePushToken.platform_from_string(platform) do
+      {:ok, {:mobile_push, provider, platform, token}}
+    else
+      :error -> {:error, "the mobile push token has an unknown provider or platform"}
+    end
+  end
+
+  defp mobile_push_target(_provider, _platform, _token),
+    do: {:error, "the mobile push token was deleted"}
 end

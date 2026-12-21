@@ -57,7 +57,9 @@ defmodule PetTracker.DeliveryWorkerTest do
     batch_size: 16,
     lease_ms: 60_000,
     batch_timeout_ms: 5_000,
-    push_ttl_s: 86_400
+    push_ttl_s: 86_400,
+    expo_push_url: "http://expo.test/--/api/v2/push/send",
+    expo_access_token: nil
   }
 
   defp start_worker(steps, opts \\ []) do
@@ -177,6 +179,50 @@ defmodule PetTracker.DeliveryWorkerTest do
 
     assert_receive {:recorded, ^second, 1, {:schedule_retry, 150},
                     {:retry, 503, "HTTP 503", nil}},
+                   1000
+  end
+
+  test "mobile push deliveries record Expo's verdict" do
+    token = "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]"
+    gone = "ExponentPushToken[gone]"
+
+    mobile = fn index, token ->
+      claimed = claimed(index)
+
+      %{
+        claimed
+        | delivery: %{claimed.delivery | channel: :mobile_push},
+          target: {:mobile_push, :expo, :android, token}
+      }
+    end
+
+    deliveries = [mobile.(1, token), mobile.(2, gone)]
+    test = self()
+
+    sender = fn %{url: "http://expo.test/--/api/v2/push/send", body: body} ->
+      send(test, {:expo_request, Jason.decode!(body)["to"]})
+
+      if body =~ gone do
+        {:ok,
+         %{
+           status: 200,
+           headers: [],
+           body: ~s({"data":{"status":"error","details":{"error":"DeviceNotRegistered"}}})
+         }}
+      else
+        {:ok, %{status: 200, headers: [], body: ~s({"data":{"status":"ok","id":"t1"}})}}
+      end
+    end
+
+    start_worker([{:ok, %{ready: deliveries, dead_lettered: 0}}], sender: sender)
+    [first, second] = Enum.map(deliveries, & &1.delivery.id)
+    assert_receive {:expo_request, ^token}, 1000
+    assert_receive {:expo_request, ^gone}, 1000
+    assert_receive {:recorded, ^first, 1, :mark_delivered, {:succeeded, 200}}, 1000
+
+    # The store deletes the token (`remove_subscription`).
+    assert_receive {:recorded, ^second, 1, {:mark_dead_letter, true},
+                    {:permanent_dead_letter, 200, _, true}},
                    1000
   end
 

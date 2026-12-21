@@ -1,11 +1,12 @@
 defmodule PetTracker.Domain.Delivery do
   @moduledoc """
-  Alert deliveries: the transactional outbox behind Web Push and webhooks.
-  Ported from the original Gleam backend.
+  Alert deliveries: the transactional outbox behind Web Push, webhooks and
+  native mobile push (Expo). Ported from the original Gleam backend; mobile
+  push is new.
 
   When telemetry ingestion stores an alert, the same transaction inserts one
-  `pending` delivery per push subscription and per active webhook of the
-  device's owner. The delivery worker (`PetTracker.DeliveryWorker`) then
+  `pending` delivery per push subscription, per active webhook and per mobile
+  push token of the device's owner. The delivery worker (`PetTracker.DeliveryWorker`) then
   sends each one at least once, retrying with exponential backoff, until it
   is `delivered` or, after a permanent failure or too many attempts,
   `dead_letter`.
@@ -20,12 +21,12 @@ defmodule PetTracker.Domain.Delivery do
   @default_list_limit 50
   @max_list_limit 200
 
-  @type channel :: :web_push | :webhook
+  @type channel :: :web_push | :webhook | :mobile_push
   @type status :: :pending | :delivered | :dead_letter
 
   @typedoc """
-  A delivery row. `target_id` is the push subscription or webhook it goes
-  to; `next_attempt_at` is when a pending delivery is due (or, while
+  A delivery row. `target_id` is the push subscription, webhook or mobile
+  push token it goes to; `next_attempt_at` is when a pending delivery is due (or, while
   claimed, when its lease ends).
   """
   @type t :: %{
@@ -50,6 +51,7 @@ defmodule PetTracker.Domain.Delivery do
   @type target ::
           {:webhook, url :: String.t(), secret :: String.t()}
           | {:push, endpoint :: String.t(), p256dh :: String.t(), auth :: String.t()}
+          | {:mobile_push, provider :: :expo, platform :: :ios | :android, token :: String.t()}
 
   @typedoc "A delivery claimed by the worker, with its alert and target."
   @type claimed :: %{delivery: t(), alert: Alert.t(), target: target()}
@@ -58,7 +60,8 @@ defmodule PetTracker.Domain.Delivery do
   What one attempt achieved: the receiver accepted the message (2xx); a
   transient failure to retry later unless attempts are exhausted; or a
   failure that retrying cannot fix (`remove_subscription` is set when a push
-  service reports the subscription gone, 404 or 410).
+  service reports the subscription or mobile push token gone: Web Push or
+  mobile push 404 or 410, or an Expo `DeviceNotRegistered` ticket).
   """
   @type outcome ::
           {:succeeded, status_code :: integer()}
@@ -85,10 +88,12 @@ defmodule PetTracker.Domain.Delivery do
   @spec channel_to_string(channel()) :: String.t()
   def channel_to_string(:web_push), do: "web_push"
   def channel_to_string(:webhook), do: "webhook"
+  def channel_to_string(:mobile_push), do: "mobile_push"
 
   @spec channel_from_string(String.t()) :: {:ok, channel()} | :error
   def channel_from_string("web_push"), do: {:ok, :web_push}
   def channel_from_string("webhook"), do: {:ok, :webhook}
+  def channel_from_string("mobile_push"), do: {:ok, :mobile_push}
   def channel_from_string(_), do: :error
 
   @spec status_to_string(status()) :: String.t()
@@ -107,9 +112,12 @@ defmodule PetTracker.Domain.Delivery do
   @doc """
   Classify a receiver's HTTP status.
 
-  - 2xx: delivered.
+  - 2xx: delivered. (The Expo Push API reports per-message failures in a
+    `200` body: mobile push classifies it again with
+    `classify_expo_response/2`.)
   - Web Push 404 / 410: the subscription expired or was revoked; dead letter
     and delete the subscription.
+  - Mobile push 404 / 410: likewise; dead letter and delete the token.
   - 408, 425, 429 and 5xx: transient; retry, honouring `Retry-After`.
   - Any other status (other 4xx, and 3xx because redirects are never
     followed): permanent; dead letter.
@@ -125,6 +133,10 @@ defmodule PetTracker.Domain.Delivery do
       channel == :web_push and status_code in [404, 410] ->
         {:permanent_dead_letter, status_code,
          error <> ": the push subscription has expired or was revoked", true}
+
+      channel == :mobile_push and status_code in [404, 410] ->
+        {:permanent_dead_letter, status_code,
+         error <> ": the mobile push token is no longer registered", true}
 
       status_code in [408, 425, 429] or (status_code >= 500 and status_code <= 599) ->
         {:retry, status_code, error, retry_after(retry_after_header)}
@@ -142,6 +154,70 @@ defmodule PetTracker.Domain.Delivery do
 
   defp retry_after(nil), do: nil
   defp retry_after(header), do: parse_retry_after(header)
+
+  @doc """
+  Classify the body of a `2xx` answer of the Expo Push API to one message:
+  `{"data": <push ticket>}` (a one-ticket list is accepted too). A ticket is
+  `{"status": "ok", "id": ...}` or `{"status": "error", "message": ...,
+  "details": {"error": <code>}}`.
+
+  - `ok`: delivered (Expo accepted it for APNs or FCM).
+  - `DeviceNotRegistered`: the app was uninstalled or the token expired;
+    dead letter and delete the token.
+  - `MessageRateExceeded`: the device gets too many messages; retry.
+  - Any other error (`MessageTooBig`, `InvalidCredentials`,
+    `MismatchSenderId`, none given, ...): dead letter.
+  - Anything else (not JSON, no ticket): retry. Expo may have accepted the
+    message, but delivery is at least once.
+
+  The error stored on the delivery names the Expo error code only: Expo's
+  `message` repeats the token, and deliveries are listed to platform admins.
+  """
+  @spec classify_expo_response(integer(), binary()) :: outcome()
+  def classify_expo_response(status_code, body) do
+    case expo_ticket(body) do
+      {:ok, %{"status" => "ok"}} ->
+        {:succeeded, status_code}
+
+      {:ok, %{"status" => "error"} = ticket} ->
+        case expo_error_code(ticket) do
+          "DeviceNotRegistered" = code ->
+            {:permanent_dead_letter, status_code,
+             expo_error(code) <> " (the mobile push token is no longer registered)", true}
+
+          "MessageRateExceeded" = code ->
+            {:retry, status_code, expo_error(code), nil}
+
+          code ->
+            {:permanent_dead_letter, status_code, expo_error(code), false}
+        end
+
+      _ ->
+        {:retry, status_code, "Expo push: unexpected response (no push ticket)", nil}
+    end
+  end
+
+  defp expo_ticket(body) do
+    case Jason.decode(body) do
+      {:ok, %{"data" => %{"status" => _} = ticket}} -> {:ok, ticket}
+      {:ok, %{"data" => [%{"status" => _} = ticket]}} -> {:ok, ticket}
+      _ -> :error
+    end
+  end
+
+  defp expo_error_code(%{"details" => %{"error" => code}}) when is_binary(code) and code != "",
+    do: code
+
+  defp expo_error_code(_ticket), do: nil
+
+  defp expo_error(nil), do: "Expo push error"
+  defp expo_error(code), do: "Expo push error: " <> expo_error_label(code)
+
+  # Expo's codes are short identifiers; anything else is cut down so a
+  # receiver cannot fill `last_error`.
+  defp expo_error_label(code) do
+    if Regex.match?(~r/\A[A-Za-z0-9_]{1,64}\z/, code), do: code, else: "(unrecognised code)"
+  end
 
   @doc "A failure before any response arrived (DNS, connection, TLS, timeout)."
   @spec transport_failure(String.t()) :: outcome()

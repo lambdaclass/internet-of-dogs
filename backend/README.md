@@ -18,9 +18,10 @@ is found or the report expires; new pets appear only then (`lost_only` is the
 default). Changes are pushed live over WebSockets, and a built-in
 OpenStreetMap web map shows the collars in real time. Every alert is also
 delivered outside the dashboard, at least once and keyed by the alert id:
-to the owner's browsers through Web Push (VAPID, RFC 8291 encryption) and to
-the owner's webhooks as JSON signed with HMAC-SHA256, with retry backoff and
-a dead-letter state (see [Alert delivery](#alert-delivery-web-push-and-webhooks)).
+to the owner's browsers through Web Push (VAPID, RFC 8291 encryption), to the
+owner's iOS and Android apps through the Expo Push API, and to the owner's
+webhooks as JSON signed with HMAC-SHA256, with retry backoff and a
+dead-letter state (see [Alert delivery](#alert-delivery-web-push-mobile-push-and-webhooks)).
 Platform operators (accounts listed in `ADMIN_EMAILS`) get a fleet-wide
 admin console at `/admin` and an audited support API (see
 [Platform admin](#platform-admin)).
@@ -116,7 +117,9 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `DELIVERY_RETRY_BASE_MS` | `2000` | First retry delay of an alert delivery (`50..60000`); each retry doubles it, up to 5 minutes |
 | `DELIVERY_MAX_ATTEMPTS` | `5` | Attempts per delivery before it is dead lettered (`1..20`) |
 | `DELIVERY_POLL_MS` | `1000` | How often the delivery worker looks for due retries and leftover deliveries (`50..60000`) |
-| `ALLOW_INSECURE_DELIVERY_URLS` | `true` unless `APP_ENV=production` | `true`/`1` or `false`/`0`. Whether webhook URLs and push endpoints may use `http://`; when `false` they must use `https://` |
+| `ALLOW_INSECURE_DELIVERY_URLS` | `true` unless `APP_ENV=production` | `true`/`1` or `false`/`0`. Whether webhook URLs, push endpoints and `EXPO_PUSH_URL` may use `http://`; when `false` they must use `https://` |
+| `EXPO_PUSH_URL` | `https://exp.host/--/api/v2/push/send` | Where mobile push messages are posted: the Expo Push API, or a test receiver. Follows the webhook URL rules (absolute, host, no credentials or fragment, at most 2048 characters); must be `https://` unless `ALLOW_INSECURE_DELIVERY_URLS` is on, so a URL the worker would refuse stops startup instead |
+| `EXPO_ACCESS_TOKEN` | unset | Sent as `Authorization: Bearer <token>` to `EXPO_PUSH_URL`. Needed only when the Expo project has enhanced push security on. Visible ASCII without spaces; never logged or echoed in errors |
 | `ADMIN_EMAILS` | unset (no admins) | Comma-separated emails of the platform admins. Entries are trimmed and lowercased, blank ones skipped, and each must be a valid account email. Listed accounts become admins when they are created (first Google or Apple sign-in, or a development session), or at the next start if they already exist; removing an email never demotes anyone (see [Admin accounts](#admin-accounts-admin_emails)) |
 
 The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
@@ -186,8 +189,10 @@ unauthenticated dashboard requests get `401` and that the removed
 the collar simulator with `--verify-ws` as a fixed owner account, runs the multi-user community simulator with `--verify`
 (see [Community map demo](#community-map-demo)), runs the community privacy
 probe with `--verify` (see [Community privacy probe](#community-privacy-probe)),
-runs `scripts/verify_deliveries.py` against a fake receiver on the runner (with
-`DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3`, see
+runs `scripts/verify_deliveries.py` against a fake receiver and a fake Expo
+Push API on the runner (with
+`DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 DELIVERY_MAX_ATTEMPTS=3` and
+`EXPO_PUSH_URL` pointing at the fake Expo Push API, see
 [Delivery end-to-end check](#delivery-end-to-end-check)), runs
 `scripts/verify_admin.py` with `ADMIN_EMAILS=ci-admin@example.com` (see
 [Admin end-to-end check](#admin-end-to-end-check)), and restarts the API. After
@@ -975,6 +980,9 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/api/v1/push/subscriptions` | 200 (`subscriptions`) | 401 |
 | `POST` | `/api/v1/push/subscriptions` | 201 (created, or updated for the same endpoint) | 400, 401, 403, 415, 503 (Web Push disabled) |
 | `DELETE` | `/api/v1/push/subscriptions/:id` | 204 | 400, 401, 403, 404 |
+| `GET` | `/api/v1/push/mobile-tokens` | 200 (`tokens`) | 401 |
+| `POST` | `/api/v1/push/mobile-tokens` | 201 (created, or updated for the same token) | 400, 401, 403, 415 |
+| `DELETE` | `/api/v1/push/mobile-tokens/:id` | 204 | 400, 401, 403, 404 |
 | `GET` | `/api/v1/webhooks` | 200 (`webhooks`, never the secret) | 401 |
 | `POST` | `/api/v1/webhooks` | 201 (includes `secret`, once) | 400, 401, 403, 415 |
 | `PATCH` | `/api/v1/webhooks/:id` | 200 (`name`, `url`, `active` edited; no secret) | 400, 401, 403, 404, 415 |
@@ -1789,11 +1797,11 @@ transaction whenever a stored point is newer than it. It is private: it only
 feeds the projection above, which is recomputed in the same transaction and
 published to other owners only if it changed.
 
-### Alert delivery: Web Push and webhooks
+### Alert delivery: Web Push, mobile push and webhooks
 
 Every alert (`exited_safe_zone`, `entered_safe_zone`, `low_battery`,
-`critical_battery`) is delivered to each of the owner's push subscriptions
-and active webhooks:
+`critical_battery`) is delivered to each of the owner's push subscriptions,
+mobile push tokens and active webhooks:
 
 - **Transactional outbox.** The ingestion transaction that stores an alert
   also inserts one `pending` row per target into `alert_deliveries`, so an
@@ -1810,18 +1818,21 @@ and active webhooks:
   HTTPS peers verified against the system CA store).
 - **At least once, keyed by the alert id.** Every attempt of every channel
   carries `X-PetTracker-Delivery-Id: <alert id>` (also `Idempotency-Key` for
-  webhooks, and the Web Push `Topic`). A response can be lost after the
-  receiver processed it, so receivers must use the alert id to process each
-  alert once.
+  webhooks, the Web Push `Topic`, and `data.alert_id` of a mobile push
+  message). A response can be lost after the receiver processed it, so
+  receivers must use the alert id to process each alert once.
 
 | Outcome of an attempt | Result |
 | --- | --- |
 | `2xx` | `delivered` |
 | `408`, `425`, `429`, `5xx`, or no response (connection error, timeout) | Retry after `DELIVERY_RETRY_BASE_MS × 2^(attempts − 1)` (at most 5 minutes), or after `Retry-After` seconds if that is longer. `dead_letter` once `DELIVERY_MAX_ATTEMPTS` attempts failed |
 | Web Push `404` or `410` | `dead_letter`, and the push subscription is deleted (the browser unsubscribed or it expired) |
+| Mobile push `404` or `410`, or a `2xx` whose Expo push ticket is `DeviceNotRegistered` | `dead_letter`, and the mobile push token is deleted (the app was uninstalled or the token expired) |
+| Mobile push `2xx` with an Expo `MessageRateExceeded` ticket, or with no readable push ticket | Retry, like a `5xx` |
+| Mobile push `2xx` with any other Expo error ticket (`MessageTooBig`, `InvalidCredentials`, ...) | `dead_letter` (the token is kept) |
 | `3xx` (redirects are not followed) or any other `4xx` | `dead_letter` |
-| The webhook was deleted or deactivated, or the subscription deleted, before the attempt | `dead_letter` without an attempt |
-| The URL is no longer allowed (`http://` with `ALLOW_INSECURE_DELIVERY_URLS=false`), or Web Push is disabled | `dead_letter` without an attempt |
+| The webhook was deleted or deactivated, or the subscription or mobile push token deleted, before the attempt | `dead_letter` without an attempt |
+| The URL is no longer allowed (`http://` with `ALLOW_INSECURE_DELIVERY_URLS=false`), Web Push is disabled, or a stored mobile push token is malformed | `dead_letter` without an attempt |
 
 `max_attempts` is fixed per delivery from `DELIVERY_MAX_ATTEMPTS` when the
 alert is stored.
@@ -1919,6 +1930,64 @@ The JWT is signed with the VAPID private key (ES256, raw `R || S`
 signature), with `aud` set to the push endpoint's origin, `exp` 12 hours
 ahead, and `sub` set to `VAPID_SUBJECT`.
 
+#### Mobile push (Expo)
+
+The iOS and Android apps get an Expo push token from `expo-notifications`
+(`getExpoPushTokenAsync`) and register it:
+
+```sh
+curl -X POST http://localhost:8080/api/v1/push/mobile-tokens -H "Authorization: Bearer $SESSION" \
+  -H 'Content-Type: application/json' \
+  -d '{"platform": "ios", "token": "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]",
+       "device_label": "Ana'"'"'s iPhone"}'
+# 201 {"id":"...","platform":"ios","provider":"expo",
+#      "token":"ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]","device_label":"Ana's iPhone",
+#      "created_at":"...","updated_at":"..."}
+
+curl http://localhost:8080/api/v1/push/mobile-tokens -H "Authorization: Bearer $SESSION"
+# 200 {"tokens":[...]}   (oldest first)
+curl -X DELETE http://localhost:8080/api/v1/push/mobile-tokens/$TOKEN_ID -H "Authorization: Bearer $SESSION"
+# 204, or 404 for an unknown token or another owner's
+```
+
+- `platform` is `ios` or `android`. `provider` is optional and must be
+  `expo` (the only provider so far). `token` is trimmed and must be
+  `ExponentPushToken[...]` or `ExpoPushToken[...]` with something between the
+  brackets, at most 512 characters, with no whitespace or control
+  characters. `device_label` is an optional name for the install (at most
+  120 characters; blank means none).
+- Registering the same token again updates its `platform`, `provider` and
+  `device_label`, bumps `updated_at` and keeps its id, so the app can
+  register on every start. Tokens are per owner: the same token registered
+  by two owners is two rows, and both get alerts until one of them deletes
+  it, so the app should delete its token on sign-out.
+- Unlike Web Push, mobile push needs no server keys and is never `503`.
+
+Each delivery is a `POST` of one message to `EXPO_PUSH_URL`, with
+`Content-Type: application/json`, `Accept: application/json`,
+`Authorization: Bearer <EXPO_ACCESS_TOKEN>` when that is set, and
+`X-PetTracker-Delivery-Id: <alert id>`:
+
+```json
+{"to": "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]", "title": "Low battery",
+ "body": "Luna battery is low (15%)",
+ "data": {"alert_id": "5f0c...", "device_id": "...", "safe_zone_id": null,
+          "alert_type": "low_battery", "recorded_at": "..."},
+ "sound": "default", "priority": "high", "channelId": "battery_alerts"}
+```
+
+`title` is `Left safe zone`, `Entered safe zone`, `Low battery` or
+`Critical battery`; `body` is the alert message, shortened (whole
+characters, then `…`) if the message would exceed Expo's 4096-byte limit.
+`channelId` is the Android notification channel, `geofence_alerts` for safe
+zone alerts and `battery_alerts` for battery alerts, so the app must create
+both channels. The Expo Push API answers `200` with a push ticket,
+`{"data": {"status": "ok", "id": ...}}` or `{"data": {"status": "error",
+"details": {"error": "DeviceNotRegistered"}, ...}}`, which decides the
+outcome (see the table above). `last_error` names only the Expo error code,
+never the token. The worker does not fetch Expo push receipts, so a message
+Expo accepted counts as `delivered` even if APNs or FCM later drops it.
+
 #### Deliveries
 
 ```sh
@@ -1935,8 +2004,8 @@ curl "http://localhost:8080/api/v1/deliveries?alert_id=$ALERT_ID" -H "Authorizat
 ```
 
 Optional filters: `alert_id` (UUID), `status` (`pending`, `delivered`,
-`dead_letter`), and `limit` (`1..200`, default 50). `channel` is `webhook`
-or `web_push`. `next_attempt_at` is set only while a delivery is `pending`;
+`dead_letter`), and `limit` (`1..200`, default 50). `channel` is `webhook`,
+`web_push` or `mobile_push` (whose `target_id` is the mobile push token). `next_attempt_at` is set only while a delivery is `pending`;
 `last_status_code` and `last_error` describe the latest attempt.
 
 #### Delivery end-to-end check
@@ -1945,7 +2014,8 @@ or `web_push`. `next_attempt_at` is set only while a delivery is `pending`;
 receiver on an ephemeral port, signs in two new owners through
 `POST /api/v1/auth/dev-session`, each with a webhook and a push subscription
 pointing at it, raises a low-battery alert for each,
-and checks five scenarios:
+and checks five scenarios, then two for mobile push (three more owners, each
+with one Expo push token, for the sixth):
 
 1. Webhook retries: `500`, then `429` with `Retry-After: 0`, then `200`.
    Every attempt has a valid HMAC-SHA256 signature, a fresh timestamp, the
@@ -1963,6 +2033,16 @@ and checks five scenarios:
 5. Tenant isolation: each owner gets `404` on the other's webhook and
    subscription and sees none of its deliveries; then the webhook `PATCH`,
    `rotate-secret`, and `DELETE` endpoints.
+6. Mobile push (only with `--expo-port`): a fake Expo Push API on that port
+   checks every message (fields, `Accept`, the Bearer `EXPO_ACCESS_TOKEN`,
+   the alert id). A `MessageRateExceeded` ticket is retried after the
+   backoff, then `delivered`; a `DeviceNotRegistered` ticket is
+   `dead_letter` after 1 attempt and deletes the token; a token deleted
+   while its delivery waits for a retry (`429`, `Retry-After: 2`) is dead
+   lettered without another message.
+7. The mobile token API: `400` for each kind of invalid registration,
+   `201` on registration and re-registration (same id), trimming, listing,
+   tenant isolation, and `DELETE` (`204`, then `404`).
 
 Start the stack with short retry settings. The API container reaches the
 receiver on the Docker host as `host.docker.internal` (mapped to the host
@@ -1973,6 +2053,18 @@ DEV_AUTH_ENABLED=true DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 \
   DELIVERY_MAX_ATTEMPTS=3 docker compose up --build -d --wait
 python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \
   --receiver-host host.docker.internal
+```
+
+To check mobile push too, start the stack with the fake Expo Push API as
+`EXPO_PUSH_URL` (the script listens on that fixed port) and pass the same
+port and access token, as CI does:
+
+```sh
+DEV_AUTH_ENABLED=true DELIVERY_RETRY_BASE_MS=150 DELIVERY_POLL_MS=100 \
+  DELIVERY_MAX_ATTEMPTS=3 EXPO_PUSH_URL=http://host.docker.internal:19099/--/api/v2/push/send \
+  EXPO_ACCESS_TOKEN=ci-expo-access-token docker compose up --build -d --wait
+python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \
+  --receiver-host host.docker.internal --expo-port 19099 --expo-access-token ci-expo-access-token
 ```
 
 Use `--receiver-host 127.0.0.1` for an API running directly on the host.
@@ -2014,7 +2106,8 @@ INFO Applied migration 006_alert_deliveries_push_and_webhooks
 INFO Applied migration 007_community_privacy_hardening
 INFO Applied migration 008_admin_roles_and_audit
 INFO Applied migration 009_oauth_identities
-INFO Database schema is up to date: 9 migration(s) applied now, 0 already applied
+INFO Applied migration 010_mobile_push_tokens
+INFO Database schema is up to date: 10 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -2042,10 +2135,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/010_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/011_add_device_notes.sql`:
 
    ```sql
-   -- 010: free-form notes per device.
+   -- 011: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -2054,7 +2147,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 010_add_device_notes`.
+   reports `Applied migration 011_add_device_notes`.
 
 Rules for migration files:
 
@@ -2205,9 +2298,16 @@ Tables:
 - **`webhooks`** (migration `006`): an owner's webhooks: `name`, `url`,
   `secret` (`CHECK (char_length(secret) >= 32)`), `active`. `ON DELETE
   CASCADE` from `owners`; index on `owner_id`.
-- **`alert_deliveries`** (migration `006`): the delivery outbox, one row per
-  alert and target: `channel` (`web_push` or `webhook`), `target_id` (the
-  subscription or webhook; no foreign key, since it points at either table),
+- **`mobile_push_tokens`** (migration `010`): an owner's mobile app push
+  tokens: `platform` (`ios` or `android`), `provider` (`expo`, the default
+  and only value), `token` (`ExponentPushToken[...]`), optional
+  `device_label`, `created_at`, `updated_at` (bumped when the token is
+  registered again). `UNIQUE (owner_id, token)`; `ON DELETE CASCADE` from
+  `owners`; index on `owner_id`.
+- **`alert_deliveries`** (migration `006`; `mobile_push` added by `010`):
+  the delivery outbox, one row per alert and target: `channel` (`web_push`,
+  `webhook` or `mobile_push`), `target_id` (the subscription, webhook or
+  mobile push token; no foreign key, since it points at any of the three tables),
   `idempotency_key` (the alert id), `status` (`pending`, `delivered`,
   `dead_letter`), `attempts`, `max_attempts`, `next_attempt_at` (when due, or
   the end of the worker's lease), `last_status_code`, `last_error`,

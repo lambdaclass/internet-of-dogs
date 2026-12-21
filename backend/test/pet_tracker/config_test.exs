@@ -61,7 +61,9 @@ defmodule PetTracker.ConfigTest do
                 apple_oauth: nil,
                 google_oidc_base_url: nil,
                 apple_oidc_base_url: nil,
-                dev_auth_enabled: false
+                dev_auth_enabled: false,
+                expo_push_url: "https://exp.host/--/api/v2/push/send",
+                expo_access_token: nil
               }}
   end
 
@@ -636,6 +638,102 @@ defmodule PetTracker.ConfigTest do
 
     {:ok, config} = from([{"APP_ENV", "staging"}, {"DEV_AUTH_ENABLED", "true"} | @google_pair])
     assert Config.check_production(config) == :ok
+  end
+
+  # Native mobile push (Expo) ---------------------------------------------------
+
+  test "EXPO_PUSH_URL defaults to the Expo Push API" do
+    assert Config.default_expo_push_url() == "https://exp.host/--/api/v2/push/send"
+    assert {:ok, %Config{expo_push_url: url}} = from([])
+    assert url == Config.default_expo_push_url()
+    # Also in production, where http:// delivery URLs are refused by default.
+    assert {:ok, %Config{expo_push_url: ^url}} = from([{"APP_ENV", "production"}])
+    assert {:ok, %Config{expo_push_url: ^url}} = from([{"EXPO_PUSH_URL", ""}])
+  end
+
+  test "EXPO_PUSH_URL can point at another receiver" do
+    for {raw, expected} <- [
+          {"https://push.example.com/--/api/v2/push/send",
+           "https://push.example.com/--/api/v2/push/send"},
+          {"  https://push.example.com:8443/send?x=1 ", "https://push.example.com:8443/send?x=1"},
+          {"http://host.docker.internal:19099/expo", "http://host.docker.internal:19099/expo"}
+        ] do
+      assert {:ok, %Config{expo_push_url: ^expected}} = from([{"EXPO_PUSH_URL", raw}]), raw
+    end
+  end
+
+  test "EXPO_PUSH_URL follows the delivery URL rules" do
+    for {raw, message} <- [
+          {"exp.host/--/api/v2/push/send", "must start with http:// or https://"},
+          {"ftp://exp.host/send", "must start with http:// or https://"},
+          {"https://", "must include a host"},
+          {"https://user:pw@exp.host/send", "must not include credentials"},
+          {"https://exp.host/send#x", "must not include a fragment"},
+          {"https://exp.host/push send", "must not contain whitespace or control characters"},
+          {"https://exp.host:70000/send", "has an invalid port"}
+        ] do
+      assert from([{"EXPO_PUSH_URL", raw}]) ==
+               {:error, "EXPO_PUSH_URL " <> message <> ", got: " <> raw},
+             raw
+    end
+  end
+
+  test "EXPO_PUSH_URL must be https:// unless insecure delivery URLs are allowed" do
+    http = "http://expo.test/send"
+
+    assert from([{"EXPO_PUSH_URL", http}, {"ALLOW_INSECURE_DELIVERY_URLS", "false"}]) ==
+             {:error, "EXPO_PUSH_URL must start with https://, got: " <> http}
+
+    assert from([{"APP_ENV", "production"}, {"EXPO_PUSH_URL", http}]) ==
+             {:error, "EXPO_PUSH_URL must start with https://, got: " <> http}
+
+    # Production may opt in explicitly, like for webhooks and push endpoints.
+    assert {:ok, %Config{expo_push_url: ^http}} =
+             from([
+               {"APP_ENV", "production"},
+               {"ALLOW_INSECURE_DELIVERY_URLS", "true"},
+               {"EXPO_PUSH_URL", http}
+             ])
+
+    assert {:ok, %Config{expo_push_url: "https://expo.test/send"}} =
+             from([{"EXPO_PUSH_URL", "https://expo.test/send"}, {"APP_ENV", "production"}])
+  end
+
+  test "EXPO_ACCESS_TOKEN is optional and trimmed" do
+    assert {:ok, %Config{expo_access_token: nil}} = from([])
+    assert {:ok, %Config{expo_access_token: nil}} = from([{"EXPO_ACCESS_TOKEN", ""}])
+    assert {:ok, %Config{expo_access_token: nil}} = from([{"EXPO_ACCESS_TOKEN", "  \n"}])
+
+    assert {:ok, %Config{expo_access_token: "expo-AbC_123.xyz"}} =
+             from([{"EXPO_ACCESS_TOKEN", " expo-AbC_123.xyz\n"}])
+  end
+
+  test "EXPO_ACCESS_TOKEN must be a single header-safe word, and is never echoed" do
+    for raw <- ["two words", "line\nbreak", "tab\there", "ünïcode", "nul\0byte"] do
+      assert {:error, message} = from([{"EXPO_ACCESS_TOKEN", raw}]), inspect(raw)
+
+      assert message ==
+               "EXPO_ACCESS_TOKEN must be printable ASCII without whitespace or control characters"
+
+      refute message =~ raw
+    end
+  end
+
+  test "the Expo settings reach the delivery worker" do
+    {:ok, config} =
+      from([
+        {"EXPO_PUSH_URL", "https://expo.test/send"},
+        {"EXPO_ACCESS_TOKEN", "secret-token"}
+      ])
+
+    settings = PetTracker.DeliveryWorker.settings(config, nil)
+    assert settings.expo_push_url == "https://expo.test/send"
+    assert settings.expo_access_token == "secret-token"
+
+    {:ok, config} = from([])
+    settings = PetTracker.DeliveryWorker.settings(config, nil)
+    assert settings.expo_push_url == "https://exp.host/--/api/v2/push/send"
+    assert settings.expo_access_token == nil
   end
 
   test "the sign-in settings reach the request context" do

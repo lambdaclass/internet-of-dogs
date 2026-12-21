@@ -1,4 +1,4 @@
-//! Host-side harness for the portable pet-tracker firmware crates.
+//! Host-side harness for the portable internet-of-dogs firmware crates.
 //!
 //! - [`report`]: a summary that links and exercises `tracker-core`,
 //!   `sim7080g`, `axp2101` and `storage` on the host.

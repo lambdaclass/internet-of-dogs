@@ -1,4 +1,4 @@
-// Formatting and geometry helpers shared by the pet-tracker modules.
+// Formatting and geometry helpers shared by the internet-of-dogs modules.
 //
 // Everything here returns plain strings or numbers; callers render them with
 // `textContent`, never as HTML.

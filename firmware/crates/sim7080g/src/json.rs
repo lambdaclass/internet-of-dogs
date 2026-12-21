@@ -3,7 +3,7 @@
 //! floating-point formatting from `core::fmt`.
 //!
 //! A point matches the per-point fields of `TelemetryRequest` in
-//! `backend/src/pet_tracker/domain/telemetry.gleam` (`point_decoder`):
+//! `backend/lib/internet_of_dogs/domain/telemetry.ex` (`decode_point/2`):
 //!
 //! | Field         | JSON type | Source                                    |
 //! | ------------- | --------- | ----------------------------------------- |
@@ -25,9 +25,9 @@
 //! - [`encode_telemetry_json`]: one point plus `"device_id"` in the same
 //!   object, the single-upload body.
 //! - [`encode_telemetry_batch_json`]: the batch body of
-//!   `backend/src/pet_tracker/domain/telemetry_batch.gleam`, with the device
-//!   named **once** in the envelope (`request_decoder` hands it to every
-//!   `point_decoder`):
+//!   `backend/lib/internet_of_dogs/domain/telemetry_batch.ex`, with the device
+//!   named **once** in the envelope (`decode_request/1` hands it to every
+//!   `decode_point/2`):
 //!
 //!   ```text
 //!   {"device_id":"<uuid>","points":[{"recorded_at":...},{...}]}

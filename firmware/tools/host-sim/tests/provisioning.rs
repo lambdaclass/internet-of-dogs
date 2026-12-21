@@ -54,7 +54,7 @@ const RAW_TOKEN: &str = concat!(
     "fedcba0987654321"
 );
 const DEVICE: &str = "5e7a3c10-9b2d-4f61-8a07-c43e52d1960f";
-const BACKEND: &str = "https://api.pet-tracker.example";
+const BACKEND: &str = "https://api.internet-of-dogs.example";
 const PEM: &[u8] = b"-----BEGIN CERTIFICATE-----
 MIIBszCCAVmgAwIBAgIUQ2EaZ2VudGx5LXRlc3RpbmctY2VydGlmaWNhdGUwCgYI
 KoZIzj0EAwIwHzEdMBsGA1UEAwwUcGV0LXRyYWNrZXIgdGVzdCBDQTAeFw0yNjAx
@@ -264,7 +264,7 @@ fn provision_errors_name_the_problem_but_never_echo_the_token() {
         (
             vec!["--ca-cert-name", "ca.pem", "--out", out],
             None,
-            "the token is required: --token or PET_TRACKER_DEVICE_TOKEN",
+            "the token is required: --token or INTERNET_OF_DOGS_DEVICE_TOKEN",
         ),
         (
             vec!["--out", out],
@@ -521,7 +521,7 @@ fn console_session() -> Vec<Vec<u8>> {
     session.extend([
         token.clone(),
         b"\r\n".to_vec(),
-        b"set-url https://api.pet-tracker.test\r\n".to_vec(),
+        b"set-url https://api.internet-of-dogs.test\r\n".to_vec(),
         b"set-apn iot.example\r\n".to_vec(),
         b"set-ca-name ca.pem\r\n".to_vec(),
         b"begin-ca\r\n".to_vec(),

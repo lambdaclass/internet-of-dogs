@@ -1,5 +1,5 @@
-//! Typed calls to the pet-tracker backend REST API
-//! (`backend/lib/pet_tracker_web/router.ex`) over [`HttpClient`].
+//! Typed calls to the internet-of-dogs backend REST API
+//! (`backend/lib/internet_of_dogs_web/router.ex`) over [`HttpClient`].
 //!
 //! Every `/api/v1/devices/*` route needs an owner session. Owners sign in
 //! with Google or Apple in production; host-sim uses the development

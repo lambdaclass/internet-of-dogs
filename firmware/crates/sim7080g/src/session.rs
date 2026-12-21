@@ -73,7 +73,7 @@
 //! let sim = SimModem::new(SimConfig::DEFAULT);
 //! let slot = RefCell::new(ModemSlot::Off(Modem::new(sim.uart(), sim.control())));
 //! let endpoint = HttpEndpoint {
-//!     base_url: "https://api.pet-tracker.test",
+//!     base_url: "https://api.internet-of-dogs.test",
 //!     tls: TlsConfig::Tls12 { ca_cert_name: "ca.pem" },
 //!     bearer_token: Some("ptk_example"),
 //! };

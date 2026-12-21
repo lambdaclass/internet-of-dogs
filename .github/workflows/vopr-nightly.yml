@@ -126,7 +126,7 @@ jobs:
 
       - name: Check the database directly
         run: |
-          q() { docker compose -f backend/docker-compose.yml exec -T db psql -U pet_tracker -d pet_tracker -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          q() { docker compose -f backend/docker-compose.yml exec -T db psql -U internet_of_dogs -d internet_of_dogs -tAX -v ON_ERROR_STOP=1 -c "$1"; }
           if ! backend_line="$(grep -E '^\[vopr\] BACKEND rows=[0-9]+ devices=[0-9]+' vopr.log)"; then
             echo "::error::vopr.log has no '[vopr] BACKEND rows=N devices=M' line"
             exit 1

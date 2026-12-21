@@ -2,7 +2,7 @@
 //!
 //! `POST /api/v1/telemetry` and `POST /api/v1/telemetry/batch` answer both
 //! `201` and `409` with a top-level `"config"` member, the device's current
-//! `DeviceConfig` (`backend/src/pet_tracker/domain/device_config.gleam`,
+//! `DeviceConfig` (`backend/lib/internet_of_dogs/domain/device_config.ex`,
 //! `to_json`):
 //!
 //! ```json

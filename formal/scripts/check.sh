@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Model-checks the V5 TLA+ model of the collar-backend protocol (formal/).
 #
-#   1. PetTrackerProtocol.cfg must pass: no invariant, property or deadlock
+#   1. InternetOfDogsProtocol.cfg must pass: no invariant, property or deadlock
 #      violation. Prints the states generated, the distinct states, the depth
 #      of the state graph and the time taken.
 #   2. Every deliberately broken variant in broken/*.cfg must be rejected
@@ -23,7 +23,7 @@
 # Usage: scripts/check.sh [--summary-file PATH]
 #
 # In Docker (the default):
-#   docker build -t pet-tracker-formal formal && docker run --rm pet-tracker-formal
+#   docker build -t internet-of-dogs-formal formal && docker run --rm internet-of-dogs-formal
 # Locally: Java 11 or later, and TLA2TOOLS_JAR=/path/to/tla2tools.jar.
 #
 # Environment:
@@ -45,8 +45,8 @@
 set -euo pipefail
 
 FORMAL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SPEC=PetTrackerProtocol
-MAIN_CFG=PetTrackerProtocol.cfg
+SPEC=InternetOfDogsProtocol
+MAIN_CFG=InternetOfDogsProtocol.cfg
 TLA2TOOLS_JAR="${TLA2TOOLS_JAR:-/opt/tla/tla2tools.jar}"
 TLC_WORKERS="${TLC_WORKERS:-auto}"
 SUMMARY_FILE="${SUMMARY_FILE:-}"
@@ -69,7 +69,7 @@ done
 command -v java >/dev/null 2>&1 || { echo "error: java is not installed" >&2; exit 2; }
 [ -f "$TLA2TOOLS_JAR" ] || { echo "error: TLA2TOOLS_JAR=$TLA2TOOLS_JAR does not exist" >&2; exit 2; }
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/pet-tracker-tlc.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/internet-of-dogs-tlc.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 cd "$FORMAL_DIR"
 

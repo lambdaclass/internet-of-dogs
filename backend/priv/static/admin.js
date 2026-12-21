@@ -1,4 +1,4 @@
-// pet-tracker platform admin console (`/admin`).
+// internet-of-dogs platform admin console (`/admin`).
 //
 // Plain browser ES module with no build step, served by the backend at
 // `/admin` and `/static/admin.js`. The page starts with `GET /api/v1/auth/me`:
@@ -375,7 +375,7 @@ function enter(owner) {
   ui.whoEmail.textContent = owner.email;
   ui.whoAvatar.textContent = initial(owner.display_name);
   ui.whoAvatar.style.background = avatarColor(owner.display_name);
-  document.title = "pet-tracker · Platform Admin";
+  document.title = "Internet of Dogs · Platform Admin";
   const fromHash = location.hash.slice(1);
   selectTab(TABS.includes(fromHash) ? fromHash : state.tab, { load: false });
   refreshAll();

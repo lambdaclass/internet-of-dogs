@@ -30,7 +30,7 @@ pub const DEMO_DEVICE_ID: [u8; 16] = [
 
 /// Simulated backend endpoint (TLS 1.2, CA stored as `ca.pem`).
 pub const DEMO_ENDPOINT: HttpEndpoint<'static> = HttpEndpoint {
-    base_url: "https://api.pet-tracker.test",
+    base_url: "https://api.internet-of-dogs.test",
     tls: TlsConfig::Tls12 {
         ca_cert_name: DEMO_CA_NAME,
     },

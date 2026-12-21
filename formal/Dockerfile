@@ -1,7 +1,7 @@
 # Hermetic TLC runner for the V5 TLA+ model of the collar-backend protocol.
 #
-#   docker build -t pet-tracker-formal formal
-#   docker run --rm pet-tracker-formal
+#   docker build -t internet-of-dogs-formal formal
+#   docker run --rm internet-of-dogs-formal
 #
 # The image pins the JRE (Eclipse Temurin 21, multi-arch amd64/arm64) and the
 # tla2tools.jar of the TLA+ v1.7.4 GitHub release, an immutable asset whose

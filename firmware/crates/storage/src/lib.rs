@@ -1,4 +1,4 @@
-//! Power-loss-safe, wear-levelled persistence for the pet-tracker collar.
+//! Power-loss-safe, wear-levelled persistence for the internet-of-dogs collar.
 //!
 //! Two raw data partitions declared in the board's `partitions.csv` are
 //! managed with [`sequential_storage`] (CRC-protected items, page-based wear
@@ -72,7 +72,8 @@ pub use queue::{QueueStats, TelemetryQueue};
 /// Current on-flash format version. Bump on any incompatible payload change.
 pub const FORMAT_VERSION: u8 = 1;
 
-/// Magic bytes opening every record (`"PT"`, pet-tracker).
+/// Magic bytes opening every record (`"PT"`, from the project's former name
+/// `pet-tracker`; unchanged so records already in flash still decode).
 pub const RECORD_MAGIC: [u8; 2] = *b"PT";
 
 /// Largest payload a single record may carry.

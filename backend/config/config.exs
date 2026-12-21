@@ -1,19 +1,19 @@
 import Config
 
 # Runtime settings (port, database, secrets) come from environment variables
-# read by `PetTracker.Config` at startup, exactly like the original Gleam
+# read by `InternetOfDogs.Config` at startup, exactly like the original Gleam
 # backend, so there is no `runtime.exs`. These are only the framework wiring.
 
-config :pet_tracker, PetTrackerWeb.Endpoint,
+config :internet_of_dogs, InternetOfDogsWeb.Endpoint,
   adapter: Bandit.PhoenixAdapter,
-  render_errors: [formats: [json: PetTrackerWeb.ErrorJSON], layout: false],
-  pubsub_server: PetTracker.PubSub,
+  render_errors: [formats: [json: InternetOfDogsWeb.ErrorJSON], layout: false],
+  pubsub_server: InternetOfDogs.PubSub,
   server: true
 
-config :pet_tracker, ecto_repos: [PetTracker.Repo]
+config :internet_of_dogs, ecto_repos: [InternetOfDogs.Repo]
 
 config :phoenix, :json_library, Jason
-# Requests are logged by `PetTrackerWeb.Plugs.RequestLog` in the Gleam
+# Requests are logged by `InternetOfDogsWeb.Plugs.RequestLog` in the Gleam
 # backend's format.
 config :phoenix, :logger, false
 

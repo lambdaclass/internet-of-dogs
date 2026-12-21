@@ -1,13 +1,13 @@
-name: pet-tracker
+name: internet-of-dogs
 
 services:
   db:
     image: timescale/timescaledb-ha:pg17-all
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-pet_tracker}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pet_tracker_dev}
-      POSTGRES_DB: ${POSTGRES_DB:-pet_tracker}
+      POSTGRES_USER: ${POSTGRES_USER:-internet_of_dogs}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-internet_of_dogs_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-internet_of_dogs}
       TZ: UTC
     ports:
       - "${DB_EXTERNAL_PORT:-5432}:5432"
@@ -40,9 +40,9 @@ services:
       PORT: 8080
       DB_HOST: db
       DB_PORT: 5432
-      DB_NAME: ${POSTGRES_DB:-pet_tracker}
-      DB_USER: ${POSTGRES_USER:-pet_tracker}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-pet_tracker_dev}
+      DB_NAME: ${POSTGRES_DB:-internet_of_dogs}
+      DB_USER: ${POSTGRES_USER:-internet_of_dogs}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-internet_of_dogs_dev}
       DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
       # Development default only. Set a long random value in any shared or
       # production environment.

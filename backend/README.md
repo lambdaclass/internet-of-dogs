@@ -1,6 +1,6 @@
-# pet-tracker backend (prototype)
+# Internet of Dogs backend (prototype)
 
-Telemetry backend for the pet-tracker GPS collar. It ingests GPS fixes (one
+Telemetry backend for the Internet of Dogs GPS collar. It ingests GPS fixes (one
 at a time or in batches from the collar's offline queue), stores them in a
 TimescaleDB hypertable, evaluates circular safe zones with PostGIS, raises
 alerts when a pet leaves or re-enters a zone or the battery runs low, and
@@ -34,7 +34,7 @@ piggybacked `config`, `DeviceConfig` bounds and rules, battery tiers, and the
 status codes) is specified once, in
 [../protocol/README.md](../protocol/README.md). Its golden vectors
 (`protocol/vectors/*.json`) are read by this backend's `mix test`
-([`test/pet_tracker/protocol_vectors_test.exs`](test/pet_tracker/protocol_vectors_test.exs))
+([`test/internet_of_dogs/protocol_vectors_test.exs`](test/internet_of_dogs/protocol_vectors_test.exs))
 and by the firmware's `cargo test`, so neither side can change the contract
 alone. The sections below describe the backend's half (see
 [Telemetry ingestion](#telemetry-ingestion) and
@@ -59,8 +59,9 @@ alone. The sections below describe the backend's half (see
 The backend was first written in [Gleam](https://gleam.run) and reimplemented
 in Elixir with the same wire protocol, JSON bytes, status codes, error
 messages, SQL, and migrations (see [Implementation notes](#implementation-notes)).
-An existing database and its `pet-tracker_timescaledb_data` volume keep
-working unchanged.
+An existing database keeps working unchanged. A stack created before the
+project was renamed needs its old Compose project name and credentials (see
+[Upgrading a stack created before the rename](#upgrading-a-stack-created-before-the-rename)).
 
 ## Prerequisites
 
@@ -100,7 +101,7 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | --- | --- | --- |
 | `API_PORT` | `8080` | Host port for the API |
 | `DB_EXTERNAL_PORT` | `5432` | Host port for PostgreSQL |
-| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `pet_tracker` / `pet_tracker_dev` / `pet_tracker` | Database credentials, shared by `db` and `api` |
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `internet_of_dogs` / `internet_of_dogs_dev` / `internet_of_dogs` | Database credentials, shared by `db` and `api` |
 | `DB_POOL_SIZE` | `10` | Connection pool size |
 | `SECRET_KEY_BASE` | insecure development value | The root of the community map's location key (`k_loc`, see [Sharing and the community map](#sharing-and-the-community-map)). Set a long random value outside local development |
 | `APP_ENV` | `development` | `production` refuses to start unless `SECRET_KEY_BASE` is set, at least 32 characters long, and not the development value, at least one sign-in provider (Google or Apple) is configured, and `PUBLIC_BASE_URL` is `https://`; it also refuses `DEMO_MODE`, `DEV_AUTH_ENABLED`, `GOOGLE_OIDC_BASE_URL` and `APPLE_OIDC_BASE_URL` (see [Production startup checks](../docs/oauth-setup.md#production-startup-checks)), and makes `COOKIE_SECURE` default to `true` |
@@ -112,7 +113,7 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `APPLE_CLIENT_ID` / `APPLE_TEAM_ID` / `APPLE_KEY_ID` / `APPLE_PRIVATE_KEY` | unset (Apple off) | Sign in with Apple: the Services ID, Team ID, Key ID and the `.p8` P-256 key (PEM, `\n`-escaped, or base64). Set all four or none |
 | `GOOGLE_OIDC_BASE_URL` / `APPLE_OIDC_BASE_URL` | unset | Test-only provider endpoint overrides for the fake provider of `scripts/verify_oauth.py`. Refused with `APP_ENV=production` |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | unset | The Web Push key pair, unpadded base64url: the 65-byte uncompressed P-256 public point and the 32-byte private scalar. Set both or neither; the public key must belong to the private key. Unset outside production: a random pair at every start (browsers must subscribe again after a restart). Unset with `APP_ENV=production`: Web Push is disabled (`503`), webhooks still work |
-| `VAPID_SUBJECT` | `mailto:alerts@pet-tracker.local` | Contact sent to push services in every VAPID JWT (`sub`); must start with `mailto:` or `https://` |
+| `VAPID_SUBJECT` | `mailto:alerts@internet-of-dogs.local` | Contact sent to push services in every VAPID JWT (`sub`); must start with `mailto:` or `https://` |
 | `DELIVERY_RETRY_BASE_MS` | `2000` | First retry delay of an alert delivery (`50..60000`); each retry doubles it, up to 5 minutes |
 | `DELIVERY_MAX_ATTEMPTS` | `5` | Attempts per delivery before it is dead lettered (`1..20`) |
 | `DELIVERY_POLL_MS` | `1000` | How often the delivery worker looks for due retries and leftover deliveries (`50..60000`) |
@@ -147,13 +148,51 @@ openssl ec -in vapid.pem -pubout -outform DER 2>/dev/null | tail -c 65 \
   | base64 | tr '/+' '_-' | tr -d '=\n'; echo
 ```
 
+### Upgrading a stack created before the rename
+
+The project was called `pet-tracker` until the repository was renamed to
+`internet-of-dogs`. Stacks created before then differ in five ways:
+
+- **Compose project and volume.** The project was `pet-tracker`, so its data
+  lives in the `pet-tracker_timescaledb_data` volume. Compose names volumes
+  after the project, so a plain `docker compose up -d` now starts an empty
+  `internet-of-dogs_timescaledb_data` volume instead.
+- **Database credentials.** The defaults were `pet_tracker` /
+  `pet_tracker_dev` / `pet_tracker`. PostgreSQL applies `POSTGRES_*` only
+  when it initializes an empty data directory, so an existing database keeps
+  its original role, password, and name.
+- **Webhook headers.** Deliveries were signed with `X-PetTracker-*` headers
+  and sent with `User-Agent: pet-tracker-webhooks/1.0`. Receivers must read
+  the `X-Internet-Of-Dogs-*` headers [below](#webhooks) instead.
+- **Browser state.** The web map's notification toggle is stored under a new
+  `localStorage` key, so it starts off once in each browser.
+- **Release name.** The OTP application and release are `internet_of_dogs`,
+  so the image's start script is `/app/bin/internet_of_dogs`. Update any
+  command or entrypoint override that called `/app/bin/pet_tracker`.
+
+To keep serving an existing database, pin its old names in `backend/.env`
+(`COMPOSE_PROJECT_NAME` takes precedence over the `name:` in
+`docker-compose.yml`):
+
+```sh
+COMPOSE_PROJECT_NAME=pet-tracker
+POSTGRES_USER=pet_tracker
+POSTGRES_PASSWORD=pet_tracker_dev   # or the password the stack was created with
+POSTGRES_DB=pet_tracker
+```
+
+The SQL files in `priv/migrations/` are unchanged by the rename, so their
+recorded checksums still match. Device tokens (`ptk_`), session tokens
+(`pts_` and the `pt_session` cookie), and webhook secrets (`whsec_`) keep
+their prefixes, so existing collars, sign-ins, and webhooks keep working.
+
 ## Unit tests
 
 The `test` stage of the Dockerfile runs `mix format --check-formatted`,
 `mix compile --warnings-as-errors`, and `mix test --warnings-as-errors`
 (ExUnit). The build fails if any step fails. The tests include the shared
 protocol vectors in `../protocol/vectors/`
-([`test/pet_tracker/protocol_vectors_test.exs`](test/pet_tracker/protocol_vectors_test.exs)),
+([`test/internet_of_dogs/protocol_vectors_test.exs`](test/internet_of_dogs/protocol_vectors_test.exs)),
 so the build context is the **repository root**
 (`backend/Dockerfile.dockerignore` trims it to the backend project and the
 vectors). From the repository root:
@@ -376,7 +415,7 @@ bar. There are no passwords: `POST /api/v1/auth/register` and
 `POST /api/v1/auth/dev-session` when the API runs with `DEV_AUTH_ENABLED=true`
 (see [Development sessions](#development-sessions-dev_auth_enabledtrue-only)).
 To watch a pet move, add a device and run the command its token dialog shows
-(it passes your session as `--session-token "$PET_TRACKER_SESSION"`), or let
+(it passes your session as `--session-token "$INTERNET_OF_DOGS_SESSION"`), or let
 the collar simulator use an owner of its own (with `DEV_AUTH_ENABLED=true`):
 
 ```sh
@@ -906,17 +945,17 @@ not apply CORS to WebSockets. Clients that send no `Origin` header, such as
 scripts and CLI tools, are allowed. A device-scoped socket stays open after its
 device is deleted; it just receives no further events.
 
-**How it works:** `PetTracker.Events`
-([`lib/pet_tracker/events.ex`](lib/pet_tracker/events.ex)) publishes over
-`Phoenix.PubSub` (the server `PetTracker.PubSub`, started by the application
+**How it works:** `InternetOfDogs.Events`
+([`lib/internet_of_dogs/events.ex`](lib/internet_of_dogs/events.ex)) publishes over
+`Phoenix.PubSub` (the server `InternetOfDogs.PubSub`, started by the application
 supervisor before the HTTP endpoint). Every event carries the id of the
 owner whose device it is about; the owner id is never part of the JSON
 frames. Private events go to the topics `owner:<owner id>` and
 `owner:<owner id>:device:<device id>`, community events to `community`.
-Each WebSocket process (`PetTrackerWeb.LiveSocket`) subscribes itself with a
+Each WebSocket process (`InternetOfDogsWeb.LiveSocket`) subscribes itself with a
 filter: the owner's feed (the owner's devices, plus other owners' community
 events) or a single device of the owner. Topics only narrow the broadcast:
-every subscription registers its filter with `PetTracker.Events` as its
+every subscription registers its filter with `InternetOfDogs.Events` as its
 `Phoenix.PubSub.Sender`, which checks it before delivering, so the
 `community` topic never shows an owner their own pets. `Phoenix.PubSub`
 drops the subscriptions of a process that exits for any reason (even
@@ -1801,7 +1840,7 @@ and active webhooks:
   upload rolls back). After the commit, the telemetry handler wakes the
   delivery worker.
 - **Delivery worker.** A supervised `GenServer`
-  ([`PetTracker.DeliveryWorker`](lib/pet_tracker/delivery_worker.ex)) runs a
+  ([`InternetOfDogs.DeliveryWorker`](lib/internet_of_dogs/delivery_worker.ex)) runs a
   batch when it starts, when woken, and every `DELIVERY_POLL_MS`, which also
   picks up retries and deliveries left pending by a restart. A batch leases up to 16 due deliveries in one
   statement (`FOR UPDATE SKIP LOCKED`, moving `next_attempt_at` 60 s ahead so
@@ -1809,7 +1848,7 @@ and active webhooks:
   concurrently with OTP's `httpc` (10 s timeout, redirects never followed,
   HTTPS peers verified against the system CA store).
 - **At least once, keyed by the alert id.** Every attempt of every channel
-  carries `X-PetTracker-Delivery-Id: <alert id>` (also `Idempotency-Key` for
+  carries `X-Internet-Of-Dogs-Delivery-Id: <alert id>` (also `Idempotency-Key` for
   webhooks, and the Web Push `Topic`). A response can be lost after the
   receiver processed it, so receivers must use the alert id to process each
   alert once.
@@ -1850,10 +1889,10 @@ curl -X POST http://localhost:8080/api/v1/webhooks -H "Authorization: Bearer $SE
 Each delivery is a `POST` with `Content-Type: application/json`:
 
 ```text
-X-PetTracker-Event: alert
-X-PetTracker-Delivery-Id: 5f0c...   (the alert id; also Idempotency-Key)
-X-PetTracker-Timestamp: 1765000000  (Unix seconds of this attempt)
-X-PetTracker-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>
+X-Internet-Of-Dogs-Event: alert
+X-Internet-Of-Dogs-Delivery-Id: 5f0c...   (the alert id; also Idempotency-Key)
+X-Internet-Of-Dogs-Timestamp: 1765000000  (Unix seconds of this attempt)
+X-Internet-Of-Dogs-Signature: sha256=<hex HMAC-SHA256(secret, timestamp + "." + raw body)>
 
 {"event":"alert","delivery_id":"5f0c...","alert":{"id":"5f0c...","device_id":"...",
  "safe_zone_id":null,"alert_type":"low_battery","message":"Luna battery is low (15%)",
@@ -1912,7 +1951,7 @@ Content-Encoding: aes128gcm
 TTL: 86400
 Urgency: high
 Topic: <alert id without dashes>   (32 characters; retries replace each other at the push service)
-X-PetTracker-Delivery-Id: <alert id>
+X-Internet-Of-Dogs-Delivery-Id: <alert id>
 ```
 
 The JWT is signed with the VAPID private key (ES256, raw `R || S`
@@ -1984,8 +2023,8 @@ repeated against the same database.
 ## Database migrations
 
 The schema is managed by versioned SQL files in `priv/migrations/`, applied by
-the API itself ([`lib/pet_tracker/db/migrations.ex`](lib/pet_tracker/db/migrations.ex),
-run at startup by [`lib/pet_tracker/db/migrator.ex`](lib/pet_tracker/db/migrator.ex)).
+the API itself ([`lib/internet_of_dogs/db/migrations.ex`](lib/internet_of_dogs/db/migrations.ex),
+run at startup by [`lib/internet_of_dogs/db/migrator.ex`](lib/internet_of_dogs/db/migrator.ex)).
 The files are bundled into the release, so no separate migration tool or init
 script is needed. The runner keeps the semantics of the original Gleam
 backend's (same `schema_migrations` table, lock, ordering, statement splitter,
@@ -2077,7 +2116,7 @@ Rules for migration files:
 Inspect the applied migrations:
 
 ```sh
-docker compose exec -T db psql -U pet_tracker -d pet_tracker \
+docker compose exec -T db psql -U internet_of_dogs -d internet_of_dogs \
   -c "SELECT version, checksum, applied_at FROM schema_migrations ORDER BY version;"
 ```
 
@@ -2231,7 +2270,7 @@ PostGIS points are always built as `ST_MakePoint(longitude, latitude)`.
 Verify the extensions and the hypertable:
 
 ```sh
-docker compose exec -T db psql -U pet_tracker -d pet_tracker \
+docker compose exec -T db psql -U internet_of_dogs -d internet_of_dogs \
   -c "SELECT hypertable_name FROM timescaledb_information.hypertables;" \
   -c "SELECT extname, extversion FROM pg_extension;"
 ```
@@ -2262,13 +2301,13 @@ cutover. The behaviour that keeps it a drop-in replacement:
   takes one, after routing, so method (`405` + `allow`) and route (`404`)
   checks come first. Then the `Content-Type` check (`415` + `accept`), the
   8,000,000-byte limit (`413`), and the JSON parse (`400`)
-  ([`lib/pet_tracker_web/json_body.ex`](lib/pet_tracker_web/json_body.ex)).
+  ([`lib/internet_of_dogs_web/json_body.ex`](lib/internet_of_dogs_web/json_body.ex)).
 - **Paths and static files.** Segments are matched raw after dot-segment
   resolution (`/api/../health` is `/health`; `/heal%74h` is unknown), HEAD is
   answered as GET, and `/static/*` keeps the MIME table, `ETag` /
   `If-None-Match`, ranges, and traversal protection of the Gleam backend
-  ([`lib/pet_tracker_web/plugs/normalize_path.ex`](lib/pet_tracker_web/plugs/normalize_path.ex),
-  [`lib/pet_tracker_web/static_files.ex`](lib/pet_tracker_web/static_files.ex)).
+  ([`lib/internet_of_dogs_web/plugs/normalize_path.ex`](lib/internet_of_dogs_web/plugs/normalize_path.ex),
+  [`lib/internet_of_dogs_web/static_files.ex`](lib/internet_of_dogs_web/static_files.ex)).
   Responses are never compressed and carry no `vary` header.
 - **Owner auth.** The same `pts_` session digests, so sessions created by
   the Gleam backend kept working. (Its PBKDF2-SHA256 password sign-in was
@@ -2281,7 +2320,7 @@ cutover. The behaviour that keeps it a drop-in replacement:
   the same-origin check use OTP's `uri_string` and grapheme-aware `string`
   functions, as the Gleam standard library did, so edge cases are judged the
   same way. One OTP difference is undone in
-  [`lib/pet_tracker/domain/url.ex`](lib/pet_tracker/domain/url.ex): OTP 28.5
+  [`lib/internet_of_dogs/domain/url.ex`](lib/internet_of_dogs/domain/url.ex): OTP 28.5
   rejects ports of more than five digits, which OTP 28.4 (the Gleam image)
   parsed (`https://h:000443/` is port 443).
 - **Transport errors** of deliveries are stored as OTP prints them (`~0p`),
@@ -2299,7 +2338,7 @@ backend/
 ├── mix.exs, mix.lock          # Phoenix, Bandit, Ecto SQL, Postgrex, Phoenix.PubSub, WebSockAdapter, Jason
 ├── .formatter.exs             # mix format --check-formatted (CI)
 ├── config/                    # framework wiring only; runtime settings come from the environment
-│                              # (PetTracker.Config); test.exs starts no database or listener
+│                              # (InternetOfDogs.Config); test.exs starts no database or listener
 ├── scripts/simulate_collar.py # end-to-end simulator: owners, tenant isolation, community map
 │                              # (+ --verify-ws WebSocket checks)
 ├── scripts/simulate_community.py # five demo owners and ten live pets for the community map
@@ -2316,7 +2355,7 @@ backend/
 │                              # community.js (community layer), api.js, ... (Leaflet + OSM);
 │                              # admin console: admin.html, admin.css, admin.js, admin-api.js
 ├── lib/
-│   ├── pet_tracker/
+│   ├── internet_of_dogs/
 │   │   ├── application.ex     # supervision tree: config, Repo, migrations, ADMIN_EMAILS
 │   │   │                      # promotion, then PubSub, the delivery worker and the endpoint
 │   │   ├── admin_bootstrap.ex # startup step: promotes the existing ADMIN_EMAILS accounts
@@ -2337,7 +2376,7 @@ backend/
 │   │   ├── delivery_worker.ex # supervised GenServer: sends Web Push and webhook deliveries, retries
 │   │   ├── http_client.ex     # outgoing requests over :httpc (the worker takes an injectable sender)
 │   │   └── events.ex          # live events over Phoenix.PubSub: topics, per-subscriber filters
-│   └── pet_tracker_web/
+│   └── internet_of_dogs_web/
 │       ├── endpoint.ex        # Bandit endpoint: plugs, no Plug.Parsers
 │       ├── router.ex          # path/method dispatch, 405 + allow, 404
 │       ├── plugs/             # raw path normalisation, request log
@@ -2353,6 +2392,6 @@ backend/
                                # the in-memory delivery receiver
 ```
 
-[#47]: https://github.com/lambdaclass/pet-tracker/pull/47
-[#49]: https://github.com/lambdaclass/pet-tracker/pull/49
-[#51]: https://github.com/lambdaclass/pet-tracker/pull/51
+[#47]: https://github.com/lambdaclass/internet-of-dogs/pull/47
+[#49]: https://github.com/lambdaclass/internet-of-dogs/pull/49
+[#51]: https://github.com/lambdaclass/internet-of-dogs/pull/51

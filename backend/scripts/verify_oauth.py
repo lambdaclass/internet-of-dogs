@@ -14,7 +14,7 @@ this script's defaults; it reads the same environment variables):
     python3 scripts/verify_oauth.py --write-apple-key /tmp/apple-oauth.p8
     export GOOGLE_CLIENT_ID=verify-oauth.apps.googleusercontent.com \\
         GOOGLE_CLIENT_SECRET=verify-oauth-google-secret \\
-        APPLE_CLIENT_ID=com.example.pettracker.verify \\
+        APPLE_CLIENT_ID=com.example.internetofdogs.verify \\
         APPLE_TEAM_ID=VRFYTEAM01 APPLE_KEY_ID=VRFYKEY001
     APPLE_PRIVATE_KEY="$(base64 < /tmp/apple-oauth.p8 | tr -d '\\n')" \\
     GOOGLE_OIDC_BASE_URL=http://host.docker.internal:19090/google \\
@@ -163,7 +163,7 @@ from verify_deliveries import (  # noqa: E402
 
 DEFAULT_GOOGLE_CLIENT_ID = "verify-oauth.apps.googleusercontent.com"
 DEFAULT_GOOGLE_CLIENT_SECRET = "verify-oauth-google-secret"
-DEFAULT_APPLE_CLIENT_ID = "com.example.pettracker.verify"
+DEFAULT_APPLE_CLIENT_ID = "com.example.internetofdogs.verify"
 DEFAULT_APPLE_TEAM_ID = "VRFYTEAM01"
 DEFAULT_APPLE_KEY_ID = "VRFYKEY001"
 DEFAULT_ADMIN_EMAIL = "ci-oauth-admin@example.com"
@@ -1442,7 +1442,8 @@ def check_static_ui(run):
         for element in absent:
             check(f'id="{element}"' not in page, f"GET {path}: #{element} is still there")
         check(not re.search(r"type\s*=\s*\"?password", page, re.IGNORECASE), f"GET {path}: a password field")
-        check("demo-pet-tracker" not in page, f"GET {path}: mentions the demo password")
+        for password in ("demo-pet-tracker", "demo-internet-of-dogs"):
+            check(password not in page, f"GET {path}: mentions the demo password {password}")
         check(not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", page, re.IGNORECASE), f"GET {path}: an inline script")
         check(not re.search(r"\son[a-z]+\s*=", page, re.IGNORECASE), f"GET {path}: an inline event handler")
     ok("/ and /admin: strict CSP, provider containers, no password field, no inline script or handler")
@@ -1455,7 +1456,7 @@ def check_static_ui(run):
         source = response.body.decode("utf-8")
         for sink in HTML_SINKS:
             check(sink not in source, f"{path} uses {sink}")
-        for needle in ["DEMO_PASSWORD", "demo-pet-tracker", "/api/v1/auth/login", "/api/v1/auth/register"]:
+        for needle in ["DEMO_PASSWORD", "demo-pet-tracker", "demo-internet-of-dogs", "/api/v1/auth/login", "/api/v1/auth/register"]:
             check(needle not in source, f"{path} still references {needle}")
         if name == "auth.js":
             check("/api/v1/auth/oauth/" in source, "auth.js must link to the OAuth start route")

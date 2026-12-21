@@ -1,6 +1,6 @@
 # Firmware Architecture Research and Design
 
-Architecture and design rationale for the `pet-tracker` collar firmware: the constraints a collar imposes, the decisions behind the firmware stack, transport, and storage, the hardware invariants the code enforces, the wake cycle, and how field failures are contained.
+Architecture and design rationale for the `internet-of-dogs` collar firmware: the constraints a collar imposes, the decisions behind the firmware stack, transport, and storage, the hardware invariants the code enforces, the wake cycle, and how field failures are contained.
 
 > **Status:** working architecture and design-rationale document for the collar firmware in [`firmware/`](../firmware/README.md). It targets the **LILYGO T-SIM7080G-S3** dev kit first, while keeping the core portable to a future custom PCB ([hardware-research.md](hardware-research.md)).
 >
@@ -13,7 +13,7 @@ Architecture and design rationale for the `pet-tracker` collar firmware: the con
 > - [backend-and-database.md](backend-and-database.md): the server side of the collar protocol.
 > - [COMPARISONS.md](COMPARISONS.md): how the battery targets compare with commercial trackers.
 >
-> **Where the figures come from.** Constants and behavior are read from the code on `main`. Test counts were measured on the host. Live E2E results and image sizes are quoted from [PR #13](https://github.com/lambdaclass/pet-tracker/pull/13). Vendor figures are labelled as such. Power and battery-life figures are estimates or targets, not measurements.
+> **Where the figures come from.** Constants and behavior are read from the code on `main`. Test counts were measured on the host. Live E2E results and image sizes are quoted from [PR #13](https://github.com/lambdaclass/internet-of-dogs/pull/13). Vendor figures are labelled as such. Power and battery-life figures are estimates or targets, not measurements.
 
 ## 1. Collar firmware requirements and constraints
 
@@ -380,9 +380,9 @@ Until a board and SIM are in hand, four tiers of verification stand in for hardw
    - `SimPmu`: a register file that logs writes and flags any DC1 change.
    - The 10-wake `host-sim` scenario combines these with the real controller and stores.
 3. **Live end-to-end integration.** `host-sim e2e` runs the real `tracker-core`, `storage`, and `sim7080g` code over `SimModem` and bridges each upload to an HTTP backend. The bridge checks that the bytes the modem would send equal the bytes the backend received. The modem's real network, TLS, and timing are not exercised.
-   - **Against the Dockerized Gleam + TimescaleDB backend** (`--backend-url`): [PR #13](https://github.com/lambdaclass/pet-tracker/pull/13) reports a local pass over 19 wakes (`201` ×10, `409` ×1, `403` ×1 plus recovery). All 16 durably queued fixes were reconciled through `GET /history`, and `exited_safe_zone`, `low_battery`, and `critical_battery` were found through `GET /alerts`. **This run is not in CI.**
+   - **Against the Dockerized Gleam + TimescaleDB backend** (`--backend-url`): [PR #13](https://github.com/lambdaclass/internet-of-dogs/pull/13) reports a local pass over 19 wakes (`201` ×10, `409` ×1, `403` ×1 plus recovery). All 16 durably queued fixes were reconciled through `GET /history`, and `exited_safe_zone`, `low_battery`, and `critical_battery` were found through `GET /alerts`. **This run is not in CI.**
    - **Against an in-process mock** (`e2e --mock`): runs in CI `firmware-host`.
-4. **Pinned Docker Xtensa build.** A `--release --locked` build inside the digest-pinned `espressif/idf-rust:esp32s3_1.95.0.0`, with `clippy -D warnings`, followed by an `espflash save-image` check that the image fits in `app0`. [PR #13](https://github.com/lambdaclass/pet-tracker/pull/13) reports 463,856 B (14.75 % of the 3 MiB `app0`) from a local build. **This build is not in CI** (V1).
+4. **Pinned Docker Xtensa build.** A `--release --locked` build inside the digest-pinned `espressif/idf-rust:esp32s3_1.95.0.0`, with `clippy -D warnings`, followed by an `espflash save-image` check that the image fits in `app0`. [PR #13](https://github.com/lambdaclass/internet-of-dogs/pull/13) reports 463,856 B (14.75 % of the 3 MiB `app0`) from a local build. **This build is not in CI** (V1).
 
 [ROADMAP.md](../ROADMAP.md#trust-model-and-verification-matrix) is the single source for the trust model and the open verification gaps:
 
@@ -403,7 +403,7 @@ It also defines the hardware gates: the M3 hardware half (boot log, PMU readback
 
   The rev 1 PCB would carry a dedicated accelerometer ([hardware-research.md](hardware-research.md#supporting-silicon)). Either sensor, the external I2C one or a rev 1 IMU, could later also supply windowed motion data for the exploratory backend behavioral research in [jepa-behavior-intelligence.md](jepa-behavior-intelligence.md); model inference would stay off the collar.
 - **An alternative radio driver if H1 selects LTE Cat-1 bis.** The SIM7080G has no Cat-1 bis mode. A Cat-1 bis module (for example from [hardware-research.md](hardware-research.md#6-candidate-development-kits-phase-2-prototyping)) would get its own driver crate implementing `PositionSource` and `TelemetryUplink`. The controller, storage, and protocol logic would not change. If that module has a separate GNSS receiver, the RF-exclusivity typestate would no longer apply, and M4's power numbers would have to be measured again.
-- **Runtime provisioning (M5).** The device ID, token, backend URL, CA certificate name, and APN are baked in at build time from `PET_TRACKER_*` variables. M5 moves them into `ConfigStore` and wires `provision_ca_cert`, so one image serves every collar and the token stops living in the firmware image.
+- **Runtime provisioning (M5).** The device ID, token, backend URL, CA certificate name, and APN are baked in at build time from `INTERNET_OF_DOGS_*` variables. M5 moves them into `ConfigStore` and wires `provision_ca_cert`, so one image serves every collar and the token stops living in the firmware image.
 - **Diagnostics without a GNSS fix.** Today an upload needs a queued fix, so a collar that stays indoors for days reports nothing new. An open question is a heartbeat or diagnostic record (battery, RSSI, reset counters, `dropped_*` counts, `modem_hard_resets`) sent on a slow cadence. It would need a protocol addition, defined first in V2's `protocol/`.
 - **Field hardening:**
   - BLDO1 gating during sleep (§3.1), evaluated with measurements in M4.
@@ -415,6 +415,6 @@ It also defines the hardware gates: the M3 hardware half (boot log, PMU readback
 - In-repo:
   - [firmware/README.md](../firmware/README.md) and the crates under `firmware/` on `main` at `9379c1d`;
   - [ROADMAP.md](../ROADMAP.md) and [CHANGELOG.md](../CHANGELOG.md) for status and provenance.
-- [PR #13](https://github.com/lambdaclass/pet-tracker/pull/13): M3 implementation, the live `host-sim e2e` run, and the Xtensa image size (quoted, not reproduced here).
+- [PR #13](https://github.com/lambdaclass/internet-of-dogs/pull/13): M3 implementation, the live `host-sim e2e` run, and the Xtensa image size (quoted, not reproduced here).
 - LILYGO T-SIM7080G vendor repository: <https://github.com/Xinyuan-LilyGO/LilyGo-T-SIM7080G> (README tips 1, 3, 6, and 14; README "DeepSleep Current"; `examples/MinimalDeepSleepExample`; `utilities.h` block `LILYGO_ESP32S3_CAM_SIM7080G`). Checked 2026-12-15.
 - X-Powers AXP2101 register access as implemented in XPowersLib: <https://github.com/lewisxhe/XPowersLib>.

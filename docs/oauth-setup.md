@@ -1,6 +1,6 @@
 # Sign in with Google and Apple: setup guide
 
-Owners and platform admins sign in to pet-tracker only with **Sign in with
+Owners and platform admins sign in to Internet of Dogs only with **Sign in with
 Google** or **Sign in with Apple**. There are no passwords: the first sign-in
 creates the account, and `POST /api/v1/auth/register` and
 `POST /api/v1/auth/login` no longer exist (both answer `404`). This guide
@@ -9,9 +9,9 @@ the Google and Apple credentials, from a laptop to a production deployment.
 
 The backend side is in
 [backend/README.md](../backend/README.md#sign-in-with-google-and-apple); the
-code is `PetTracker.OAuth` (`backend/lib/pet_tracker/oauth.ex` and
-`backend/lib/pet_tracker/oauth/`), `PetTrackerWeb.OAuthController`, and
-`PetTracker.DB.OAuth`. The Google Cloud Console and the Apple Developer
+code is `InternetOfDogs.OAuth` (`backend/lib/internet_of_dogs/oauth.ex` and
+`backend/lib/internet_of_dogs/oauth/`), `InternetOfDogsWeb.OAuthController`, and
+`InternetOfDogs.DB.OAuth`. The Google Cloud Console and the Apple Developer
 portal change their menus from time to time: the steps below name what each
 setting is for, so look for the closest match if a label differs.
 
@@ -196,7 +196,7 @@ count as unset.
 | `PUBLIC_BASE_URL` | `http://localhost:<PORT>` outside production (`PORT` is the container port, `8080`); unset in production | The external origin of the API, which the OAuth `redirect_uri`s are built on: `<PUBLIC_BASE_URL>/api/v1/auth/oauth/google/callback` and `.../apple/callback`. An absolute `http://` or `https://` URL without a path, query, fragment, or credentials; trailing slashes are removed. Must be `https://` in production. |
 | `GOOGLE_CLIENT_ID` | unset | The Google OAuth web client ID (`...apps.googleusercontent.com`). Set together with `GOOGLE_CLIENT_SECRET`, or neither. |
 | `GOOGLE_CLIENT_SECRET` | unset | The web client's secret. Never logged. |
-| `APPLE_CLIENT_ID` | unset | The **Services ID** identifier (for example `com.example.pettracker.web`), not the App ID. The four `APPLE_*` variables are all set or all unset. |
+| `APPLE_CLIENT_ID` | unset | The **Services ID** identifier (for example `com.example.internetofdogs.web`), not the App ID. The four `APPLE_*` variables are all set or all unset. |
 | `APPLE_TEAM_ID` | unset | The 10-character Apple Developer Team ID. |
 | `APPLE_KEY_ID` | unset | The 10-character Key ID of the Sign in with Apple key. |
 | `APPLE_PRIVATE_KEY` | unset | That key's `.p8` file: the PEM text, the PEM on one line with newlines written as `\n`, or the whole PEM base64-encoded on one line. It must be a P-256 key (`PRIVATE KEY` or `EC PRIVATE KEY`). The API signs a fresh 5-minute ES256 client secret with it for every token request. Never logged. |
@@ -296,12 +296,12 @@ so test locally through a tunnel (see
 2. **Create (or reuse) an App ID** with Sign in with Apple:
    **Certificates, Identifiers & Profiles** → **Identifiers** → **+** →
    **App IDs** → type **App**. Give it a description and an explicit Bundle
-   ID (for example `com.example.pettracker`), enable the **Sign in with
+   ID (for example `com.example.internetofdogs`), enable the **Sign in with
    Apple** capability, and register it. It becomes the primary App ID the
    web sign-in is grouped under.
 3. **Create a Services ID** (the web client): **Identifiers** → **+** →
-   **Services IDs**. Description `pet-tracker web`, identifier for example
-   `com.example.pettracker.web`. This identifier is `APPLE_CLIENT_ID`.
+   **Services IDs**. Description `Internet of Dogs web`, identifier for example
+   `com.example.internetofdogs.web`. This identifier is `APPLE_CLIENT_ID`.
    Register it, open it again, enable **Sign in with Apple**, and
    **Configure**:
    - **Primary App ID**: the App ID from step 2.
@@ -340,7 +340,7 @@ so test locally through a tunnel (see
 6. **Configure the API**:
 
    ```sh
-   APPLE_CLIENT_ID=com.example.pettracker.web
+   APPLE_CLIENT_ID=com.example.internetofdogs.web
    APPLE_TEAM_ID=ABCDE12345
    APPLE_KEY_ID=KEY1234567
    APPLE_PRIVATE_KEY=LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t...
@@ -418,7 +418,7 @@ PUBLIC_BASE_URL=https://pets.example.com
 # At least one provider is required in production.
 GOOGLE_CLIENT_ID=1234567890-abc.apps.googleusercontent.com
 GOOGLE_CLIENT_SECRET=GOCSPX-...
-APPLE_CLIENT_ID=com.example.pettracker.web
+APPLE_CLIENT_ID=com.example.internetofdogs.web
 APPLE_TEAM_ID=ABCDE12345
 APPLE_KEY_ID=KEY1234567
 APPLE_PRIVATE_KEY=LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t...

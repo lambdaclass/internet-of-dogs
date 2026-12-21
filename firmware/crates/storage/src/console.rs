@@ -275,7 +275,9 @@ impl<'b> ProvisioningConsole<'b> {
     pub fn greet<W: fmt::Write>(&self, out: &mut W) {
         line(
             out,
-            format_args!("OK: pet-tracker provisioning console; type `help` (input is not echoed)"),
+            format_args!(
+                "OK: internet-of-dogs provisioning console; type `help` (input is not echoed)"
+            ),
         );
     }
 

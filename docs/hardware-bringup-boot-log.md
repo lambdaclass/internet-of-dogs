@@ -1,14 +1,16 @@
 # First physical board bring-up: LILYGO T-SIM7080G-S3 boot log
 
-This file records the first boot of `pet-tracker` firmware on a physical
-LILYGO T-SIM7080G-S3. It is the artifact for the M3 "Board bring-up"
+This file records the first boot of `internet-of-dogs` firmware on a
+physical LILYGO T-SIM7080G-S3. It is the artifact for the M3 "Board bring-up"
 acceptance criterion in [ROADMAP.md](../ROADMAP.md): "a captured boot log from
 a physical LILYGO T-SIM7080G-S3, committed under `docs/`, shows every
 on-target self-test passing".
 
 The two captures below are verbatim serial output. Not a character inside
 the `text` blocks has been edited. Everything outside those blocks is
-commentary.
+commentary. The firmware was still named `pet-tracker` when they were
+captured, so its boot banner and console greeting print that name; the
+firmware now prints `internet-of-dogs`.
 
 ## Provenance
 
@@ -16,7 +18,7 @@ commentary.
 | --- | --- |
 | Date | `2026-12-17` |
 | Firmware source commit | `ec0a009ed973fa6f226f7fcd80a9a172a24109a3` (`main` at `ec0a009`) |
-| Build | Default unprovisioned bench build (no cargo features, no `PET_TRACKER_*` provisioning variables) from `./firmware/scripts/build-esp32s3.sh` |
+| Build | Default unprovisioned bench build (no cargo features, no build-time provisioning variables, `PET_TRACKER_*` at the time and now `INTERNET_OF_DOGS_*`) from `./firmware/scripts/build-esp32s3.sh` |
 | Target hardware | Physical **LILYGO T-SIM7080G-S3**: `ESP32-S3` chip revision `v0.2`, 16 MB SPI flash in DIO mode at 40 MHz, a real `AXP2101` PMU (chip id `0x4a`) |
 | Battery | **Samsung 18650** cell: not connected in Capture 1, connected in Capture 2 |
 | Build image | `espressif/idf-rust:esp32s3_1.95.0.0@sha256:ee04f9c2bd68543b73ffcccb34c44c328fcadaa2ce3eaf99c17b06671372793a` |

@@ -9,7 +9,7 @@
 ![Concept render of the dev-kit prototype enclosure for the LILYGO T-SIM7080G-S3 and an 18650 cell](concept-render.jpg)
 
 *Concept render, not a photograph of a printed unit. It illustrates the intent
-and does not match `pet-tracker-case.scad` in every detail. It adds label
+and does not match `internet-of-dogs-case.scad` in every detail. It adds label
 text and a cable leaving the far end, where the SCAD has no opening. It draws
 the GNSS window as a closed light-gray cap at the USB-C end, while the SCAD
 places an open cut at the opposite end. It also draws the strap slots taller
@@ -17,7 +17,7 @@ than they are long, while the SCAD's are 10 mm long and 5 mm tall.*
 
 | File | Contents |
 | --- | --- |
-| [pet-tracker-case.scad](pet-tracker-case.scad) | Parametric OpenSCAD source with two modules, `case_bottom()` and `case_top()`. |
+| [internet-of-dogs-case.scad](internet-of-dogs-case.scad) | Parametric OpenSCAD source with two modules, `case_bottom()` and `case_top()`. |
 | [concept-render.jpg](concept-render.jpg) | Concept render (illustrative only). |
 
 No STL, 3MF, or STEP export is committed yet.
@@ -49,7 +49,7 @@ and is **not** the final pet-collar form factor:
 
 ## CAD parameters and features
 
-All values come from `pet-tracker-case.scad`. Coordinates are in mm from the
+All values come from `internet-of-dogs-case.scad`. Coordinates are in mm from the
 case origin: x runs along the length (the USB-C end is at x = 0), y runs
 across the width, and z runs up from the outside of the floor.
 
@@ -92,7 +92,7 @@ prototype material; nothing has been printed or tested in it.
 
 ## Preview and export in OpenSCAD
 
-1. Open `pet-tracker-case.scad` in OpenSCAD.
+1. Open `internet-of-dogs-case.scad` in OpenSCAD.
 2. The `VIEW` section at the bottom of the file selects what is drawn. By
    default only `case_bottom();` is active.
    - Top half: comment out `case_bottom();` and uncomment
@@ -102,7 +102,7 @@ prototype material; nothing has been printed or tested in it.
      `color(...)` lines. The halves overlap by 2 mm (gap 2 below).
 3. Preview with F5, render with F6, then use File > Export > Export as STL.
    Export each half to its own file. From the command line,
-   `openscad -o case-bottom.stl pet-tracker-case.scad` exports whatever the
+   `openscad -o case-bottom.stl internet-of-dogs-case.scad` exports whatever the
    `VIEW` section currently selects.
 4. `case_top()` is modeled roof-up at its assembled height. Turn it roof-down
    on the bed in the slicer before printing.

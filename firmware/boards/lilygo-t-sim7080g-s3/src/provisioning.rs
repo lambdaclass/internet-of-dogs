@@ -9,18 +9,18 @@
 //!    is re-checked against the modem driver's own rules
 //!    (`HttpEndpoint::validate`, the APN quoting) before use.
 //! 2. **Build time** ([`ProvisioningSource::BuildTimeFallback`]): the
-//!    `PET_TRACKER_*` variables of the build environment (`option_env!`),
+//!    `INTERNET_OF_DOGS_*` variables of the build environment (`option_env!`),
 //!    used only when flash holds no record, the record cannot be read, or it
 //!    is unusable. Every failure is logged; none panics.
 //! 3. Neither: bench mode, the radio stays off.
 //!
-//! | Variable                   | Required     | Meaning                                                         |
-//! |----------------------------|--------------|-----------------------------------------------------------------|
-//! | `PET_TRACKER_DEVICE_ID`    | yes          | Device UUID returned by `POST /api/v1/devices`                  |
-//! | `PET_TRACKER_DEVICE_TOKEN` | yes          | Its one-time `ptk_` bearer token (`ptk_` + 64 lowercase hex)    |
-//! | `PET_TRACKER_BACKEND_URL`  | yes          | `https://host[:port]`, or `http://...` for development only    |
-//! | `PET_TRACKER_CA_CERT_NAME` | with `https` | CA certificate file in the modem (`/customer/`)                 |
-//! | `PET_TRACKER_APN`          | no           | Access point name; unset or empty: network-assigned             |
+//! | Variable                        | Required     | Meaning                                                      |
+//! |---------------------------------|--------------|--------------------------------------------------------------|
+//! | `INTERNET_OF_DOGS_DEVICE_ID`    | yes          | Device UUID returned by `POST /api/v1/devices`               |
+//! | `INTERNET_OF_DOGS_DEVICE_TOKEN` | yes          | Its one-time `ptk_` bearer token (`ptk_` + 64 lowercase hex) |
+//! | `INTERNET_OF_DOGS_BACKEND_URL`  | yes          | `https://host[:port]`, or `http://...` for development only  |
+//! | `INTERNET_OF_DOGS_CA_CERT_NAME` | with `https` | CA certificate file in the modem (`/customer/`)              |
+//! | `INTERNET_OF_DOGS_APN`          | no           | Access point name; unset or empty: network-assigned          |
 //!
 //! Empty variables count as unset. With none of the three required
 //! variables set, the build has no fallback; with only some, or with a
@@ -44,18 +44,18 @@ use storage::{ConfigStore, ProvisioningData, ProvisioningField};
 use tracker_core::parse_uuid;
 
 /// The build environment, read once at compile time.
-const DEVICE_ID: Option<&str> = option_env!("PET_TRACKER_DEVICE_ID");
-const DEVICE_TOKEN: Option<&str> = option_env!("PET_TRACKER_DEVICE_TOKEN");
-const BACKEND_URL: Option<&str> = option_env!("PET_TRACKER_BACKEND_URL");
-const CA_CERT_NAME: Option<&str> = option_env!("PET_TRACKER_CA_CERT_NAME");
-const APN: Option<&str> = option_env!("PET_TRACKER_APN");
+const DEVICE_ID: Option<&str> = option_env!("INTERNET_OF_DOGS_DEVICE_ID");
+const DEVICE_TOKEN: Option<&str> = option_env!("INTERNET_OF_DOGS_DEVICE_TOKEN");
+const BACKEND_URL: Option<&str> = option_env!("INTERNET_OF_DOGS_BACKEND_URL");
+const CA_CERT_NAME: Option<&str> = option_env!("INTERNET_OF_DOGS_CA_CERT_NAME");
+const APN: Option<&str> = option_env!("INTERNET_OF_DOGS_APN");
 
 /// Where the credentials in use came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProvisioningSource {
     /// The `ProvisioningData` record in the `config` partition.
     Flash,
-    /// The `PET_TRACKER_*` build environment (no usable record in flash).
+    /// The `INTERNET_OF_DOGS_*` build environment (no usable record in flash).
     BuildTimeFallback,
 }
 
@@ -239,19 +239,19 @@ fn build_time_credentials(
     token: Option<&'static str>,
     url: Option<&'static str>,
 ) -> Result<RuntimeCredentials, ProvisioningError> {
-    let id = id.ok_or(ProvisioningError::Missing("PET_TRACKER_DEVICE_ID"))?;
-    let token = token.ok_or(ProvisioningError::Missing("PET_TRACKER_DEVICE_TOKEN"))?;
-    let url = url.ok_or(ProvisioningError::Missing("PET_TRACKER_BACKEND_URL"))?;
+    let id = id.ok_or(ProvisioningError::Missing("INTERNET_OF_DOGS_DEVICE_ID"))?;
+    let token = token.ok_or(ProvisioningError::Missing("INTERNET_OF_DOGS_DEVICE_TOKEN"))?;
+    let url = url.ok_or(ProvisioningError::Missing("INTERNET_OF_DOGS_BACKEND_URL"))?;
     let device_id = parse_uuid(id).unwrap_or([0; 16]);
     let ca_cert_name = set(CA_CERT_NAME).unwrap_or("");
     let data = ProvisioningData::new(device_id, token, url, APN.unwrap_or(""), ca_cert_name)
         .map_err(|reason| {
             let variable = match field(reason) {
-                ProvisioningField::DeviceId => "PET_TRACKER_DEVICE_ID",
-                ProvisioningField::DeviceToken => "PET_TRACKER_DEVICE_TOKEN",
-                ProvisioningField::BackendUrl => "PET_TRACKER_BACKEND_URL",
-                ProvisioningField::Apn => "PET_TRACKER_APN",
-                ProvisioningField::CaCertName => "PET_TRACKER_CA_CERT_NAME",
+                ProvisioningField::DeviceId => "INTERNET_OF_DOGS_DEVICE_ID",
+                ProvisioningField::DeviceToken => "INTERNET_OF_DOGS_DEVICE_TOKEN",
+                ProvisioningField::BackendUrl => "INTERNET_OF_DOGS_BACKEND_URL",
+                ProvisioningField::Apn => "INTERNET_OF_DOGS_APN",
+                ProvisioningField::CaCertName => "INTERNET_OF_DOGS_CA_CERT_NAME",
             };
             match reason {
                 storage::ProvisioningError::Missing(_) => ProvisioningError::Missing(variable),

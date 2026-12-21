@@ -1,4 +1,4 @@
-# pet-tracker collar-backend protocol
+# Internet of Dogs collar-backend protocol
 
 This directory is the single source of truth for the wire contract between the
 collar firmware (`firmware/`, Rust) and the backend (`backend/`, Elixir). It
@@ -20,7 +20,7 @@ against the new vectors in the same pull request.
   | Suite | Command | CI job | Test files |
   | --- | --- | --- | --- |
   | Firmware | `cargo test --workspace` (run by `firmware/scripts/check-host.sh`) | `firmware-host` | `firmware/crates/tracker-core/tests/protocol_vectors.rs`, `firmware/crates/sim7080g/tests/protocol_vectors.rs` |
-  | Backend | `mix test` (the `test` stage of `backend/Dockerfile`, built from the repository root) | `backend-unit` | `backend/test/pet_tracker/protocol_vectors_test.exs` |
+  | Backend | `mix test` (the `test` stage of `backend/Dockerfile`, built from the repository root) | `backend-unit` | `backend/test/internet_of_dogs/protocol_vectors_test.exs` |
 
 - Requests flow one way: the firmware **encodes** each request vector and
   must produce the expected bytes exactly; the backend **decodes and

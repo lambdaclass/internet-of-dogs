@@ -90,6 +90,11 @@ Cutouts:
 Material: the concept render labels the case PETG. That is the intended
 prototype material; nothing has been printed or tested in it.
 
+Printers for this PETG case, and for the ASA/ABS and TPU parts of the H2
+enclosure, are compared in
+[research/enclosure-3d-printers.md](../../../research/enclosure-3d-printers.md),
+with build volumes and a dated Argentine price snapshot.
+
 ## Preview and export in OpenSCAD
 
 1. Open `internet-of-dogs-case.scad` in OpenSCAD.

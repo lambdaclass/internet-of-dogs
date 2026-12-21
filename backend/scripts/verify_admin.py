@@ -814,7 +814,7 @@ def check_invalid_queries(admin):
         ("devices", {"owner_id": "nope"}, "owner_id must be a valid UUID"),
         ("devices", {"lost_only": "yes"}, "lost_only must be true or false"),
         ("deliveries", {"status": "failed"}, "status must be one of: pending, delivered, dead_letter"),
-        ("deliveries", {"channel": "email"}, "channel must be one of: web_push, webhook"),
+        ("deliveries", {"channel": "email"}, "channel must be one of: web_push, webhook, mobile_push"),
         ("audit-logs", {"limit": "201"}, "limit must be an integer between 1 and 200"),
     ):
         admin.api.expect_error(400, "GET", f"{ADMIN}/{path}", message, query=query)

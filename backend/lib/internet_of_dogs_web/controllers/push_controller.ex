@@ -1,15 +1,16 @@
 defmodule InternetOfDogsWeb.PushController do
   @moduledoc """
-  Web Push endpoints: the VAPID public key and the caller's browser
-  subscriptions. Another owner's subscription answers `404`, exactly like one
-  that does not exist. Ported from the original Gleam backend.
+  Push endpoints: the VAPID public key and the caller's browser Web Push
+  subscriptions (ported from the original Gleam backend), and the caller's
+  native mobile push tokens (Expo). Another owner's subscription or token
+  answers `404`, exactly like one that does not exist.
   """
 
   use Phoenix.Controller, formats: [:json]
 
   alias InternetOfDogs.Context
-  alias InternetOfDogs.DB.PushSubscriptions
-  alias InternetOfDogs.Domain.PushSubscription
+  alias InternetOfDogs.DB.{MobilePushTokens, PushSubscriptions}
+  alias InternetOfDogs.Domain.{MobilePushToken, PushSubscription}
   alias InternetOfDogsWeb.{Auth, Guards, JsonBody, Responses}
 
   @doc """
@@ -79,6 +80,58 @@ defmodule InternetOfDogsWeb.PushController do
       case PushSubscriptions.delete(owner.id, id) do
         :ok -> Responses.no_content(conn)
         {:error, :not_found} -> Responses.not_found(conn, "Push subscription not found")
+        {:error, error} -> Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc "`GET /api/v1/push/mobile-tokens`"
+  def index_mobile_tokens(conn, _params) do
+    with {:ok, owner} <- Auth.require_owner(conn) do
+      case MobilePushTokens.list_for_owner(owner.id) do
+        {:ok, found} ->
+          Responses.json(
+            conn,
+            200,
+            Jason.OrderedObject.new([{"tokens", Enum.map(found, &MobilePushToken.to_json/1)}])
+          )
+
+        {:error, error} ->
+          Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc """
+  `POST /api/v1/push/mobile-tokens`: store a mobile app's push token, or
+  update the platform, provider and label of the caller's token with the
+  same value. Unlike Web Push, it needs no server keys, so it is never
+  `503`.
+  """
+  def create_mobile_token(conn, _params) do
+    with {:ok, owner} <- Auth.require_owner(conn),
+         {:ok, conn, payload} <- JsonBody.read(conn, &MobilePushToken.decode_request/1),
+         {:ok, new} <- Guards.valid(conn, MobilePushToken.validate(payload)) do
+      case MobilePushTokens.upsert(owner.id, new) do
+        {:ok, stored} -> Responses.json(conn, 201, MobilePushToken.to_json(stored))
+        {:error, error} -> Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc "`DELETE /api/v1/push/mobile-tokens/:id`"
+  def delete_mobile_token(conn, %{"id" => raw_id}) do
+    with {:ok, owner} <- Auth.require_owner(conn),
+         {:ok, id} <- Guards.uuid(conn, raw_id, "Token id") do
+      case MobilePushTokens.delete(owner.id, id) do
+        :ok -> Responses.no_content(conn)
+        {:error, :not_found} -> Responses.not_found(conn, "Mobile push token not found")
         {:error, error} -> Responses.database_error(conn, error)
       end
     else

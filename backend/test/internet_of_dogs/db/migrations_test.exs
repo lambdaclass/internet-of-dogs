@@ -297,7 +297,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "006_alert_deliveries_push_and_webhooks",
              "007_community_privacy_hardening",
              "008_admin_roles_and_audit",
-             "009_oauth_identities"
+             "009_oauth_identities",
+             "010_mobile_push_tokens"
            ]
 
     for migration <- loaded do
@@ -312,8 +313,18 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       end
     end
 
-    [initial, drop_index, collar_protocol, owners, polygons, deliveries, privacy, admin, oauth] =
-      loaded
+    [
+      initial,
+      drop_index,
+      collar_protocol,
+      owners,
+      polygons,
+      deliveries,
+      privacy,
+      admin,
+      oauth,
+      mobile_push
+    ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
     assert length(initial.statements) == 14
@@ -666,11 +677,64 @@ defmodule InternetOfDogs.DB.MigrationsTest do
 
     assert tx_index ==
              "CREATE INDEX IF NOT EXISTS idx_oauth_transactions_expires_at\n    ON oauth_transactions (expires_at)"
+
+    # The mobile push tokens table and its owner index, then the delivery
+    # channel check swapped for one that also allows mobile_push.
+    assert [create_tokens, tokens_index, drop_channel_check, add_channel_check] =
+             mobile_push.statements
+
+    assert String.starts_with?(create_tokens, "CREATE TABLE IF NOT EXISTS mobile_push_tokens (")
+
+    for fragment <- [
+          "id           UUID PRIMARY KEY DEFAULT gen_random_uuid()",
+          "owner_id     UUID NOT NULL REFERENCES owners (id) ON DELETE CASCADE",
+          "platform     TEXT NOT NULL CHECK (platform IN ('ios', 'android'))",
+          "provider     TEXT NOT NULL DEFAULT 'expo' CHECK (provider IN ('expo'))",
+          "token        TEXT NOT NULL CHECK (char_length(trim(token)) > 0)",
+          "device_label TEXT,",
+          "created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+          "updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+          "UNIQUE (owner_id, token)"
+        ] do
+      assert create_tokens =~ fragment, fragment
+    end
+
+    # The platforms and providers the API accepts are exactly the ones the
+    # table allows.
+    for platform <- [:ios, :android] do
+      assert create_tokens =~
+               "'" <> InternetOfDogs.Domain.MobilePushToken.platform_to_string(platform) <> "'"
+    end
+
+    assert create_tokens =~
+             "'" <> InternetOfDogs.Domain.MobilePushToken.provider_to_string(:expo) <> "'"
+
+    assert tokens_index ==
+             "CREATE INDEX IF NOT EXISTS idx_mobile_push_tokens_owner ON mobile_push_tokens (owner_id)"
+
+    assert drop_channel_check ==
+             "ALTER TABLE alert_deliveries DROP CONSTRAINT IF EXISTS alert_deliveries_channel_check"
+
+    assert add_channel_check ==
+             "ALTER TABLE alert_deliveries ADD CONSTRAINT alert_deliveries_channel_check\n" <>
+               "    CHECK (channel IN ('web_push', 'webhook', 'mobile_push'))"
+
+    # Every channel the outbox uses is allowed by the new check, and the old
+    # check (006) is the one it replaces.
+    for channel <- [:web_push, :webhook, :mobile_push] do
+      assert add_channel_check =~
+               "'" <> InternetOfDogs.Domain.Delivery.channel_to_string(channel) <> "'"
+    end
+
+    assert Enum.any?(
+             deliveries.statements,
+             &(&1 =~ "channel          TEXT NOT NULL CHECK (channel IN ('web_push', 'webhook'))")
+           )
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
-    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5]
+    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4]
   end
 
   test "load/1 of a missing directory" do

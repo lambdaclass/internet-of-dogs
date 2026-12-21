@@ -354,7 +354,7 @@ defmodule InternetOfDogs.Domain.Admin do
   defp parse_channel(raw) do
     case Delivery.channel_from_string(raw) do
       {:ok, channel} -> {:ok, channel}
-      :error -> {:error, "channel must be one of: web_push, webhook"}
+      :error -> {:error, "channel must be one of: web_push, webhook, mobile_push"}
     end
   end
 

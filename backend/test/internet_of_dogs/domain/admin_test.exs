@@ -320,7 +320,7 @@ defmodule InternetOfDogs.Domain.AdminTest do
              {:error, "status must be one of: pending, delivered, dead_letter"}
 
     assert Admin.parse_deliveries_query([{"channel", "email"}]) ==
-             {:error, "channel must be one of: web_push, webhook"}
+             {:error, "channel must be one of: web_push, webhook, mobile_push"}
 
     assert Admin.parse_deliveries_query([{"limit", "500"}]) ==
              {:error, "limit must be an integer between 1 and 200"}

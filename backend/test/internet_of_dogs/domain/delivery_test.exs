@@ -73,6 +73,136 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
     assert Delivery.transport_failure("timeout") == {:retry, nil, "timeout", nil}
   end
 
+  # Not in the Gleam suite: native mobile push (Expo).
+
+  test "channel strings round-trip, mobile push included" do
+    for channel <- [:web_push, :webhook, :mobile_push] do
+      assert Delivery.channel_from_string(Delivery.channel_to_string(channel)) == {:ok, channel}
+    end
+
+    assert Delivery.channel_to_string(:mobile_push) == "mobile_push"
+    assert Delivery.channel_from_string("mobile-push") == :error
+    assert Delivery.channel_from_string("expo") == :error
+  end
+
+  test "classify mobile push statuses" do
+    assert Delivery.classify_response(:mobile_push, 200, nil) == {:succeeded, 200}
+
+    # A gone token: dead letter and delete it, like a Web Push subscription.
+    for code <- [404, 410] do
+      assert Delivery.classify_response(:mobile_push, code, nil) ==
+               {:permanent_dead_letter, code,
+                "HTTP #{code}: the mobile push token is no longer registered", true}
+    end
+
+    for code <- [408, 425, 429, 500, 502, 503, 504] do
+      assert Delivery.classify_response(:mobile_push, code, nil) ==
+               {:retry, code, "HTTP #{code}", nil}
+    end
+
+    # Expo's rate limiting asks for Retry-After.
+    assert Delivery.classify_response(:mobile_push, 429, "30") == {:retry, 429, "HTTP 429", 30}
+
+    # A bad request or a refused access token is permanent, but the token
+    # stays.
+    for code <- [400, 401, 403, 413] do
+      assert Delivery.classify_response(:mobile_push, code, nil) ==
+               {:permanent_dead_letter, code, "HTTP #{code}", false}
+    end
+
+    assert {:permanent_dead_letter, 302, _, false} =
+             Delivery.classify_response(:mobile_push, 302, nil)
+  end
+
+  defp ticket(fields), do: Jason.encode!(%{"data" => fields})
+
+  test "classify Expo push tickets" do
+    ok = %{"status" => "ok", "id" => "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"}
+    assert Delivery.classify_expo_response(200, ticket(ok)) == {:succeeded, 200}
+    # A one-ticket list, as for a batch of one message.
+    assert Delivery.classify_expo_response(200, Jason.encode!(%{"data" => [ok]})) ==
+             {:succeeded, 200}
+
+    # The status code is passed through.
+    assert Delivery.classify_expo_response(201, ticket(ok)) == {:succeeded, 201}
+
+    not_registered = %{
+      "status" => "error",
+      "message" => ~s("ExponentPushToken[xxx]" is not a registered push notification recipient),
+      "details" => %{
+        "error" => "DeviceNotRegistered",
+        "expoPushToken" => "ExponentPushToken[xxx]"
+      }
+    }
+
+    assert Delivery.classify_expo_response(200, ticket(not_registered)) ==
+             {:permanent_dead_letter, 200,
+              "Expo push error: DeviceNotRegistered (the mobile push token is no longer registered)",
+              true}
+
+    assert Delivery.classify_expo_response(200, Jason.encode!(%{"data" => [not_registered]})) ==
+             Delivery.classify_expo_response(200, ticket(not_registered))
+
+    rate = %{"status" => "error", "details" => %{"error" => "MessageRateExceeded"}}
+
+    assert Delivery.classify_expo_response(200, ticket(rate)) ==
+             {:retry, 200, "Expo push error: MessageRateExceeded", nil}
+
+    for code <- ["MessageTooBig", "InvalidCredentials", "MismatchSenderId", "SomethingNew"] do
+      error = %{"status" => "error", "message" => "x", "details" => %{"error" => code}}
+
+      assert Delivery.classify_expo_response(200, ticket(error)) ==
+               {:permanent_dead_letter, 200, "Expo push error: " <> code, false},
+             code
+    end
+  end
+
+  test "Expo errors without a usable code are permanent, never echo the token" do
+    for details <- [nil, %{}, %{"error" => ""}, %{"error" => 42}, "DeviceNotRegistered"] do
+      error =
+        %{"status" => "error", "message" => "ExponentPushToken[secret] failed"}
+        |> then(&if details == nil, do: &1, else: Map.put(&1, "details", details))
+
+      assert Delivery.classify_expo_response(200, ticket(error)) ==
+               {:permanent_dead_letter, 200, "Expo push error", false},
+             inspect(details)
+    end
+
+    # A code that is not a short identifier is not stored as such.
+    weird = %{"status" => "error", "details" => %{"error" => "ExponentPushToken[secret] bad"}}
+
+    assert Delivery.classify_expo_response(200, ticket(weird)) ==
+             {:permanent_dead_letter, 200, "Expo push error: (unrecognised code)", false}
+
+    long = %{"status" => "error", "details" => %{"error" => String.duplicate("A", 65)}}
+
+    assert Delivery.classify_expo_response(200, ticket(long)) ==
+             {:permanent_dead_letter, 200, "Expo push error: (unrecognised code)", false}
+  end
+
+  test "unexpected Expo answers are retried" do
+    retry = {:retry, 200, "Expo push: unexpected response (no push ticket)", nil}
+
+    for body <- [
+          "",
+          "<html>OK</html>",
+          "{",
+          <<0xFF, 0xFE>>,
+          "[]",
+          "null",
+          ~s({"data":null}),
+          ~s({"data":[]}),
+          ~s({"data":{}}),
+          # Two tickets for one message.
+          ~s({"data":[{"status":"ok"},{"status":"ok"}]}),
+          ~s({"errors":[{"code":"PUSH_TOO_MANY_EXPERIENCE_IDS","message":"x"}]}),
+          ~s({"data":{"status":"pending"}}),
+          ~s({"data":{"status":null}})
+        ] do
+      assert Delivery.classify_expo_response(200, body) == retry, inspect(body)
+    end
+  end
+
   # Backoff and decisions -----------------------------------------------------------
 
   test "backoff doubles from the base" do
@@ -222,7 +352,9 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
       batch_size: 16,
       lease_ms: 60_000,
       batch_timeout_ms: 20_000,
-      push_ttl_s: 86_400
+      push_ttl_s: 86_400,
+      expo_push_url: "http://expo.test/--/api/v2/push/send",
+      expo_access_token: nil
     }
   end
 
@@ -591,5 +723,273 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
     # Short messages are sent unchanged, exactly like the webhook payload.
     short = sample_alert(14)
     assert DeliveryWorker.push_payload(short) == Webhook.payload(short)
+  end
+
+  # Mobile push (Expo) -------------------------------------------------------------------
+  #
+  # Not in the Gleam suite.
+
+  @expo_token "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]"
+  @expo_ok ~s({"data":{"status":"ok","id":"XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"}})
+
+  defp expo_error(code),
+    do: Jason.encode!(%{"data" => %{"status" => "error", "details" => %{"error" => code}}})
+
+  defp claimed_mobile(alert, platform \\ :ios, token \\ @expo_token, max_attempts \\ 3) do
+    %{
+      delivery: new_delivery(alert, :mobile_push, max_attempts),
+      alert: alert,
+      target: {:mobile_push, :expo, platform, token}
+    }
+  end
+
+  # A fake Expo Push API: plays `script` (then `default`) as `{status,
+  # headers, body}` answers or `{:error, reason}` transport failures, and
+  # records every request it got.
+  defp expo_receiver(script, default) do
+    {:ok, agent} = Agent.start_link(fn -> %{script: script, requests: []} end)
+
+    sender = fn request ->
+      reply =
+        Agent.get_and_update(agent, fn state ->
+          {step, rest} =
+            case state.script do
+              [step | rest] -> {step, rest}
+              [] -> {default, []}
+            end
+
+          {step, %{state | script: rest, requests: state.requests ++ [request]}}
+        end)
+
+      case reply do
+        {:error, reason} -> {:error, reason}
+        {status, headers, body} -> {:ok, %{status: status, headers: headers, body: body}}
+      end
+    end
+
+    {sender, fn -> Agent.get(agent, & &1.requests) end}
+  end
+
+  test "mobile push requests are Expo JSON messages to EXPO_PUSH_URL" do
+    alert = sample_alert(20)
+
+    assert {:ok, request} =
+             DeliveryWorker.build_request(claimed_mobile(alert), settings(nil), @now)
+
+    assert request.url == "http://expo.test/--/api/v2/push/send"
+    assert request.content_type == "application/json"
+
+    # No access token configured: no authorization header.
+    assert request.headers == [
+             {"accept", "application/json"},
+             {"x-internet-of-dogs-delivery-id", alert.id}
+           ]
+
+    assert request.body ==
+             ~s({"to":"#{@expo_token}","title":"Left safe zone",) <>
+               ~s|"body":"Luna left safe zone 'Home' (180.0 m from center)",| <>
+               ~s("data":{"alert_id":"#{alert.id}",) <>
+               ~s("device_id":"0f8fad5b-d9cb-469f-a165-70867728950e","safe_zone_id":null,) <>
+               ~s("alert_type":"exited_safe_zone","recorded_at":"2025-12-06T05:45:40Z"},) <>
+               ~s("sound":"default","priority":"high","channelId":"geofence_alerts"})
+
+    # The message does not depend on the platform: Expo routes by token.
+    assert {:ok, %{body: android_body}} =
+             DeliveryWorker.build_request(claimed_mobile(alert, :android), settings(nil), @now)
+
+    assert android_body == request.body
+  end
+
+  test "mobile push sends the Expo access token when one is configured" do
+    alert = sample_alert(21)
+    with_token = %{settings(nil) | expo_access_token: "expo-access-token"}
+
+    assert {:ok, request} = DeliveryWorker.build_request(claimed_mobile(alert), with_token, @now)
+
+    assert request.headers == [
+             {"accept", "application/json"},
+             {"authorization", "Bearer expo-access-token"},
+             {"x-internet-of-dogs-delivery-id", alert.id}
+           ]
+  end
+
+  test "mobile push titles and Android channels follow the alert type" do
+    zone = "0f8fad5b-d9cb-469f-a165-000000000077"
+
+    for {type, title, channel, safe_zone_id} <- [
+          {:exited_safe_zone, "Left safe zone", "geofence_alerts", zone},
+          {:entered_safe_zone, "Entered safe zone", "geofence_alerts", zone},
+          {:low_battery, "Low battery", "battery_alerts", nil},
+          {:critical_battery, "Critical battery", "battery_alerts", nil}
+        ] do
+      alert = %{sample_alert(22) | alert_type: type, safe_zone_id: safe_zone_id}
+      message = Jason.decode!(DeliveryWorker.expo_message(alert, @expo_token))
+      assert message["title"] == title, inspect(type)
+      assert message["channelId"] == channel, inspect(type)
+      assert message["body"] == alert.message
+      assert message["to"] == @expo_token
+
+      assert message["data"] == %{
+               "alert_id" => alert.id,
+               "device_id" => alert.device_id,
+               "safe_zone_id" => safe_zone_id,
+               "alert_type" => Atom.to_string(type),
+               "recorded_at" => "2025-12-06T05:45:40Z"
+             }
+    end
+  end
+
+  test "long alert messages are shortened to fit Expo's 4096 bytes" do
+    for message <- [
+          String.duplicate("🐕", 2000),
+          String.duplicate("a", 5000),
+          # JSON escapes count: each quote takes two bytes.
+          String.duplicate(~s("), 3000),
+          String.duplicate("\u0001", 1000),
+          # A long grapheme cluster (ZWJ sequence) is never split.
+          String.duplicate("👩‍👩‍👧‍👦", 300)
+        ] do
+      alert = %{sample_alert(23) | message: message}
+      encoded = DeliveryWorker.expo_message(alert, @expo_token)
+      assert byte_size(encoded) <= 4096
+      body = Jason.decode!(encoded)["body"]
+      assert String.ends_with?(body, "…")
+      shortened = String.trim_trailing(body, "…")
+      assert String.starts_with?(message, shortened)
+      # As long as fits: with one more grapheme the body would not fit, so
+      # it would be shortened again.
+      longer = shortened <> String.slice(message, String.length(shortened), 1) <> "…"
+
+      refute Jason.decode!(DeliveryWorker.expo_message(%{alert | message: longer}, @expo_token))[
+               "body"
+             ] == longer
+    end
+
+    # Messages that fit are sent unchanged.
+    alert = sample_alert(24)
+    assert Jason.decode!(DeliveryWorker.expo_message(alert, @expo_token))["body"] == alert.message
+  end
+
+  test "mobile push to a refused EXPO_PUSH_URL or a corrupt token is dead lettered unsent" do
+    never = fn _request -> flunk("nothing may be sent") end
+    strict = %{settings(nil) | allow_insecure_urls: false}
+
+    assert DeliveryWorker.attempt(claimed_mobile(sample_alert(25)), strict, never, @now) ==
+             {:permanent_dead_letter, nil, "EXPO_PUSH_URL must start with https://", false}
+
+    corrupt = claimed_mobile(sample_alert(26), :android, "not-an-expo-token")
+
+    assert DeliveryWorker.attempt(corrupt, settings(nil), never, @now) ==
+             {:permanent_dead_letter, nil,
+              "token must be an Expo push token: ExponentPushToken[...] or ExpoPushToken[...]",
+              false}
+  end
+
+  test "mobile push is delivered when Expo accepts the message" do
+    {sender, requests} = expo_receiver([], {200, [], @expo_ok})
+
+    assert run_to_completion(claimed_mobile(sample_alert(27)), settings(nil), sender) ==
+             {1, [:mark_delivered]}
+
+    assert [%{url: "http://expo.test/--/api/v2/push/send"}] = requests.()
+  end
+
+  test "a DeviceNotRegistered ticket dead letters the delivery and removes the token" do
+    {sender, requests} = expo_receiver([], {200, [], expo_error("DeviceNotRegistered")})
+
+    assert run_to_completion(claimed_mobile(sample_alert(28)), settings(nil), sender) ==
+             {1, [{:mark_dead_letter, true}]}
+
+    assert length(requests.()) == 1
+  end
+
+  test "MessageRateExceeded and server errors are retried until Expo accepts" do
+    alert = sample_alert(29)
+
+    {sender, requests} =
+      expo_receiver(
+        [
+          {200, [], expo_error("MessageRateExceeded")},
+          {503, [], ""},
+          {429, [{"retry-after", "0"}], ~s({"errors":[{"code":"TOO_MANY_REQUESTS"}]})},
+          {:error, "econnrefused"}
+        ],
+        {200, [], @expo_ok}
+      )
+
+    assert run_to_completion(claimed_mobile(alert, :ios, @expo_token, 5), settings(nil), sender) ==
+             {5,
+              [
+                {:schedule_retry, 150},
+                {:schedule_retry, 300},
+                {:schedule_retry, 600},
+                {:schedule_retry, 1200},
+                :mark_delivered
+              ]}
+
+    # Every attempt is the same message, with the alert id.
+    [first | _] = sent = requests.()
+    assert length(sent) == 5
+
+    for request <- sent do
+      assert request.body == first.body
+      assert {"x-internet-of-dogs-delivery-id", alert.id} in request.headers
+    end
+  end
+
+  test "each mobile push outcome is classified like the worker records it" do
+    alert = sample_alert(30)
+
+    for {answer, expected} <- [
+          {{200, [], @expo_ok}, {:succeeded, 200}},
+          {{200, [], expo_error("DeviceNotRegistered")},
+           {:permanent_dead_letter, 200,
+            "Expo push error: DeviceNotRegistered (the mobile push token is no longer registered)",
+            true}},
+          {{200, [], expo_error("MessageTooBig")},
+           {:permanent_dead_letter, 200, "Expo push error: MessageTooBig", false}},
+          {{200, [], expo_error("MessageRateExceeded")},
+           {:retry, 200, "Expo push error: MessageRateExceeded", nil}},
+          {{200, [], "not json"},
+           {:retry, 200, "Expo push: unexpected response (no push ticket)", nil}},
+          {{410, [], ""},
+           {:permanent_dead_letter, 410,
+            "HTTP 410: the mobile push token is no longer registered", true}},
+          {{404, [], ""},
+           {:permanent_dead_letter, 404,
+            "HTTP 404: the mobile push token is no longer registered", true}},
+          {{401, [], ~s({"errors":[{"code":"UNAUTHORIZED"}]})},
+           {:permanent_dead_letter, 401, "HTTP 401", false}},
+          {{429, [{"retry-after", "7"}], ""}, {:retry, 429, "HTTP 429", 7}},
+          {{500, [], expo_error("DeviceNotRegistered")}, {:retry, 500, "HTTP 500", nil}},
+          {{:error, "timeout"}, {:retry, nil, "timeout", nil}}
+        ] do
+      {sender, _requests} = expo_receiver([], answer)
+
+      assert DeliveryWorker.attempt(claimed_mobile(alert), settings(nil), sender, @now) ==
+               expected,
+             inspect(answer)
+    end
+  end
+
+  test "an Expo service that keeps failing is dead lettered after max attempts" do
+    {sender, requests} = expo_receiver([], {200, [], "<html>maintenance</html>"})
+
+    assert run_to_completion(claimed_mobile(sample_alert(31)), settings(nil), sender) ==
+             {3, [{:schedule_retry, 150}, {:schedule_retry, 300}, {:mark_dead_letter, false}]}
+
+    assert length(requests.()) == 3
+  end
+
+  test "the Expo body is only read for mobile push" do
+    # A webhook answering 200 with an Expo error ticket is still delivered.
+    {sender, _requests} = expo_receiver([], {200, [], expo_error("DeviceNotRegistered")})
+
+    assert DeliveryWorker.attempt(
+             claimed_webhook(sample_alert(32), "http://receiver.test/hook", 3),
+             settings(nil),
+             sender,
+             @now
+           ) == {:succeeded, 200}
   end
 end

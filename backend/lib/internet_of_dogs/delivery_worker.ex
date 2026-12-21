@@ -1,8 +1,8 @@
 defmodule InternetOfDogs.DeliveryWorker do
   @moduledoc """
-  The supervised process that sends alert deliveries (Web Push and webhooks)
-  from the `alert_deliveries` outbox, ported from the original Gleam
-  backend's delivery actor.
+  The supervised process that sends alert deliveries (Web Push, webhooks and
+  native mobile push through Expo) from the `alert_deliveries` outbox, ported
+  from the original Gleam backend's delivery actor.
 
   It runs a batch right after it starts (deliveries left pending by a
   restart go out without waiting for a new alert), whenever a telemetry
@@ -34,7 +34,21 @@ defmodule InternetOfDogs.DeliveryWorker do
 
   alias InternetOfDogs.{Config, HttpClient}
   alias InternetOfDogs.DB.Deliveries
-  alias InternetOfDogs.Domain.{Delivery, PushSubscription, Time, Vapid, WebPush, Webhook}
+
+  alias InternetOfDogs.Domain.{
+    Alert,
+    Delivery,
+    MobilePushToken,
+    PushSubscription,
+    Time,
+    Vapid,
+    WebPush,
+    Webhook
+  }
+
+  # The Expo Push API refuses messages of more than 4096 bytes
+  # (`MessageTooBig`), the APNs limit.
+  @expo_max_message_bytes 4096
 
   @typedoc """
   - `vapid`: the key pair push messages are signed with; `nil` disables Web
@@ -48,6 +62,9 @@ defmodule InternetOfDogs.DeliveryWorker do
     finish before letting the next batch start.
   - `push_ttl_s`: the Web Push `TTL`, how long a push service keeps a
     message for an offline browser.
+  - `expo_push_url`: where mobile push messages are posted (`EXPO_PUSH_URL`).
+  - `expo_access_token`: sent as a Bearer token to the Expo Push API, or
+    `nil` (`EXPO_ACCESS_TOKEN`).
   """
   @type settings :: %{
           vapid: Vapid.keypair() | nil,
@@ -58,7 +75,9 @@ defmodule InternetOfDogs.DeliveryWorker do
           batch_size: pos_integer(),
           lease_ms: pos_integer(),
           batch_timeout_ms: pos_integer(),
-          push_ttl_s: pos_integer()
+          push_ttl_s: pos_integer(),
+          expo_push_url: String.t(),
+          expo_access_token: String.t() | nil
         }
 
   @doc "Worker settings from the runtime configuration and the resolved VAPID key pair."
@@ -73,7 +92,9 @@ defmodule InternetOfDogs.DeliveryWorker do
       batch_size: 16,
       lease_ms: 60_000,
       batch_timeout_ms: HttpClient.default_timeout_ms() + 10_000,
-      push_ttl_s: 86_400
+      push_ttl_s: 86_400,
+      expo_push_url: config.expo_push_url,
+      expo_access_token: config.expo_access_token
     }
   end
 
@@ -296,7 +317,9 @@ defmodule InternetOfDogs.DeliveryWorker do
                 :error -> nil
               end
 
-            Delivery.classify_response(claimed.delivery.channel, response.status, retry_after)
+            claimed.delivery.channel
+            |> Delivery.classify_response(response.status, retry_after)
+            |> classify_body(claimed.delivery.channel, response)
 
           {:error, error} ->
             Delivery.transport_failure(error)
@@ -304,10 +327,17 @@ defmodule InternetOfDogs.DeliveryWorker do
     end
   end
 
+  # The Expo Push API answers `200` even when it refuses the message: the
+  # push ticket in the body tells.
+  defp classify_body({:succeeded, status}, :mobile_push, response),
+    do: Delivery.classify_expo_response(status, response.body)
+
+  defp classify_body(outcome, _channel, _response), do: outcome
+
   @doc """
   The HTTP request of an attempt, or the permanent failure that prevents it
-  (a target URL the current policy refuses, a corrupt subscription key, Web
-  Push without VAPID keys).
+  (a target URL the current policy refuses, a corrupt subscription key or
+  mobile push token, Web Push without VAPID keys).
   """
   @spec build_request(Delivery.claimed(), settings(), integer()) ::
           {:ok, HttpClient.request()} | {:error, Delivery.outcome()}
@@ -360,6 +390,38 @@ defmodule InternetOfDogs.DeliveryWorker do
     end
   end
 
+  def build_request(
+        %{alert: alert, target: {:mobile_push, :expo, _platform, token}},
+        settings,
+        _now_unix_s
+      ) do
+    with {:ok, url} <-
+           permanent(
+             Webhook.validate_url_field(
+               settings.expo_push_url,
+               "EXPO_PUSH_URL",
+               settings.allow_insecure_urls
+             )
+           ),
+         {:ok, token} <- permanent(MobilePushToken.validate_token(token, :expo)) do
+      authorization =
+        case settings.expo_access_token do
+          nil -> []
+          access_token -> [{"authorization", "Bearer " <> access_token}]
+        end
+
+      {:ok,
+       %{
+         url: url,
+         headers:
+           [{"accept", "application/json"}] ++
+             authorization ++ [{Webhook.delivery_id_header(), alert.id}],
+         content_type: "application/json",
+         body: expo_message(alert, token)
+       }}
+    end
+  end
+
   defp vapid_keypair(nil),
     do: {:error, permanent_outcome("Web Push is not configured (no VAPID keys)")}
 
@@ -371,7 +433,7 @@ defmodule InternetOfDogs.DeliveryWorker do
   encrypted push message. The message is the only unbounded field (it
   embeds device and zone names).
   """
-  @spec push_payload(InternetOfDogs.Domain.Alert.t()) :: String.t()
+  @spec push_payload(Alert.t()) :: String.t()
   def push_payload(alert) do
     payload = Webhook.payload(alert)
 
@@ -379,6 +441,75 @@ defmodule InternetOfDogs.DeliveryWorker do
       payload
     else
       Webhook.payload(%{alert | message: slice(alert.message, 400) <> "…"})
+    end
+  end
+
+  @doc """
+  The JSON body of an alert's Expo push message to `token`: a title for the
+  alert type, the alert message as the body, the alert's ids in `data` for
+  the app, the default sound, high priority, and the Android notification
+  channel (`geofence_alerts` or `battery_alerts`, which the app must
+  create). Expo refuses messages of more than 4096 bytes, so a longer
+  message has its body shortened (whole grapheme clusters, then `…`).
+  """
+  @spec expo_message(Alert.t(), String.t()) :: String.t()
+  def expo_message(alert, token) do
+    message = Jason.encode!(expo_fields(alert, token, alert.message))
+
+    if byte_size(message) <= @expo_max_message_bytes do
+      message
+    else
+      without_body = byte_size(Jason.encode!(expo_fields(alert, token, "")))
+      budget = @expo_max_message_bytes - without_body - byte_size("…")
+      Jason.encode!(expo_fields(alert, token, json_prefix(alert.message, budget) <> "…"))
+    end
+  end
+
+  defp expo_fields(alert, token, body) do
+    Jason.OrderedObject.new([
+      {"to", token},
+      {"title", expo_title(alert.alert_type)},
+      {"body", body},
+      {"data",
+       Jason.OrderedObject.new([
+         {"alert_id", alert.id},
+         {"device_id", alert.device_id},
+         {"safe_zone_id", alert.safe_zone_id},
+         {"alert_type", Alert.type_to_string(alert.alert_type)},
+         {"recorded_at", Time.to_rfc3339(alert.recorded_at)}
+       ])},
+      {"sound", "default"},
+      {"priority", "high"},
+      {"channelId", expo_channel_id(alert.alert_type)}
+    ])
+  end
+
+  defp expo_title(:exited_safe_zone), do: "Left safe zone"
+  defp expo_title(:entered_safe_zone), do: "Entered safe zone"
+  defp expo_title(:low_battery), do: "Low battery"
+  defp expo_title(:critical_battery), do: "Critical battery"
+
+  defp expo_channel_id(type) when type in [:exited_safe_zone, :entered_safe_zone],
+    do: "geofence_alerts"
+
+  defp expo_channel_id(type) when type in [:low_battery, :critical_battery],
+    do: "battery_alerts"
+
+  # The longest prefix of `string`, in whole grapheme clusters, whose JSON
+  # encoding (escapes included, quotes excluded) fits in `budget` bytes.
+  defp json_prefix(string, budget), do: json_prefix(string, budget, [])
+
+  defp json_prefix(string, budget, acc) do
+    case String.next_grapheme(string) do
+      {grapheme, rest} ->
+        size = byte_size(Jason.encode!(grapheme)) - 2
+
+        if size <= budget,
+          do: json_prefix(rest, budget - size, [acc | grapheme]),
+          else: IO.iodata_to_binary(acc)
+
+      nil ->
+        IO.iodata_to_binary(acc)
     end
   end
 

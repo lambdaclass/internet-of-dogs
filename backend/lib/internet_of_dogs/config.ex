@@ -18,7 +18,14 @@ defmodule InternetOfDogs.Config do
     provider; production refuses them;
   - `DEV_AUTH_ENABLED` (default `false`): the development sign-in of local
     scripts (`POST /api/v1/auth/dev-session`), reported by
-    `GET /api/v1/auth/providers`; production refuses it.
+    `GET /api/v1/auth/providers`; production refuses it;
+  - `EXPO_PUSH_URL` (default `https://exp.host/--/api/v2/push/send`): where
+    native mobile push messages are posted (the Expo Push API, or a test
+    receiver). It follows the delivery URL rules of
+    `InternetOfDogs.Domain.Webhook.validate_url_field/3`, so it must be
+    `https://` unless `ALLOW_INSECURE_DELIVERY_URLS` is on;
+  - `EXPO_ACCESS_TOKEN` (optional): sent as `Authorization: Bearer <token>`
+    to the Expo Push API, for projects with enhanced push security on.
 
   Google and Apple are the only way to sign in, so production also
   requires at least one of them (see `check_production/1`).
@@ -28,7 +35,7 @@ defmodule InternetOfDogs.Config do
   Variables set to an empty string count as unset.
   """
 
-  alias InternetOfDogs.Domain.{Owner, Url, Validation, Vapid}
+  alias InternetOfDogs.Domain.{Owner, Url, Validation, Vapid, Webhook}
   alias InternetOfDogs.OAuth.AppleSecret
 
   @insecure_development_secret "dev-only-insecure-secret-key-base-0123456789abcdef0123456789abcdef"
@@ -58,9 +65,13 @@ defmodule InternetOfDogs.Config do
     :apple_oauth,
     :google_oidc_base_url,
     :apple_oidc_base_url,
-    :dev_auth_enabled
+    :dev_auth_enabled,
+    :expo_push_url,
+    :expo_access_token
   ]
   defstruct @enforce_keys
+
+  @default_expo_push_url "https://exp.host/--/api/v2/push/send"
 
   @google_endpoints %{
     authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
@@ -134,7 +145,9 @@ defmodule InternetOfDogs.Config do
           apple_oauth: apple_oauth() | nil,
           google_oidc_base_url: String.t() | nil,
           apple_oidc_base_url: String.t() | nil,
-          dev_auth_enabled: boolean()
+          dev_auth_enabled: boolean(),
+          expo_push_url: String.t(),
+          expo_access_token: String.t() | nil
         }
 
   @type lookup :: (String.t() -> {:ok, String.t()} | :error)
@@ -147,6 +160,9 @@ defmodule InternetOfDogs.Config do
 
   @doc "Shortest `SECRET_KEY_BASE` accepted in production."
   def min_production_secret_length, do: @min_production_secret_length
+
+  @doc "The Expo Push API's send endpoint, the default `EXPO_PUSH_URL`."
+  def default_expo_push_url, do: @default_expo_push_url
 
   @doc "Load configuration from the process environment."
   @spec load() :: {:ok, t()} | {:error, String.t()}
@@ -205,7 +221,10 @@ defmodule InternetOfDogs.Config do
          {:ok, apple_oidc_base_url} <- oidc_base_url(lookup, "APPLE_OIDC_BASE_URL"),
          {:ok, google_oauth} <- google_oauth(lookup, google_oidc_base_url),
          {:ok, apple_oauth} <- apple_oauth(lookup, apple_oidc_base_url),
-         {:ok, dev_auth_enabled} <- bool_var(lookup, "DEV_AUTH_ENABLED", false) do
+         {:ok, dev_auth_enabled} <- bool_var(lookup, "DEV_AUTH_ENABLED", false),
+         {:ok, expo_push_url} <-
+           expo_push_url(lookup.("EXPO_PUSH_URL"), allow_insecure_delivery_urls),
+         {:ok, expo_access_token} <- expo_access_token(lookup) do
       {:ok,
        %__MODULE__{
          port: port,
@@ -231,8 +250,40 @@ defmodule InternetOfDogs.Config do
          apple_oauth: apple_oauth,
          google_oidc_base_url: google_oidc_base_url,
          apple_oidc_base_url: apple_oidc_base_url,
-         dev_auth_enabled: dev_auth_enabled
+         dev_auth_enabled: dev_auth_enabled,
+         expo_push_url: expo_push_url,
+         expo_access_token: expo_access_token
        }}
+    end
+  end
+
+  # Native mobile push (Expo) ------------------------------------------------------
+
+  # `EXPO_PUSH_URL`, trimmed, under the rules the delivery worker checks
+  # again before every attempt: refusing it here beats dead lettering every
+  # mobile push delivery.
+  defp expo_push_url(:error, _allow_insecure), do: {:ok, @default_expo_push_url}
+
+  defp expo_push_url({:ok, raw}, allow_insecure) do
+    case Webhook.validate_url_field(Validation.trim(raw), "EXPO_PUSH_URL", allow_insecure) do
+      {:ok, url} -> {:ok, url}
+      {:error, message} -> {:error, message <> ", got: " <> raw}
+    end
+  end
+
+  # `EXPO_ACCESS_TOKEN`, trimmed; blank counts as unset. It becomes a header
+  # value, so only visible ASCII is accepted, and errors never echo it.
+  defp expo_access_token(lookup) do
+    case credential(lookup, "EXPO_ACCESS_TOKEN") do
+      nil ->
+        {:ok, nil}
+
+      token ->
+        if Regex.match?(~r/\A[\x21-\x7E]+\z/, token),
+          do: {:ok, token},
+          else:
+            {:error,
+             "EXPO_ACCESS_TOKEN must be printable ASCII without whitespace or control characters"}
     end
   end
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end check of external alert delivery: Web Push and signed webhooks.
+"""End-to-end check of external alert delivery: Web Push, signed webhooks and mobile push.
 
 Starts a fake receiver (http.server.ThreadingHTTPServer on an ephemeral
 port), registers webhooks and Web Push subscriptions that point at it, raises
@@ -13,6 +13,10 @@ through POST /api/v1/auth/dev-session):
         docker compose up --build -d --wait
     python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \\
         --receiver-host host.docker.internal
+
+Add EXPO_PUSH_URL=http://host.docker.internal:19099/--/api/v2/push/send (and
+optionally EXPO_ACCESS_TOKEN) to the stack's environment and pass
+--expo-port 19099 (and --expo-access-token) to check mobile push delivery too.
 
 The API runs in a container, so it reaches the receiver on the Docker host as
 host.docker.internal (docker-compose.yml maps it to the host gateway, which
@@ -49,6 +53,24 @@ id as the idempotency key on every attempt of every channel.
    subscriptions (PATCH, rotate-secret, DELETE) and never sees the other's
    webhooks, subscriptions or deliveries. Webhook listings never include the
    secret; rotating it returns a new one once; deleting works once.
+6. Mobile push through Expo (only with --expo-port): a fake Expo Push API
+   listens on that fixed port, and the API must have been started with
+   EXPO_PUSH_URL pointing at it (and EXPO_ACCESS_TOKEN matching
+   --expo-access-token, if given). Owners C, D and E each register one Expo
+   push token and raise an alert, which enqueues one mobile_push delivery.
+   Every message is a POST of Expo JSON (to, title, body, data with the
+   alert id, sound, priority, channelId) with Accept: application/json, the
+   Bearer access token and X-Internet-Of-Dogs-Delivery-Id. C's token gets a
+   MessageRateExceeded ticket, then ok: delivered after 2 attempts. D's gets
+   DeviceNotRegistered: dead letter after 1 attempt and the token is deleted.
+   E's answers 429 with Retry-After: 2 and is deleted through the API before
+   the retry: the delivery is dead lettered without another attempt. (Not
+   503: OTP's httpc retries a 503 with Retry-After once by itself.)
+7. Mobile push token API: 400 for invalid platforms, providers, tokens and
+   bodies; 201 on registration, and again (same id, new platform and label)
+   when the same token is registered again; tokens are trimmed and listed
+   oldest first; another owner gets 404 on DELETE, never sees them, and may
+   register the same token as its own; DELETE is 204, then 404.
 
 Every run signs in fresh owners (unique emails), so it can be repeated against the same
 database. Uses only the Python 3 standard library (3.9+). Exits 0 when every
@@ -324,6 +346,145 @@ class Receiver:
                         endpoint.processed.append(delivery_id)
             endpoint.attempts.append(Attempt(received_at, delivery_id, status, errors, headers, body))
             return status, extra
+
+
+class ExpoToken:
+    """A mobile push token registered with the API, and how the fake Expo
+    Push API answers messages to it: `script` lists the (status, headers,
+    JSON body) answered to its successive messages; `default` is answered
+    once it runs out."""
+
+    def __init__(self, token, script, default):
+        self.token = token
+        self.script = script
+        self.default = default
+        self.attempts = []
+
+
+class ExpoReceiver:
+    """A fake Expo Push API on a fixed port: the API's EXPO_PUSH_URL is set
+    when the stack starts, before this script runs. Every message is
+    validated (see validate_expo), then answered with the next scripted push
+    ticket of its `to` token; an invalid one gets a 400."""
+
+    def __init__(self, bind_host, port, path, access_token):
+        self.lock = threading.Lock()
+        self.path = path
+        self.access_token = access_token
+        self.tokens = {}
+        self.unexpected = []
+        receiver = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 (http.server naming)
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                status, extra, payload = receiver.handle(self.path, headers, body)
+                self.send_response(status)
+                for name, value in extra:
+                    self.send_header(name, value)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(ThreadingHTTPServer):
+            # A delivery batch opens several connections at once.
+            request_queue_size = 64
+            daemon_threads = True
+
+        try:
+            self.server = Server((bind_host, port), Handler)
+        except OSError as error:
+            raise CheckFailed(f"the fake Expo Push API cannot listen on {bind_host}:{port}: {error}")
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def register(self, token, script, default):
+        entry = ExpoToken(token, script, default)
+        with self.lock:
+            self.tokens[token] = entry
+        return entry
+
+    def attempt_count(self):
+        with self.lock:
+            return sum(len(entry.attempts) for entry in self.tokens.values())
+
+    def handle(self, path, headers, body):
+        received_at = time.monotonic()
+        with self.lock:
+            message = decode(body)
+            entry = self.tokens.get(message.get("to")) if isinstance(message, dict) else None
+            if path != self.path or entry is None:
+                self.unexpected.append(f"{path}: {body[:200]!r}")
+                return 400, [], b'{"errors":[{"code":"VALIDATION_ERROR","message":"unexpected message"}]}'
+            delivery_id = headers.get("x-internet-of-dogs-delivery-id", "")
+            errors = validate_expo(self.access_token, delivery_id, headers, message)
+            if errors:
+                status, extra, ticket = 400, [], {"errors": [{"code": "VALIDATION_ERROR", "message": "; ".join(errors)}]}
+            else:
+                step = len(entry.attempts)
+                status, extra, ticket = entry.script[step] if step < len(entry.script) else entry.default
+            entry.attempts.append(Attempt(received_at, delivery_id, status, errors, headers, body))
+            return status, extra, json.dumps(ticket).encode("utf-8")
+
+
+EXPO_MESSAGE_FIELDS = ["to", "title", "body", "data", "sound", "priority", "channelId"]
+EXPO_DATA_FIELDS = ["alert_id", "device_id", "safe_zone_id", "alert_type", "recorded_at"]
+
+
+def expo_ticket_ok():
+    return {"data": {"status": "ok", "id": f"ticket-{secrets.token_hex(8)}"}}
+
+
+def expo_ticket_error(code):
+    return {
+        "data": {
+            "status": "error",
+            "message": f"{code} (verify_deliveries.py)",
+            "details": {"error": code},
+        }
+    }
+
+
+def validate_expo(access_token, delivery_id, headers, message):
+    """What is wrong with a message to the Expo Push API; empty when it is
+    what the API must send for a low-battery alert."""
+    errors = []
+    content_type = headers.get("content-type", "")
+    if content_type.split(";")[0].strip() != "application/json":
+        errors.append(f"Content-Type is {content_type!r}, not application/json")
+    if headers.get("accept") != "application/json":
+        errors.append(f"Accept is {headers.get('accept')!r}, not application/json")
+    expected_authorization = f"Bearer {access_token}" if access_token else None
+    if headers.get("authorization") != expected_authorization:
+        errors.append(f"Authorization is {headers.get('authorization')!r}, expected {expected_authorization!r}")
+    if list(message) != EXPO_MESSAGE_FIELDS:
+        errors.append(f"the message fields are {list(message)}, expected {EXPO_MESSAGE_FIELDS}")
+    data = message.get("data")
+    if not isinstance(data, dict) or list(data) != EXPO_DATA_FIELDS:
+        return errors + [f"data is {data!r}, expected an object with {EXPO_DATA_FIELDS}"]
+    if not delivery_id or data["alert_id"] != delivery_id:
+        errors.append(f"data.alert_id {data['alert_id']!r} is not X-Internet-Of-Dogs-Delivery-Id {delivery_id!r}")
+    if data["alert_type"] != "low_battery" or data["safe_zone_id"] is not None or not data["device_id"]:
+        errors.append(f"data does not describe a low_battery alert: {data}")
+    expected = {"title": "Low battery", "sound": "default", "priority": "high", "channelId": "battery_alerts"}
+    for field, value in expected.items():
+        if message.get(field) != value:
+            errors.append(f"{field} is {message.get(field)!r}, expected {value!r}")
+    if not isinstance(message.get("body"), str) or "battery" not in message["body"]:
+        errors.append(f"body is not the alert message: {message.get('body')!r}")
+    return errors
 
 
 def validate_webhook(secret, delivery_id, headers, body):
@@ -643,11 +804,17 @@ def run(args):
     base_url = args.base_url.rstrip("/")
     bind = args.bind or default_bind(args.receiver_host)
     receiver = Receiver(bind, args.receiver_host)
+    expo = None
+    if args.expo_port:
+        expo = ExpoReceiver(bind, args.expo_port, args.expo_path, args.expo_access_token)
+        expo.start()
     receiver.start()
     try:
-        scenarios(args, base_url, receiver)
+        scenarios(args, base_url, receiver, expo)
     finally:
         receiver.stop()
+        if expo is not None:
+            expo.stop()
 
 
 def default_bind(receiver_host):
@@ -663,7 +830,7 @@ def default_bind(receiver_host):
     return receiver_host if address.version == 4 and address.is_loopback else "0.0.0.0"
 
 
-def scenarios(args, base_url, receiver):
+def scenarios(args, base_url, receiver, expo):
     retry_base_s = args.retry_base_ms / 1000.0
     # The receiver's clock measures the gaps; allow for rounding.
     first_gap, second_gap = retry_base_s * 0.9, 2 * retry_base_s * 0.9
@@ -796,8 +963,189 @@ def scenarios(args, base_url, receiver):
     check_isolation(owner_a, owner_b, alert_b, has_subscription=False)
     check_owner_endpoints(owner_a)
 
+    if expo is None:
+        log("6. Mobile push through Expo: skipped (no --expo-port)")
+    else:
+        check_mobile_push(args, anon, expo, first_gap)
+    check_mobile_token_api(owner_a, owner_b, anon)
+
     log("")
     log("All delivery checks passed.")
+
+
+def register_mobile_token(owner, token, platform, device_label=None):
+    body = {"platform": platform, "token": token}
+    if device_label is not None:
+        body["device_label"] = device_label
+    created = owner.api.expect(201, "POST", "/api/v1/push/mobile-tokens", body=body)
+    check(
+        created.get("token") == token
+        and created.get("platform") == platform
+        and created.get("provider") == "expo"
+        and created.get("device_label") == device_label
+        and "owner_id" not in created,
+        f"unexpected mobile push token response: {created}",
+    )
+    return created
+
+
+def mobile_tokens(owner):
+    return owner.api.expect(200, "GET", "/api/v1/push/mobile-tokens")["tokens"]
+
+
+def check_mobile_push(args, anon, expo, first_gap):
+    log("6. Mobile push through Expo: ok after MessageRateExceeded, DeviceNotRegistered, deleted token")
+    run_id = secrets.token_hex(6)
+    owner_c = sign_in_owner(anon, "C")
+    owner_d = sign_in_owner(anon, "D")
+    owner_e = sign_in_owner(anon, "E")
+
+    token_c = f"ExponentPushToken[verify-{run_id}-c]"
+    token_d = f"ExpoPushToken[verify-{run_id}-d]"
+    token_e = f"ExponentPushToken[verify-{run_id}-e]"
+    expo_c = expo.register(token_c, [(200, [], expo_ticket_error("MessageRateExceeded"))], (200, [], expo_ticket_ok()))
+    expo_d = expo.register(token_d, [], (200, [], expo_ticket_error("DeviceNotRegistered")))
+    # 429, not 503: httpc itself resends a 503 that has a Retry-After.
+    retry_later = (429, [("Retry-After", "2")], {"errors": [{"code": "TOO_MANY_REQUESTS", "message": "slow down"}]})
+    expo_e = expo.register(token_e, [], retry_later)
+    row_c = register_mobile_token(owner_c, token_c, "ios", "verify_deliveries.py C")
+    row_d = register_mobile_token(owner_d, token_d, "android")
+    row_e = register_mobile_token(owner_e, token_e, "android")
+    ok("Owners C, D and E each registered an Expo push token (201)")
+
+    alert_c = raise_alert(owner_c)
+    queued = list_deliveries(owner_c, alert_id=alert_c)
+    check(
+        [(d["channel"], d["target_id"]) for d in queued] == [("mobile_push", row_c["id"])],
+        f"the upload must enqueue exactly one mobile_push delivery to the token: {queued}",
+    )
+    ok(f"Owner C's alert {alert_c} was stored with one mobile_push delivery to the token")
+    alert_d = raise_alert(owner_d)
+    alert_e = raise_alert(owner_e)
+
+    # E's first message is answered 429 with Retry-After: 2; delete the
+    # token well before the retry is due.
+    deadline = time.monotonic() + args.timeout
+    while not expo_e.attempts:
+        check(time.monotonic() < deadline, f"no message for Owner E's token after {args.timeout:.0f} s")
+        time.sleep(0.05)
+    owner_e.api.expect(204, "DELETE", f"/api/v1/push/mobile-tokens/{row_e['id']}")
+
+    final_c = wait_until_final(owner_c, alert_c, 1, args.timeout)["mobile_push"]
+    final_d = wait_until_final(owner_d, alert_d, 1, args.timeout)["mobile_push"]
+    final_e = wait_until_final(owner_e, alert_e, 1, args.timeout)["mobile_push"]
+    attempts_seen = expo.attempt_count()
+    time.sleep(args.settle)
+    check(expo.attempt_count() == attempts_seen, "the fake Expo Push API got more messages after every delivery was final")
+    check(not expo.unexpected, f"unexpected messages to the fake Expo Push API: {expo.unexpected}")
+
+    for entry, alert_id, statuses in [(expo_c, alert_c, [200, 200]), (expo_d, alert_d, [200]), (expo_e, alert_e, [429])]:
+        for index, attempt in enumerate(entry.attempts, start=1):
+            check(not attempt.errors, f"message {index} to {entry.token} failed validation: {attempt.errors}")
+        check(
+            [attempt.status for attempt in entry.attempts] == statuses
+            and all(attempt.delivery_id == alert_id for attempt in entry.attempts),
+            f"{entry.token}: expected messages answered {statuses} for alert {alert_id}, got "
+            f"{[(attempt.status, attempt.delivery_id) for attempt in entry.attempts]}",
+        )
+    ok("every message: POST Expo JSON (to, title, body, data, sound, priority, channelId battery_alerts)")
+    ok("Accept: application/json, " + ("the Bearer access token" if args.expo_access_token else "no Authorization")
+       + ", X-Internet-Of-Dogs-Delivery-Id = data.alert_id = the alert id")
+
+    gap = expo_c.attempts[1].received_at - expo_c.attempts[0].received_at
+    check(gap >= first_gap, f"the retry after MessageRateExceeded came {gap * 1000:.0f} ms later, before its backoff")
+    check(expo_c.attempts[0].body == expo_c.attempts[1].body, "the Expo message changed between retries")
+    expect_delivery(
+        final_c, channel="mobile_push", alert_id=alert_c, target_id=row_c["id"],
+        status="delivered", attempts=2, last_status_code=200,
+    )
+    check([t["id"] for t in mobile_tokens(owner_c)] == [row_c["id"]], "Owner C's delivered token must stay registered")
+    ok("C: MessageRateExceeded ticket retried after the backoff, then delivered (2 attempts, 200)")
+
+    expect_delivery(
+        final_d, channel="mobile_push", alert_id=alert_d, target_id=row_d["id"],
+        status="dead_letter", attempts=1, last_status_code=200,
+    )
+    check("DeviceNotRegistered" in final_d["last_error"], f"D's last_error must name the Expo error: {final_d}")
+    check(token_d not in final_d["last_error"], f"D's last_error must not repeat the token: {final_d}")
+    check(mobile_tokens(owner_d) == [], "Owner D's unregistered token must be deleted")
+    ok("D: DeviceNotRegistered ticket -> dead_letter after 1 attempt, and the token was deleted")
+
+    expect_delivery(
+        final_e, channel="mobile_push", alert_id=alert_e, target_id=row_e["id"],
+        status="dead_letter", attempts=1, last_status_code=429,
+    )
+    check(
+        final_e["last_error"] == "the mobile push token was deleted",
+        f"E's delivery must be dead lettered because its token is gone: {final_e}",
+    )
+    ok("E: 429 (Retry-After: 2), token deleted before the retry -> dead_letter without another message")
+
+    # Leave no token behind: later CI steps restart the API without the
+    # fake Expo Push API.
+    owner_c.api.expect(204, "DELETE", f"/api/v1/push/mobile-tokens/{row_c['id']}")
+
+
+def check_mobile_token_api(owner_a, owner_b, anon):
+    log("7. Mobile push token API: validation, re-registration, isolation, DELETE")
+    path = "/api/v1/push/mobile-tokens"
+    status, _ = anon.request("GET", path)
+    check(status == 401, f"unauthenticated GET {path}: expected 401, got {status}")
+
+    token = f"ExponentPushToken[verify-{secrets.token_hex(6)}-a]"
+    for body, message in [
+        ({"platform": "ios"}, "Missing required field: token"),
+        ({"token": token}, "Missing required field: platform"),
+        ({"platform": "ios", "token": 42}, "Invalid field token: expected string, got integer"),
+        ({"platform": "web", "token": token}, "platform must be one of: ios, android"),
+        ({"platform": "ios", "token": token, "provider": "fcm"}, "provider must be one of: expo"),
+        ({"platform": "ios", "token": "   "}, "token must not be empty"),
+        ({"platform": "ios", "token": "ExponentPushToken[a b]"}, "token must not contain whitespace or control characters"),
+        (
+            {"platform": "ios", "token": "fcm-registration-token"},
+            "token must be an Expo push token: ExponentPushToken[...] or ExpoPushToken[...]",
+        ),
+        ({"platform": "ios", "token": token, "device_label": "x" * 121}, "device_label must be at most 120 characters"),
+        ([], "Request body must be a JSON object"),
+    ]:
+        payload = owner_a.api.expect(400, "POST", path, body=body)
+        check(payload == {"error": message}, f"POST {path} {body}: expected 400 {message!r}, got {payload}")
+    check(mobile_tokens(owner_a) == [], "an invalid registration must store nothing")
+    ok("POST answers 400 with the first problem for bad platforms, providers, tokens, labels and bodies")
+
+    first = register_mobile_token(owner_a, token, "ios", "CI iPhone")
+    again = owner_a.api.expect(201, "POST", path, body={"platform": "android", "token": token, "provider": "expo", "device_label": " "})
+    check(
+        again["id"] == first["id"]
+        and again["platform"] == "android"
+        and again["device_label"] is None
+        and again["created_at"] == first["created_at"]
+        and again["updated_at"] >= first["updated_at"],
+        f"registering the same token again must update its row: {first} -> {again}",
+    )
+    second_token = f"ExpoPushToken[verify-{secrets.token_hex(6)}-a2]"
+    second = owner_a.api.expect(201, "POST", path, body={"platform": "ios", "token": f"  {second_token}\n"})
+    check(second["token"] == second_token and second["id"] != first["id"], f"the token must be trimmed: {second}")
+    listed = mobile_tokens(owner_a)
+    check([t["id"] for t in listed] == [first["id"], second["id"]], f"tokens must be listed oldest first: {listed}")
+    check(listed[0] == again, f"GET must return the updated token: {listed[0]} != {again}")
+    ok("201 on registration and on re-registration (same id, new platform and label); trimmed; listed oldest first")
+
+    owner_b.api.expect(404, "DELETE", f"{path}/{first['id']}")
+    check(mobile_tokens(owner_b) == [], "Owner B must not see Owner A's tokens")
+    own = register_mobile_token(owner_b, token, "ios")
+    check(own["id"] != first["id"], "Owner B registering the same token must get its own row")
+    check([t["id"] for t in mobile_tokens(owner_a)] == [first["id"], second["id"]], "Owner B changed Owner A's tokens")
+    owner_b.api.expect(204, "DELETE", f"{path}/{own['id']}")
+    ok("Owner B gets 404 on Owner A's token, never sees it, and registers the same token as its own")
+
+    payload = owner_a.api.expect(400, "DELETE", f"{path}/not-a-uuid")
+    check(payload == {"error": "Token id must be a valid UUID"}, f"DELETE with a malformed id: {payload}")
+    for row in (first, second):
+        owner_a.api.expect(204, "DELETE", f"{path}/{row['id']}")
+        owner_a.api.expect(404, "DELETE", f"{path}/{row['id']}")
+    check(mobile_tokens(owner_a) == [], "the deleted tokens are still listed")
+    ok("DELETE removes a token (204, then 404); a malformed id is 400")
 
 
 def check_isolation(viewer, owner, alert_id, has_subscription):
@@ -889,6 +1237,21 @@ def main():
     )
     parser.add_argument(
         "--settle", type=float, default=1.0, help="seconds to watch for stray retries afterwards (default: 1)"
+    )
+    parser.add_argument(
+        "--expo-port",
+        type=int,
+        default=0,
+        help="port of the fake Expo Push API the API's EXPO_PUSH_URL points at (default: 0, skip scenario 6)",
+    )
+    parser.add_argument(
+        "--expo-path",
+        default="/--/api/v2/push/send",
+        help="path of the API's EXPO_PUSH_URL (default: /--/api/v2/push/send)",
+    )
+    parser.add_argument(
+        "--expo-access-token",
+        help="the API's EXPO_ACCESS_TOKEN, expected as a Bearer token (default: none, no Authorization)",
     )
     args = parser.parse_args()
     if args.max_attempts < 3:

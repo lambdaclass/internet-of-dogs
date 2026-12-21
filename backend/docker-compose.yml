@@ -81,13 +81,16 @@ services:
       GOOGLE_OIDC_BASE_URL: ${GOOGLE_OIDC_BASE_URL:-}
       APPLE_OIDC_BASE_URL: ${APPLE_OIDC_BASE_URL:-}
       DEV_AUTH_ENABLED: ${DEV_AUTH_ENABLED:-}
-      # Alert delivery (Web Push and webhooks). Empty means "use the API
-      # default". Without VAPID keys the API generates a random pair at every
-      # start outside production, and disables Web Push with
+      # Alert delivery (Web Push, webhooks and mobile push). Empty means "use
+      # the API default". Without VAPID keys the API generates a random pair
+      # at every start outside production, and disables Web Push with
       # APP_ENV=production. Retries back off from DELIVERY_RETRY_BASE_MS
       # (2000), up to DELIVERY_MAX_ATTEMPTS (5) attempts, polled every
       # DELIVERY_POLL_MS (1000). ALLOW_INSECURE_DELIVERY_URLS defaults to true
-      # outside production, so local receivers can use http://.
+      # outside production, so local receivers can use http://. Mobile push
+      # messages go to EXPO_PUSH_URL (default: the Expo Push API,
+      # https://exp.host/--/api/v2/push/send), with EXPO_ACCESS_TOKEN as a
+      # Bearer token when set (Expo projects with enhanced push security).
       VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
       VAPID_SUBJECT: ${VAPID_SUBJECT:-}
@@ -95,6 +98,8 @@ services:
       DELIVERY_MAX_ATTEMPTS: ${DELIVERY_MAX_ATTEMPTS:-}
       DELIVERY_POLL_MS: ${DELIVERY_POLL_MS:-}
       ALLOW_INSECURE_DELIVERY_URLS: ${ALLOW_INSECURE_DELIVERY_URLS:-}
+      EXPO_PUSH_URL: ${EXPO_PUSH_URL:-}
+      EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
     # Lets the API reach receivers on the Docker host (for example
     # scripts/verify_deliveries.py's fake receiver) as host.docker.internal,
     # on Linux as well as Docker Desktop.

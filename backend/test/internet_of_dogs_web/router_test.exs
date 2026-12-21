@@ -91,12 +91,13 @@ defmodule InternetOfDogsWeb.RouterTest do
     ] ++ delivery_routes()
   end
 
-  # The alert delivery routes (Web Push, webhooks, deliveries).
+  # The alert delivery routes (Web Push, mobile push, webhooks, deliveries).
   defp delivery_routes do
     delivery_write_routes() ++
       [
         {:get, "/api/v1/push/vapid-public-key"},
         {:get, "/api/v1/push/subscriptions"},
+        {:get, "/api/v1/push/mobile-tokens"},
         {:get, "/api/v1/webhooks"},
         {:get, "/api/v1/deliveries"},
         # Query parameters are not validated before authentication.
@@ -109,12 +110,15 @@ defmodule InternetOfDogsWeb.RouterTest do
     [
       {:post, "/api/v1/push/subscriptions"},
       {:delete, "/api/v1/push/subscriptions/" <> @other},
+      {:post, "/api/v1/push/mobile-tokens"},
+      {:delete, "/api/v1/push/mobile-tokens/" <> @other},
       {:post, "/api/v1/webhooks"},
       {:patch, "/api/v1/webhooks/" <> @other},
       {:delete, "/api/v1/webhooks/" <> @other},
       {:post, "/api/v1/webhooks/" <> @other <> "/rotate-secret"},
       # Malformed ids are not validated before authentication either.
       {:delete, "/api/v1/push/subscriptions/not-a-uuid"},
+      {:delete, "/api/v1/push/mobile-tokens/not-a-uuid"},
       {:patch, "/api/v1/webhooks/not-a-uuid"}
     ]
   end
@@ -233,11 +237,16 @@ defmodule InternetOfDogsWeb.RouterTest do
   test "the delivery routes answer 405 with their allow header for other methods" do
     webhook = "/api/v1/webhooks/" <> @other
     subscription = "/api/v1/push/subscriptions/" <> @other
+    mobile_token = "/api/v1/push/mobile-tokens/" <> @other
 
     for {path, methods, allow} <- [
           {"/api/v1/push/vapid-public-key", [:post, :put, :patch, :delete], "GET"},
           {"/api/v1/push/subscriptions", [:put, :patch, :delete], "GET, POST"},
           {subscription, [:get, :post, :put, :patch], "DELETE"},
+          {"/api/v1/push/mobile-tokens", [:put, :patch, :delete, :options], "GET, POST"},
+          {mobile_token, [:get, :post, :put, :patch, :options], "DELETE"},
+          # The id is not validated before the method.
+          {"/api/v1/push/mobile-tokens/not-a-uuid", [:get, :post], "DELETE"},
           {"/api/v1/webhooks", [:put, :patch, :delete], "GET, POST"},
           {webhook, [:get, :post, :put], "DELETE, PATCH"},
           {webhook <> "/rotate-secret", [:get, :put, :patch, :delete], "POST"},
@@ -270,12 +279,33 @@ defmodule InternetOfDogsWeb.RouterTest do
           "/api/v1/auth",
           "/api/v1/push",
           "/api/v1/push/subscriptions/" <> @other <> "/keys",
+          "/api/v1/push/mobile-token",
+          "/api/v1/push/mobile-tokens/" <> @other <> "/nope",
           "/api/v1/webhooks/" <> @other <> "/nope",
           "/api/v1/deliveries/" <> @other
         ] do
       conn = send_request(:get, path)
       assert conn.status == 404, path
       assert error_message(conn) == "Not found", path
+    end
+  end
+
+  test "mobile apps authenticate the mobile token routes with Bearer tokens" do
+    # A Bearer token is never attached by a browser on its own, so neither a
+    # missing nor a foreign Origin stops it: the session lookup is reached
+    # (and crashes, as no database runs). A malformed one is a 401 like any
+    # other route's.
+    bearer = {"authorization", "Bearer pts_" <> String.duplicate("a", 64)}
+
+    for {method, path} <- [
+          {:get, "/api/v1/push/mobile-tokens"},
+          {:post, "/api/v1/push/mobile-tokens"},
+          {:delete, "/api/v1/push/mobile-tokens/" <> @other}
+        ],
+        origin <- [[], [{"origin", "https://evil.example"}]] do
+      assert_error_sent(500, fn -> send_request(method, path, [bearer | origin]) end)
+
+      assert_unauthorized(method, path, [{"authorization", "Bearer pts_short"} | origin])
     end
   end
 

@@ -14,6 +14,8 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; img-src 'self' data: https://unpkg.com https://tile.openstreetmap.org; connect-src 'self' ws: wss:; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
+    <!-- Explicit, not the browser default: origin-only Referer cross-origin, which OSM's tile policy requires (same as admin.html). -->
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="description" content="Live GPS tracking, safe zones and alerts for your pets." />
     <meta name="theme-color" content="#2563eb" />
     <meta name="mobile-web-app-capable" content="yes" />

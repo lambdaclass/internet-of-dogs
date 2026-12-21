@@ -14,7 +14,8 @@
       content="default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' https://unpkg.com; img-src 'self' data: https://unpkg.com https://tile.openstreetmap.org; connect-src 'self' ws: wss:; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <meta name="robots" content="noindex, nofollow" />
-    <meta name="referrer" content="same-origin" />
+    <!-- Origin-only Referer cross-origin: hides the /admin path, but OSM's tile policy 403s tiles sent with none (same-origin, no-referrer). -->
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="description" content="Internet of Dogs platform admin console." />
     <meta name="theme-color" content="#0f172a" />
     <title>Internet of Dogs · Platform Admin</title>

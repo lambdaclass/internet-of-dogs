@@ -758,6 +758,17 @@ defmodule InternetOfDogsWeb.RouterTest do
          "connect-src 'self' ws: wss:; manifest-src 'self'; object-src 'none'; base-uri 'none'; " <>
          "form-action 'none'"
 
+  # tile.openstreetmap.org answers 403 "Access blocked" to tile requests with
+  # no Referer, so neither page may use same-origin or no-referrer.
+  test "both map pages send an origin-only Referer cross-origin" do
+    for path <- ["/", "/admin"] do
+      page = get(build_conn(), path).resp_body
+      assert page =~ ~s(<meta name="referrer" content="strict-origin-when-cross-origin" />), path
+      refute page =~ ~s(content="same-origin"), path
+      refute page =~ ~s(content="no-referrer"), path
+    end
+  end
+
   test "the sign-in pages offer only Google, Apple and demo sign-in, under the strict CSP" do
     for {path, providers, gone} <- [
           {"/", ~w(auth-providers auth-providers-empty auth-error auth-demo),

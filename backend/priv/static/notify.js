@@ -62,6 +62,36 @@ function chime() {
   }
 }
 
+/**
+ * Two short, soft high tones that confirm a ring request in this browser. It
+ * is feedback for the button press, not the sound of the collar. Browsers
+ * only play it once `unlockAudio()` ran inside a user gesture.
+ */
+export function ringFeedback() {
+  const context = getAudioContext();
+  if (!context) return;
+  if (context.state === "suspended") context.resume().catch(() => {});
+  const start = context.currentTime + 0.02;
+  const master = context.createGain();
+  master.gain.value = 0.07;
+  master.connect(context.destination);
+  for (const [frequency, offset] of [
+    [1567.98, 0],
+    [2093, 0.12],
+  ]) {
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    oscillator.type = "sine";
+    oscillator.frequency.value = frequency;
+    gain.gain.setValueAtTime(0.0001, start + offset);
+    gain.gain.exponentialRampToValueAtTime(1, start + offset + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.1);
+    oscillator.connect(gain).connect(master);
+    oscillator.start(start + offset);
+    oscillator.stop(start + offset + 0.12);
+  }
+}
+
 export const notifications = {
   enabled: readPreference(),
 
@@ -93,6 +123,7 @@ export const notifications = {
 
   unlockAudio,
   chime,
+  ringFeedback,
 
   /** Chime and show a desktop notification (when permitted). */
   alert({ title, body, tag, onClick }) {

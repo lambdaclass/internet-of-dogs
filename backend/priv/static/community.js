@@ -105,10 +105,12 @@ const byPriority = (a, b) =>
  * @param {object} options
  * @param {L.Map} options.map
  * @param {L.LayerGroup} options.layer Group that holds every community layer.
- * @param {object} options.elements Toolbar chips, counts and the sidebar list.
+ * @param {object} options.elements Toolbar chips, counts and the list on My Pets.
  * @param {() => void} options.onBeforeFocus Called before the map moves to a pet
- *   (app.js turns Follow off and returns to the live map).
- * @param {() => void} [options.onChange] Called after the visible set changes.
+ *   (app.js opens the live map and turns Follow off).
+ * @param {(counts: {total: number, lost: number}) => void} [options.onChange]
+ *   Called after the set of pets or the filters change, also once while this
+ *   function runs.
  */
 export function createCommunity({ map, layer, elements: el, onBeforeFocus, onChange }) {
   const s = {
@@ -242,7 +244,7 @@ export function createCommunity({ map, layer, elements: el, onBeforeFocus, onCha
     entry.row?.root.remove();
   }
 
-  // Sidebar list and toolbar -----------------------------------------------------
+  // List and toolbar -------------------------------------------------------------
 
   function createRow(petId) {
     const refs = {
@@ -323,7 +325,7 @@ export function createCommunity({ map, layer, elements: el, onBeforeFocus, onCha
     el.lostFilter.title = s.lostOnly
       ? "Show every community pet"
       : `Show only lost pets (${lost} lost right now)`;
-    onChange?.();
+    onChange?.({ total: all.length, lost });
   }
 
   // Public operations -------------------------------------------------------------
@@ -459,6 +461,8 @@ export function createCommunity({ map, layer, elements: el, onBeforeFocus, onCha
     replaceAll,
     clear,
     focus,
+    setEnabled,
+    setLostOnly,
     setSuspended,
     refreshTimes,
     get size() {
@@ -469,6 +473,11 @@ export function createCommunity({ map, layer, elements: el, onBeforeFocus, onCha
       [...s.entries.values()]
         .filter((entry) => passesFilter(entry.pet))
         .map((entry) => L.latLng(entry.pet.latitude, entry.pet.longitude)),
+    /** How many pets, filtered out or not, are within `meters` of a position. */
+    countWithin: (latitude, longitude, meters) =>
+      [...s.entries.values()].filter(
+        ({ pet }) => fmt.distanceMeters(latitude, longitude, pet.latitude, pet.longitude) <= meters,
+      ).length,
     get: (petId) => s.entries.get(petId)?.pet ?? null,
   };
 }

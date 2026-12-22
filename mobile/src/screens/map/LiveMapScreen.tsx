@@ -19,6 +19,7 @@ import MapView, { PROVIDER_GOOGLE } from 'react-native-maps';
 import { useStore } from 'zustand';
 
 import { describeError } from '../../api/client';
+import { ErrorState } from '../../components/common/ErrorState';
 import { PetCard } from '../../components/device/PetCard';
 import { MapToggle } from '../../components/map/MapToggle';
 import { PetMarker } from '../../components/map/PetMarker';
@@ -31,6 +32,7 @@ import {
 } from '../../domain/format';
 import { boundsForCoordinates } from '../../domain/geo';
 import type { Device, TelemetryPoint } from '../../domain/types';
+import { useIsOnline } from '../../hooks/useConnectivity';
 import {
   useDevices,
   useLatestFixes,
@@ -52,6 +54,7 @@ export function LiveMapScreen() {
   const { mapStore } = useServices();
   const colors = usePalette();
   const now = useNow();
+  const online = useIsOnline();
   const isHistory = useStore(mapStore, state => state.mapMode === 'history');
   const followMode = useStore(mapStore, state => state.followMode);
   const chosenId = useStore(mapStore, state => state.selectedDeviceId);
@@ -143,23 +146,22 @@ export function LiveMapScreen() {
       <View style={{ backgroundColor: colors.background }}>
         {isHistory && selected !== undefined ? (
           <HistoryPlaybackSheet deviceId={selected.id} name={selected.name} />
+        ) : devicesQuery.data === undefined &&
+          (devicesQuery.isError || !online) ? (
+          <View style={styles.panel}>
+            <ErrorState
+              title="Could not load your pets"
+              reason={describeError(devicesQuery.error)}
+              retrying={devicesQuery.isFetching}
+              onRetry={devicesQuery.refetch}
+              testID="pets-error"
+            />
+          </View>
         ) : devicesQuery.isPending ? (
           <ActivityIndicator
             accessibilityLabel="Loading your pets"
             style={styles.panel}
           />
-        ) : devicesQuery.data === undefined ? (
-          <View style={styles.panel}>
-            <Text accessibilityRole="alert" style={{ color: colors.error }}>
-              Could not load your pets: {describeError(devicesQuery.error)}
-            </Text>
-            <Button
-              label="Retry"
-              variant="secondary"
-              busy={devicesQuery.isFetching}
-              onPress={() => devicesQuery.refetch()}
-            />
-          </View>
         ) : (
           <PetStrip
             devices={devices}
@@ -291,6 +293,7 @@ function PetStrip({
                     deviceId: selected.id,
                   })
                 }
+                testID="open-details"
               />
             </View>
             <View style={styles.action}>
@@ -298,6 +301,7 @@ function PetStrip({
                 label="History"
                 variant="secondary"
                 onPress={() => mapStore.getState().enterHistory(selected.id)}
+                testID="open-history"
               />
             </View>
           </>
@@ -307,6 +311,7 @@ function PetStrip({
             label="+ Add Collar"
             variant={selected === undefined ? 'primary' : 'secondary'}
             onPress={() => navigation.navigate('AddDevice')}
+            testID="open-add-collar"
           />
         </View>
       </View>

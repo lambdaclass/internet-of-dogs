@@ -254,7 +254,7 @@ it('lets the person retry when the server is unreachable', async () => {
   });
 
   expect(await screen.findByTestId('providers-error')).toHaveTextContent(
-    `Could not reach the server at ${BASE_URL}.`,
+    `Could not load the sign-in options: Could not reach the server at ${BASE_URL}.`,
   );
 
   fetch.route(PROVIDERS, providers());

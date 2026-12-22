@@ -117,6 +117,7 @@ export function LostPetSection({ device }: { device: Device }) {
             value={ttlHours}
             onChange={setTtlHours}
             format={formatHours}
+            testID="lost-ttl"
             disabled={report.isPending}
           />
           <Button
@@ -125,6 +126,7 @@ export function LostPetSection({ device }: { device: Device }) {
             busy={report.isPending}
             disabled={found.isPending}
             onPress={confirmReport}
+            testID="report-lost"
           />
         </>
       )}
@@ -139,6 +141,7 @@ export function LostPetSection({ device }: { device: Device }) {
             report.reset();
             found.mutate();
           }}
+          testID="mark-found"
         />
       ) : null}
       {report.isError || found.isError ? (

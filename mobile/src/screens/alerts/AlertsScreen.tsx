@@ -20,10 +20,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { describeError } from '../../api/client';
 import { queryKeys } from '../../api/queryKeys';
 import { applyWsEvent } from '../../api/wsCacheSync';
+import { ErrorState } from '../../components/common/ErrorState';
 import { formatAlertType } from '../../domain/alerts';
 import { formatAgo } from '../../domain/format';
 import type { Alert, AlertType, Device, Uuid } from '../../domain/types';
 import { useAlerts } from '../../hooks/useAlerts';
+import { useIsOnline } from '../../hooks/useConnectivity';
 import { useDevices } from '../../hooks/useDevices';
 import { useNow } from '../../hooks/useNow';
 import { showPetOnMap } from '../../navigation/navigationRef';
@@ -45,6 +47,8 @@ function typeColor(type: AlertType, colors: Palette): string {
 }
 
 export function AlertsScreen() {
+  const { connectivity } = useServices();
+  const online = useIsOnline();
   const queryClient = useQueryClient();
   const colors = usePalette();
   const insets = useSafeAreaInsets();
@@ -64,19 +68,25 @@ export function AlertsScreen() {
 
   const refresh = async () => {
     setRefreshing(true);
-    await Promise.all([
-      devicesQuery.refetch(),
-      ...devices.map(({ id }) =>
-        queryClient.refetchQueries({ queryKey: queryKeys.alertsScope(id) }),
-      ),
-    ]);
+    // Offline, refetching would only end once back online.
+    if (online || (await connectivity.check())) {
+      await Promise.all([
+        devicesQuery.refetch(),
+        ...devices.map(({ id }) =>
+          queryClient.refetchQueries({ queryKey: queryKeys.alertsScope(id) }),
+        ),
+      ]);
+    }
     setRefreshing(false);
   };
 
+  const incomplete = devicesQuery.data === undefined || inbox.isPending;
   const loading =
-    devicesQuery.isPending || (inbox.isPending && alerts.length === 0);
+    online &&
+    (devicesQuery.isPending || (inbox.isPending && alerts.length === 0));
   const error =
     devicesQuery.data === undefined ? devicesQuery.error : inbox.error;
+  const failed = error !== null || (!online && incomplete);
 
   return (
     <View
@@ -107,16 +117,14 @@ export function AlertsScreen() {
         />
       ) : null}
 
-      {error !== null ? (
+      {failed ? (
         <View style={styles.message}>
-          <Text accessibilityRole="alert" style={{ color: colors.error }}>
-            Could not load your alerts: {describeError(error)}
-          </Text>
-          <Button
-            label="Retry"
-            variant="secondary"
-            busy={refreshing}
-            onPress={refresh}
+          <ErrorState
+            title="Could not load your alerts"
+            reason={describeError(error)}
+            retrying={refreshing}
+            onRetry={refresh}
+            testID="alerts-error"
           />
         </View>
       ) : null}
@@ -141,12 +149,12 @@ export function AlertsScreen() {
           )}
           contentContainerStyle={styles.list}
           ListEmptyComponent={
-            error === null ? (
+            failed ? undefined : (
               <Text style={{ color: colors.muted }} testID="alerts-empty">
                 No alerts yet. You will see here when a pet leaves or enters a
                 safe zone, and when a collar runs low on battery.
               </Text>
-            ) : undefined
+            )
           }
           onRefresh={refresh}
           refreshing={refreshing}
@@ -196,6 +204,7 @@ function PetFilter({
                 borderColor: colors.border,
               },
             ]}
+            testID={`pet-filter-${id ?? 'all'}`}
           >
             <Text style={{ color: checked ? colors.onAccent : colors.text }}>
               {name}
@@ -273,9 +282,13 @@ function AlertRow({
           variant="secondary"
           busy={acknowledge.isPending}
           onPress={() => acknowledge.mutate()}
+          testID={`ack-${alert.id}`}
         />
       ) : (
-        <Text style={[shared.small, { color: colors.muted }]}>
+        <Text
+          style={[shared.small, { color: colors.muted }]}
+          testID={`acked-${alert.id}`}
+        >
           Acknowledged {formatAgo(alert.acknowledged_at, now)}
         </Text>
       )}
@@ -306,7 +319,6 @@ const styles = StyleSheet.create({
   },
   message: {
     padding: 16,
-    gap: 12,
   },
   list: {
     padding: 16,

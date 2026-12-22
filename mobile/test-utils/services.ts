@@ -1,12 +1,13 @@
 /**
  * App services wired to fakes: a scripted `fetch`, in-memory session
  * storage, a scripted system browser, a phone with (or, by default, without)
- * push notifications, fake WebSockets and `AppState`.
+ * push notifications, a fake network, fake WebSockets and `AppState`.
  */
 
 import { QueryClient } from '@tanstack/react-query';
 
 import { createApiClient } from '../src/api/client';
+import type { ConnectivityAdapter } from '../src/api/connectivity';
 import type {
   PushAdapter,
   PushChannel,
@@ -134,6 +135,28 @@ export class FakePush implements PushAdapter {
   }
 }
 
+/** A phone that reports nothing until its network changes. */
+export class FakeNetwork implements ConnectivityAdapter {
+  private readonly listeners = new Set<() => void>();
+
+  onNetworkChange(listener: () => void) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  get listenerCount(): number {
+    return this.listeners.size;
+  }
+
+  change(): void {
+    for (const listener of [...this.listeners]) {
+      listener();
+    }
+  }
+}
+
 export function fakeBrowser(
   ...results: (AuthBrowserResult | Error)[]
 ): AuthBrowser & {
@@ -174,6 +197,7 @@ export function createTestServices(options: TestServiceOptions = {}) {
   const browser = options.browser ?? fakeBrowser();
   const sockets = fakeSockets();
   const appState = new FakeAppState();
+  const network = new FakeNetwork();
   const liveSocket = new LiveSocketClient({
     url: 'ws://10.0.2.2:8080/api/v1/ws',
     createSocket: sockets.createSocket,
@@ -190,7 +214,7 @@ export function createTestServices(options: TestServiceOptions = {}) {
         gcTime: Infinity,
       },
       // Its timer would keep Jest running for minutes after the last test.
-      mutations: { gcTime: Infinity },
+      mutations: { gcTime: Infinity, networkMode: 'always' },
     },
   });
   const services = createAppServices({
@@ -200,7 +224,8 @@ export function createTestServices(options: TestServiceOptions = {}) {
     browser,
     pushAdapter: options.pushAdapter,
     liveSocket,
+    connectivityAdapter: network,
     appState,
   });
-  return { services, fetch, storage, browser, sockets, appState };
+  return { services, fetch, storage, browser, sockets, appState, network };
 }

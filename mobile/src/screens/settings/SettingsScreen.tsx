@@ -19,6 +19,7 @@ import { useStore } from 'zustand';
 import { describeError } from '../../api/client';
 import type { PushState } from '../../api/pushNotifications';
 import type { ConnectionStatus } from '../../api/ws';
+import { ErrorState } from '../../components/common/ErrorState';
 import { COMMUNITY_HANDLE_MAX_LENGTH } from '../../domain/limits';
 import type { Owner } from '../../domain/types';
 import { useServices } from '../../services';
@@ -111,23 +112,15 @@ export function SettingsScreen() {
             Signed in. Your account has not loaded yet.
           </Text>
         )}
-        {error !== null ? (
-          <View style={styles.stack}>
-            <Text
-              accessibilityRole="alert"
-              style={{ color: colors.error }}
-              testID="session-error"
-            >
-              {error}
-            </Text>
-            <Button
-              label="Retry"
-              variant="secondary"
-              onPress={() => authStore.getState().verifySession()}
-            />
-          </View>
-        ) : null}
       </View>
+      {error !== null ? (
+        <ErrorState
+          title="Could not load your account"
+          reason={error}
+          onRetry={() => authStore.getState().verifySession()}
+          testID="session-error"
+        />
+      ) : null}
 
       {owner !== null ? <CommunityHandleSection owner={owner} /> : null}
       <NotificationsSection />
@@ -286,8 +279,5 @@ const styles = StyleSheet.create({
   ownerName: {
     fontSize: 18,
     fontWeight: '600',
-  },
-  stack: {
-    gap: 8,
   },
 });

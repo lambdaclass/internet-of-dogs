@@ -61,6 +61,11 @@ jest.mock('react-native-inappbrowser-reborn', () => {
   return { __esModule: true, default: InAppBrowser, InAppBrowser };
 });
 
+// The phone's network (`src/api/connectivity.ts`): connected, without changes.
+jest.mock('@react-native-community/netinfo', () =>
+  require('@react-native-community/netinfo/jest/netinfo-mock.js'),
+);
+
 // The native map does not exist under Jest. Every component renders a plain
 // `View` with the props it was given, so tests can read a marker's coordinate
 // and fire map events; the camera methods are spies shared by every map

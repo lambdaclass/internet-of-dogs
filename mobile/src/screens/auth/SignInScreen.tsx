@@ -19,10 +19,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useQuery } from '@tanstack/react-query';
 import { useStore } from 'zustand';
 
-import { ApiError } from '../../api/client';
+import { ApiError, describeError } from '../../api/client';
 import { providerDisplayName } from '../../api/oauth';
 import { queryKeys } from '../../api/queryKeys';
+import { ErrorState } from '../../components/common/ErrorState';
 import type { AuthProviderName, DemoAccount } from '../../domain/types';
+import { useIsOnline } from '../../hooks/useConnectivity';
 import { useServices } from '../../services';
 import { Button } from '../../ui/Button';
 import { shared, usePalette, type Palette } from '../../ui/theme';
@@ -40,6 +42,7 @@ export function SignInScreen() {
   const insets = useSafeAreaInsets();
   const pending = useStore(authStore, state => state.pending);
   const error = useStore(authStore, state => state.error);
+  const online = useIsOnline();
 
   const providers = useQuery({
     queryKey: queryKeys.providers,
@@ -86,23 +89,18 @@ export function SignInScreen() {
         </Text>
       ) : null}
 
-      {providers.isPending ? (
+      {providers.isError || (!online && options === undefined) ? (
+        <ErrorState
+          title="Could not load the sign-in options"
+          reason={describeLoadFailure(providers.error, client.baseUrl)}
+          retrying={providers.isFetching}
+          onRetry={providers.refetch}
+          testID="providers-error"
+        />
+      ) : providers.isPending ? (
         <View style={styles.row}>
           <ActivityIndicator />
           <Text style={{ color: colors.muted }}>Loading sign-in options…</Text>
-        </View>
-      ) : null}
-
-      {providers.isError ? (
-        <View style={styles.stack}>
-          <Text style={{ color: colors.error }} testID="providers-error">
-            {describeLoadFailure(providers.error, client.baseUrl)}
-          </Text>
-          <Button
-            label="Retry"
-            variant="secondary"
-            onPress={() => providers.refetch()}
-          />
         </View>
       ) : null}
 
@@ -136,6 +134,7 @@ export function SignInScreen() {
 function DemoAccounts({ colors }: { colors: Palette }) {
   const { api, authStore } = useServices();
   const pending = useStore(authStore, state => state.pending);
+  const online = useIsOnline();
   const accounts = useQuery({
     queryKey: queryKeys.demoAccounts,
     queryFn: api.demoAccounts,
@@ -150,11 +149,16 @@ function DemoAccounts({ colors }: { colors: Palette }) {
       <Text style={[shared.sectionTitle, { color: colors.muted }]}>
         Demo Accounts
       </Text>
-      {accounts.isPending ? <ActivityIndicator /> : null}
-      {accounts.isError ? (
-        <Text style={{ color: colors.error }}>
-          Could not load the demo accounts.
-        </Text>
+      {accounts.isError || (!online && accounts.data === undefined) ? (
+        <ErrorState
+          title="Could not load the demo accounts"
+          reason={describeError(accounts.error)}
+          retrying={accounts.isFetching}
+          onRetry={accounts.refetch}
+          testID="demo-accounts-error"
+        />
+      ) : accounts.isPending ? (
+        <ActivityIndicator />
       ) : null}
       {accounts.data?.accounts.length === 0 ? (
         <Text style={{ color: colors.muted }}>No demo accounts yet.</Text>
@@ -171,6 +175,7 @@ function DemoAccounts({ colors }: { colors: Palette }) {
             styles.account,
             { opacity: pressed || busy ? 0.6 : 1 },
           ]}
+          testID={`demo-account-${account.email}`}
         >
           <Text style={[styles.accountName, { color: colors.text }]}>
             {account.display_name}
@@ -242,9 +247,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  stack: {
-    gap: 12,
   },
   account: {
     paddingVertical: 8,

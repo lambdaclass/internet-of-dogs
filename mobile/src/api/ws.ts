@@ -10,6 +10,8 @@
  *   below 1 s), and resets the backoff once a connection opens.
  * - Follows `AppState`: closes the socket in the background (iOS suspends
  *   it anyway) and reconnects at once when the app is active again.
+ * - `reconnect()` skips the backoff once the network is back
+ *   (`./connectivity.ts`).
  * - Sends the backend's `ping` text frame every 25 s; a connection that
  *   then stays silent for two intervals is considered dead and replaced.
  * - Parses every frame into a typed `WsEvent`; malformed frames and unknown
@@ -251,6 +253,20 @@ export class LiveSocketClient {
     this.open();
   }
 
+  /**
+   * Replace the connection now, whatever its state and the backoff; does
+   * nothing while signed out or in the background.
+   */
+  reconnect(): void {
+    if (this.token === null || this.inBackground) {
+      return;
+    }
+    this.attempt = 0;
+    this.clearReconnectTimer();
+    this.dropSocket();
+    this.open();
+  }
+
   /** Close the connection and stop reconnecting (sign-out). */
   disconnect(): void {
     this.token = null;
@@ -457,10 +473,7 @@ export class LiveSocketClient {
         this.status === 'disconnected'
       ) {
         // Back in the foreground: reconnect now, not after the backoff.
-        this.attempt = 0;
-        this.clearReconnectTimer();
-        this.dropSocket();
-        this.open();
+        this.reconnect();
       }
     }
   }

@@ -3,6 +3,13 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Alert notifications; Android 13+ asks the person for it at runtime. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- To center the map near the person. The app does not ask for it at
+         runtime yet. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Otherwise the permissions hide the app on Google Play from devices
+         without location hardware. -->
+    <uses-feature android:name="android.hardware.location" android:required="false" />
 
     <!-- Android 11+ package visibility: sign-in opens a Custom Tabs browser
          (react-native-inappbrowser-reborn). -->
@@ -24,7 +31,7 @@
       <!-- Google Maps (react-native-maps): GOOGLE_MAPS_API_KEY, see build.gradle. -->
       <meta-data
         android:name="com.google.android.geo.API_KEY"
-        android:value="${googleMapsApiKey}" />
+        android:value="${GOOGLE_MAPS_API_KEY}" />
       <activity
         android:name=".MainActivity"
         android:label="@string/app_name"

@@ -331,6 +331,48 @@ describe('LiveSocketClient', () => {
     });
   });
 
+  describe('reconnect()', () => {
+    it('skips the backoff, and starts it over', () => {
+      const { client, sockets, last } = setup();
+      client.connect(TOKEN);
+      for (let i = 0; i < 5; i++) {
+        last().fail();
+        jest.runOnlyPendingTimers();
+      }
+      last().fail(); // Now waiting 30 s.
+      const count = sockets.length;
+
+      client.reconnect();
+      expect(sockets).toHaveLength(count + 1);
+      last().fail();
+      jest.advanceTimersByTime(1000);
+      expect(sockets).toHaveLength(count + 2);
+    });
+
+    it('replaces a connection that still looks open', () => {
+      const { client, sockets, last } = setup();
+      client.connect(TOKEN);
+      const old = last();
+      old.accept();
+      client.reconnect();
+      expect(old.closedWith).toBe(1000);
+      expect(sockets).toHaveLength(2);
+      expect(client.getStatus()).toBe('reconnecting');
+    });
+
+    it('does nothing signed out or in the background', () => {
+      const { client, appState, sockets } = setup();
+      client.reconnect();
+      expect(sockets).toHaveLength(0);
+
+      client.connect(TOKEN);
+      appState.change('background');
+      client.reconnect();
+      expect(sockets).toHaveLength(1);
+      expect(client.getStatus()).toBe('disconnected');
+    });
+  });
+
   describe('a 401 handshake', () => {
     it('notifies once and retries only after 30 s', () => {
       const { client, sockets, last } = setup();

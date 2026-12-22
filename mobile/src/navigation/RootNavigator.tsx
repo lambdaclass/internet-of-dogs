@@ -1,7 +1,7 @@
 /**
  * The signed-in app: the Map, Alerts, Community and Settings tabs, and the
- * collar screens stacked over them. Signing out unmounts it, so the next session starts on
- * the map again.
+ * collar screens stacked over them, below a banner while offline. Signing out
+ * unmounts it, so the next session starts on the map again.
  */
 
 import React, { useMemo } from 'react';
@@ -20,7 +20,9 @@ import {
   type Theme,
 } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
+import { OfflineBanner } from '../components/common/OfflineBanner';
 import { useAlerts } from '../hooks/useAlerts';
 import { AlertsScreen } from '../screens/alerts/AlertsScreen';
 import { CommunityMapScreen } from '../screens/community/CommunityMapScreen';
@@ -28,7 +30,7 @@ import { AddDeviceScreen } from '../screens/device/AddDeviceScreen';
 import { DeviceDetailScreen } from '../screens/device/DeviceDetailScreen';
 import { LiveMapScreen } from '../screens/map/LiveMapScreen';
 import { SettingsScreen } from '../screens/settings/SettingsScreen';
-import { usePalette } from '../ui/theme';
+import { shared, usePalette } from '../ui/theme';
 import { navigationRef } from './navigationRef';
 import type { MainTabParamList, RootStackParamList } from './types';
 
@@ -55,25 +57,31 @@ export function RootNavigator() {
   }, [dark, colors]);
 
   return (
-    <NavigationContainer ref={navigationRef} theme={theme}>
-      <Stack.Navigator>
-        <Stack.Screen
-          name="Main"
-          component={MainTabs}
-          options={{ headerShown: false, title: 'Map' }}
-        />
-        <Stack.Screen
-          name="DeviceDetail"
-          component={DeviceDetailScreen}
-          options={{ title: 'Collar' }}
-        />
-        <Stack.Screen
-          name="AddDevice"
-          component={AddDeviceScreen}
-          options={{ title: 'Add a collar' }}
-        />
-      </Stack.Navigator>
-    </NavigationContainer>
+    <View style={[shared.screen, { backgroundColor: colors.background }]}>
+      <OfflineBanner />
+      {/* Its own insets: under the banner there is no status bar to avoid. */}
+      <SafeAreaProvider>
+        <NavigationContainer ref={navigationRef} theme={theme}>
+          <Stack.Navigator>
+            <Stack.Screen
+              name="Main"
+              component={MainTabs}
+              options={{ headerShown: false, title: 'Map' }}
+            />
+            <Stack.Screen
+              name="DeviceDetail"
+              component={DeviceDetailScreen}
+              options={{ title: 'Collar' }}
+            />
+            <Stack.Screen
+              name="AddDevice"
+              component={AddDeviceScreen}
+              options={{ title: 'Add a collar' }}
+            />
+          </Stack.Navigator>
+        </NavigationContainer>
+      </SafeAreaProvider>
+    </View>
   );
 }
 
@@ -81,14 +89,29 @@ function MainTabs() {
   const { unacknowledged } = useAlerts();
   return (
     <Tabs.Navigator screenOptions={TAB_OPTIONS}>
-      <Tabs.Screen name="Map" component={LiveMapScreen} />
+      <Tabs.Screen
+        name="Map"
+        component={LiveMapScreen}
+        options={{ tabBarButtonTestID: 'tab-map' }}
+      />
       <Tabs.Screen
         name="Alerts"
         component={AlertsScreen}
-        options={unacknowledged === 0 ? undefined : alertsTab(unacknowledged)}
+        options={{
+          tabBarButtonTestID: 'tab-alerts',
+          ...(unacknowledged === 0 ? null : alertsTab(unacknowledged)),
+        }}
       />
-      <Tabs.Screen name="Community" component={CommunityMapScreen} />
-      <Tabs.Screen name="Settings" component={SettingsScreen} />
+      <Tabs.Screen
+        name="Community"
+        component={CommunityMapScreen}
+        options={{ tabBarButtonTestID: 'tab-community' }}
+      />
+      <Tabs.Screen
+        name="Settings"
+        component={SettingsScreen}
+        options={{ tabBarButtonTestID: 'tab-settings' }}
+      />
     </Tabs.Navigator>
   );
 }

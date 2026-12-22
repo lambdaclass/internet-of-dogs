@@ -1,0 +1,75 @@
+# Looks at the community map, then reports a pet lost and marks it as found.
+appId: ${APP_ID || "com.internetofdogs"}
+---
+- runFlow: sign_in_demo.yaml
+
+# Other owners' pets around Sofia's, all of them and then only the lost ones.
+- tapOn:
+    id: 'tab-community'
+- extendedWaitUntil:
+    visible:
+      id: 'community-summary'
+      text: '\d+ community pets? in this area.*'
+    timeout: 20000
+- tapOn:
+    id: 'lost-only-toggle'
+- extendedWaitUntil:
+    visible:
+      id: 'community-summary'
+      text: '(No|\d+) lost pets? in this area.*'
+    timeout: 10000
+- tapOn:
+    id: 'lost-only-toggle'
+
+- tapOn:
+    id: 'tab-map'
+- tapOn:
+    id: 'pet-card-.*'
+    text: 'Luna.*'
+- tapOn:
+    id: 'open-details'
+- assertVisible:
+    id: 'collar-name'
+    text: 'Luna'
+
+# A run that stopped halfway may have left Luna reported lost.
+- scrollUntilVisible:
+    element:
+      id: 'report-lost|mark-found'
+- runFlow:
+    when:
+      visible:
+        id: 'mark-found'
+    commands:
+      - tapOn:
+          id: 'mark-found'
+- extendedWaitUntil:
+    visible:
+      id: 'report-lost'
+    timeout: 10000
+
+- tapOn:
+    id: 'lost-ttl-24'
+- tapOn:
+    id: 'report-lost'
+# The confirmation has the same text as the button that opened it.
+- tapOn:
+    text: 'Report Lost'
+    rightOf:
+      text: 'Cancel'
+- extendedWaitUntil:
+    visible:
+      id: 'lost-banner'
+    timeout: 10000
+
+- scrollUntilVisible:
+    element:
+      id: 'mark-found'
+- tapOn:
+    id: 'mark-found'
+- extendedWaitUntil:
+    visible:
+      id: 'report-lost'
+    timeout: 10000
+- assertNotVisible:
+    id: 'lost-banner'

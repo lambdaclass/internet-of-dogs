@@ -1,0 +1,29 @@
+# Acknowledges an alert. The simulator's Coco, Valentina's pet, leaves and
+# enters its safe zone about once a minute.
+appId: ${APP_ID || "com.internetofdogs"}
+---
+- runFlow:
+    file: sign_in_demo.yaml
+    env:
+      DEMO_EMAIL: valentina@demo.local
+- tapOn:
+    id: 'tab-alerts'
+# Only Coco's: Lola's alerts may arrive in between.
+- tapOn:
+    text: 'Show alerts of: Coco'
+- extendedWaitUntil:
+    visible:
+      id: 'ack-.*'
+    timeout: 120000
+- tapOn:
+    id: 'ack-.*'
+    index: 0
+- extendedWaitUntil:
+    visible:
+      id: 'acked-.*'
+      text: 'Acknowledged (just now|\d+ s ago)'
+    timeout: 10000
+- tapOn:
+    id: 'pet-filter-all'
+- assertVisible:
+    id: 'alerts-list'

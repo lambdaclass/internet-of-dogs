@@ -1,0 +1,53 @@
+# Picks a pet on the live map and replays its route. The simulator must have
+# sent at least two fixes in the last hour.
+appId: ${APP_ID || "com.internetofdogs"}
+---
+- runFlow: sign_in_demo.yaml
+
+# The live map.
+- tapOn:
+    id: 'pet-card-.*'
+    text: 'Luna.*'
+- assertVisible:
+    id: 'follow-toggle'
+
+# Its history: starts at the first fix, and steps through them.
+- tapOn:
+    id: 'open-history'
+- extendedWaitUntil:
+    visible:
+      id: 'playback-position'
+      text: '.* 1 / \d+'
+    timeout: 15000
+- tapOn:
+    id: 'playback-next'
+- assertVisible:
+    id: 'playback-position'
+    text: '.* 2 / \d+'
+
+# Playing moves on by itself.
+- tapOn:
+    id: 'playback-speed-5'
+- tapOn:
+    id: 'playback-toggle'
+- extendedWaitUntil:
+    notVisible:
+      id: 'playback-position'
+      text: '.* 2 / \d+'
+    timeout: 10000
+
+# Another range starts over.
+- tapOn:
+    id: 'history-range-24h'
+- extendedWaitUntil:
+    visible:
+      id: 'playback-position'
+      text: '.* 1 / \d+'
+    timeout: 15000
+
+- tapOn:
+    id: 'history-close'
+- assertVisible:
+    id: 'follow-toggle'
+- assertNotVisible:
+    id: 'playback-position'

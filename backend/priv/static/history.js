@@ -55,6 +55,8 @@ export function createHistory({ map, api, elements: el, onClose, isCompact }) {
     speed: 1,
     raf: 0,
     lastFrame: 0,
+    /** The route arrived while the map was hidden: frame it once it shows. */
+    fitPending: false,
   };
 
   // Range ------------------------------------------------------------------------
@@ -247,7 +249,12 @@ export function createHistory({ map, api, elements: el, onClose, isCompact }) {
 
   /** Fit the route, keeping it clear of the floating card and playback bar. */
   function fitRoute() {
+    s.fitPending = false;
     if (s.latlngs.length === 0) return;
+    if (map.getContainer().clientWidth === 0) {
+      s.fitPending = true;
+      return;
+    }
     const bounds = L.latLngBounds(s.latlngs);
     const compact = isCompact();
     const wide = map.getSize().x > 760;
@@ -422,6 +429,11 @@ export function createHistory({ map, api, elements: el, onClose, isCompact }) {
   return {
     enter,
     exit,
+    pause,
+    /** The map became visible again: frame a route that loaded meanwhile. */
+    onMapShown() {
+      if (s.active && s.fitPending) fitRoute();
+    },
     isActive: () => s.active,
     get deviceId() {
       return s.view?.device.id ?? null;

@@ -442,6 +442,51 @@ export function createZoneEditor({ map, elements: el, onSave, onChange }) {
     renderCard();
   }
 
+  // Free area --------------------------------------------------------------------
+  //
+  // On a phone the card spans the map's width and the banner its bottom, so
+  // the middle of the map is under the card. Zones are placed and shown in the
+  // part between them; on wider screens that is the whole map.
+
+  const MIN_FREE_HEIGHT = 100;
+
+  /** Pixels of the map covered from the top (card) and the bottom (banner). */
+  function coveredEdges() {
+    const area = map.getContainer().getBoundingClientRect();
+    const card = el.card.getBoundingClientRect();
+    if (card.width < area.width * 0.7) return { top: 0, bottom: 0 };
+    const top = Math.max(0, card.bottom - area.top);
+    // Phones hide the banner once the center is placed: its box is then empty.
+    const banner = el.banner.getBoundingClientRect();
+    const bottom = banner.height === 0 ? 0 : Math.max(0, area.bottom - banner.top);
+    return area.height - top - bottom < MIN_FREE_HEIGHT ? { top: 0, bottom: 0 } : { top, bottom };
+  }
+
+  function freeBounds() {
+    const { top, bottom } = coveredEdges();
+    const { x, y } = map.getSize();
+    return L.latLngBounds(map.containerPointToLatLng([0, y - bottom]), map.containerPointToLatLng([x, top]));
+  }
+
+  function freeCenter() {
+    const { top, bottom } = coveredEdges();
+    if (top === 0 && bottom === 0) return map.getCenter();
+    const { x, y } = map.getSize();
+    return map.containerPointToLatLng([x / 2, (top + y - bottom) / 2]);
+  }
+
+  function fitInFreeArea(bounds, padding) {
+    const { top, bottom } = coveredEdges();
+    const pad = top > 0 ? 16 : padding;
+    map.fitBounds(bounds, { paddingTopLeft: [pad, top + pad], paddingBottomRight: [pad, bottom + pad], maxZoom: 17 });
+  }
+
+  /** Move what is at the middle of the map to the middle of its free area. */
+  function centerInFreeArea() {
+    const { top, bottom } = coveredEdges();
+    if (top !== bottom) map.panBy([0, (bottom - top) / 2], { animate: false });
+  }
+
   // Map interaction --------------------------------------------------------------
 
   function onMapClick(event) {
@@ -506,17 +551,17 @@ export function createZoneEditor({ map, elements: el, onSave, onChange }) {
       session.vertices = ring.map(({ lat, lng }) => L.latLng(lat, lng));
       session.closed = session.vertices.length >= poly.MIN_POINTS;
       refreshPolygon({ rebuildHandles: true });
-      if (session.vertices.length > 0) {
-        map.fitBounds(L.latLngBounds(session.vertices), { padding: [80, 80], maxZoom: 17 });
-      }
     } else if (zone && Number.isFinite(zone.center_lat) && Number.isFinite(zone.center_lng)) {
       setCenter(L.latLng(zone.center_lat, zone.center_lng));
-      map.fitBounds(session.circle.getBounds(), { padding: [80, 80], maxZoom: 17 });
     }
     renderCoords();
     renderBanner();
     renderCard();
     onChange?.(session);
+    // Last: how much of the map is free depends on the card and the banner.
+    if (session.vertices.length > 0) fitInFreeArea(L.latLngBounds(session.vertices), 80);
+    else if (session.circle) fitInFreeArea(session.circle.getBounds(), 80);
+    else centerInFreeArea();
   }
 
   function close() {
@@ -649,7 +694,7 @@ export function createZoneEditor({ map, elements: el, onSave, onChange }) {
   const revealCircle = () => {
     if (!session?.circle || session.radiusInvalid) return;
     const bounds = session.circle.getBounds();
-    if (!map.getBounds().contains(bounds)) map.fitBounds(bounds, { padding: [60, 60], maxZoom: 17 });
+    if (!freeBounds().contains(bounds)) fitInFreeArea(bounds, 60);
   };
   el.radius.addEventListener("change", revealCircle);
   el.range.addEventListener("change", revealCircle);
@@ -667,10 +712,10 @@ export function createZoneEditor({ map, elements: el, onSave, onChange }) {
   el.useCenter.addEventListener("click", () => {
     if (!session || session.saving) return;
     if (isPolygon()) {
-      if (!session.closed) addVertex(map.getCenter());
+      if (!session.closed) addVertex(freeCenter());
       return;
     }
-    setCenter(map.getCenter().wrap());
+    setCenter(freeCenter().wrap());
     el.name.focus({ preventScroll: true });
   });
 

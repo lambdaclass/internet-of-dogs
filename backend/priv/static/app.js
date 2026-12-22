@@ -1,12 +1,14 @@
-// internet-of-dogs web app: sign-in, live map, device and safe zone management,
-// tracking mode and sharing controls, the community pet map, history playback
-// and alerts.
+// internet-of-dogs web app: sign-in, My Pets, the pet detail sheet, the live
+// map with safe zones and history playback, community pets and alerts.
 //
 // Plain browser ES modules with no build step, served by the backend at `/`
 // and `/static/*`. The page starts with `GET /api/v1/auth/me`: without a
 // session it shows the sign-in screen and opens no WebSocket. Once signed in,
 // data comes from the REST API on every (re)connect and is then kept up to
 // date by the `/api/v1/ws` WebSocket.
+//
+// The API talks about devices; owners see pets. A pet is one device (its
+// collar) with everything shown about it, kept here as a `DeviceView`.
 //
 // Security: strings from the API are only ever rendered with `textContent`
 // (via the `h` helper) or handed to Leaflet as DOM nodes. Nothing from the
@@ -18,7 +20,27 @@ import { createCommunity, ownerHandle } from "./community.js";
 import { copyText, h, hydrateIcons, icon, randomHex } from "./dom.js";
 import * as fmt from "./format.js";
 import { createHistory } from "./history.js";
+import { createNearby } from "./nearby.js";
 import { notifications } from "./notify.js";
+import {
+  LIVE_INTERVAL,
+  RING_COOLDOWN_S,
+  RING_QUEUED_TEXT,
+  SAVING_INTERVAL,
+  batteryStatus,
+  byNewest,
+  connectionStatus,
+  formatRemaining,
+  intervalsPatch,
+  isActivelyLost,
+  lastSeenLabel,
+  lostState,
+  powerStatus,
+  proximityStatus,
+  ringReadyAt,
+  zoneSummary,
+} from "./pet-status.js";
+import { createMapCard, createPetsView, createSheetSummary } from "./pets-view.js";
 import * as poly from "./polygon.js";
 import { createZoneEditor } from "./zone-editor.js";
 
@@ -27,20 +49,25 @@ const OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 const OSM_ATTRIBUTION =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
-const APP_TITLE = "Internet of Dogs · Live map";
+const APP_NAME = "Internet of Dogs";
+const VIEW_LABELS = { pets: "My Pets", map: "Map", alerts: "Alerts" };
+/** Which view opens first on this browser: "pets" (default) or "map". */
+const START_SCREEN_KEY = "internet-of-dogs:start-screen";
+const START_SCREENS = ["pets", "map"];
 const LIVE_TRAIL_WINDOW_MS = 6 * 60 * 60 * 1000;
 const LIVE_TRAIL_LIMIT = 5000;
 const ALERTS_PER_DEVICE = 50;
 const MAX_ALERTS = 100;
 const MAX_TRAIL_POINTS = 5000;
 const FIX_ZOOM = 17;
+const PET_ZOOM = 16;
 const ALERT_ZOOM = 16;
-const BATTERY_LOW_PCT = 20;
 const RECONNECT_MIN_MS = 500;
 const RECONNECT_MAX_MS = 10_000;
 const PING_INTERVAL_MS = 25_000;
 const STALE_SOCKET_MS = 60_000;
 const SNAPSHOT_RETRY_MS = 3_000;
+const RING_TICK_MS = 250;
 const ACK_CONCURRENCY = 6;
 const DEFAULT_SIMULATOR_ORIGIN = "http://localhost:8080";
 const SESSION_RETRY_MS = 3_000;
@@ -49,11 +76,13 @@ const COMMUNITY_LIMIT = 200;
 const NEARBY_COMMUNITY_M = 5_000;
 const OVERVIEW_ZOOM = 15;
 
-// Device colors avoid green and red, which are reserved for zone status.
+// Pet colors avoid green and red, which are reserved for zone status.
 const DEVICE_COLORS = ["#2563eb", "#9333ea", "#db2777", "#ea580c", "#0891b2", "#4f46e5", "#ca8a04", "#0d9488"];
 const ZONE_COLORS = { inside: "#16a34a", outside: "#dc2626", unknown: "#64748b", paused: "#94a3b8" };
 /** Halo around your own pets while they are reported lost. */
 const LOST_COLOR = "#dc2626";
+/** The browser's own position on the map. */
+const USER_COLOR = "#0284c7";
 
 const ALERT_KINDS = {
   exited_safe_zone: { label: "Left safe zone", tone: "danger", icon: "shieldX", color: "#dc2626" },
@@ -64,24 +93,8 @@ const ALERT_KINDS = {
 /** Fresh alerts of these types trigger a desktop notification and chime. */
 const NOTIFY_ALERT_TYPES = new Set(["exited_safe_zone", "critical_battery"]);
 
-const TRACKING_MODES = {
-  eco: { label: "Eco", intervalKey: "eco_interval_s" },
-  normal: { label: "Normal", intervalKey: "normal_interval_s" },
-  // Live is private high-frequency tracking: it never reports the pet lost
-  // and never changes what other users see (that is the Lost pet control).
-  live: { label: "Live", intervalKey: "live_interval_s" },
-};
-const INTERVAL_FIELDS = [
-  { key: "live_interval_s", label: "Live", min: 15, max: 300 },
-  { key: "normal_interval_s", label: "Normal", min: 60, max: 3600 },
-  { key: "eco_interval_s", label: "Eco", min: 300, max: 7200 },
-];
 const ZONE_NAME_SUGGESTIONS = ["Home Yard", "Park", "Daycare", "Grandma's House", "Beach"];
-const SHARING_LABELS = {
-  community: "Community",
-  lost_only: "Lost only",
-  private: "Private",
-};
+const SHARING_VALUES = new Set(["community", "lost_only", "private"]);
 
 // DOM ------------------------------------------------------------------------------
 
@@ -89,16 +102,20 @@ const $ = (id) => document.getElementById(id);
 
 const ui = {
   app: $("app"),
-  sidebarBody: $("sidebar-body"),
-  sidebarHeader: $("sidebar-header"),
-  sheetHandle: $("sheet-handle"),
-  sheetToggle: $("sheet-toggle"),
-  sheetToggleLabel: $("sheet-toggle-label"),
-  sheetBadge: $("sheet-badge"),
+  panels: [...document.querySelectorAll("[data-view-panel]")],
+  navButtons: [...document.querySelectorAll("[data-nav]")],
+  unreadBadges: [...document.querySelectorAll("[data-unread]")],
   connection: $("connection"),
   connectionLabel: $("connection-label"),
   notifyToggle: $("notify-toggle"),
-  accountBar: $("account-bar"),
+
+  accountButton: $("account-button"),
+  accountButtonAvatar: $("account-button-avatar"),
+  accountPanel: $("account-panel"),
+  accountBackdrop: $("account-backdrop"),
+  accountClose: $("account-close"),
+  accountAvatar: $("account-avatar"),
+  startScreenButtons: [...document.querySelectorAll("[data-start-screen]")],
   handleDetails: $("handle-details"),
   handleCurrent: $("handle-current"),
   handleForm: $("handle-form"),
@@ -106,27 +123,32 @@ const ui = {
   handleSave: $("handle-save"),
   handleError: $("handle-error"),
 
-  devices: $("devices"),
-  deviceCount: $("device-count"),
+  petsTitle: $("pets-title"),
+  petsLoading: $("pets-loading"),
+  addPet: $("add-pet"),
+  viewMap: $("view-map"),
+  viewMapBadge: $("view-map-badge"),
   empty: $("empty-state"),
-  follow: $("follow"),
-  addDevice: $("add-device"),
+  emptyAddPet: $("empty-add-pet"),
+  emptyViewMap: $("empty-view-map"),
+  communitySummary: $("community-summary"),
+  communityOpen: $("community-open"),
+  nearbyBar: $("nearby-bar"),
+  nearbyText: $("nearby-text"),
+  nearbyEnable: $("nearby-enable"),
+  nearbyDisable: $("nearby-disable"),
 
-  inspector: $("inspector"),
-  inspectorColor: $("inspector-color"),
-  inspectorName: $("inspector-title"),
-  inspectorHardware: $("inspector-hardware"),
-  inspectorMeta: $("inspector-meta"),
-  liveBanner: $("live-banner"),
-  liveBannerText: $("live-banner-text"),
+  sheet: $("pet-sheet"),
+  sheetBackdrop: $("pet-sheet-backdrop"),
+  sheetBody: $("pet-sheet-body"),
+  sheetClose: $("pet-sheet-close"),
   lostControl: $("lost-control"),
   lostTitle: $("lost-title"),
   lostDetail: $("lost-detail"),
   lostReport: $("lost-report"),
   lostFound: $("lost-found"),
-  modeControl: $("mode-control"),
-  modeButtons: [...document.querySelectorAll("#mode-control [data-mode]")],
-  modeStatus: $("mode-status"),
+  powerSaving: $("power-saving"),
+  powerHelp: $("power-help"),
   sharingControl: $("sharing-control"),
   sharingButtons: [...document.querySelectorAll("#sharing-control [data-visibility]")],
   approximateToggle: $("approximate-toggle"),
@@ -134,7 +156,6 @@ const ui = {
   intervalsForm: $("intervals-form"),
   intervalInputs: {
     live_interval_s: $("interval-live"),
-    normal_interval_s: $("interval-normal"),
     eco_interval_s: $("interval-eco"),
   },
   intervalsError: $("intervals-error"),
@@ -144,20 +165,28 @@ const ui = {
   zoneCount: $("zone-count"),
   zoneList: $("zone-list"),
   zonesEmpty: $("zones-empty"),
+  collarFacts: $("collar-facts"),
   rotateToken: $("rotate-token"),
-  deleteDevice: $("delete-device"),
+  removePet: $("remove-pet"),
 
+  alertsTitle: $("alerts-title"),
   alerts: $("alerts"),
   alertsEmpty: $("alerts-empty"),
   alertsUnread: $("alerts-unread"),
   ackAll: $("ack-all"),
 
   mapArea: $("map-area"),
+  mapBack: $("map-back"),
   viewLive: $("view-live"),
   viewHistory: $("view-history"),
+  locateMe: $("locate-me"),
   liveChip: $("live-chip"),
   liveChipLabel: $("live-chip-label"),
   liveChipName: $("live-chip-name"),
+  mapPetClose: $("map-pet-close"),
+  follow: $("follow"),
+  historyDevice: $("history-device"),
+  historyPet: $("history-pet"),
   toast: $("toast"),
 
   deviceDialog: $("device-dialog"),
@@ -169,7 +198,6 @@ const ui = {
   deviceSubmit: $("device-submit"),
 
   tokenDialog: $("token-dialog"),
-  tokenTitle: $("token-dialog-title"),
   tokenLead: $("token-lead"),
   tokenValue: $("token-value"),
   tokenCopy: $("token-copy"),
@@ -191,8 +219,11 @@ const isCompact = () => mobileQuery.matches;
 
 // Map --------------------------------------------------------------------------------
 
-const map = L.map("map", { worldCopyJump: true }).setView([20, 0], 2);
+// The map starts hidden (My Pets opens first), so it has no size and loads no
+// tiles until `showView("map")`. Camera moves therefore wait for `mapVisible()`.
+const map = L.map("map", { worldCopyJump: true, zoomControl: false }).setView([20, 0], 2);
 L.tileLayer(OSM_TILES, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(map);
+L.control.zoom({ position: "bottomright" }).addTo(map);
 
 // Community ~150 m areas sit below the safe zones, community pins below the
 // owner's own fixes, and lost community pets above them. History, the zone
@@ -204,6 +235,8 @@ for (const [name, zIndex] of [
   ["history", 420],
   ["editor", 430],
   ["community-pins", 440],
+  ["user", 444],
+  ["lost-halos", 446],
   ["fixes", 450],
   ["community-lost", 455],
   ["playback", 460],
@@ -215,6 +248,8 @@ for (const [name, zIndex] of [
 const liveLayer = L.layerGroup().addTo(map);
 /** Other owners' pets (managed by community.js); hidden while exploring history. */
 const communityLayer = L.layerGroup().addTo(map);
+/** The browser's own position, while Nearby is on. */
+const userLayer = L.layerGroup().addTo(map);
 
 // Application state ------------------------------------------------------------------
 
@@ -227,9 +262,17 @@ const state = {
   sessionGeneration: 0,
   /** A sign-out or demo user switch is running. */
   switching: false,
+  /** "pets" | "map" | "alerts" */
+  view: "pets",
   /** device id -> DeviceView */
   views: new Map(),
+  /** The pet the map toolbar, History and the detail sheet are about. */
   selectedId: null,
+  /** The pet whose detail sheet is open, or null. */
+  sheetId: null,
+  accountOpen: false,
+  /** Whether the selected pet's card is wanted over the live map. */
+  mapCardOpen: false,
   follow: true,
   /** "live" | "history" */
   mode: "live",
@@ -247,8 +290,14 @@ const state = {
   loading: false,
   buffered: [],
   snapshotGeneration: 0,
+  /** Favorite changes in flight: device id -> the value being saved. */
+  pendingFavorites: new Map(),
+  /** Ring requests: device id -> { requestedAt, readyAt (epoch ms, 0 when ready), sending } */
+  rings: new Map(),
   /** Tracking mode change in flight: { deviceId, mode } */
   pendingMode: null,
+  /** Pets whose tracking mode this page is changing as part of something else: no toast for it. */
+  quietModes: new Set(),
   /** Sharing change in flight: { deviceId, patch } */
   pendingSharing: null,
   /** Lost report change in flight: { deviceId, action: "report" | "found" } */
@@ -260,32 +309,23 @@ const state = {
   intervalsServerError: null,
   /** Zones with a pause/resume/delete request in flight. */
   zoneBusy: new Set(),
-  /** Keyed rows of the selected device's zone list: zone id -> row. */
+  /** Keyed rows of the selected pet's zone list: zone id -> row. */
   zoneRows: new Map(),
   zoneRowsDeviceId: null,
+  /** Community pets known right now: { total, lost } */
+  communityCounts: { total: 0, lost: 0 },
+  /** "Locate me" was pressed before the browser knew its position. */
+  locatePending: false,
 };
 
 const selectedView = () => state.views.get(state.selectedId) ?? null;
+const mapVisible = () => state.view === "map";
 const trackingMode = (view) => view?.device.config?.tracking_mode ?? null;
 /** Live cadence: private high-frequency tracking. It is never shared and never means lost. */
 const isLiveCadence = (view) => trackingMode(view) === "live";
-
-/**
- * Reported lost and the report has not expired. An expired report still has
- * `is_lost: true`, but the server no longer shows the pet as lost.
- */
-function isActivelyLost(device) {
-  if (device?.is_lost !== true) return false;
-  return !device.lost_expires_at || Date.parse(device.lost_expires_at) > Date.now();
-}
-
-/** "idle" (not reported lost) | "active" | "expired" */
-function lostState(device) {
-  if (device?.is_lost !== true) return "idle";
-  return isActivelyLost(device) ? "active" : "expired";
-}
-
 const isLostView = (view) => isActivelyLost(view?.device);
+/** The favorite flag as shown: the value being saved, else the server's. */
+const isFavorite = (view) => state.pendingFavorites.get(view.device.id) ?? view.device.is_favorite === true;
 const zoneActive = (zone) => zone.active !== false;
 /** Polygon zones carry a closed ring of `{ lat, lng }` vertices instead of a center and radius. */
 const isPolygonZone = (zone) => zone?.shape === "polygon" && Array.isArray(zone.vertices) && zone.vertices.length >= 4;
@@ -368,6 +408,8 @@ const historyExplorer = createHistory({
   },
 });
 
+const nearby = createNearby({ onChange: onNearbyChange });
+
 const community = createCommunity({
   map,
   layer: communityLayer,
@@ -382,10 +424,15 @@ const community = createCommunity({
     panelLost: $("community-panel-lost"),
   },
   onBeforeFocus: () => {
-    // Looking at someone else's pet: do not snap back to the selected device.
+    // Looking at someone else's pet: put away the own pet's card, and with it Follow.
     if (state.mode === "history") setMode("live", { focus: false });
-    setFollow(false);
-    collapseSheet();
+    state.mapCardOpen = false;
+    renderMapCard();
+    showView("map", { fit: false });
+  },
+  onChange: (counts) => {
+    state.communityCounts = counts;
+    renderCommunitySummary();
   },
 });
 
@@ -415,7 +462,7 @@ const auth = createAuth({
   showToast: (text, options) => showToast(text, options),
 });
 
-// Device views --------------------------------------------------------------------------
+// Pets ----------------------------------------------------------------------------------
 
 function createView(device) {
   const color = DEVICE_COLORS[state.nextColor++ % DEVICE_COLORS.length];
@@ -433,208 +480,230 @@ function createView(device) {
     trail: L.polyline([], { color, weight: 3, opacity: 0.75, interactive: false }).addTo(liveLayer),
     accuracy: null,
     marker: null,
+    /** The marker's visible node, restyled in place. */
+    pin: null,
     halo: null,
-    card: null,
     configRequested: false,
     /** Whether the lost visuals were last rendered as actively lost. */
     lostShown: isActivelyLost(device),
   };
-  view.card = createCard(view);
+  trackRing(view.device, { live: false });
   return view;
 }
 
-function createCard(view) {
-  const select = () => selectDevice(view.device.id, { focus: true });
-  const refs = {
-    name: h("span", { className: "device__name" }, view.device.name),
-    lost: h(
-      "span",
-      { className: "lost-chip", hidden: true, title: "Reported lost: shown on the community map unless Private" },
-      icon("siren", { size: 11 }),
-      "LOST",
-    ),
-    mode: h("span", { className: "mode-chip", hidden: true }),
-    sharing: h("span", { className: "sharing-chip", hidden: true }),
-    badge: h("span", { className: "badge" }),
-    hardware: h("div", { className: "device__hardware" }, view.device.hardware_id),
-    battery: h("dd"),
-    distance: h("dd"),
-    lastFix: h("dd"),
-  };
-  const metric = (label, value) => h("div", { className: "metric" }, h("dt", {}, label), value);
-  const root = h(
-    "article",
-    {
-      className: "device",
-      tabindex: "0",
-      role: "button",
-      "aria-label": `Show ${view.device.name} on the map`,
-      onclick: select,
-      onkeydown: (event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          select();
-        }
-      },
-    },
-    h("span", { className: "device__color", style: { background: view.color } }),
-    h("div", { className: "device__title" }, refs.name, refs.lost, refs.mode, refs.sharing),
-    refs.badge,
-    refs.hardware,
-    h(
-      "dl",
-      { className: "device__metrics" },
-      metric("Battery", refs.battery),
-      metric("Safe zone", refs.distance),
-      metric("Last fix", refs.lastFix),
-    ),
-  );
-  refs.batteryMetric = refs.battery.parentElement;
-  return { root, refs };
-}
-
-function deviceStatus(view) {
-  if (!view.latest) return { key: "nofix", label: "No fix" };
-  const statuses = [...view.zoneStatus.values()];
-  if (statuses.length === 0) return { key: "nozone", label: "No zones" };
-  return statuses.some((status) => status.inside)
-    ? { key: "inside", label: "Inside" }
-    : { key: "outside", label: "Outside" };
-}
-
-/**
- * The active zone nearest to the latest fix, by the server's distance_m: from
- * the center of a circle, from the boundary of a polygon (0 inside it).
- */
-function nearestZone(view) {
-  let nearest = null;
-  for (const [zoneId, status] of view.zoneStatus) {
-    const entry = view.zones.get(zoneId);
-    if (!entry) continue;
-    if (!nearest || status.distance_m < nearest.status.distance_m) nearest = { zone: entry.zone, status };
-  }
-  return nearest;
-}
-
-function batteryIsLow(view) {
-  const battery = view.latest?.battery_pct;
-  const tier = view.device.battery_tier;
-  return (fmt.isFiniteNumber(battery) && battery < BATTERY_LOW_PCT) || tier === "low" || tier === "critical";
-}
-
-function renderCard(view) {
-  const { root, refs } = view.card;
-  const status = deviceStatus(view);
-  refs.badge.textContent = status.label;
-  refs.badge.className = `badge badge--${status.key}`;
-
-  // Lost state (red, pulsing) and tracking cadence (LIVE / ECO chip) are
-  // independent: Live is private high-frequency tracking, not a lost report.
-  const lost = isLostView(view);
-  refs.lost.hidden = !lost;
-  root.classList.toggle("device--lost", lost);
-  const mode = trackingMode(view);
-  refs.mode.hidden = mode !== "live" && mode !== "eco";
-  refs.mode.className = `mode-chip mode-chip--${mode}`;
-  if (mode === "live") {
-    refs.mode.replaceChildren(h("span", { className: "mode-chip__dot" }), "LIVE");
-    refs.mode.title = "Live tracking: private high-frequency reporting";
-  } else {
-    refs.mode.replaceChildren(icon("leaf", { size: 11 }), "ECO");
-    refs.mode.title = "Eco tracking: reports less often to save battery";
-  }
-  renderSharingChip(view);
-
-  refs.battery.textContent = fmt.formatBattery(view.latest);
-  refs.batteryMetric.classList.toggle("metric--low", batteryIsLow(view));
-  const tier = view.device.battery_tier;
-  if (typeof tier === "string" && tier) refs.battery.title = `Battery tier: ${tier}`;
-  else refs.battery.removeAttribute("title");
-
-  const nearest = nearestZone(view);
-  if (nearest && isPolygonZone(nearest.zone)) {
-    const { zone, status } = nearest;
-    const shape = `polygon, ${zoneVertexCount(zone)} vertices`;
-    refs.distance.textContent = status.inside
-      ? `Inside · ${zone.name}`
-      : `${fmt.formatDistance(status.distance_m)} · ${zone.name}`;
-    refs.distance.title = status.inside
-      ? `Inside ${zone.name} (${shape})`
-      : `${fmt.formatDistance(status.distance_m)} outside the boundary of ${zone.name} (${shape})`;
-  } else if (nearest) {
-    refs.distance.textContent = `${fmt.formatDistance(nearest.status.distance_m)} · ${nearest.zone.name}`;
-    refs.distance.title = `${fmt.formatDistance(nearest.status.distance_m)} from the center of ${nearest.zone.name} (radius ${fmt.formatDistance(nearest.zone.radius_m)})`;
-  } else {
-    refs.distance.textContent = "—";
-    refs.distance.removeAttribute("title");
-  }
-
-  renderLastFix(view);
-  root.classList.toggle("device--selected", view.device.id === state.selectedId);
-}
-
-/**
- * Card chip for pets that are not always on the community map. While a
- * `lost_only` pet is reported lost the LOST chip says it all.
- */
-function renderSharingChip(view) {
-  const chip = view.card.refs.sharing;
-  const visibility = view.device.map_visibility;
-  const shown = visibility === "private" || (visibility === "lost_only" && !isLostView(view));
-  chip.hidden = !shown;
-  if (!shown) return;
-  chip.className = `sharing-chip sharing-chip--${visibility}`;
-  chip.title =
-    visibility === "private"
-      ? "Private: never shown on the community map, not even when reported lost"
-      : "Lost only: shown on the community map only while reported lost";
-  chip.replaceChildren(icon(visibility === "private" ? "lock" : "siren", { size: 11 }), SHARING_LABELS[visibility]);
-}
-
-function renderLastFix(view) {
-  const { lastFix } = view.card.refs;
-  if (view.latest) {
-    lastFix.textContent = fmt.formatAgo(view.latest.recorded_at);
-    lastFix.title = fmt.formatTime(view.latest.recorded_at);
-  } else {
-    lastFix.textContent = "—";
-    lastFix.removeAttribute("title");
-  }
-}
-
-function modeSummary(view) {
-  const config = view.device.config;
-  const mode = TRACKING_MODES[config?.tracking_mode];
-  if (!config || !mode) return "—";
-  return `${mode.label} · every ${fmt.formatInterval(config[mode.intervalKey])}`;
-}
-
-function buildPopup(view) {
-  const point = view.latest;
-  const rows = [
-    ["Hardware ID", view.device.hardware_id],
-    ["Tracking", modeSummary(view)],
-    ...(view.device.is_lost === true ? [["Lost report", lostSummary(view.device)]] : []),
-    ["Coordinates", fmt.formatCoordinates(point)],
-    ["Battery", fmt.formatBattery(point)],
-    ["Accuracy", fmt.formatAccuracy(point)],
-    ["Speed", fmt.formatSpeed(point)],
-    ["Recorded", point ? fmt.formatTime(point.recorded_at) : "—"],
-  ];
-  return h(
-    "div",
-    { className: "popup" },
-    h(
-      "div",
-      { className: "popup__title" },
-      view.device.name,
-      isLostView(view) ? h("span", { className: "lost-chip" }, icon("siren", { size: 11 }), "LOST") : null,
-      isLiveCadence(view)
-        ? h("span", { className: "mode-chip mode-chip--live" }, h("span", { className: "mode-chip__dot" }), "LIVE")
+/** Everything the cards and the detail sheet say about a pet, as plain values. */
+function petModel(view) {
+  const { device, latest } = view;
+  const now = Date.now();
+  const lost = lostState(device, now);
+  const ring = state.rings.get(device.id);
+  return {
+    id: device.id,
+    name: device.name,
+    color: view.color,
+    favorite: isFavorite(view),
+    seen: lastSeenLabel(latest),
+    seenAgo: latest ? fmt.formatAgo(latest.recorded_at) : null,
+    seenTitle: latest ? `Latest fix: ${fmt.formatTime(latest.recorded_at)}` : "No fix received yet",
+    lost,
+    lostLeft:
+      lost === "active" && device.lost_expires_at
+        ? `${formatRemaining(Date.parse(device.lost_expires_at) - now)} left`
         : null,
-    ),
-    h("dl", {}, rows.flatMap(([label, value]) => [h("dt", {}, label), h("dd", {}, value)])),
-  );
+    lostPending: state.pendingLost?.deviceId === device.id,
+    battery: batteryStatus(latest, device.battery_tier),
+    connection: connectionStatus(latest, device.config, now),
+    proximity: proximityStatus(latest, nearby.position),
+    zone: zoneSummary(view.zones, view.zoneStatus),
+    power: powerStatus(device, now),
+    ring: {
+      sending: ring?.sending === true,
+      readyAt: ring?.readyAt ?? 0,
+      requestedAgo: device.ring_requested_at ? fmt.formatAgo(device.ring_requested_at) : null,
+    },
+  };
+}
+
+/** Refresh one pet wherever it is shown: its card, the map card and the sheet's summary. */
+function renderPet(view) {
+  const pet = petModel(view);
+  petsView.update(pet);
+  if (view.device.id === state.selectedId) renderMapCard();
+  if (view.device.id === state.sheetId) sheetSummary.render(pet, nearby.status);
+}
+
+/** Refresh the whole My Pets view: cards, their order and sections, and the empty state. */
+function renderPets() {
+  const views = [...state.views.values()].sort((a, b) => byNewest(a.device, b.device));
+  petsView.render(views.map(petModel));
+  ui.petsLoading.hidden = state.snapshotLoaded;
+  ui.empty.hidden = views.length > 0 || !state.snapshotLoaded;
+  renderNearbyBar();
+  renderHistoryPets();
+}
+
+const petsView = createPetsView({
+  elements: {
+    count: $("pet-count"),
+    favorites: $("favorites-section"),
+    favoritesGrid: $("favorites-grid"),
+    others: $("pets-section"),
+    othersTitle: $("other-pets-title"),
+    othersGrid: $("pets-grid"),
+  },
+  actions: { open: openSheet, toggleFavorite, ring: ringPet, showOnMap, markFound },
+});
+
+const mapCard = createMapCard({
+  elements: {
+    root: $("map-pet"),
+    avatar: $("map-pet-avatar"),
+    name: $("map-pet-name"),
+    seen: $("map-pet-seen"),
+    favorite: $("map-pet-favorite"),
+    chips: $("map-pet-chips"),
+    ring: $("map-pet-ring"),
+    ringLabel: $("map-pet-ring-label"),
+    details: $("map-pet-details"),
+    report: $("map-pet-report"),
+    found: $("map-pet-found"),
+  },
+  actions: { open: openSheet, toggleFavorite, ring: ringPet, reportLost, markFound },
+});
+
+const sheetSummary = createSheetSummary({
+  elements: {
+    avatar: $("pet-sheet-avatar"),
+    name: $("pet-sheet-name"),
+    seen: $("pet-sheet-seen"),
+    favorite: $("pet-sheet-favorite"),
+    batteryTile: $("tile-battery"),
+    battery: $("tile-battery-value"),
+    batteryMeter: $("tile-battery-meter"),
+    connectionTile: $("tile-connection"),
+    connection: $("tile-connection-value"),
+    connectionAgo: $("tile-connection-ago"),
+    proximityTile: $("tile-proximity"),
+    proximity: $("tile-proximity-value"),
+    proximityDetail: $("tile-proximity-detail"),
+    enableNearby: $("tile-enable-nearby"),
+    ring: $("action-ring"),
+    ringLabel: $("action-ring-label"),
+    map: $("action-map"),
+    history: $("action-history"),
+    ringStatus: $("ring-status"),
+    ringLast: $("ring-last"),
+  },
+  actions: { toggleFavorite, ring: ringPet, showOnMap, showHistory, enableNearby: () => nearby.enable() },
+});
+
+// Favorites --------------------------------------------------------------------------------
+
+/** Show the change at once; a failed save puts the pet back where it was. */
+async function toggleFavorite(deviceId) {
+  const view = state.views.get(deviceId);
+  if (!view || state.pendingFavorites.has(deviceId)) return;
+  const next = !isFavorite(view);
+  const generation = state.sessionGeneration;
+  const showChange = () => {
+    renderPets();
+    const current = state.views.get(deviceId);
+    if (current) renderPet(current);
+  };
+  state.pendingFavorites.set(deviceId, next);
+  showChange();
+  try {
+    const updated = await api.setFavorite(deviceId, next);
+    if (generation !== state.sessionGeneration) return;
+    onDeviceUpdated(updated);
+  } catch (error) {
+    if (generation !== state.sessionGeneration) return;
+    showToast(
+      `Could not ${next ? "add" : "remove"} ${view.device.name} ${next ? "to" : "from"} favorites: ${error.message}`,
+      { tone: "danger" },
+    );
+  } finally {
+    if (generation === state.sessionGeneration) {
+      state.pendingFavorites.delete(deviceId);
+      showChange();
+    }
+  }
+}
+
+// Ring requests ----------------------------------------------------------------------------
+//
+// The server records a request and starts a 15 s cooldown. Collars cannot
+// play a sound yet, so the copy only ever says that the request is queued.
+
+let ringTimer = null;
+
+/**
+ * Follow `ring_requested_at`. A value that just arrived (`live`) starts a full
+ * cooldown on this browser's own clock; one loaded with the page is compared
+ * with the clock, so the countdown survives a reload.
+ */
+function trackRing(device, { live }) {
+  const requestedAt = device.ring_requested_at ?? null;
+  const ring = state.rings.get(device.id) ?? { requestedAt: null, readyAt: 0, sending: false };
+  if (requestedAt !== ring.requestedAt) {
+    ring.requestedAt = requestedAt;
+    ring.readyAt = live && requestedAt ? Date.now() + RING_COOLDOWN_S * 1000 : ringReadyAt(requestedAt);
+  }
+  state.rings.set(device.id, ring);
+  startRingTimer();
+}
+
+/** Tick the countdowns while any cooldown runs. */
+function startRingTimer() {
+  if (ringTimer !== null || ![...state.rings.values()].some((ring) => ring.readyAt > 0)) return;
+  ringTimer = setInterval(() => {
+    let running = false;
+    for (const [deviceId, ring] of state.rings) {
+      if (ring.readyAt === 0) continue;
+      if (ring.readyAt <= Date.now()) ring.readyAt = 0;
+      else running = true;
+      const view = state.views.get(deviceId);
+      if (view) renderPet(view);
+    }
+    if (!running) {
+      clearInterval(ringTimer);
+      ringTimer = null;
+    }
+  }, RING_TICK_MS);
+}
+
+async function ringPet(deviceId) {
+  const view = state.views.get(deviceId);
+  const ring = state.rings.get(deviceId);
+  if (!view || !ring || ring.sending || ring.readyAt > Date.now()) return;
+  // Browsers only allow audio that was unlocked inside the click itself.
+  notifications.unlockAudio();
+  const name = view.device.name;
+  const generation = state.sessionGeneration;
+  ring.sending = true;
+  renderPet(view);
+  try {
+    const result = await api.ringDevice(deviceId);
+    if (generation !== state.sessionGeneration) return;
+    onDeviceUpdated(result?.device);
+    notifications.ringFeedback();
+    // The open sheet says the same under the button.
+    if (state.sheetId !== deviceId) showToast(`${name}: ${RING_QUEUED_TEXT}. Collars do not play a sound yet.`);
+  } catch (error) {
+    if (generation !== state.sessionGeneration) return;
+    if (error.status === 429) {
+      const wait = error.retryAfter ?? RING_COOLDOWN_S;
+      ring.readyAt = Date.now() + wait * 1000;
+      startRingTimer();
+      showToast(`A ring was already requested for ${name}. You can ask again in ${wait} s.`, { tone: "warning" });
+    } else {
+      showToast(`Could not request a ring for ${name}: ${error.message}`, { tone: "danger" });
+    }
+  } finally {
+    ring.sending = false;
+    const current = state.views.get(deviceId);
+    if (current) renderPet(current);
+  }
 }
 
 // Safe zones on the map --------------------------------------------------------------
@@ -748,9 +817,7 @@ function addZone(view, zone) {
   const layer = createZoneLayer(zone);
   if (!layer) return false;
   layer.bindTooltip(() => zoneTooltip(view, zone.id), { sticky: true });
-  layer.on("click", () => {
-    if (!zoneEditor.isActive()) selectDevice(view.device.id, { focus: false });
-  });
+  layer.on("click", () => openMapCard(view.device.id));
   layer.addTo(map);
   view.zones.set(zone.id, { zone, layer });
   refreshZoneStatus(view, zone.id);
@@ -824,8 +891,8 @@ function syncHalo(view) {
     const latlng = [view.latest.latitude, view.latest.longitude];
     if (!view.halo) {
       view.halo = L.circleMarker(latlng, {
-        pane: "fixes",
-        radius: 22,
+        pane: "lost-halos",
+        radius: 30,
         className: "lost-halo",
         color: LOST_COLOR,
         weight: 2,
@@ -833,7 +900,6 @@ function syncHalo(view) {
         fillOpacity: 0.2,
         interactive: false,
       }).addTo(liveLayer);
-      view.marker?.bringToFront();
     } else {
       view.halo.setLatLng(latlng);
     }
@@ -843,30 +909,46 @@ function syncHalo(view) {
   }
 }
 
+/** A pet's marker: its paw avatar, inside a 44 px target. */
+function createPetMarker(view, latlng) {
+  view.pin = h("span", { className: "pet-pin", style: { background: view.color } }, icon("paw", { size: 18 }));
+  const marker = L.marker(latlng, {
+    pane: "fixes",
+    // DivIcon content is a DOM node, never an HTML string.
+    icon: L.divIcon({ className: "pet-pin-icon", html: view.pin, iconSize: [44, 44], tooltipAnchor: [0, -18] }),
+    riseOnHover: true,
+  });
+  marker.bindTooltip(() => h("span", {}, view.device.name), { direction: "top" });
+  const open = () => openMapCard(view.device.id);
+  marker.on("click", open);
+  marker.on("keypress", (event) => {
+    if (event.originalEvent.key === "Enter") open();
+  });
+  // The element exists only while the live layer is on the map.
+  marker.on("add", () => marker.getElement()?.setAttribute("aria-label", `${view.device.name}: show its card`));
+  return marker;
+}
+
+/** Restyle a pet's marker for its selection and lost state. */
+function syncPin(view) {
+  if (!view.marker) return;
+  const selected = view.device.id === state.selectedId;
+  view.pin.classList.toggle("pet-pin--selected", selected);
+  view.pin.classList.toggle("pet-pin--lost", isLostView(view));
+  view.marker.setZIndexOffset(selected ? 1000 : 0);
+}
+
 /** Move the marker and accuracy ring to `point` and refresh everything shown for it. */
 function setLatest(view, point) {
   view.latest = point;
   const latlng = [point.latitude, point.longitude];
 
   if (!view.marker) {
-    view.marker = L.circleMarker(latlng, {
-      pane: "fixes",
-      radius: view.device.id === state.selectedId ? 11 : 8,
-      color: "#ffffff",
-      weight: 3,
-      fillColor: view.color,
-      fillOpacity: 1,
-    });
-    view.marker.bindPopup(() => buildPopup(view));
-    view.marker.bindTooltip(() => h("span", {}, view.device.name), { direction: "top", offset: [0, -10] });
-    view.marker.on("click", () => {
-      if (!zoneEditor.isActive()) selectDevice(view.device.id, { focus: false });
-    });
-    view.marker.addTo(liveLayer);
+    view.marker = createPetMarker(view, latlng).addTo(liveLayer);
+    syncPin(view);
   } else {
     view.marker.setLatLng(latlng);
   }
-  if (view.marker.isPopupOpen()) view.marker.getPopup().update();
 
   if (fmt.isFiniteNumber(point.accuracy_m) && point.accuracy_m > 0) {
     if (!view.accuracy) {
@@ -889,14 +971,15 @@ function setLatest(view, point) {
 
   syncHalo(view);
   for (const zoneId of view.zones.keys()) styleZone(view, zoneId);
-  renderCard(view);
-  if (view.device.id === state.selectedId) renderZoneRows(view);
+  renderPet(view);
+  if (view.device.id === state.selectedId) {
+    renderZoneRows(view);
+    renderCollar(view);
+  }
 }
 
-function addView(view, { prepend }) {
+function addView(view) {
   state.views.set(view.device.id, view);
-  if (prepend) ui.devices.prepend(view.card.root);
-  else ui.devices.append(view.card.root);
   styleSelection(view);
 }
 
@@ -907,14 +990,7 @@ function removeView(view) {
     if (layer) liveLayer.removeLayer(layer);
   }
   for (const { layer } of view.zones.values()) layer.remove();
-  view.card.root.remove();
   state.views.delete(view.device.id);
-}
-
-function renderDeviceList() {
-  const count = state.views.size;
-  ui.deviceCount.textContent = count > 0 ? String(count) : "";
-  ui.empty.hidden = count > 0 || !state.snapshotLoaded;
 }
 
 // Selection and camera ------------------------------------------------------------------
@@ -930,48 +1006,51 @@ function selectDevice(id, { focus }) {
     state.intervalsDirty = false;
     state.intervalsServerError = null;
     if (zoneEditor.isActive() && zoneEditor.deviceId !== id) zoneEditor.close();
-    if (state.mode === "history") historyExplorer.enter(view);
+    if (state.mode === "history") {
+      if (mapVisible()) historyExplorer.enter(view);
+      else setMode("live", { focus: false });
+    }
   }
-  renderInspector();
+  renderSelected();
   ensureConfig(view);
   if (focus && state.mode === "live") focusView(view);
 }
 
-/** Emphasise the selected device's card, trail and marker. */
+/** Emphasise the selected pet's trail and marker. */
 function styleSelection(view) {
   const selected = view.device.id === state.selectedId;
-  view.card.root.classList.toggle("device--selected", selected);
-  view.card.root.setAttribute("aria-pressed", String(selected));
   view.trail.setStyle({ opacity: selected ? 0.9 : 0.4, weight: selected ? 4 : 3 });
-  view.marker?.setRadius(selected ? 11 : 8);
-  if (selected) view.marker?.bringToFront();
+  syncPin(view);
 }
 
-/** Pick a device when none is selected (or the selected one is gone). */
+/** Pick a pet when none is selected (or the selected one is gone). */
 function ensureSelection() {
   if (state.selectedId && state.views.has(state.selectedId)) {
     for (const view of state.views.values()) styleSelection(view);
-    renderInspector();
+    renderSelected();
     return;
   }
   state.selectedId = null;
+  state.mapCardOpen = false;
   const views = [...state.views.values()];
   const choice = views.find((view) => view.latest) ?? views[0];
   if (choice) selectDevice(choice.device.id, { focus: false });
-  else renderInspector();
+  else renderSelected();
 }
 
-function focusView(view) {
-  if (!view) return false;
+/** Center the (visible) map on a pet, or on its safe zones before its first fix. */
+function focusView(view, options = {}) {
+  if (!view || !mapVisible()) return false;
   if (view.latest) {
     map.setView(
       [view.latest.latitude, view.latest.longitude],
-      Math.max(map.getZoom(), state.viewInitialized ? 15 : FIX_ZOOM),
+      Math.max(map.getZoom(), state.viewInitialized ? PET_ZOOM : FIX_ZOOM),
+      options,
     );
   } else if (view.zones.size > 0) {
     const bounds = L.latLngBounds([]);
     for (const { layer } of view.zones.values()) bounds.extend(layer.getBounds());
-    map.fitBounds(bounds, { padding: [40, 40], maxZoom: FIX_ZOOM });
+    map.fitBounds(bounds, { padding: [40, 40], maxZoom: FIX_ZOOM, ...options });
   } else {
     return false;
   }
@@ -984,16 +1063,78 @@ function setFollow(enabled) {
   ui.follow.checked = enabled;
 }
 
+/** Follow belongs to the map card: without it the camera stays where the user left it. */
+const isFollowed = (view) =>
+  state.follow &&
+  state.mapCardOpen &&
+  state.mode === "live" &&
+  view?.device.id === state.selectedId &&
+  !zoneEditor.isActive();
+
 ui.follow.addEventListener("change", () => {
   state.follow = ui.follow.checked;
   const view = selectedView();
-  if (state.follow && state.mode === "live" && view?.latest) {
-    map.panTo([view.latest.latitude, view.latest.longitude]);
-  }
+  if (isFollowed(view) && view.latest) map.panTo([view.latest.latitude, view.latest.longitude]);
 });
 
 // Dragging the map means the user wants to look elsewhere.
 map.on("dragstart", () => setFollow(false));
+
+// Selected pet over the map -----------------------------------------------------------------
+
+function renderMapCard() {
+  const view = selectedView();
+  const shown = view && state.mapCardOpen && state.mode === "live" && !zoneEditor.isActive();
+  mapCard.render(shown ? petModel(view) : null);
+}
+
+/** Select a pet from its marker or zone and slide its card up. */
+function openMapCard(deviceId) {
+  if (zoneEditor.isActive()) return;
+  state.mapCardOpen = true;
+  selectDevice(deviceId, { focus: false });
+}
+
+ui.mapPetClose.addEventListener("click", () => {
+  state.mapCardOpen = false;
+  renderMapCard();
+});
+
+/** "View on map": the live map, centered on the pet, with its card. */
+function showOnMap(deviceId) {
+  const view = state.views.get(deviceId);
+  if (!view) return;
+  closeOverlays();
+  if (state.mode === "history") setMode("live", { focus: false });
+  zoneEditor.close();
+  showView("map", { fit: !view.latest && view.zones.size === 0 });
+  state.mapCardOpen = true;
+  selectDevice(deviceId, { focus: true });
+  if (!view.latest) showToast(`${view.device.name} has no location yet: its collar has not reported a fix.`);
+}
+
+/** "History": the map in playback mode for this pet. */
+function showHistory(deviceId) {
+  if (!state.views.has(deviceId)) return;
+  closeOverlays();
+  showView("map", { fit: false });
+  selectDevice(deviceId, { focus: false });
+  setMode("history");
+}
+
+/** "View Map": the live map with community pets switched on. */
+function openCommunityMap() {
+  if (state.mode === "history") setMode("live", { focus: false });
+  state.mapCardOpen = false;
+  renderMapCard();
+  community.setEnabled(true);
+  showView("map");
+}
+
+ui.viewMap.addEventListener("click", openCommunityMap);
+ui.communityOpen.addEventListener("click", openCommunityMap);
+ui.emptyViewMap.addEventListener("click", openCommunityMap);
+ui.mapBack.addEventListener("click", () => showView("pets"));
 
 // Live / History map mode ----------------------------------------------------------------
 
@@ -1002,7 +1143,7 @@ function setMode(mode, { focus = true } = {}) {
   if (mode === "history") {
     const view = selectedView();
     if (!view) {
-      showToast("Select a device to explore its history.");
+      showToast("Add a pet to explore its history.");
       return;
     }
     zoneEditor.close();
@@ -1010,7 +1151,6 @@ function setMode(mode, { focus = true } = {}) {
     liveLayer.remove();
     community.setSuspended(true);
     historyExplorer.enter(view);
-    collapseSheet();
   } else {
     state.mode = "live";
     historyExplorer.exit();
@@ -1021,6 +1161,7 @@ function setMode(mode, { focus = true } = {}) {
     if (focus) focusView(selectedView());
   }
   renderModeSwitch();
+  renderMapCard();
 }
 
 function renderModeSwitch() {
@@ -1029,16 +1170,33 @@ function renderModeSwitch() {
   ui.viewHistory.setAttribute("aria-pressed", String(history));
   ui.viewHistory.disabled = !selectedView();
   ui.mapArea.dataset.mode = state.mode;
-  ui.follow.disabled = history;
+  renderHistoryPets();
   renderLiveChip();
+}
+
+/** The history card's pet picker, for owners with more than one pet. */
+function renderHistoryPets() {
+  const views = [...state.views.values()].sort((a, b) => byNewest(a.device, b.device));
+  const several = views.length > 1;
+  ui.historyPet.hidden = !several;
+  ui.historyDevice.hidden = several;
+  const current = [...ui.historyPet.options];
+  if (
+    current.length !== views.length ||
+    views.some(({ device }, i) => device.id !== current[i].value || device.name !== current[i].textContent)
+  ) {
+    ui.historyPet.replaceChildren(...views.map(({ device }) => h("option", { value: device.id }, device.name)));
+  }
+  ui.historyPet.value = state.selectedId ?? "";
 }
 
 ui.viewLive.addEventListener("click", () => setMode("live"));
 ui.viewHistory.addEventListener("click", () => setMode("history"));
+ui.historyPet.addEventListener("change", () => selectDevice(ui.historyPet.value, { focus: false }));
 
 /**
- * Devices for the map badge: your pets that are reported lost, or (when none
- * is) your pets on Live tracking.
+ * Pets for the map badge: yours that are reported lost, or (when none is)
+ * yours on Live tracking.
  */
 function chipViews() {
   const views = [...state.views.values()];
@@ -1066,41 +1224,204 @@ function renderLiveChip() {
 ui.liveChip.addEventListener("click", () => {
   const { views } = chipViews();
   if (views.length === 0) return;
-  // Cycle through the listed devices on repeated clicks.
+  // Cycle through the listed pets on repeated clicks.
   const index = views.findIndex((view) => view.device.id === state.selectedId);
   const next = views[(index + 1) % views.length];
-  selectDevice(next.device.id, { focus: true });
+  showOnMap(next.device.id);
 });
 
-// Inspector: selected device -------------------------------------------------------------
+// Nearby: the browser's own position --------------------------------------------------------
 
-function renderInspector() {
+const NEARBY_TEXT = {
+  off: "Enable your location to see which pets are nearby",
+  requesting: "Waiting for your location...",
+  active: "Nearby active",
+  unavailable: "Your location is not available right now. Still trying...",
+  denied: "Location is blocked for this site. Allow it in your browser settings, then try again.",
+};
+
+function renderNearbyBar() {
+  const status = nearby.status;
+  // Distances are to your own pets, so there is nothing to offer without any.
+  ui.nearbyBar.hidden = status === "unsupported" || state.views.size === 0;
+  ui.nearbyBar.dataset.state = status;
+  const text = NEARBY_TEXT[status] ?? "";
+  if (ui.nearbyText.textContent !== text) ui.nearbyText.textContent = text;
+  ui.nearbyBar.title = "Your location stays in this browser: it is never sent to the server.";
+  const idle = status === "off" || status === "denied";
+  ui.nearbyEnable.hidden = !idle;
+  ui.nearbyEnable.textContent = status === "denied" ? "Try again" : "Enable Nearby";
+  ui.nearbyDisable.hidden = idle;
+  ui.nearbyDisable.textContent = status === "requesting" ? "Cancel" : "Turn off";
+}
+
+/** Draw (or remove) "you are here". */
+function syncUserMarker() {
+  userLayer.clearLayers();
+  const position = nearby.position;
+  if (!position) return;
+  const latlng = [position.latitude, position.longitude];
+  if (position.accuracy_m > 15) {
+    L.circle(latlng, {
+      pane: "user",
+      radius: position.accuracy_m,
+      color: USER_COLOR,
+      weight: 1,
+      opacity: 0.4,
+      fillColor: USER_COLOR,
+      fillOpacity: 0.08,
+      interactive: false,
+    }).addTo(userLayer);
+  }
+  L.circleMarker(latlng, {
+    pane: "user",
+    radius: 8,
+    className: "user-dot",
+    color: "#ffffff",
+    weight: 3,
+    fillColor: USER_COLOR,
+    fillOpacity: 1,
+  })
+    .bindTooltip("You are here", { direction: "top", offset: [0, -8] })
+    .addTo(userLayer);
+}
+
+function onNearbyChange() {
+  const status = nearby.status;
+  renderNearbyBar();
+  syncUserMarker();
+  renderCommunitySummary();
+  for (const view of state.views.values()) renderPet(view);
+  ui.locateMe.setAttribute("aria-pressed", String(status === "active"));
+  ui.locateMe.setAttribute("aria-busy", String(status === "requesting"));
+  if (status === "denied" && (state.locatePending || state.sheetId !== null)) {
+    showToast(NEARBY_TEXT.denied, { tone: "warning" });
+  }
+  if (status === "denied" || status === "off") state.locatePending = false;
+  if (state.locatePending && nearby.position) centerOnUser();
+}
+
+function centerOnUser() {
+  state.locatePending = false;
+  if (!mapVisible()) return;
+  setFollow(false);
+  map.setView([nearby.position.latitude, nearby.position.longitude], Math.max(map.getZoom(), PET_ZOOM));
+  state.viewInitialized = true;
+}
+
+ui.nearbyEnable.addEventListener("click", () => nearby.enable());
+ui.nearbyDisable.addEventListener("click", () => nearby.disable());
+ui.locateMe.addEventListener("click", () => {
+  if (nearby.status === "unsupported") {
+    showToast("This browser cannot share its location.", { tone: "warning" });
+  } else if (nearby.position) {
+    centerOnUser();
+  } else {
+    state.locatePending = true;
+    nearby.enable();
+  }
+});
+
+/** "8 pets shared by other owners · 1 lost right now · 3 within 5 km of you" */
+function renderCommunitySummary() {
+  const { total, lost } = state.communityCounts;
+  const count = total >= COMMUNITY_LIMIT ? `${COMMUNITY_LIMIT}+` : String(total);
+  const parts = [
+    total === 0
+      ? "No pets are shared by other owners right now"
+      : `${count} ${total === 1 ? "pet" : "pets"} shared by other owners`,
+  ];
+  if (lost > 0) parts.push(`${lost} lost right now`);
+  const position = nearby.position;
+  if (position && total > 0) {
+    const close = community.countWithin(position.latitude, position.longitude, NEARBY_COMMUNITY_M);
+    parts.push(`${close} within ${fmt.formatDistance(NEARBY_COMMUNITY_M).replace(".00", "")} of you`);
+  }
+  ui.communitySummary.textContent = parts.join(" · ");
+  ui.viewMapBadge.hidden = total === 0;
+  ui.viewMapBadge.classList.toggle("map-badge--lost", lost > 0);
+  ui.viewMapBadge.textContent = lost > 0 ? `${lost} lost` : count;
+  ui.viewMapBadge.title = parts.join(" · ");
+}
+
+// Pet detail sheet -------------------------------------------------------------------------
+
+let sheetReturnFocus = null;
+
+function openSheet(deviceId) {
+  const view = state.views.get(deviceId);
+  if (!view) return;
+  closeAccountPanel({ restoreFocus: false });
+  // Reopening for another pet keeps the element that opened the first one.
+  if (state.sheetId === null) sheetReturnFocus = document.activeElement;
+  state.sheetId = deviceId;
+  selectDevice(deviceId, { focus: false });
+  ui.sheet.hidden = false;
+  ui.sheetBody.scrollTop = 0;
+  syncInert();
+  ui.sheetClose.focus({ preventScroll: true });
+}
+
+function closeSheet({ restoreFocus = true } = {}) {
+  if (state.sheetId === null) return;
+  state.sheetId = null;
+  ui.sheet.hidden = true;
+  syncInert();
+  const target = sheetReturnFocus;
+  sheetReturnFocus = null;
+  if (restoreFocus && target?.isConnected) target.focus({ preventScroll: true });
+}
+
+ui.sheetClose.addEventListener("click", () => closeSheet());
+ui.sheetBackdrop.addEventListener("click", () => closeSheet());
+
+/** Refresh everything that shows the selected pet: the map toolbar and card, and the sheet. */
+function renderSelected() {
   const view = selectedView();
-  ui.inspector.hidden = !view;
   renderModeSwitch();
+  renderMapCard();
   if (!view) {
+    closeSheet({ restoreFocus: false });
     state.zoneRows.clear();
     state.zoneRowsDeviceId = null;
     ui.zoneList.replaceChildren();
     return;
   }
-  ui.inspectorColor.style.background = view.color;
-  ui.inspectorName.textContent = view.device.name;
-  ui.inspectorHardware.textContent = view.device.hardware_id;
-  renderInspectorMeta(view);
+  if (view.device.id === state.sheetId) sheetSummary.render(petModel(view), nearby.status);
   renderLostControl(view);
-  renderModeControl(view);
+  renderPowerControl(view);
   renderSharing(view);
   renderIntervals(view);
   renderZoneRows(view);
+  renderCollar(view);
 }
 
-function renderInspectorMeta(view) {
-  const parts = [];
-  if (view.device.created_at) parts.push(`Added ${fmt.formatTime(view.device.created_at).slice(0, 10)}`);
-  if (view.device.has_token === true) parts.push("Token provisioned");
-  else if (view.device.has_token === false) parts.push("No token: rotate to issue one");
-  ui.inspectorMeta.textContent = parts.join(" · ");
+/** The collar linked to the pet, and the details of its latest fix. */
+function renderCollar(view) {
+  const { device, latest } = view;
+  const facts = [["Hardware ID", h("code", {}, device.hardware_id)]];
+  if (typeof device.has_token === "boolean") {
+    facts.push([
+      "Collar status",
+      h(
+        "span",
+        { className: `collar-state collar-state--${device.has_token ? "paired" : "unpaired"}` },
+        device.has_token ? "Paired" : "No token",
+      ),
+    ]);
+  }
+  if (device.created_at) facts.push(["Added", fmt.formatTime(device.created_at).slice(0, 10)]);
+  if (latest) {
+    facts.push(
+      ["Latest fix", fmt.formatTime(latest.recorded_at)],
+      ["Coordinates", fmt.formatCoordinates(latest)],
+      ["Accuracy", fmt.formatAccuracy(latest)],
+      ["Speed", fmt.formatSpeed(latest)],
+    );
+  }
+  ui.collarFacts.replaceChildren(
+    ...facts.map(([label, value]) => h("div", {}, h("dt", {}, label), h("dd", {}, value))),
+  );
 }
 
 /** Fetch the tracking config of devices listed without one. */
@@ -1140,12 +1461,11 @@ function applyConfig(config) {
   }
   const previousMode = current?.tracking_mode;
   view.device = { ...view.device, config };
-  renderCard(view);
+  renderPet(view);
   syncHalo(view);
   renderLiveChip();
-  if (view.marker?.isPopupOpen()) view.marker.getPopup().update();
   if (view.device.id === state.selectedId) {
-    renderModeControl(view);
+    renderPowerControl(view);
     renderSharing(view);
     renderIntervals(view);
   }
@@ -1153,81 +1473,112 @@ function applyConfig(config) {
 }
 
 function announceMode(view, config) {
-  const mode = TRACKING_MODES[config.tracking_mode];
-  if (!mode) return;
-  const interval = fmt.formatInterval(config[mode.intervalKey]);
+  if (state.quietModes.has(view.device.id)) return;
   const name = view.device.name;
-  if (config.tracking_mode === "live" && isLostView(view)) {
-    showToast(`${name} is reported lost: its collar now reports every ${interval}.`, { tone: "live" });
-  } else if (config.tracking_mode === "live") {
-    showToast(
-      `${name} is on Live tracking: it reports every ${interval}. Live is private: it does not report ${name} lost or share its location.`,
-      { tone: "live" },
-    );
-  } else if (config.tracking_mode === "eco") {
-    showToast(`${name} switched to Eco mode (every ${interval}) to save battery.`, { tone: "success" });
-  } else {
-    showToast(`${name} is back to Normal tracking (every ${interval}).`, { tone: "success" });
+  switch (config.tracking_mode) {
+    case "eco":
+      return showToast(
+        `Power Saving Mode is on for ${name}: its collar checks in every ${fmt.formatInterval(config.eco_interval_s)}.`,
+        { tone: "success" },
+      );
+    case "live": {
+      const every = fmt.formatInterval(config.live_interval_s);
+      return showToast(
+        isLostView(view)
+          ? `${name} is reported lost: its collar will report every ${every}.`
+          : `${name} is on Live tracking (every ${every}). This is private: it does not report ${name} lost or share its location.`,
+        { tone: "live" },
+      );
+    }
+    default:
+      return showToast(
+        `Power Saving Mode is off for ${name}: its collar checks in every ${fmt.formatInterval(config.normal_interval_s)}.`,
+      );
   }
 }
 
-function renderModeControl(view) {
+// Power Saving Mode ------------------------------------------------------------------------
+//
+// A single switch over the API's tracking modes: on is `eco`, off is
+// `normal`. `live` belongs to lost reports (or was set outside this app).
+
+function powerHelp(view, pending) {
   const config = view.device.config;
-  const mode = config?.tracking_mode ?? null;
+  if (!config) return "Collar settings are not available yet.";
+  if (isLostView(view)) return "Paused while Lost Mode (Live tracking) is active.";
+  if (pending) return "Saving...";
+  switch (config.tracking_mode) {
+    case "eco":
+      return `Checks in every ${fmt.formatInterval(config.eco_interval_s)} for longer battery life (recommended).`;
+    case "live":
+      return `The collar is on Live tracking (every ${fmt.formatInterval(config.live_interval_s)}). Turn this on to save battery.`;
+    default:
+      return `Off: checks in every ${fmt.formatInterval(config.normal_interval_s)} and uses more battery.`;
+  }
+}
+
+function renderPowerControl(view) {
   const pending = state.pendingMode?.deviceId === view.device.id ? state.pendingMode.mode : null;
-  const shown = pending ?? mode;
-  for (const button of ui.modeButtons) {
-    const buttonMode = button.dataset.mode;
-    button.setAttribute("aria-pressed", String(shown === buttonMode));
-    button.classList.toggle("is-pending", pending === buttonMode);
-  }
-  ui.modeControl.dataset.mode = shown ?? "";
-  ui.modeControl.setAttribute("aria-busy", String(Boolean(pending)));
+  const paused = isLostView(view);
+  ui.powerSaving.checked = (pending ?? trackingMode(view)) === "eco";
+  // Not disabled while saving, which would drop keyboard focus.
+  ui.powerSaving.disabled = !view.device.config || paused;
+  ui.powerSaving.setAttribute("aria-busy", String(pending !== null));
+  ui.powerSaving.closest(".toggle-row").classList.toggle("is-paused", paused);
+  const help = powerHelp(view, pending !== null);
+  if (ui.powerHelp.textContent !== help) ui.powerHelp.textContent = help;
+}
 
-  // Cadence only: being reported lost is shown by the Lost pet control.
-  const live = mode === "live";
-  ui.liveBanner.hidden = !live;
-  if (live) {
-    ui.liveBannerText.textContent = `Reporting every ${fmt.formatInterval(config.live_interval_s)} · private, does not report ${view.device.name} lost`;
-  }
-
-  if (!config) {
-    ui.modeStatus.textContent = "Tracking configuration not available yet.";
+async function setPowerSaving(on) {
+  const view = selectedView();
+  if (!view) return;
+  const mode = on ? "eco" : "normal";
+  if (state.pendingMode || isLostView(view) || trackingMode(view) === mode) {
+    renderPowerControl(view);
     return;
   }
-  const interval = config[TRACKING_MODES[mode]?.intervalKey];
-  ui.modeStatus.replaceChildren(
-    h("span", { className: "version-pill", title: "Configuration version" }, `v${config.config_version ?? "?"}`),
-    h("span", {}, `${fmt.formatInterval(interval)} interval`),
-    h("span", { className: "mode-status__hint" }, pending ? "Applying..." : "Collar applies it at its next check-in"),
-  );
-}
-
-async function setTrackingMode(mode) {
-  const view = selectedView();
-  if (!view || state.pendingMode || !TRACKING_MODES[mode]) return;
-  if (trackingMode(view) === mode) return;
   const deviceId = view.device.id;
+  const generation = state.sessionGeneration;
   state.pendingMode = { deviceId, mode };
-  renderModeControl(view);
+  renderPowerControl(view);
   try {
     const config = await api.patchConfig(deviceId, { tracking_mode: mode });
+    if (generation !== state.sessionGeneration) return;
     applyConfig(withDeviceId(config, deviceId));
   } catch (error) {
-    showToast(`Could not switch ${view.device.name} to ${TRACKING_MODES[mode].label}: ${error.message}`, {
+    if (generation !== state.sessionGeneration) return;
+    showToast(`Could not turn Power Saving Mode ${on ? "on" : "off"} for ${view.device.name}: ${error.message}`, {
       tone: "danger",
     });
   } finally {
-    state.pendingMode = null;
-    const current = state.views.get(deviceId);
-    if (current && deviceId === state.selectedId) renderModeControl(current);
+    if (generation === state.sessionGeneration) {
+      state.pendingMode = null;
+      const current = selectedView();
+      if (current) renderPowerControl(current);
+    }
   }
 }
 
-ui.modeControl.addEventListener("click", (event) => {
-  const button = event.target.closest("[data-mode]");
-  if (button) setTrackingMode(button.dataset.mode);
-});
+ui.powerSaving.addEventListener("change", () => setPowerSaving(ui.powerSaving.checked));
+
+/**
+ * Turn Power Saving on as part of another action (adding or finding a pet),
+ * without its own toast. Resolves with null, or the error: the action itself
+ * has already succeeded.
+ */
+async function restorePowerSaving(deviceId) {
+  const generation = state.sessionGeneration;
+  state.quietModes.add(deviceId);
+  try {
+    const config = await api.patchConfig(deviceId, { tracking_mode: "eco" });
+    if (generation === state.sessionGeneration) applyConfig(withDeviceId(config, deviceId));
+    return null;
+  } catch (error) {
+    return error;
+  } finally {
+    state.quietModes.delete(deviceId);
+  }
+}
 
 // Community map sharing -------------------------------------------------------------------
 
@@ -1311,7 +1662,7 @@ async function setSharing(patch) {
 
 ui.sharingControl.addEventListener("click", (event) => {
   const button = event.target.closest("[data-visibility]");
-  if (button && SHARING_LABELS[button.dataset.visibility]) setSharing({ map_visibility: button.dataset.visibility });
+  if (button && SHARING_VALUES.has(button.dataset.visibility)) setSharing({ map_visibility: button.dataset.visibility });
 });
 ui.approximateToggle.addEventListener("change", () => {
   const view = selectedView();
@@ -1321,68 +1672,56 @@ ui.approximateToggle.addEventListener("change", () => {
   setSharing({ approximate_location: desired });
 });
 
-// Lost pet report ---------------------------------------------------------------------------
+// Lost Mode ---------------------------------------------------------------------------------
 //
-// Reporting a pet lost is its own action, separate from the Live tracking
-// mode: the server shares the pet's exact location on the community map
-// (unless sharing is Private) until the report expires or the pet is marked
-// as found, and switches the collar to Live cadence.
-
-/** Time left, rounded to the minute: "23 h 59 min", "45 min". */
-function formatRemaining(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return "a moment";
-  if (ms < 60_000) return "less than a minute";
-  return fmt.formatDuration(Math.round(ms / 60_000) * 60_000);
-}
+// Reporting a pet lost is its own action: the server shares the pet's exact
+// location on the community map (unless sharing is Private) until the report
+// expires or the pet is marked as found, and switches the collar to Live
+// tracking. Marking it as found also puts Power Saving back on.
 
 /** Local date and time without seconds: "2026-12-18 14:05". */
 const formatClock = (iso) => fmt.formatTime(iso).slice(0, 16);
 
-/** "Expires in 23 h 59 min (2026-12-18 14:05)" or "Expired 2 h ago". */
-function lostSummary(device) {
+function lostDetail(device, status) {
+  const isPrivate = device.map_visibility === "private";
   const expires = device.lost_expires_at;
-  if (!expires) return isActivelyLost(device) ? "Reported lost" : "—";
-  return isActivelyLost(device)
-    ? `Expires in ${formatRemaining(Date.parse(expires) - Date.now())} (${formatClock(expires)})`
-    : `Expired ${fmt.formatAgo(expires)}`;
+  if (status === "active") {
+    const left = expires
+      ? `${formatRemaining(Date.parse(expires) - Date.now())} left (until ${formatClock(expires)}). `
+      : "";
+    return `${left}${
+      isPrivate ? "Sharing is Private: not shown on the community map." : "Exact location shown on the community map."
+    }`;
+  }
+  if (status === "expired") {
+    return `The report expired ${fmt.formatAgo(expires)}. ${device.name} is no longer shown as lost on the community map.`;
+  }
+  return isPrivate
+    ? `Sharing is Private: other users will not see ${device.name}, only its collar switches to Live tracking.`
+    : `A report lasts 24 hours, or until you mark ${device.name} as found.`;
 }
 
 function renderLostControl(view) {
   const device = view.device;
-  const name = device.name;
   const status = lostState(device);
   const pending = state.pendingLost?.deviceId === device.id ? state.pendingLost.action : null;
-  const isPrivate = device.map_visibility === "private";
 
   ui.lostControl.dataset.state = status;
   ui.lostControl.setAttribute("aria-busy", String(Boolean(pending)));
-  ui.inspector.classList.toggle("inspector--lost", status === "active");
-
   ui.lostTitle.hidden = status === "idle";
-  if (status === "active") {
-    ui.lostTitle.textContent = "Reported lost";
-    ui.lostDetail.textContent = `${lostSummary(device)} · ${
-      isPrivate ? "Private: not shown on the community map" : "Exact location shown on the community map"
-    }`;
-  } else if (status === "expired") {
-    ui.lostTitle.textContent = "Lost report expired";
-    ui.lostDetail.textContent = `${lostSummary(device)}. ${name} is no longer shown as lost on the community map.`;
-  } else {
-    ui.lostTitle.textContent = "";
-    ui.lostDetail.textContent = isPrivate
-      ? `Missing? Report ${name} lost to switch its collar to Live tracking. Sharing is Private, so other users will not see it.`
-      : `Missing? Report ${name} lost to show its exact location to other users on the community map for 24 h.`;
-  }
+  ui.lostTitle.textContent =
+    status === "active" ? "LOST · Live Tracking" : status === "expired" ? "Lost report expired" : "";
+  ui.lostDetail.textContent = lostDetail(device, status);
 
   ui.lostReport.hidden = status === "active";
   ui.lostReport.disabled = Boolean(pending);
   ui.lostReport.replaceChildren(
-    icon("siren", { size: 14 }),
-    pending === "report" ? "Reporting..." : status === "expired" ? "Report Lost again" : "Report Lost",
+    icon("siren", { size: 18 }),
+    pending === "report" ? "Reporting..." : status === "expired" ? "Report Lost again" : "Report Lost (Start Live)",
   );
   ui.lostFound.hidden = status === "idle";
   ui.lostFound.disabled = Boolean(pending);
-  ui.lostFound.replaceChildren(icon("check", { size: 14 }), pending === "found" ? "Saving..." : "Mark as Found");
+  ui.lostFound.replaceChildren(icon("check", { size: 18 }), pending === "found" ? "Saving..." : "Mark as Found");
 }
 
 function lostConfirmation(view) {
@@ -1400,25 +1739,25 @@ function lostConfirmation(view) {
   return `For the next 24 hours, other users will see ${name}'s exact location on the community map so they can help find it. ${cadence} You can mark ${name} as found at any time.`;
 }
 
-/** Re-render a device whose lost report changed (or was changed by a request). */
+/** Re-render a pet whose lost report changed (or was changed by a request). */
 function renderLostChange(deviceId) {
   const view = state.views.get(deviceId);
   if (!view) return;
   view.lostShown = isLostView(view);
-  renderCard(view);
+  renderPet(view);
   syncHalo(view);
+  syncPin(view);
   renderLiveChip();
-  if (view.marker?.isPopupOpen()) view.marker.getPopup().update();
   if (deviceId === state.selectedId) {
     renderLostControl(view);
+    renderPowerControl(view);
     renderSharing(view);
   }
 }
 
-async function reportLost() {
-  const view = selectedView();
+async function reportLost(deviceId) {
+  const view = state.views.get(deviceId);
   if (!view || state.pendingLost) return;
-  const deviceId = view.device.id;
   const name = view.device.name;
   const again = lostState(view.device) === "expired";
   const confirmed = await confirmAction({
@@ -1429,6 +1768,7 @@ async function reportLost() {
   if (!confirmed || state.pendingLost || !state.views.has(deviceId)) return;
   const generation = state.sessionGeneration;
   state.pendingLost = { deviceId, action: "report" };
+  state.quietModes.add(deviceId);
   renderLostChange(deviceId);
   try {
     const updated = await api.markLost(deviceId);
@@ -1448,56 +1788,72 @@ async function reportLost() {
   } finally {
     if (generation === state.sessionGeneration) {
       state.pendingLost = null;
+      state.quietModes.delete(deviceId);
       renderLostChange(deviceId);
     }
   }
 }
 
-async function markFound() {
-  const view = selectedView();
+async function markFound(deviceId) {
+  const view = state.views.get(deviceId);
   if (!view || state.pendingLost) return;
-  const deviceId = view.device.id;
   const name = view.device.name;
-  const wasLive = isLiveCadence(view);
   const generation = state.sessionGeneration;
   state.pendingLost = { deviceId, action: "found" };
+  // The server first goes back to its default cadence; only the result matters.
+  state.quietModes.add(deviceId);
   renderLostChange(deviceId);
   try {
     const updated = await api.clearLost(deviceId);
     if (generation !== state.sessionGeneration) return;
     onDeviceUpdated(updated);
-    const backToNormal = wasLive && trackingMode(state.views.get(deviceId)) === "normal";
-    showToast(
-      `${name} is marked as found and no longer shown as lost.${backToNormal ? " Tracking is back to Normal." : ""}`,
-      { tone: "success" },
-    );
+    const powerError = await restorePowerSaving(deviceId);
+    if (generation !== state.sessionGeneration) return;
+    if (powerError) {
+      showToast(`${name} is marked as found, but Power Saving Mode could not be turned on: ${powerError.message}`, {
+        tone: "warning",
+      });
+    } else {
+      showToast(`${name} is marked as found. Power Saving Mode is back on.`, { tone: "success" });
+    }
   } catch (error) {
     if (generation !== state.sessionGeneration) return;
     showToast(`Could not mark ${name} as found: ${error.message}`, { tone: "danger" });
   } finally {
     if (generation === state.sessionGeneration) {
       state.pendingLost = null;
+      state.quietModes.delete(deviceId);
       renderLostChange(deviceId);
     }
   }
 }
 
-ui.lostReport.addEventListener("click", reportLost);
-ui.lostFound.addEventListener("click", markFound);
+ui.lostReport.addEventListener("click", () => {
+  if (state.sheetId !== null) reportLost(state.sheetId);
+});
+ui.lostFound.addEventListener("click", () => {
+  if (state.sheetId !== null) markFound(state.sheetId);
+});
 
 /**
- * Lost reports expire on the server's clock without any event: re-render the
- * pets whose report just expired, and the selected pet's countdown.
+ * Lost reports expire on the server's clock without any event, and ages,
+ * countdowns and connection states change with time alone: refresh them all.
  */
-function refreshLostStates() {
+function refreshTimes() {
   for (const view of state.views.values()) {
     if (isLostView(view) !== view.lostShown) renderLostChange(view.device.id);
+    else renderPet(view);
   }
   const view = selectedView();
   if (view) renderLostControl(view);
 }
 
 // Advanced intervals ------------------------------------------------------------------------
+//
+// Only the Live and Power Saving intervals are shown. The API has a third one
+// between them, which `intervalsPatch` moves when its rules require it.
+
+const INTERVAL_FIELDS = [LIVE_INTERVAL, SAVING_INTERVAL];
 
 function readIntervals() {
   const values = {};
@@ -1508,22 +1864,23 @@ function readIntervals() {
     const value = Number(raw);
     let message = null;
     if (raw === "" || !Number.isInteger(value)) {
-      message = `${field.label} interval must be a whole number of seconds.`;
+      message = `The ${field.label} interval must be a whole number of seconds.`;
     } else if (value < field.min || value > field.max) {
-      message = `${field.label} interval must be between ${field.min} and ${field.max} s.`;
+      message = `The ${field.label} interval must be between ${field.min} and ${field.max} s.`;
     }
     if (message) input.setAttribute("aria-invalid", "true");
     else input.removeAttribute("aria-invalid");
     error ??= message;
     values[field.key] = value;
   }
-  if (!error && values.live_interval_s > values.normal_interval_s) {
-    error = "The Live interval cannot be longer than the Normal interval.";
-  } else if (!error && values.normal_interval_s > values.eco_interval_s) {
-    error = "The Normal interval cannot be longer than the Eco interval.";
-  }
   return { values, error };
 }
+
+/** The config changes the form stands for right now; empty when there are none. */
+const pendingIntervals = (config, values) =>
+  INTERVAL_FIELDS.some((field) => values[field.key] !== config[field.key])
+    ? intervalsPatch(config, values.live_interval_s, values.eco_interval_s)
+    : {};
 
 function renderIntervals(view) {
   const config = view?.device.config;
@@ -1544,11 +1901,11 @@ function updateIntervalsValidity() {
     return;
   }
   const { values, error } = readIntervals();
-  const changed = INTERVAL_FIELDS.some((field) => values[field.key] !== config[field.key]);
+  const changed = !error && Object.keys(pendingIntervals(config, values)).length > 0;
   const message = error ?? state.intervalsServerError;
   ui.intervalsError.textContent = message ?? "";
   ui.intervalsError.hidden = !message;
-  ui.intervalsSave.disabled = Boolean(error) || !changed || state.intervalsSaving;
+  ui.intervalsSave.disabled = !changed || state.intervalsSaving;
   ui.intervalsSave.textContent = state.intervalsSaving ? "Saving..." : "Save intervals";
   ui.intervalsReset.hidden = !state.intervalsDirty;
 }
@@ -1574,30 +1931,33 @@ ui.intervalsForm.addEventListener("submit", async (event) => {
   if (!config || state.intervalsSaving) return;
   const { values, error } = readIntervals();
   if (error) return;
-  const patch = {};
-  for (const field of INTERVAL_FIELDS) {
-    if (values[field.key] !== config[field.key]) patch[field.key] = values[field.key];
-  }
+  const patch = pendingIntervals(config, values);
   if (Object.keys(patch).length === 0) return;
 
   const deviceId = view.device.id;
+  const generation = state.sessionGeneration;
   state.intervalsSaving = true;
   state.intervalsServerError = null;
   renderIntervals(view);
   try {
     const updated = await api.patchConfig(deviceId, patch);
-    state.intervalsDirty = false;
+    if (generation !== state.sessionGeneration) return;
+    if (deviceId === state.selectedId) state.intervalsDirty = false;
     applyConfig(withDeviceId(updated, deviceId));
-    showToast(`Intervals saved for ${view.device.name} (v${updated?.config_version ?? "?"}).`, { tone: "success" });
+    showToast(`Intervals saved for ${view.device.name}.`, { tone: "success" });
   } catch (saveError) {
-    state.intervalsServerError = saveError.message;
+    if (generation !== state.sessionGeneration) return;
+    if (deviceId === state.selectedId) state.intervalsServerError = saveError.message;
+    else showToast(`Could not save the intervals for ${view.device.name}: ${saveError.message}`, { tone: "danger" });
   } finally {
-    state.intervalsSaving = false;
-    if (deviceId === state.selectedId) renderIntervals(selectedView());
+    if (generation === state.sessionGeneration) {
+      state.intervalsSaving = false;
+      renderIntervals(selectedView());
+    }
   }
 });
 
-// Inspector: safe zone list ------------------------------------------------------------------
+// Safe zone list -----------------------------------------------------------------------------
 
 function iconButton(name, label, onClick, { danger = false } = {}) {
   return h(
@@ -1720,9 +2080,17 @@ function renderZoneRows(view) {
 function focusZone(view, zoneId) {
   const entry = view.zones.get(zoneId);
   if (!entry) return;
-  setFollow(false);
+  openZoneMap();
   map.fitBounds(entry.layer.getBounds(), { padding: [60, 60], maxZoom: FIX_ZOOM });
-  collapseSheet();
+  state.viewInitialized = true;
+}
+
+/** Leave the sheet for the live map, which safe zones are drawn on. */
+function openZoneMap() {
+  closeOverlays();
+  if (state.mode === "history") setMode("live", { focus: false });
+  showView("map", { fit: false });
+  setFollow(false);
 }
 
 function suggestZoneName(view) {
@@ -1735,8 +2103,10 @@ function suggestZoneName(view) {
 function startZoneDraw() {
   const view = selectedView();
   if (!view) return;
-  if (state.mode === "history") setMode("live", { focus: false });
-  setFollow(false);
+  openZoneMap();
+  // Start around the pet, or wherever the map would open without a location.
+  // Not animated: the editor then moves this view clear of its card.
+  if (!focusView(view, { animate: false }) && !state.viewInitialized) fitInitialView();
   zoneEditor.open({
     mode: "create",
     deviceId: view.device.id,
@@ -1744,14 +2114,12 @@ function startZoneDraw() {
     color: view.color,
     suggestedName: suggestZoneName(view),
   });
-  collapseSheet();
 }
 
 function editZone(view, zoneId) {
   const entry = view.zones.get(zoneId);
   if (!entry) return;
-  if (state.mode === "history") setMode("live", { focus: false });
-  setFollow(false);
+  openZoneMap();
   zoneEditor.open({
     mode: "edit",
     deviceId: view.device.id,
@@ -1759,7 +2127,7 @@ function editZone(view, zoneId) {
     color: view.color,
     zone: entry.zone,
   });
-  collapseSheet();
+  state.viewInitialized = true;
 }
 
 /** Persist the editor's zone; errors propagate to the editor card. */
@@ -1783,6 +2151,9 @@ function onZoneEditorChange(session, closed) {
   const view = target ? state.views.get(target.deviceId) : null;
   if (view && target.zoneId) styleZone(view, target.zoneId);
   if (view) renderZoneRows(view);
+  // Back to the pet the zone belongs to, one tap away from its details.
+  if (!session && view) state.mapCardOpen = true;
+  renderMapCard();
 }
 
 async function toggleZone(view, zoneId) {
@@ -1833,7 +2204,7 @@ async function deleteZone(view, zoneId) {
 
 ui.addZone.addEventListener("click", startZoneDraw);
 
-// Device management ----------------------------------------------------------------------------
+// Adding and removing pets ------------------------------------------------------------------------
 
 function setFormError(message) {
   ui.deviceFormError.textContent = message ?? "";
@@ -1845,18 +2216,19 @@ function setInvalid(input, invalid) {
   else input.removeAttribute("aria-invalid");
 }
 
-function openDeviceDialog() {
+function openAddPetDialog() {
   ui.deviceForm.reset();
   setFormError(null);
   ui.deviceName.removeAttribute("aria-invalid");
   ui.deviceHardware.removeAttribute("aria-invalid");
   ui.deviceSubmit.disabled = false;
-  ui.deviceSubmit.textContent = "Create device";
+  ui.deviceSubmit.textContent = "Add Pet";
   ui.deviceDialog.showModal();
   ui.deviceName.focus();
 }
 
-ui.addDevice.addEventListener("click", openDeviceDialog);
+ui.addPet.addEventListener("click", openAddPetDialog);
+ui.emptyAddPet.addEventListener("click", openAddPetDialog);
 ui.generateHardware.addEventListener("click", () => {
   ui.deviceHardware.value = `collar-${randomHex(3)}`;
   ui.deviceHardware.removeAttribute("aria-invalid");
@@ -1869,13 +2241,13 @@ ui.deviceForm.addEventListener("submit", async (event) => {
   setInvalid(ui.deviceName, !name);
   setInvalid(ui.deviceHardware, !hardwareId);
   if (!name || !hardwareId) {
-    setFormError(!name ? "Enter the pet's name." : "Enter a hardware ID, or generate one.");
+    setFormError(!name ? "Enter the pet's name." : "Enter the ID of the associated collar, or generate one.");
     (!name ? ui.deviceName : ui.deviceHardware).focus();
     return;
   }
   setFormError(null);
   ui.deviceSubmit.disabled = true;
-  ui.deviceSubmit.textContent = "Creating...";
+  ui.deviceSubmit.textContent = "Adding...";
   try {
     const created = await api.createDevice(name, hardwareId);
     const token = created?.device_token;
@@ -1883,26 +2255,33 @@ ui.deviceForm.addEventListener("submit", async (event) => {
     ui.deviceDialog.close();
     if (device.id) {
       onDeviceCreated(device);
-      if (state.mode === "history") setMode("live", { focus: false });
-      selectDevice(device.id, { focus: true });
+      petsView.reveal(device.id);
+      // New pets start in Power Saving. The pet exists either way, so the
+      // token is shown right away and a failure is only reported.
+      restorePowerSaving(device.id).then((powerError) => {
+        if (!powerError || !state.views.has(device.id)) return;
+        showToast(
+          `Power Saving Mode could not be turned on for ${name}: ${powerError.message}. You can turn it on from its details.`,
+          { tone: "warning" },
+        );
+      });
     }
     showTokenDialog({
-      title: "Device created",
-      lead: `${name} is registered. Provision the collar with this token, or run the simulator with it.`,
+      lead: `${name} was added. Pair its collar with this token, or run the simulator with it.`,
       deviceId: device.id,
       token,
     });
   } catch (error) {
     if (error.status === 409) {
       ui.deviceHardware.setAttribute("aria-invalid", "true");
-      setFormError(error.message || "This hardware ID is already registered.");
+      setFormError("This collar ID is already registered. Check it, or generate a new one.");
       ui.deviceHardware.focus();
     } else {
-      setFormError(error.status === 400 ? error.message : `Could not create the device: ${error.message}`);
+      setFormError(error.status === 400 ? error.message : `Could not add the pet: ${error.message}`);
     }
   } finally {
     ui.deviceSubmit.disabled = false;
-    ui.deviceSubmit.textContent = "Create device";
+    ui.deviceSubmit.textContent = "Add Pet";
   }
 });
 
@@ -1913,7 +2292,7 @@ function shellArg(value) {
 }
 
 /**
- * The simulator drives an existing device as its owner, so it needs a session
+ * The simulator drives an existing collar as its owner, so it needs a session
  * of that owner. Never echo a session token: the shell expands the variable.
  */
 function simulatorCommand(deviceId, token) {
@@ -1952,8 +2331,7 @@ function resetCopyButton(button, label) {
   button.classList.remove("is-copied");
 }
 
-function showTokenDialog({ title, lead, deviceId, token }) {
-  ui.tokenTitle.textContent = title;
+function showTokenDialog({ lead, deviceId, token }) {
   ui.tokenLead.textContent = lead;
   const hasToken = typeof token === "string" && token.length > 0;
   ui.tokenValue.value = hasToken ? token : "The server did not return a token.";
@@ -2001,8 +2379,8 @@ ui.rotateToken.addEventListener("click", async () => {
   const deviceId = view.device.id;
   const name = view.device.name;
   const confirmed = await confirmAction({
-    title: `Rotate the token for ${name}?`,
-    message: "The current token stops working immediately. The collar must be re-provisioned with the new token.",
+    title: `Rotate the collar token for ${name}?`,
+    message: "The current token stops working immediately. The collar must be paired again with the new one.",
     confirmLabel: "Rotate token",
     tone: "primary",
   });
@@ -2013,11 +2391,10 @@ ui.rotateToken.addEventListener("click", async () => {
     const current = state.views.get(deviceId);
     if (current) {
       current.device = { ...current.device, has_token: true };
-      if (deviceId === state.selectedId) renderInspectorMeta(current);
+      if (deviceId === state.selectedId) renderCollar(current);
     }
     showTokenDialog({
-      title: "New device token",
-      lead: `The previous token for ${name} no longer works.`,
+      lead: `The previous token for ${name}'s collar no longer works. Pair it again with this one.`,
       deviceId: result?.device_id ?? deviceId,
       token: result?.device_token,
     });
@@ -2028,27 +2405,27 @@ ui.rotateToken.addEventListener("click", async () => {
   }
 });
 
-ui.deleteDevice.addEventListener("click", async () => {
+ui.removePet.addEventListener("click", async () => {
   const view = selectedView();
   if (!view) return;
   const deviceId = view.device.id;
   const name = view.device.name;
   const confirmed = await confirmAction({
-    title: `Delete ${name}?`,
-    message: `This removes ${name} with its safe zones, location history and alerts, and its token stops working. This cannot be undone.`,
-    confirmLabel: "Delete device",
+    title: `Remove ${name}?`,
+    message: `This removes ${name} with its safe zones, location history and alerts, and its collar token stops working. This cannot be undone.`,
+    confirmLabel: "Remove Pet",
   });
   if (!confirmed) return;
-  ui.deleteDevice.disabled = true;
+  ui.removePet.disabled = true;
   try {
     await api.deleteDevice(deviceId);
     onDeviceDeleted(deviceId);
-    showToast(`${name} deleted.`);
+    showToast(`${name} was removed.`);
   } catch (error) {
     if (error.status === 404) onDeviceDeleted(deviceId);
-    else showToast(`Could not delete ${name}: ${error.message}`, { tone: "danger" });
+    else showToast(`Could not remove ${name}: ${error.message}`, { tone: "danger" });
   } finally {
-    ui.deleteDevice.disabled = false;
+    ui.removePet.disabled = false;
   }
 });
 
@@ -2131,67 +2508,82 @@ function renderAlerts() {
   renderUnread();
 }
 
-function renderUnread() {
+/** The unread count as shown on badges, or "" when everything is acknowledged. */
+function unreadLabel() {
   const unread = state.alerts.filter((alert) => !alert.acknowledged_at).length;
-  const label = unread > 99 ? "99+" : String(unread);
-  ui.alertsUnread.textContent = label;
-  ui.alertsUnread.hidden = unread === 0;
-  ui.alertsUnread.setAttribute("aria-label", `${unread} unacknowledged`);
-  ui.ackAll.hidden = unread < 2;
-  ui.sheetBadge.textContent = label;
-  ui.sheetBadge.hidden = unread === 0;
-  document.title = unread > 0 ? `(${label}) ${APP_TITLE}` : APP_TITLE;
+  return unread === 0 ? "" : unread > 99 ? "99+" : String(unread);
+}
+
+function renderUnread() {
+  const label = unreadLabel();
+  for (const badge of [ui.alertsUnread, ...ui.unreadBadges]) {
+    badge.textContent = label;
+    badge.hidden = label === "";
+    badge.setAttribute("aria-label", `${label} unacknowledged`);
+  }
+  ui.ackAll.hidden = label === "" || label === "1";
+  renderTitle();
 }
 
 function alertItem(alert) {
   const kind = alertKind(alert);
   const acknowledged = Boolean(alert.acknowledged_at);
-  const device = state.views.get(alert.device_id)?.device;
+  const name = state.views.get(alert.device_id)?.device.name ?? null;
   const classes = ["alert", `alert--${kind.tone}`];
   if (acknowledged) classes.push("alert--acked");
   if (state.freshAlertIds.has(alert.id)) classes.push("alert--fresh");
+  const about = `${kind.label}${name ? ` for ${name}` : ""}`;
 
-  const meta = [fmt.formatTime(alert.recorded_at)];
-  if (device) meta.push(device.hardware_id);
-  if (acknowledged) meta.push("Acknowledged");
-
-  const main = h(
-    "button",
-    {
-      type: "button",
-      className: "alert__main",
-      title: hasLocation(alert) ? "Show on the map" : "Show the device",
-      onclick: () => focusAlert(alert),
-    },
-    h("span", { className: "alert__icon" }, icon(kind.icon, { size: 16 })),
+  return h(
+    "li",
+    { className: classes.join(" ") },
+    h("span", { className: "alert__icon", "aria-hidden": "true" }, icon(kind.icon, { size: 20 })),
     h(
-      "span",
+      "div",
       { className: "alert__content" },
       h(
-        "span",
+        "div",
         { className: "alert__title" },
-        h("span", {}, kind.label),
-        device ? h("span", { className: "alert__device" }, device.name) : null,
+        h("strong", {}, kind.label),
+        name ? h("span", { className: "alert__pet" }, name) : null,
       ),
-      h("span", { className: "alert__message" }, alert.message),
-      h("span", { className: "alert__meta" }, meta.join(" · ")),
+      h("p", { className: "alert__message" }, alert.message),
+      h(
+        "span",
+        { className: "alert__meta", title: fmt.formatTime(alert.recorded_at) },
+        acknowledged ? `${fmt.formatAgo(alert.recorded_at)} · Acknowledged` : fmt.formatAgo(alert.recorded_at),
+      ),
+      h(
+        "div",
+        { className: "alert__actions" },
+        h(
+          "button",
+          {
+            type: "button",
+            className: "btn btn--soft",
+            "aria-label": `Show on map: ${about}`,
+            onclick: () => focusAlert(alert),
+          },
+          icon("pin", { size: 16 }),
+          "Show on map",
+        ),
+        acknowledged
+          ? null
+          : h(
+              "button",
+              {
+                type: "button",
+                className: "btn alert__ack",
+                "aria-label": `Acknowledge: ${about}`,
+                disabled: state.ackPending.has(alert.id),
+                onclick: () => acknowledge(alert),
+              },
+              icon("check", { size: 16 }),
+              "Ack",
+            ),
+      ),
     ),
   );
-  const ack = acknowledged
-    ? null
-    : h(
-        "button",
-        {
-          type: "button",
-          className: "alert__ack",
-          title: "Acknowledge",
-          "aria-label": `Acknowledge: ${kind.label}${device ? ` for ${device.name}` : ""}`,
-          disabled: state.ackPending.has(alert.id),
-          onclick: () => acknowledge(alert),
-        },
-        icon("check", { size: 15 }),
-      );
-  return h("li", { className: classes.join(" ") }, main, ack);
 }
 
 async function acknowledge(alert, { quiet = false } = {}) {
@@ -2240,20 +2632,22 @@ function pulseAt(latlng, color) {
   setTimeout(() => ring.remove(), 3200);
 }
 
+/** "Show on map": the live map at the alert's position, with the pet's card. */
 function focusAlert(alert) {
   const view = state.views.get(alert.device_id);
-  if (view && state.mode === "live" && alert.device_id !== state.selectedId) {
-    selectDevice(alert.device_id, { focus: false });
-  }
+  closeOverlays();
+  if (state.mode === "history") setMode("live", { focus: false });
+  showView("map", { fit: false });
+  if (view) openMapCard(alert.device_id);
   setFollow(false);
   if (hasLocation(alert)) {
     const latlng = [alert.latitude, alert.longitude];
-    map.flyTo(latlng, Math.max(map.getZoom(), ALERT_ZOOM), { duration: 0.8 });
+    map.setView(latlng, Math.max(map.getZoom(), ALERT_ZOOM));
+    state.viewInitialized = true;
     pulseAt(latlng, alertKind(alert).color);
   } else if (view) {
     focusView(view);
   }
-  collapseSheet();
 }
 
 /** Toast, sound and desktop notification for an alert that just happened. */
@@ -2389,11 +2783,13 @@ async function loadSnapshot() {
     state.zoneRows.clear();
     state.zoneRowsDeviceId = null;
 
-    // The API lists devices newest first.
+    // Oldest first, so that a pet keeps its color when others are added or
+    // pinned as favorites (the API lists favorites, then the newest, first).
+    loaded.sort((a, b) => (a && b ? byNewest(b.device, a.device) : 0));
     for (const entry of loaded) {
       if (!entry) continue;
       const view = createView(entry.device);
-      addView(view, { prepend: false });
+      addView(view);
       for (const zone of entry.zones) addZone(view, zone);
       for (const point of entry.points) addTrailPoint(view, point);
       if (entry.latest) {
@@ -2403,7 +2799,6 @@ async function loadSnapshot() {
         setLatest(view, entry.latest);
       }
       for (const alert of entry.alerts) insertAlert(alert, { fresh: false });
-      renderCard(view);
     }
     if (communityPets) community.replaceAll(communityPets.pets ?? []);
 
@@ -2414,7 +2809,7 @@ async function loadSnapshot() {
 
     state.snapshotLoaded = true;
     reconcileAfterSnapshot();
-    renderDeviceList();
+    renderPets();
     renderAlerts();
     ensureSelection();
     renderLiveChip();
@@ -2423,7 +2818,7 @@ async function loadSnapshot() {
     if (generation !== state.snapshotGeneration) return;
     // An expired session is handled by the 401 hook (back to the sign-in screen).
     if (error.status === 401) return;
-    showToast(`Could not load devices (${error.message}). Retrying...`, { tone: "danger" });
+    showToast(`Could not load your pets (${error.message}). Retrying...`, { tone: "danger" });
     setTimeout(() => {
       if (generation === state.snapshotGeneration && socket.current?.readyState === WebSocket.OPEN) {
         loadSnapshot();
@@ -2437,6 +2832,7 @@ async function loadSnapshot() {
  * when they have fixes, else the community pets, else your safe zones.
  */
 function fitInitialView() {
+  if (!mapVisible()) return;
   const own = [...state.views.values()]
     .filter((view) => view.latest)
     .map((view) => L.latLng(view.latest.latitude, view.latest.longitude));
@@ -2452,7 +2848,10 @@ function fitInitialView() {
   }
   const single = bounds.getNorthEast().equals(bounds.getSouthWest());
   if (single) map.setView(bounds.getCenter(), own.length > 0 ? FIX_ZOOM : OVERVIEW_ZOOM);
-  else map.fitBounds(bounds, { padding: [56, 56], maxZoom: FIX_ZOOM });
+  else {
+    // Clear of the floating controls at the top.
+    map.fitBounds(bounds, { paddingTopLeft: [48, 120], paddingBottomRight: [48, 56], maxZoom: FIX_ZOOM });
+  }
   state.viewInitialized = true;
 }
 
@@ -2466,6 +2865,7 @@ function reconcileAfterSnapshot() {
   if (state.mode === "history" && !state.views.has(historyExplorer.deviceId)) {
     setMode("live", { focus: false });
   }
+  if (state.sheetId !== null && !state.views.has(state.sheetId)) closeSheet({ restoreFocus: false });
 }
 
 // Live events ------------------------------------------------------------------------------------------------
@@ -2499,14 +2899,19 @@ function applyEvent(message) {
   }
 }
 
-/** Sharing settings or the lost report changed (here or in another tab): `device_updated`. */
+/**
+ * Sharing, the lost report, the favorite flag or a ring request changed, here
+ * or in another tab: `device_updated`.
+ */
 function onDeviceUpdated(device) {
   if (!device || typeof device.id !== "string") return;
   const view = state.views.get(device.id);
   if (!view) return;
   const { config, ...rest } = sanitizeDevice(device);
+  const wasFavorite = isFavorite(view);
   view.device = { ...view.device, ...rest };
-  if (view.device.id === state.selectedId) ui.inspectorName.textContent = view.device.name;
+  trackRing(view.device, { live: true });
+  if (isFavorite(view) !== wasFavorite) renderPets();
   renderLostChange(view.device.id);
   // Configuration changes are versioned; never roll back to an older one.
   if (config) applyConfig(withDeviceId(config, device.id));
@@ -2517,7 +2922,7 @@ function onCommunityPetUpdated(pet) {
   if (!result) return;
   if (pet.is_lost === true && result.previous?.is_lost !== true) announceLostPet(pet);
   // Opened before any pet had a fix: show the first community pet that moves.
-  if (state.snapshotLoaded && !state.viewInitialized && state.mode === "live") {
+  if (state.snapshotLoaded && !state.viewInitialized && state.mode === "live" && mapVisible()) {
     map.setView([pet.latitude, pet.longitude], OVERVIEW_ZOOM);
     state.viewInitialized = true;
   }
@@ -2542,9 +2947,8 @@ function announceLostPet(pet) {
 function onDeviceCreated(device) {
   if (!device || typeof device.id !== "string" || state.views.has(device.id)) return;
   const view = createView(device);
-  addView(view, { prepend: true });
-  renderCard(view);
-  renderDeviceList();
+  addView(view);
+  renderPets();
   ensureSelection();
   renderLiveChip();
 }
@@ -2554,9 +2958,11 @@ function onDeviceDeleted(deviceId) {
   if (!view) return;
   if (zoneEditor.deviceId === deviceId) zoneEditor.close();
   if (state.mode === "history" && historyExplorer.deviceId === deviceId) setMode("live", { focus: false });
+  if (state.sheetId === deviceId) closeSheet({ restoreFocus: false });
   removeView(view);
+  state.rings.delete(deviceId);
   removeAlertsFor(deviceId);
-  renderDeviceList();
+  renderPets();
   renderAlerts();
   ensureSelection();
   renderLiveChip();
@@ -2565,10 +2971,10 @@ function onDeviceDeleted(deviceId) {
 function onSafeZoneCreated(zone) {
   const view = zone ? state.views.get(zone.device_id) : null;
   if (!view || !addZone(view, zone)) return;
-  renderCard(view);
+  renderPet(view);
   renderZoneRows(view);
   // Opened before the simulator ran: show the new zone straight away.
-  if (!state.viewInitialized) {
+  if (!state.viewInitialized && mapVisible()) {
     map.fitBounds(view.zones.get(zone.id).layer.getBounds(), { padding: [40, 40], maxZoom: FIX_ZOOM });
     state.viewInitialized = true;
   }
@@ -2578,7 +2984,7 @@ function onSafeZoneUpdated(zone) {
   const view = zone ? state.views.get(zone.device_id) : null;
   if (!view) return;
   updateZone(view, zone);
-  renderCard(view);
+  renderPet(view);
   renderZoneRows(view);
 }
 
@@ -2590,7 +2996,7 @@ function onSafeZoneDeleted(deviceId, zoneId) {
     showToast("The safe zone you were editing was deleted.", { tone: "warning" });
   }
   if (!removeZone(view, zoneId)) return;
-  renderCard(view);
+  renderPet(view);
   renderZoneRows(view);
 }
 
@@ -2624,11 +3030,11 @@ function onTelemetry(message) {
     );
     setLatest(view, point);
     const latlng = [point.latitude, point.longitude];
-    if (state.mode === "live") {
+    if (state.mode === "live" && mapVisible()) {
       if (!state.viewInitialized) {
         map.setView(latlng, FIX_ZOOM);
         state.viewInitialized = true;
-      } else if (state.follow && state.selectedId === view.device.id && !zoneEditor.isActive()) {
+      } else if (isFollowed(view)) {
         map.panTo(latlng, { animate: true, duration: 0.5 });
       }
     }
@@ -2771,41 +3177,138 @@ function closeSocket() {
   socket.lastMessageAt = 0;
 }
 
-// Mobile bottom sheet ------------------------------------------------------------------------------------------
+// Views: My Pets, Map and Alerts --------------------------------------------------------------------------------
 
-function setSheet(open) {
-  ui.app.dataset.sheet = open ? "open" : "closed";
-  for (const button of [ui.sheetToggle, ui.sheetHandle]) button.setAttribute("aria-expanded", String(open));
-  ui.sheetToggle.setAttribute("aria-label", open ? "Show the map" : "Show devices and alerts");
-  ui.sheetToggleLabel.textContent = open ? "Map" : "Devices";
-  ui.sheetToggle.querySelector(".icon")?.replaceWith(icon(open ? "map" : "menu", { size: 18 }));
-  // Off-screen sheet content should not be reachable with Tab on mobile.
-  ui.sidebarBody.inert = isCompact() && !open;
-  ui.accountBar.inert = isCompact() && !open;
+/** The view that opens first on this browser. */
+function startScreen() {
+  try {
+    const stored = localStorage.getItem(START_SCREEN_KEY);
+    return START_SCREENS.includes(stored) ? stored : "pets";
+  } catch {
+    return "pets";
+  }
 }
 
-function collapseSheet() {
-  if (isCompact()) setSheet(false);
+function renderStartScreen(value = startScreen()) {
+  for (const button of ui.startScreenButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.startScreen === value));
+  }
 }
 
-const toggleSheet = () => setSheet(ui.app.dataset.sheet !== "open");
-ui.sheetToggle.addEventListener("click", toggleSheet);
-ui.sheetHandle.addEventListener("click", toggleSheet);
-ui.sidebarHeader.addEventListener("click", (event) => {
-  if (isCompact() && !event.target.closest("button, a, input, label")) toggleSheet();
-});
-mobileQuery.addEventListener("change", () => setSheet(ui.app.dataset.sheet === "open"));
+for (const button of ui.startScreenButtons) {
+  button.addEventListener("click", () => {
+    const value = button.dataset.startScreen;
+    try {
+      localStorage.setItem(START_SCREEN_KEY, value);
+    } catch {
+      showToast("This browser does not allow saving preferences here.", { tone: "warning" });
+      return;
+    }
+    renderStartScreen(value);
+  });
+}
+
+function renderTitle() {
+  const unread = unreadLabel();
+  document.title = `${unread ? `(${unread}) ` : ""}${APP_NAME} · ${VIEW_LABELS[state.view]}`;
+}
+
+/**
+ * Switch the main view. The map has no size while it is hidden, so showing it
+ * remeasures it; `fit: false` skips the first overview when the caller moves
+ * the camera itself.
+ */
+function showView(name, { fit = true } = {}) {
+  const previous = state.view;
+  const hidesFocus = ui.panels.some(
+    (panel) => panel.dataset.viewPanel !== name && panel.contains(document.activeElement),
+  );
+  state.view = name;
+  ui.app.dataset.view = name;
+  for (const panel of ui.panels) panel.hidden = panel.dataset.viewPanel !== name;
+  for (const button of ui.navButtons) {
+    if (button.dataset.nav === name) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  renderTitle();
+  if (name === "map") {
+    // Now, so that camera moves right after this call use the real size, and
+    // again once the browser has laid the page out.
+    map.invalidateSize({ animate: false });
+    requestAnimationFrame(() => map.invalidateSize());
+    if (previous !== "map") {
+      historyExplorer.onMapShown();
+      if (fit) resumeCamera();
+    }
+  } else if (previous === "map") {
+    historyExplorer.pause();
+  }
+  // The button that switched views may be gone with the old one.
+  if (hidesFocus) ({ pets: ui.petsTitle, map: ui.mapBack, alerts: ui.alertsTitle })[name].focus({ preventScroll: true });
+}
+
+/** Coming back to the live map: the first overview, or the pet being followed. */
+function resumeCamera() {
+  if (state.mode !== "live" || !state.snapshotLoaded) return;
+  const view = selectedView();
+  if (!state.viewInitialized) fitInitialView();
+  else if (isFollowed(view) && view.latest) {
+    map.setView([view.latest.latitude, view.latest.longitude], map.getZoom(), { animate: false });
+  }
+}
+
+for (const button of ui.navButtons) button.addEventListener("click", () => showView(button.dataset.nav));
+
+// Overlays: the account panel and the pet sheet --------------------------------------------------------------------
+
+/** The app behind an overlay (or the sign-in screen) cannot be reached. */
+function syncInert() {
+  ui.app.inert = !state.owner || state.accountOpen || state.sheetId !== null;
+}
+
+function openAccountPanel() {
+  state.accountOpen = true;
+  ui.accountPanel.hidden = false;
+  ui.accountButton.setAttribute("aria-expanded", "true");
+  syncInert();
+  ui.accountClose.focus({ preventScroll: true });
+}
+
+function closeAccountPanel({ restoreFocus = true } = {}) {
+  if (!state.accountOpen) return;
+  state.accountOpen = false;
+  ui.accountPanel.hidden = true;
+  ui.accountButton.setAttribute("aria-expanded", "false");
+  syncInert();
+  if (restoreFocus) ui.accountButton.focus({ preventScroll: true });
+}
+
+function closeOverlays() {
+  closeAccountPanel({ restoreFocus: false });
+  closeSheet({ restoreFocus: false });
+}
+
+ui.accountButton.addEventListener("click", openAccountPanel);
+ui.accountClose.addEventListener("click", () => closeAccountPanel());
+ui.accountBackdrop.addEventListener("click", () => closeAccountPanel());
+
+/** The account button in the top bar mirrors the avatar auth.js renders in the panel. */
+function renderAccount() {
+  auth.renderAccount(state.owner, { demoMode: state.demoMode });
+  ui.accountButton.hidden = !state.owner;
+  ui.accountButtonAvatar.textContent = ui.accountAvatar.textContent;
+  ui.accountButtonAvatar.style.background = ui.accountAvatar.style.background;
+}
 
 // Keyboard --------------------------------------------------------------------------------------------------------
 
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || document.querySelector("dialog[open]") || auth.isShown()) return;
-  if (zoneEditor.isActive()) {
-    event.preventDefault();
-    zoneEditor.close();
-  } else if (isCompact() && ui.app.dataset.sheet === "open") {
-    setSheet(false);
-  }
+  if (state.accountOpen) closeAccountPanel();
+  else if (state.sheetId !== null) closeSheet();
+  else if (zoneEditor.isActive() && mapVisible()) zoneEditor.close();
+  else return;
+  event.preventDefault();
 });
 
 // Toasts -------------------------------------------------------------------------------------------------------------
@@ -2813,7 +3316,7 @@ document.addEventListener("keydown", (event) => {
 let toastTimer = null;
 
 /**
- * Show a short message over the map.
+ * Show a short message over the app.
  * @param {string} text
  * @param {{tone?: "info"|"success"|"warning"|"danger"|"live", action?: {label: string, onClick: () => void}}} [options]
  */
@@ -2916,7 +3419,7 @@ ui.handleForm.addEventListener("submit", async (event) => {
     const owner = result?.owner;
     state.owner =
       owner && owner.id === ownerId ? owner : { ...state.owner, community_handle: value || null };
-    auth.renderAccount(state.owner, { demoMode: state.demoMode });
+    renderAccount();
     const saved = currentHandle();
     ui.handleInput.value = saved;
     showToast(
@@ -2941,7 +3444,7 @@ ui.handleForm.addEventListener("submit", async (event) => {
 
 /** Show the sign-in screen; the app behind it is inert. */
 function showSignIn(message = null) {
-  ui.app.inert = true;
+  syncInert();
   setConnection("disconnected", "Signed out");
   auth.show({ message });
 }
@@ -2958,8 +3461,10 @@ async function startSession() {
   state.owner = me.owner;
   state.demoMode = me.demo_mode === true;
   auth.hide();
-  ui.app.inert = false;
-  auth.renderAccount(state.owner, { demoMode: state.demoMode });
+  syncInert();
+  renderAccount();
+  renderPets();
+  showView(startScreen());
   ui.handleDetails.open = false;
   renderHandle({ reset: true });
   if (state.demoMode) auth.loadDemoAccounts();
@@ -2969,8 +3474,8 @@ async function startSession() {
 
 /**
  * Forget everything about the current owner: close the socket (and cancel
- * reconnects), then clear own devices, trails, zones, alerts, the inspector,
- * history, open dialogs and every community pet.
+ * reconnects), then clear own pets, trails, zones, alerts, the detail sheet,
+ * history, open dialogs, the browser's position and every community pet.
  */
 function endSession() {
   state.owner = null;
@@ -2979,10 +3484,12 @@ function endSession() {
   closeSocket();
   clearTimeout(resyncTimer);
 
+  closeOverlays();
   zoneEditor.close();
   if (state.mode === "history") setMode("live", { focus: false });
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   map.closePopup();
+  ui.toast.hidden = true;
 
   state.snapshotGeneration++;
   state.loading = false;
@@ -2991,6 +3498,10 @@ function endSession() {
   state.viewInitialized = false;
   for (const view of [...state.views.values()]) removeView(view);
   state.selectedId = null;
+  state.mapCardOpen = false;
+  state.pendingFavorites.clear();
+  state.rings.clear();
+  state.quietModes.clear();
   state.alerts = [];
   state.alertIds.clear();
   state.freshAlertIds.clear();
@@ -3007,10 +3518,11 @@ function endSession() {
   state.zoneRows.clear();
   state.zoneRowsDeviceId = null;
   community.clear();
+  nearby.disable();
 
-  renderDeviceList();
+  renderPets();
   renderAlerts();
-  renderInspector();
+  renderSelected();
   renderLiveChip();
   ui.handleDetails.open = false;
   renderHandle({ reset: true });
@@ -3034,7 +3546,7 @@ async function signOut() {
     auth.setAccountBusy(false);
   }
   endSession();
-  auth.renderAccount(null, { demoMode: false });
+  renderAccount();
   showSignIn();
 }
 
@@ -3052,7 +3564,7 @@ async function switchUser(email) {
     await startSession();
     showToast(`Signed in as ${state.owner.display_name}.`, { tone: "success" });
   } catch (error) {
-    auth.renderAccount(null, { demoMode: false });
+    renderAccount();
     showSignIn(`Could not switch to ${name}: ${error.message}`);
   } finally {
     state.switching = false;
@@ -3079,7 +3591,7 @@ async function verifySession() {
   sessionCheck = null;
   if (!expired || generation !== state.sessionGeneration || !state.owner || state.switching) return;
   endSession();
-  auth.renderAccount(null, { demoMode: false });
+  renderAccount();
   showSignIn("Your session has ended. Please sign in again.");
 }
 
@@ -3122,16 +3634,16 @@ async function boot() {
 
 // Start ----------------------------------------------------------------------------------------------------------------
 
-// Keep "x s ago" labels and lost report countdowns fresh.
+// Keep "x s ago" labels, connection states and lost report countdowns fresh.
 setInterval(() => {
-  for (const view of state.views.values()) renderLastFix(view);
-  refreshLostStates();
+  refreshTimes();
   community.refreshTimes();
 }, 5000);
 
-setSheet(false);
+renderStartScreen();
+showView(startScreen());
 renderNotifyToggle();
-renderDeviceList();
+renderPets();
 renderAlerts();
-renderInspector();
+renderSelected();
 boot();

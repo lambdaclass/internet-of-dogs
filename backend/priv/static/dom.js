@@ -32,6 +32,7 @@ const SHIELD = "M12 3l7.5 3v5.5c0 4.6-3.2 8.2-7.5 9.5-4.3-1.3-7.5-4.9-7.5-9.5V6z
 const BELL = ["M6 16.5V11a6 6 0 0 1 12 0v5.5l1.5 1.5h-15z", "M10 20.5a2 2 0 0 0 4 0"];
 const BATTERY = ["M4 8h13a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z", "M21 11v2"];
 const RING = "M8 12a4 4 0 1 0 8 0a4 4 0 1 0-8 0";
+const STAR = "M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9-4.3-4.1 5.9-.8z";
 
 const ICONS = {
   plus: ["M12 5v14", "M5 12h14"],
@@ -92,9 +93,23 @@ const ICONS = {
   arrowLeft: ["M19 12H5", "M11 6l-6 6 6 6"],
   send: ["M21 3L10 14", "M21 3l-6.5 18-3.5-7-7-3.5z"],
   list: ["M9 6h11", "M9 12h11", "M9 18h11", "M4 6h.01", "M4 12h.01", "M4 18h.01"],
+  star: [STAR],
+  starFilled: [STAR],
+  volume: ["M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z", "M15.5 9a4.2 4.2 0 0 1 0 6", "M18.3 6.2a8.2 8.2 0 0 1 0 11.6"],
+  locate: [
+    "M5.5 12a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0-13 0",
+    "M12 2.5v3",
+    "M12 18.5v3",
+    "M2.5 12h3",
+    "M18.5 12h3",
+    "M12 12h.01",
+  ],
+  battery: BATTERY,
+  sliders: ["M4 8h9", "M17 8h3", "M13 8a2 2 0 1 0 4 0a2 2 0 1 0-4 0", "M4 16h3", "M11 16h9", "M7 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0"],
+  home: ["M4 11l8-7 8 7", "M6 9.5V20h12V9.5", "M10 20v-5.5h4V20"],
 };
 
-const FILLED = new Set(["play"]);
+const FILLED = new Set(["play", "starFilled"]);
 /** Filled without an outline, so small shapes keep their gaps. */
 const SOLID = new Set(["paw"]);
 

@@ -1,8 +1,9 @@
 // REST client for the internet-of-dogs API (`/api/v1`).
 //
 // Every call resolves with the parsed JSON body (or null for 204 No Content)
-// and rejects with an ApiError carrying the HTTP status and the server's
-// `{"error": "..."}` message when there is one.
+// and rejects with an ApiError carrying the HTTP status, the server's
+// `{"error": "..."}` message when there is one, and the seconds of a
+// `Retry-After` header (`retryAfter`, null without one).
 //
 // The owner session travels in the `pt_session` cookie (HttpOnly). Browsers
 // get it from Sign in with Google / Apple, which is a page navigation through
@@ -12,12 +13,20 @@
 // itself is never handled by this code.
 
 export class ApiError extends Error {
-  constructor(status, message, path) {
+  constructor(status, message, path, { retryAfter = null } = {}) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.path = path;
+    /** Whole seconds to wait before trying again, from `Retry-After`; null when absent. */
+    this.retryAfter = retryAfter;
   }
+}
+
+/** The delay of a `Retry-After: <seconds>` header (this API never sends dates), or null. */
+function retryAfterSeconds(response) {
+  const raw = response.headers.get("retry-after")?.trim() ?? "";
+  return /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : null;
 }
 
 let unauthorizedHandler = null;
@@ -60,7 +69,7 @@ async function request(method, path, body) {
       data && typeof data.error === "string" && data.error
         ? data.error
         : `${method} ${path} returned HTTP ${response.status}`;
-    const error = new ApiError(response.status, message, path);
+    const error = new ApiError(response.status, message, path, { retryAfter: retryAfterSeconds(response) });
     if (response.status === 401 && unauthorizedHandler) {
       try {
         unauthorizedHandler(error);
@@ -110,6 +119,16 @@ export const api = {
   markLost: (id, body = {}) => request("POST", `${device(id)}/lost`, body),
   /** Mark a pet as found: clears the lost report. Resolves with the device. */
   clearLost: (id) => request("DELETE", `${device(id)}/lost`),
+  /** Pin a pet to the top of the owner's list, or unpin it. Resolves with the device. */
+  setFavorite: (id, isFavorite) =>
+    request("PATCH", `${device(id)}/favorite`, { is_favorite: Boolean(isFavorite) }),
+  /**
+   * Ask the collar to ring. The server only records the request: resolves with
+   * `{device, ring_requested_at, delivery: "queued", cooldown_seconds}`, which
+   * says nothing about whether the collar has rung. Rejects with a 429
+   * ApiError (see `retryAfter`) while the previous request cools down.
+   */
+  ringDevice: (id) => request("POST", `${device(id)}/ring`),
 
   // Tracking configuration
   getConfig: (id) => request("GET", `${device(id)}/config`),

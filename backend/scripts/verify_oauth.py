@@ -206,7 +206,10 @@ STATIC_MODULES = [
     "community.js",
     "format.js",
     "history.js",
+    "nearby.js",
     "notify.js",
+    "pet-status.js",
+    "pets-view.js",
     "polygon.js",
     "zone-editor.js",
 ]

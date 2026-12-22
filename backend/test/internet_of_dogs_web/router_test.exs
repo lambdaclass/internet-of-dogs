@@ -835,10 +835,54 @@ defmodule InternetOfDogsWeb.RouterTest do
     end
   end
 
+  test "the web app is pet-first: My Pets, then the map and alerts" do
+    page = get(build_conn(), "/").resp_body
+    assert page =~ "<title>Internet of Dogs · My Pets</title>"
+
+    # My Pets is the view the page starts on; the map and alerts are one tap away.
+    assert page =~ ~r/<section id="pets-view"(?![^>]*\bhidden\b)[^>]*>/
+    assert page =~ ~r/<section id="map-area"[^>]*\bhidden\b[^>]*>/
+    assert page =~ ~r/<section id="alerts-view"[^>]*\bhidden\b[^>]*>/
+
+    for view <- ~w(pets map alerts) do
+      assert page =~ ~s(data-nav="#{view}"), view
+    end
+
+    assert page =~ ~r/data-start-screen="pets"/
+    assert page =~ ~r/data-start-screen="map"/
+    assert page =~ ~r/id="pet-sheet"/
+    assert page =~ "Add Pet"
+    assert page =~ "Remove Pet"
+    assert page =~ "Collar pairing token"
+
+    # Owners add pets, not devices, and see Power Saving on or off instead of
+    # the collar's "normal" tracking mode.
+    for gone <- ["Add device", "Delete device", ~s(data-mode="normal"), ">Normal<"] do
+      refute page =~ gone, "index.html still has #{gone}"
+    end
+  end
+
+  test "ring copy says the request is queued, never that the collar is sounding" do
+    # Nothing delivers a ring request to the collar yet (POST .../ring answers
+    # 202 with delivery "queued").
+    sources =
+      for path <- ["/", "/static/app.js", "/static/pets-view.js", "/static/pet-status.js"] do
+        get(build_conn(), path).resp_body
+      end
+
+    source = Enum.join(sources, "\n")
+    assert source =~ "Ring requested — queued for the collar's next check-in"
+    refute source =~ ~r/collar is (now )?(ringing|beeping|sounding|playing)/i
+  end
+
   test "the frontend modules sign in without passwords and never build HTML from strings" do
     files = Path.wildcard(Path.join(InternetOfDogs.Context.get().static_dir, "*.js"))
     names = Enum.map(files, &Path.basename/1)
-    assert Enum.all?(~w(api.js app.js auth.js admin.js admin-api.js dom.js), &(&1 in names))
+
+    assert Enum.all?(
+             ~w(api.js app.js auth.js admin.js admin-api.js dom.js nearby.js pet-status.js pets-view.js),
+             &(&1 in names)
+           )
 
     for name <- names do
       conn = get(build_conn(), "/static/" <> name)

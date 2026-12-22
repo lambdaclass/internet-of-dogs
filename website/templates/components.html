@@ -33,7 +33,7 @@
 {% endif %}
 {% endcomponent post_meta %}
 
-{# One row of a post list (landing page, blog index, tag pages): the ISO date and
+{# One row of a post list (blog index, tag pages): the ISO date and
    reading time in a monospace column, then the title, the description, and
    optionally the tags. The title comes first in the source so headings lead;
    CSS places the date column to its left. #}
@@ -92,3 +92,37 @@
 {% component github_mark(size=16) %}
 <svg class="gh-mark" width="{{ size }}" height="{{ size }}" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
 {% endcomponent github_mark %}
+
+{# The product landing's hero illustration: a made-up neighborhood with two dogs
+   at approximate positions and one reported lost. Colors come from CSS
+   (`.map-art`), so it follows the color scheme. `lost` is the translated word
+   on the lost dog's label. #}
+{% component community_map(alt, lost) %}
+<svg class="map-art" viewBox="0 0 480 360" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="{{ alt }}">
+  <rect class="map-art__ground" width="480" height="360"/>
+  <path class="map-art__park" d="M196 124h128v100H196z"/>
+  <g class="map-art__streets">
+    <path d="M0 64h480M0 116h480M0 232h480M0 300h480M60 0v360M188 0v360M332 0v360M424 0v360M0 174h188M332 174h148M124 0v116M124 232v128M260 0v116M260 232v128"/>
+    <path class="map-art__avenue" d="M-20 336 500 20"/>
+  </g>
+  <g class="map-art__approx">
+    <circle cx="106" cy="106" r="60"/>
+    <circle cx="372" cy="270" r="60"/>
+  </g>
+  <g class="map-art__pin">
+    <path transform="translate(86 72) scale(1.25)" d="M16 1.5C9.9 1.5 5 6.3 5 12.3c0 8.1 9.6 17.3 10.1 17.7a1.3 1.3 0 0 0 1.8 0C17.4 29.6 27 20.4 27 12.3 27 6.3 22.1 1.5 16 1.5Z"/>
+    <path transform="translate(352 236) scale(1.25)" d="M16 1.5C9.9 1.5 5 6.3 5 12.3c0 8.1 9.6 17.3 10.1 17.7a1.3 1.3 0 0 0 1.8 0C17.4 29.6 27 20.4 27 12.3 27 6.3 22.1 1.5 16 1.5Z"/>
+    <path class="map-art__pin--lost" transform="translate(212 128) scale(1.75)" d="M16 1.5C9.9 1.5 5 6.3 5 12.3c0 8.1 9.6 17.3 10.1 17.7a1.3 1.3 0 0 0 1.8 0C17.4 29.6 27 20.4 27 12.3 27 6.3 22.1 1.5 16 1.5Z"/>
+  </g>
+  <g class="map-art__hole">
+    <circle cx="106" cy="87" r="5"/>
+    <circle cx="372" cy="251" r="5"/>
+    <circle cx="240" cy="149" r="7"/>
+  </g>
+  <g class="map-art__label" text-anchor="middle">
+    <text x="106" y="136">Luna ~150 m</text>
+    <text x="372" y="300">Toby ~150 m</text>
+    <text class="map-art__label--lost" x="240" y="204">Coco · {{ lost }}</text>
+  </g>
+</svg>
+{% endcomponent community_map %}

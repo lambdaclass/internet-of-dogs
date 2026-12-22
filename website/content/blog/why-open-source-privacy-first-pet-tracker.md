@@ -52,7 +52,7 @@ Open protocols, open data formats, and an open-source backend keep your data por
 
 No vendor subscription is required to use the device or the software. One honest caveat: if the final design uses a cellular radio, you still need a data plan, from a carrier of your choice. The backend is meant to be hosted by the project for convenience, with its full code published; there is no project-hosted deployment yet.
 
-### Hackable
+### Built to inspect and extend
 
 The project is built to be understood, repaired, modified, and extended. The firmware is Rust `#![no_std]` with no heap and no `unsafe`, and all of its domain and driver logic lives in portable crates that build and test on an ordinary computer. Only a thin board crate touches the ESP32-S3's peripherals.
 

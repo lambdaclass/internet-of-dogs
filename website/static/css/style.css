@@ -412,9 +412,9 @@ main:focus {
   transform: translateY(-6px) rotate(-45deg);
 }
 
-/* The menu collapses below 860px, where the Spanish labels plus the language
-   switcher no longer fit on one row with system UI fonts. */
-@media (max-width: 860px) {
+/* The menu collapses below 720px. The row needs about 650px in either language;
+   the rest is margin for wider system UI fonts. */
+@media (max-width: 720px) {
   .site-header__inner {
     flex-wrap: wrap;
     padding-block: 0.6rem;
@@ -503,6 +503,7 @@ main:focus {
   padding: 0.6rem 1.1rem;
   border: 1px solid transparent;
   border-radius: var(--radius);
+  font-family: inherit;
   font-size: 0.97rem;
   font-weight: 600;
   line-height: 1.2;
@@ -693,6 +694,11 @@ main:focus {
   padding-top: clamp(3.5rem, 7vw, 5.5rem);
 }
 
+/* The last section when no closing call to action follows it. */
+.section--last {
+  padding-bottom: clamp(3.5rem, 7vw, 5.5rem);
+}
+
 .section__grid {
   padding-top: 1.25rem;
   border-top: 1px solid var(--rule);
@@ -730,26 +736,13 @@ main:focus {
   margin-bottom: 0.75rem;
 }
 
-.section__header--row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.5rem 1.5rem;
-  max-width: none;
-}
-
-.section__header--row h2 {
-  margin: 0;
-}
-
 .section__lede {
   margin: 0;
   color: var(--text-muted);
   font-size: 1.06rem;
 }
 
-/* ---------- 01: hairline-ruled 2x2 grid ---------- */
+/* ---------- Hairline-ruled 2x2 grid (both landings) ---------- */
 .ruled-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -788,6 +781,10 @@ main:focus {
   font-size: 0.98rem;
 }
 
+.ruled-grid__item > :last-child {
+  margin-bottom: 0;
+}
+
 /* The caveat under each point, set like a margin note. */
 .ruled-grid__item .ruled-grid__note {
   margin: 0;
@@ -809,7 +806,7 @@ main:focus {
   }
 }
 
-/* ---------- 02: data-flow strip ---------- */
+/* ---------- Build page: data-flow strip ---------- */
 .flow {
   margin: 0 0 clamp(2.5rem, 5vw, 3.5rem);
 }
@@ -909,7 +906,7 @@ main:focus {
   }
 }
 
-/* ---------- 02: component spec table ---------- */
+/* ---------- Build page: component spec table ---------- */
 .spec-table {
   width: 100%;
   margin: 0 0 clamp(3rem, 6vw, 4.5rem);
@@ -1013,7 +1010,7 @@ main:focus {
   }
 }
 
-/* ---------- 02: verification, a ruled three-column list ---------- */
+/* ---------- Ruled three-column list: reasons (product), verification (build) ---------- */
 .verification__header {
   max-width: 46rem;
   margin-bottom: 1.5rem;
@@ -1063,7 +1060,7 @@ main:focus {
   line-height: 1.2;
 }
 
-.ruled-cols__item h4 {
+.ruled-cols__item :is(h3, h4) {
   margin-bottom: 0.45rem;
 }
 
@@ -1093,7 +1090,7 @@ main:focus {
   }
 }
 
-/* ---------- 03: status ledger ---------- */
+/* ---------- Build page: status ledger ---------- */
 .ledger {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1167,35 +1164,38 @@ main:focus {
   }
 }
 
-/* The quickstart: prose under a rule, with a terminal-style command block. */
-.try-it {
+/* The build steps: prose with terminal-style command blocks. */
+.build-steps {
   max-width: 46rem;
-  margin-top: clamp(3rem, 6vw, 4rem);
-  padding-top: 1.25rem;
-  border-top: 1px solid var(--rule);
 }
 
-.try-it h3 {
+.build-steps h3 {
+  margin-top: 2.25rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--border);
+}
+
+.build-steps h3:first-child {
   margin-top: 0;
 }
 
-.try-it p {
+.build-steps p {
   color: var(--text-muted);
   font-size: 1rem;
 }
 
-.try-it > :last-child {
+.build-steps > :last-child {
   margin-bottom: 0;
 }
 
 /* giallo picks light or dark token colors with light-dark(); forcing the dark
    scheme on this one block makes it read as a terminal on both palettes. */
-.try-it pre {
+.build-steps pre {
   color-scheme: dark !important;
   border-color: transparent;
 }
 
-.try-it .giallo-l::before {
+.build-steps .giallo-l::before {
   content: "$ ";
   content: "$ " / "";
   color: #8b949e;
@@ -1222,13 +1222,9 @@ main:focus {
 .post-entry__title {
   grid-area: title;
   margin: 0 0 0.35rem;
-  font-size: 1.15rem;
+  font-size: clamp(1.2rem, 1.1rem + 0.4vw, 1.35rem);
   line-height: 1.35;
   letter-spacing: -0.01em;
-}
-
-.post-list:not(.post-list--compact) .post-entry__title {
-  font-size: clamp(1.2rem, 1.1rem + 0.4vw, 1.35rem);
 }
 
 .post-entry__title a {
@@ -1269,15 +1265,6 @@ main:focus {
   margin-top: 0.6rem;
 }
 
-/* On the landing page, one line of summary per post. */
-.post-list--compact .post-entry__summary {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
-  line-clamp: 1;
-  overflow: hidden;
-}
-
 @media (max-width: 640px) {
   .post-entry {
     grid-template-columns: minmax(0, 1fr);
@@ -1293,11 +1280,6 @@ main:focus {
     gap: 1rem;
     margin-bottom: 0.4rem;
     padding-top: 0;
-  }
-
-  .post-list--compact .post-entry__summary {
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
   }
 }
 
@@ -1713,6 +1695,141 @@ pre code {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem 1.5rem;
+}
+
+/* ---------- Product landing: hero map ---------- */
+.map-art {
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.map-art__ground {
+  fill: var(--bg-tint);
+}
+
+.map-art__park {
+  fill: color-mix(in srgb, var(--teal) 14%, var(--bg-tint));
+}
+
+.map-art__streets {
+  fill: none;
+  stroke: var(--bg);
+  stroke-width: 7;
+}
+
+.map-art__avenue {
+  stroke-width: 14;
+}
+
+.map-art__approx {
+  fill: color-mix(in srgb, var(--teal) 12%, transparent);
+  stroke: var(--teal);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+}
+
+.map-art__pin {
+  fill: var(--teal);
+}
+
+.map-art__pin--lost {
+  fill: var(--warm);
+}
+
+.map-art__hole {
+  fill: var(--bg);
+}
+
+/* A paper-colored outline keeps labels readable over the streets. */
+.map-art__label {
+  fill: var(--text);
+  stroke: var(--bg-tint);
+  stroke-width: 4;
+  stroke-linejoin: round;
+  paint-order: stroke;
+  font-family: var(--font-mono);
+  font-size: 14px;
+}
+
+.map-art__label--lost {
+  fill: var(--warm);
+  font-size: 16px;
+  font-weight: 700;
+}
+
+/* ---------- Product landing: waitlist ---------- */
+.waitlist {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  align-items: start;
+  gap: 1.5rem clamp(2rem, 4vw, 3.5rem);
+  padding: clamp(1.5rem, 4vw, 2.5rem);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--bg-tint);
+}
+
+.waitlist__text h2 {
+  margin-bottom: 0.6rem;
+}
+
+.waitlist__text p {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.waitlist__form label {
+  display: block;
+  margin-bottom: 0.45rem;
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+
+.waitlist__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.waitlist__row input {
+  flex: 1 1 14rem;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 1rem; /* 16px or more, so iOS does not zoom in on focus */
+}
+
+.waitlist__row input::placeholder {
+  color: var(--text-faint);
+  opacity: 1;
+}
+
+.waitlist__row .btn {
+  flex: 0 1 auto;
+}
+
+.waitlist__notice {
+  margin-top: 1rem;
+  padding-left: 0.85rem;
+  border-left: 2px solid var(--warm);
+  font-size: 0.94rem;
+}
+
+.waitlist__notice p {
+  margin: 0;
+}
+
+@media (max-width: 860px) {
+  .waitlist {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* ---------- Footer ---------- */

@@ -1,4 +1,5 @@
-# Zola configuration for the Internet of Dogs website (landing page + blog).
+# Zola configuration for the Internet of Dogs website (product landing, technical
+# landing at `/build/`, and blog).
 # Built and checked with Zola 0.23.6: `zola build && zola check`.
 #
 # The site is bilingual. English is the default language and lives at `/`;
@@ -47,6 +48,17 @@ issues_url = "https://github.com/lambdaclass/internet-of-dogs/issues"
 license_url = "https://github.com/lambdaclass/internet-of-dogs#license"
 og_image = "images/concept-render.jpg"
 
+# Where the waitlist form on the product landing submits, as an HTTP POST.
+# Leave it empty until an endpoint exists: the form then tells the visitor that
+# it is not connected and that nothing was saved. Plug in one of:
+#   - Formspree:      "https://formspree.io/f/<form id>"
+#   - Google Forms:   "https://docs.google.com/forms/d/e/<form id>/formResponse"
+#                     and set waitlist_email_field to that question's "entry.<number>"
+#   - your own backend endpoint that accepts a form-encoded POST
+waitlist_url = ""
+# Name of the form field that carries the email address.
+waitlist_email_field = "email"
+
 # ---------------------------------------------------------------------------
 # Spanish (served under /es/). The project name is a brand and stays untranslated.
 # ---------------------------------------------------------------------------
@@ -68,7 +80,6 @@ taxonomies = [
 # Language switcher. A page links to the other language with that language's
 # own strings, so these describe the language they belong to.
 lang_code = "EN"
-lang_name = "English"
 lang_switch_to = "Switch to English"
 og_locale = "en_US"
 date_format = "MMMM d, y"
@@ -78,8 +89,7 @@ skip_to_content = "Skip to content"
 nav_main_label = "Main"
 nav_menu = "Menu"
 nav_home = "Home"
-nav_features = "Features"
-nav_architecture = "Architecture"
+nav_build = "Build in the open"
 nav_blog = "Blog"
 footer_nav_label = "Footer"
 footer_tagline = "Open-source hardware and app for real-time GPS pet tracking. An active prototype: hardware bring-up is underway and field validation is pending."
@@ -90,9 +100,11 @@ feed_atom = "Atom feed"
 feed_rss = "RSS feed"
 og_image_alt = "Concept render (not a photograph) of the dev-kit prototype enclosure for the LILYGO T-SIM7080G-S3 and an 18650 cell"
 
-# Landing page
+# Landing pages (product and "Build in the open")
 status_label = "Status"
-explore_architecture = "Explore the architecture"
+join_waitlist = "Join the waitlist"
+see_how_made = "See how it's made"
+build_your_own = "Build your own"
 read_blog = "Read the blog"
 view_github = "View on GitHub"
 technology = "Technology"
@@ -103,13 +115,10 @@ col_source = "In the repo"
 read_spec = "Read the spec"
 works_today = "Works today"
 still_pending = "Still pending"
-try_simulation = "Try the live simulation"
-latest_posts = "Latest posts"
 open_issue = "Open an issue"
 browse_code = "Browse the code"
 
 # Blog, posts, and tags
-all_posts = "All posts"
 no_posts = "No posts yet."
 posts_label = "Posts"
 pagination = "Pagination"
@@ -139,7 +148,6 @@ back_home = "Back to home"
 
 [languages.es.translations]
 lang_code = "ES"
-lang_name = "Español"
 lang_switch_to = "Cambiar a español"
 og_locale = "es_ES"
 date_format = "d 'de' MMMM 'de' y"
@@ -148,8 +156,7 @@ skip_to_content = "Saltar al contenido"
 nav_main_label = "Principal"
 nav_menu = "Menú"
 nav_home = "Inicio"
-nav_features = "Características"
-nav_architecture = "Arquitectura"
+nav_build = "Build in the open"
 nav_blog = "Blog"
 footer_nav_label = "Pie de página"
 footer_tagline = "Hardware y aplicación de código abierto para rastrear mascotas por GPS en tiempo real. Un prototipo activo: la puesta en marcha del hardware está en curso y la validación en campo, pendiente."
@@ -161,7 +168,9 @@ feed_rss = "Feed RSS"
 og_image_alt = "Render conceptual (no una fotografía) de la caja del prototipo para el kit de desarrollo LILYGO T-SIM7080G-S3 y una celda 18650"
 
 status_label = "Estado"
-explore_architecture = "Explorar la arquitectura"
+join_waitlist = "Anotate en la lista de espera"
+see_how_made = "Ver cómo está hecho"
+build_your_own = "Cómo construir el tuyo"
 read_blog = "Leer el blog"
 view_github = "Ver en GitHub"
 technology = "Tecnología"
@@ -172,12 +181,9 @@ col_source = "En el repo"
 read_spec = "Leer la especificación"
 works_today = "Funciona hoy"
 still_pending = "Todavía pendiente"
-try_simulation = "Prueba la simulación en vivo"
-latest_posts = "Últimos artículos"
 open_issue = "Abrir un issue"
 browse_code = "Explorar el código"
 
-all_posts = "Todos los artículos"
 no_posts = "Todavía no hay artículos."
 posts_label = "Artículos"
 pagination = "Paginación"

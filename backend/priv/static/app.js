@@ -49,6 +49,13 @@ const OSM_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 const OSM_ATTRIBUTION =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 
+/**
+ * Whether owners can manage safe zones here: the pet detail sheet's Safe Zones
+ * card and the zone editor. Turned off for now; set to true to bring both back.
+ * Zones that already exist are still loaded, monitored and drawn on the map.
+ */
+const SAFE_ZONES_UI_ENABLED = false;
+
 const APP_NAME = "Internet of Dogs";
 const VIEW_LABELS = { pets: "My Pets", map: "Map", alerts: "Alerts" };
 /** Which view opens first on this browser: "pets" (default) or "map". */
@@ -161,6 +168,7 @@ const ui = {
   intervalsError: $("intervals-error"),
   intervalsSave: $("intervals-save"),
   intervalsReset: $("intervals-reset"),
+  safeZonesSection: $("safe-zones-section"),
   addZone: $("add-zone"),
   zoneCount: $("zone-count"),
   zoneList: $("zone-list"),
@@ -213,6 +221,7 @@ const ui = {
 };
 
 hydrateIcons();
+if (ui.safeZonesSection) ui.safeZonesSection.hidden = !SAFE_ZONES_UI_ENABLED;
 
 const mobileQuery = window.matchMedia("(max-width: 860px)");
 const isCompact = () => mobileQuery.matches;
@@ -345,6 +354,7 @@ function sanitizeDevice(device) {
 
 const zoneEditor = createZoneEditor({
   map,
+  enabled: SAFE_ZONES_UI_ENABLED,
   elements: {
     banner: $("draw-banner"),
     bannerText: $("draw-banner-text"),
@@ -2101,6 +2111,7 @@ function suggestZoneName(view) {
 }
 
 function startZoneDraw() {
+  if (!SAFE_ZONES_UI_ENABLED) return;
   const view = selectedView();
   if (!view) return;
   openZoneMap();
@@ -2117,6 +2128,7 @@ function startZoneDraw() {
 }
 
 function editZone(view, zoneId) {
+  if (!SAFE_ZONES_UI_ENABLED) return;
   const entry = view.zones.get(zoneId);
   if (!entry) return;
   openZoneMap();

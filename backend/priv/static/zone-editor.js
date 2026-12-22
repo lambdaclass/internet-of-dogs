@@ -79,10 +79,11 @@ function nearLongitude(latlng, reference) {
  * @param {object} options
  * @param {L.Map} options.map
  * @param {object} options.elements DOM nodes of the banner and editor card.
+ * @param {boolean} [options.enabled] When false, `open` does nothing.
  * @param {(request: {mode, deviceId, zoneId, payload}) => Promise<void>} options.onSave
  * @param {(session: object|null, closed?: object) => void} [options.onChange]
  */
-export function createZoneEditor({ map, elements: el, onSave, onChange }) {
+export function createZoneEditor({ map, elements: el, enabled = true, onSave, onChange }) {
   let session = null;
 
   function setError(message) {
@@ -512,6 +513,7 @@ export function createZoneEditor({ map, elements: el, onSave, onChange }) {
    * @param {string} [options.suggestedName] Default name when creating.
    */
   function open({ mode, deviceId, deviceName, color, zone = null, suggestedName = "" }) {
+    if (!enabled) return;
     close();
     const polygonZone = zone?.shape === "polygon" && Array.isArray(zone.vertices);
     session = {

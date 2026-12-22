@@ -1,6 +1,6 @@
 # Internet of Dogs website
 
-The landing page and blog for Internet of Dogs, built with [Zola](https://www.getzola.org/) 0.23.6. The site is self-contained: its templates, styles, and SVG marks live in this directory, with no theme submodule, no JavaScript framework, and no external fonts.
+The website for Internet of Dogs: a product landing for dog owners (`/`), a technical "Build in the open" landing for engineers and makers (`/build/`), and a blog. It is built with [Zola](https://www.getzola.org/) 0.23.6. The site is self-contained: its templates, styles, and SVG marks live in this directory, with no theme submodule, no JavaScript framework, and no external fonts.
 
 ## Build and preview
 
@@ -19,9 +19,10 @@ zola check           # builds without rendering and checks internal and external
 | Path | Contents |
 | --- | --- |
 | `config.toml` | Site settings: `base_url`, Atom and RSS feeds, the `tags` taxonomy, syntax highlighting (`github-light` / `github-dark`), the Spanish language (`[languages.es]`), and the UI strings of both languages (`[translations]` and `[languages.es.translations]`). |
-| `content/_index.md`, `content/_index.es.md` | Landing page copy in English and Spanish. Every section's text is in the `[extra]` front matter; the Markdown body is the "Try it without a collar" quickstart. The flow figure's `*_parts` strings are split on ` · ` and set one per line. |
+| `content/_index.md`, `content/_index.es.md` | Product landing copy in English and Spanish, all in the `[extra]` front matter. Keep it short and in plain language; technical detail belongs on the build page. |
+| `content/build/_index.md`, `content/build/_index.es.md` | "Build in the open" landing copy. Every section's text is in the `[extra]` front matter, except the "Build and run your own" steps, which are the Markdown body. The flow figure's `*_parts` strings are split on ` · ` and set one per line. |
 | `content/blog/` | Blog posts, each as `<slug>.md` (English) and `<slug>.es.md` (Spanish). `_index.md` and `_index.es.md` sort them by date, newest first. |
-| `templates/` | Tera 2 templates. `base.html` is the shared layout (including the language switcher and language detection), `components.html` holds the reusable components (logo, GitHub mark, flags, post entry, post metadata), and Zola registers them globally. |
+| `templates/` | Tera 2 templates. `base.html` is the shared layout (including the language switcher and language detection), `index.html` is the product landing, `build.html` is the technical landing, and `components.html` holds the reusable components (logo, GitHub mark, flags, post entry, post metadata, the hero's community map illustration), which Zola registers globally. |
 | `static/css/style.css` | The design system: tokens, light and dark palettes, layout, and article typography. The look is deliberately an engineering notebook, not a product template: 1px hairline rules instead of cards and shadows, 2px corners, numbered sections, and monospace only for codes, dates, specs, and status markers. |
 | `static/images/concept-render.jpg` | A copy of `hardware/enclosure/prototype/concept-render.jpg`. |
 
@@ -33,6 +34,15 @@ The site is in English (the default, at `/`) and Spanish (at `/es/`). A Spanish 
 - **Links in templates** pass `lang=lang` to `get_url`, `get_section`, and `get_taxonomy_url`, so a Spanish page links only to Spanish pages. In Markdown, link a Spanish post to another Spanish post with `@/blog/<slug>.es.md`.
 - **The flag switcher** at the right of the navbar goes to the exact translation of the current page when there is one (otherwise to the other language's blog index, tag index, or home page) and stores the choice in `localStorage` as `iod_lang`.
 - **Language detection:** a small script in `<head>` runs on a visitor's arrival from outside the site. If no choice is stored and the browser's first supported language (`navigator.languages`) is not the page's language, it replaces the page with its translation. It never redirects a page without an exact translation (tag pages, the 404 page), a crawler, or a visitor whose browser blocks `localStorage`. It works out the base path from the URL, so it works both under `zola serve` and on GitHub Pages.
+
+## Waitlist
+
+The product landing has a waitlist form (`#waitlist`). Its target is `waitlist_url` under `[extra]` in `config.toml`, which is empty for now:
+
+- **Empty:** nothing is saved or sent. Submitting shows a notice that the form is not connected, with a link to the repository; without JavaScript the notice is always visible.
+- **Set:** the form is a plain HTML `POST` to that URL, with the address in the field named by `waitlist_email_field` (`email` by default; a Google Form needs its question's `entry.<number>`).
+
+The hero button always goes to `#waitlist`, because a form endpoint is not a page a visitor can open.
 
 ## Writing a post
 

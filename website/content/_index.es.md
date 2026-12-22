@@ -1,143 +1,94 @@
 +++
 title = "Internet of Dogs"
-description = "Hardware y aplicación de código abierto para rastrear mascotas por GPS en tiempo real: firmware del collar en Rust, un backend en Elixir sobre TimescaleDB + PostGIS y una aplicación web con OpenStreetMap, sin suscripción obligatoria y sin ataduras."
+description = "Un rastreador GPS abierto para perros, con una comunidad de mascotas detrás: ubicación en vivo, zonas seguras y alertas de mascotas perdidas, privado por defecto y sin suscripción obligatoria. Con lista de espera."
 template = "index.html"
 
+# El texto de esta página evita las formas verbales propias de "tú" o de "vos",
+# salvo el botón de la lista de espera ("Anotate"), que está en config.toml.
 [extra]
-status_line = "Puesta en marcha del prototipo · LILYGO T-SIM7080G-S3"
-headline = "Un rastreador GPS abierto para perros, del collar a la nube"
-lede = "Internet of Dogs es hardware y software de código abierto para rastrear mascotas por GPS en tiempo real: firmware del collar en Rust, un backend en Elixir sobre TimescaleDB + PostGIS y una aplicación web con OpenStreetMap. Sin nube cerrada, sin suscripción obligatoria y con los datos de ubicación en manos de su dueño."
-hero_caption = "Render conceptual, no una fotografía: la caja del prototipo para el kit de desarrollo LILYGO T-SIM7080G-S3 y una celda 18650. Todavía no se imprimió, difiere del CAD en algunos puntos y en el hito H2 la reemplazará una PCB propia en una caja compacta IP67."
-tech = ["Rust #![no_std] + Embassy", "ESP32-S3 · SIM7080G · AXP2101", "Elixir / Phoenix", "TimescaleDB + PostGIS", "PWA con OpenStreetMap", "TLA+ · golden vectors", "Licencia MIT"]
-hero_image_alt = "Render conceptual de una caja negra, rectangular y de bordes redondeados, rotulada “LILYGO T-SIM7080G-S3, 18650 battery, PETG case”, con un puerto USB-C, una ventana cuadrada gris claro y ranuras para la correa."
+status_line = "Prototipo · todavía no está a la venta"
+headline = "Un rastreador GPS abierto, con una comunidad de mascotas detrás"
+lede = "Para saber dónde está tu perro, y contar con los vecinos si alguna vez se pierde. Estamos construyendo una comunidad de mascotas, y todo es abierto."
 
-[extra.features]
-title = "Un rastreador que puedes inspeccionar, tener y reparar"
-lede = "La mayoría de los rastreadores GPS para mascotas son sistemas cerrados: hardware propietario, firmware opaco, una nube que no puedes inspeccionar y una suscripción sin la cual el dispositivo no hace nada útil. Si el fabricante cambia sus precios o apaga sus servidores, el rastreador deja de funcionar, y el historial de ubicaciones de tu mascota es, en la práctica, un mapa de dónde vives y por dónde caminas cada día."
+# La ilustración de la portada: un barrio inventado, dibujado en templates/components.html.
+[extra.map]
+alt = "Ilustración de un mapa de barrio. Dos perros, Luna y Toby, aparecen dentro de círculos punteados que marcan una zona aproximada. Un tercer perro, Coco, está reportado como perdido y aparece con un pin destacado en un punto exacto."
+caption = "Ilustración del mapa comunitario. Los círculos punteados son zonas aproximadas de unos 150 m; el pin destacado es un perro reportado como perdido, en su ubicación exacta."
+lost = "perdido"
 
-[extra.architecture]
-title = "Cuatro partes, un contrato abierto"
-lede = "El collar se despierta, obtiene una posición GNSS y sube lotes JSON por HTTPS. El backend los almacena, evalúa las zonas seguras y los niveles de batería, genera alertas y devuelve la configuración vigente del collar en cada respuesta. La aplicación complementaria lo muestra todo en un mapa."
-verification_title = "Verificación y métodos formales"
-verification_lede = "El firmware y el backend son bases de código separadas, en lenguajes distintos. Tres capas, todas en la CI de GitHub Actions, se aseguran de que sigan de acuerdo entre sí."
+[extra.why]
+title = "Una comunidad para mascotas, y todo abierto"
+lede = "La mayoría de los rastreadores GPS terminan en tu teléfono. Este además conecta a los dueños de la zona, sin hacer públicos los paseos de tu perro."
 
-# El diagrama de flujo de datos. La plantilla agrega un enlace a protocol/ después de `caption`.
-[extra.architecture.flow]
-collar = "Collar"
-collar_parts = "GNSS · MCU + firmware · radio LTE-M / NB-IoT · batería + PMU"
-collar_to_backend = "posición + telemetría del dispositivo"
-backend_to_collar = "cambios de configuración"
-backend = "Backend"
-backend_parts = "Phoenix · TimescaleDB · PostGIS"
-backend_to_app = "ubicación en vivo, historial, alertas"
-app_to_backend = "zonas seguras, ajustes del dispositivo"
-app = "App complementaria"
-app_parts = "PWA con OpenStreetMap"
-caption = "Responsabilidades y flujo de datos entre el collar, el backend y la aplicación complementaria. El contrato de comunicación entre el collar y el backend está especificado en"
+[[extra.reasons]]
+title = "Vecinos que pueden ayudar"
+text = "Al sumarse al mapa de mascotas del barrio, tu perro aparece en un punto aproximado, dentro de unos 150 m. Sin sumarse, queda oculto salvo con un reporte de mascota perdida. Ese reporte comparte la ubicación exacta, para que otros dueños puedan ayudar a que vuelva a casa."
 
-[extra.cta]
-title = "Ayuda a darle forma desde el principio"
-text = "Son bienvenidos los comentarios sobre la arquitectura y las preguntas de diseño abiertas, la experiencia con GNSS de bajo consumo, radios celulares o LoRa y dispositivos portátiles a batería, los casos de uso de dueños de mascotas y los antecedentes (prior art) de los que valga la pena aprender."
+[[extra.reasons]]
+title = "Abierto y tuyo para siempre"
+text = "El software del collar, el servidor y la aplicación ya son abiertos, y publicamos los diseños de hardware a medida que los hacemos: sin caja negra y sin suscripción obligatoria del fabricante. Si una empresa cambia sus precios o apaga sus servidores, tu rastreador no se convierte en basura electrónica, porque cualquiera puede poner en marcha el servicio."
 
-[[extra.pillars]]
-title = "Transparente"
-text = "El firmware, el backend, la aplicación web, el protocolo de comunicación, el modelo formal y el CAD de la caja se publican como código abierto bajo la Licencia MIT, que también cubre los archivos de diseño de hardware."
-detail = "Los esquemáticos, el diseño de la PCB y la lista de materiales llegarán con la placa propia en el hito H2."
+[[extra.reasons]]
+title = "Privado por defecto"
+text = "Tu casa y tus paseos de todos los días siguen siendo tuyos. Los demás dueños no pueden ver dónde está tu perro, salvo por decisión tuya, y el mapa comunitario nunca muestra el historial de paseos."
 
-[[extra.pillars]]
-title = "Privacidad primero"
-text = "Los datos de ubicación pertenecen a su dueño. Cada endpoint del panel requiere una sesión de dueño y devuelve solo los dispositivos de ese dueño, y el inicio de sesión es solo con Google o Apple, sin contraseñas."
-detail = "Compartir en el mapa comunitario de mascotas es opcional (opt-in), por defecto queda en “Lost only” (solo si está perdida), ofrece una posición aproximada de ~150 m y se sirve únicamente desde una proyección pública separada."
+[extra.overview]
+title = "Qué hacen el collar y la aplicación"
+lede = "Un dispositivo pequeño en el collar, y una aplicación con un mapa."
 
-[[extra.pillars]]
-title = "Sin ataduras"
-text = "Un protocolo abierto, formatos de datos abiertos y un backend de código abierto mantienen tus datos portables. No hace falta ninguna suscripción del fabricante para usar el dispositivo ni el software."
-detail = "Con una radio celular sí necesitas un plan de datos, del operador que elijas."
+[[extra.features]]
+title = "Ubicación en vivo e historial de paseos"
+text = "Tu perro en el mapa, y los paseos y recorridos anteriores para volver a mirarlos."
 
-[[extra.pillars]]
-title = "Hackeable"
-text = "Pensado para entenderse, repararse, modificarse y ampliarse. La lógica del firmware vive en crates portables de Rust que se compilan y prueban en una computadora común; solo un crate delgado de placa toca el ESP32-S3."
-detail = "Un simulador comunitario pone en marcha el backend y el mapa reales, así que puedes probarlo con Docker y sin collar."
+[[extra.features]]
+title = "Zonas seguras y alertas"
+text = "Lugares marcados como tu casa o el patio, con una alerta cuando tu perro sale o vuelve, o cuando al collar le queda poca batería."
 
-[[extra.components]]
-title = "Hardware del collar"
-role = "Un dispositivo pequeño y resistente a la intemperie en el collar: receptor GNSS, microcontrolador, radio inalámbrica, batería y carga."
-today = "Kit de desarrollo LILYGO T-SIM7080G-S3 (ESP32-S3, SIM7080G LTE-M/NB-IoT + GNSS, PMU AXP2101). La puesta en marcha en una placa física está en curso; hay una PCB propia prevista para H2."
-link = "hardware/enclosure/prototype/README.md"
-link_label = "Borrador de la caja"
+[[extra.features]]
+title = "Modo perdido y mapa comunitario"
+text = "Con un reporte de mascota perdida, otros dueños ven una alerta y la ubicación exacta, hasta que tu perro aparece o el reporte vence."
 
-[[extra.components]]
-title = "Firmware en Rust"
-role = "Obtiene posiciones GNSS, gestiona los estados de energía, guarda datos mientras no hay conexión y reporta la ubicación y la telemetría del dispositivo."
-today = "Rust #![no_std] sobre esp-hal + esp-rtos con el executor Embassy: sin heap y sin unsafe. Sueño profundo, una cola en flash SPI a prueba de cortes de energía, dos watchdogs de hardware y OTA de doble partición con rollback automático (todavía no probada en silicio)."
-link = "firmware/README.md"
-link_label = "firmware/"
+[[extra.features]]
+title = "Cuida la batería"
+text = "El collar duerme entre una actualización y otra, y se reporta menos seguido mientras tu perro descansa. Todavía no medimos la autonomía en hardware real, así que no damos una cifra."
 
-[[extra.components]]
-title = "Backend"
-role = "Recibe y almacena la telemetría, evalúa geocercas, genera alertas y sirve la API."
-today = "Elixir sobre la BEAM (Phoenix, Bandit, Ecto) con TimescaleDB + PostGIS: ingesta, deduplicación, evaluación de geocercas y creación de alertas en una sola transacción. Las alertas se entregan por Web Push y webhooks firmados."
-link = "backend/README.md"
-link_label = "backend/"
-
-[[extra.components]]
-title = "PWA complementaria"
-role = "Muestra la ubicación en vivo y el historial en un mapa, gestiona las zonas seguras y entrega notificaciones."
-today = "Una aplicación web sobre OpenStreetMap, servida por el backend: ubicación en vivo, historial, edición de zonas seguras circulares y poligonales, alertas y un mapa comunitario de mascotas de solo lectura. Todavía sin service worker."
-link = "backend/README.md#live-map"
-link_label = "Docs del mapa en vivo"
-
-[[extra.verification]]
-code = "V2"
-title = "Golden vectors compartidos del protocolo"
-text = "El contrato de comunicación entre el collar y el backend se especifica una sola vez. Sus vectores de prueba de referencia (golden vectors) los leen tanto el cargo test del firmware como el mix test del backend, así que ningún lado puede cambiar el contrato por su cuenta."
-link = "protocol/README.md"
-
-[[extra.verification]]
-code = "V4"
-title = "Simulador de fallas determinista"
-text = "Una simulación de extremo a extremo, con semilla y reproducible, ejecuta la lógica del firmware en el host contra el backend real en Compose, en cada pull request y cada noche (host-sim vopr)."
-link = "firmware/README.md#deterministic-fault-simulation-host-sim-vopr"
-
-[[extra.verification]]
-code = "V5"
-title = "Modelo TLA+ del protocolo de subida"
-text = "TLC verifica el modelo del protocolo de subida dentro de límites declarados, y unas variantes rotas a propósito deben fallar, lo que demuestra que las comprobaciones no son vacuas."
-link = "formal/README.md"
-
-[extra.status]
-title = "Un prototipo activo, verificado paso a paso"
-lede = "Aquí, “prototipo” significa implementado en el repositorio y ejercitado por pruebas y simuladores, pero todavía no validado en campo. La puesta en marcha del hardware se hace a mano sobre una única LILYGO T-SIM7080G-S3 física, no en la CI."
-# La plantilla arma: note_roadmap ROADMAP.md(enlace) note_changelog CHANGELOG.md(enlace).
-note_roadmap = "Los hitos y los criterios de aceptación están en"
-note_changelog = "; lo que ya se integró, en"
-works = [
-  "Los hitos M0–M6 del firmware, en software: la máquina de estados del ciclo de despertar, los drivers del SIM7080G y del AXP2101, el sueño profundo y la OTA de doble partición con relectura SHA-256 y rollback, verificados en el host, en simuladores y con un build Xtensa en Docker.",
-  "Puesta en marcha en banco sobre una placa física, a mano: autotests en el dispositivo, carga y lectura de registros del AXP2101, montaje de la flash SPI, un reinicio por watchdog de hardware, el cortacircuitos de bucles de arranque y el estado conservado durante el sueño profundo.",
-  "Un registro (attach) en vivo en LTE Cat-M1 con activación del contexto PDP, y una primera posición GNSS al aire libre (TTFF de 28,0 s, 6 satélites a la vista).",
-  "El backend y la aplicación web: inicio de sesión con Google y Apple, aislamiento de datos por dueño, zonas seguras circulares y poligonales, Web Push y webhooks firmados con HMAC.",
-  "Un mapa comunitario de mascotas opcional (opt-in) con el endurecimiento de privacidad de ubicación P0, además de un simulador comunitario que puedes ejecutar con Docker y sin collar.",
-  "Los golden vectors, el simulador de fallas y el modelo TLA+, todos en la CI de GitHub Actions.",
+[extra.prototype]
+title = "En qué punto estamos"
+paragraphs = [
+  "Esto es un prototipo, no un producto que ya se pueda comprar. La aplicación funciona con collares simulados, y un collar armado con un kit de desarrollo ya hizo su primera caminata a batería, enviando su ubicación por la red celular.",
+  "El kit de desarrollo es demasiado voluminoso para el uso diario. Una unidad compacta y resistente a la intemperie está prevista para un hito de hardware posterior (H2), seguida de pruebas de campo.",
+  "Por ahora la aplicación funciona en el navegador y muestra alertas solo mientras está abierta. El collar también necesita un plan de datos móviles, de cualquier operador.",
 ]
-pending = [
-  "El ciclo de despertar con subida por red celular aprovisionada (HTTP/TLS) en silicio: el collar físico ya obtiene una posición GNSS, pero todavía no subió ninguna.",
-  "Una actualización OTA y un rollback en silicio.",
-  "La medición del consumo en sueño profundo, y las pruebas de resistencia en hardware de 1000 despertares y de 72 h.",
-  "El resto del hito B2 del backend: limitación de tasa, una lista de orígenes permitidos para CORS y una fecha de corte para los collares antiguos sin token.",
-  "Las fases de privacidad de ubicación P1 (zonas de privacidad alrededor de casa) y P2 (anti-scraping).",
-  "Una PCB propia y una caja de producción IP67 (H2).",
-  "Pruebas de campo (H3).",
-]
+image_alt = "Render conceptual de una caja negra, rectangular y de bordes redondeados, rotulada “LILYGO T-SIM7080G-S3, 18650 battery, PETG case”, con un puerto USB-C, una ventana cuadrada gris claro y ranuras para la correa."
+image_caption = "Render conceptual, no una fotografía: la caja de nuestro kit de desarrollo. Todavía no se imprimió, y no es el collar final."
+
+# El formulario de la lista de espera. Su destino es `waitlist_url`, en config.toml;
+# mientras esté vacío, al enviarlo se muestra `not_connected` y un enlace al repositorio.
+[extra.waitlist]
+title = "¿Uno para tu perro?"
+lede = "Todavía no hay nada para comprar. La lista de espera es para avisar cuando haya un collar para probar."
+email_label = "Correo electrónico"
+email_placeholder = "nombre@ejemplo.com"
+not_connected = "El formulario de la lista de espera todavía no está conectado. No guarda ni envía tu correo, así que no quedaste en ninguna lista. Para saber cuándo abre, la opción es"
+not_connected_link = "seguir el repositorio en GitHub"
+
+[extra.open]
+title = "Todo se construye a la vista"
+text = "Construimos todo esto en público, incluidas las partes que todavía no funcionan. Cualquiera puede ver cómo está hecho, revisar cómo se tratan los datos de ubicación o construir el suyo."
+
+# Filas del índice de esta sección. `anchor` es el id de una sección de la página /es/build/.
+[[extra.open.links]]
+title = "Cómo funciona"
+text = "Las cuatro partes del sistema, y cómo las verificamos"
+anchor = "architecture"
+
+[[extra.open.links]]
+title = "Qué funciona hoy"
+text = "Una lista clara de lo que está hecho y lo que falta"
+anchor = "status"
+
+[[extra.open.links]]
+title = "Cómo construir el tuyo"
+text = "Para ejecutarlo en una computadora, con o sin collar"
+anchor = "build-your-own"
 +++
-
-### Pruébalo sin collar
-
-Un simulador pone en marcha el backend y el mapa web reales con las mascotas de varios dueños. Necesitas Docker con Compose v2 y Python 3 (solo la biblioteca estándar, nada que instalar). Desde la raíz del repositorio:
-
-```sh
-cd backend
-DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up --build -d --wait
-python3 scripts/simulate_community.py
-```
-
-Luego abre `http://localhost:8080/` y haz clic en un dueño de demostración para iniciar sesión con un solo clic (un inicio de sesión de demostración que solo existe con `DEMO_MODE=true`). Detén el stack con `docker compose down -v`, que además borra la base de datos de demostración. La [guía de la demo en vivo](https://github.com/lambdaclass/internet-of-dogs/blob/main/docs/live-demo.md) (en inglés) tiene el recorrido completo.

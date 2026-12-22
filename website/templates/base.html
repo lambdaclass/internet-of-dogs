@@ -1,6 +1,7 @@
 {%- set other_lang = "es" -%}
 {%- if lang == "es" -%}{%- set other_lang = "en" -%}{%- endif -%}
 {%- set home_url = get_url(path="@/_index.md", lang=lang) -%}
+{%- set build_url = get_url(path="@/build/_index.md", lang=lang) -%}
 {%- set blog_url = get_url(path="@/blog/_index.md", lang=lang) -%}
 {%- set home_path = "/" -%}
 {%- if lang != config.default_language -%}{%- set home_path = "/" ~ lang ~ "/" -%}{%- endif -%}
@@ -176,8 +177,7 @@
       <nav id="site-nav" class="site-nav" aria-label="{{ trans(key="nav_main_label", lang=lang) }}">
         <ul class="site-nav__list">
           <li><a href="{{ home_url }}"{% if path_now == home_path %} aria-current="page"{% endif %}>{{ trans(key="nav_home", lang=lang) }}</a></li>
-          <li><a href="{{ home_url }}#features">{{ trans(key="nav_features", lang=lang) }}</a></li>
-          <li><a href="{{ home_url }}#architecture">{{ trans(key="nav_architecture", lang=lang) }}</a></li>
+          <li><a href="{{ build_url }}"{% if path_now is starting_with(pat=home_path ~ "build/") %} aria-current="page"{% endif %}>{{ trans(key="nav_build", lang=lang) }}</a></li>
           <li><a href="{{ blog_url }}"{% if path_now is starting_with(pat=home_path ~ "blog/") %} aria-current="page"{% endif %}>{{ trans(key="nav_blog", lang=lang) }}</a></li>
           <li>
             <a class="site-nav__github" href="{{ config.extra.repo_url }}" rel="noopener">

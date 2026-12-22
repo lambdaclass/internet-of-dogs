@@ -1,14 +1,16 @@
 {% extends "base.html" %}
 
-{#- All landing-page copy lives in the front matter of content/_index.md and its
-    translation content/_index.es.md; short UI strings come from `trans`.
-    Sections are numbered in a left gutter (01 / … 04 /) instead of carrying
+{#- The product landing, for pet owners. Its copy lives in the front matter of
+    content/_index.md and its translation content/_index.es.md; short UI strings
+    come from `trans`. The technical landing is templates/build.html.
+    Sections are numbered in a left gutter (01 / … 05 /) instead of carrying
     eyebrow labels; the numbers are decorative, so they are hidden from
     assistive technology. -#}
 {% block content %}
 {%- set x = section.extra -%}
-{%- set blob = config.extra.repo_url ~ "/blob/main/" -%}
 {%- set blog = get_section(path="blog/_index.md", lang=lang) -%}
+{%- set build_url = get_url(path="@/build/_index.md", lang=lang) -%}
+{%- set waitlist_url = config.extra.waitlist_url -%}
 
 <section class="hero" aria-labelledby="hero-title">
   <div class="container hero__grid">
@@ -17,163 +19,130 @@
       <h1 id="hero-title" class="hero__title">{{ x.headline }}</h1>
       <p class="hero__lede">{{ x.lede }}</p>
       <div class="hero__actions">
-        <a class="btn btn--primary" href="#architecture">{{ trans(key="explore_architecture", lang=lang) }} <span aria-hidden="true">→</span></a>
-        <a class="btn btn--secondary" href="{{ config.extra.repo_url }}" rel="noopener">{{ <github_mark /> }} {{ trans(key="view_github", lang=lang) }}</a>
+        <a class="btn btn--primary" href="#waitlist">{{ trans(key="join_waitlist", lang=lang) }}</a>
+        <a class="btn btn--secondary" href="{{ build_url }}">{{ trans(key="see_how_made", lang=lang) }} <span aria-hidden="true">→</span></a>
       </div>
     </div>
     <figure class="hero__figure">
-      <img src="{{ get_url(path="images/concept-render.jpg") }}" width="1792" height="1008"
-           alt="{{ x.hero_image_alt }}"
-           fetchpriority="high" decoding="async">
-      <figcaption><span class="fig-label">Fig. 1</span> {{ x.hero_caption }}</figcaption>
+      {{ <community_map alt={x.map.alt} lost={x.map.lost} /> }}
+      <figcaption><span class="fig-label">Fig. 1</span> {{ x.map.caption }}</figcaption>
     </figure>
-  </div>
-  <div class="container">
-    <ul class="spec-strip" aria-label="{{ trans(key="technology", lang=lang) }}">
-      {% for t in x.tech %}<li>{{ t }}</li>{% endfor %}
-    </ul>
   </div>
 </section>
 
-<section id="features" class="section" aria-labelledby="features-title">
+<section id="community" class="section" aria-labelledby="community-title">
   <div class="container section__grid">
     <p class="section__index" aria-hidden="true">01 /</p>
     <div class="section__body">
       <header class="section__header">
-        <h2 id="features-title">{{ x.features.title }}</h2>
-        <p class="section__lede">{{ x.features.lede }}</p>
+        <h2 id="community-title">{{ x.why.title }}</h2>
+        <p class="section__lede">{{ x.why.lede }}</p>
       </header>
-      <ol class="ruled-grid">
-        {% for p in x.pillars %}
-        <li class="ruled-grid__item">
-          <span class="ruled-grid__num" aria-hidden="true">{% if loop.index < 10 %}0{% endif %}{{ loop.index }}</span>
-          <h3>{{ p.title }}</h3>
-          <p>{{ p.text }}</p>
-          <p class="ruled-grid__note">{{ p.detail }}</p>
+      <ul class="ruled-cols">
+        {% for r in x.reasons %}
+        <li class="ruled-cols__item">
+          <h3>{{ r.title }}</h3>
+          <p>{{ r.text }}</p>
         </li>
         {% endfor %}
-      </ol>
+      </ul>
     </div>
   </div>
 </section>
 
-<section id="architecture" class="section" aria-labelledby="architecture-title">
+<section id="overview" class="section" aria-labelledby="overview-title">
   <div class="container section__grid">
     <p class="section__index" aria-hidden="true">02 /</p>
     <div class="section__body">
       <header class="section__header">
-        <h2 id="architecture-title">{{ x.architecture.title }}</h2>
-        <p class="section__lede">{{ x.architecture.lede }}</p>
+        <h2 id="overview-title">{{ x.overview.title }}</h2>
+        <p class="section__lede">{{ x.overview.lede }}</p>
       </header>
+      <ul class="ruled-grid">
+        {% for f in x.features %}
+        <li class="ruled-grid__item">
+          <h3>{{ f.title }}</h3>
+          <p>{{ f.text }}</p>
+        </li>
+        {% endfor %}
+      </ul>
 
-      {#- Each node's parts are written "A · B · C" in the front matter and set one per line. -#}
-      {%- set f = x.architecture.flow %}
-      <figure class="flow">
-        <ol class="flow__track">
-          <li class="flow__node">
-            <span class="flow__name">{{ f.collar }}</span>
-            <ul class="flow__parts">{% for part in f.collar_parts | split(pat=" · ") %}<li>{{ part }}</li>{% endfor %}</ul>
-          </li>
-          <li class="flow__link">
-            <span class="flow__arrow flow__arrow--fwd">{{ f.collar_to_backend }}</span>
-            <span class="flow__arrow flow__arrow--back">{{ f.backend_to_collar }}</span>
-          </li>
-          <li class="flow__node flow__node--hub">
-            <span class="flow__name">{{ f.backend }}</span>
-            <ul class="flow__parts">{% for part in f.backend_parts | split(pat=" · ") %}<li>{{ part }}</li>{% endfor %}</ul>
-          </li>
-          <li class="flow__link">
-            <span class="flow__arrow flow__arrow--fwd">{{ f.backend_to_app }}</span>
-            <span class="flow__arrow flow__arrow--back">{{ f.app_to_backend }}</span>
-          </li>
-          <li class="flow__node">
-            <span class="flow__name">{{ f.app }}</span>
-            <ul class="flow__parts">{% for part in f.app_parts | split(pat=" · ") %}<li>{{ part }}</li>{% endfor %}</ul>
-          </li>
-        </ol>
-        <figcaption><span class="fig-label">Fig. 2</span> {{ f.caption }} <a href="{{ blob }}protocol/README.md" rel="noopener">protocol/</a>.</figcaption>
-      </figure>
-
-      {#- Below 760px each row becomes a stacked block; `data-label` repeats the
-          column header in front of each cell. -#}
-      <table class="spec-table">
-        <thead>
-          <tr>
-            <th scope="col">{{ trans(key="col_component", lang=lang) }}</th>
-            <th scope="col">{{ trans(key="col_responsibility", lang=lang) }}</th>
-            <th scope="col">{{ trans(key="col_implementation", lang=lang) }}</th>
-            <th scope="col">{{ trans(key="col_source", lang=lang) }}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for c in x.components %}
-          <tr>
-            <th scope="row">{{ c.title }}</th>
-            <td data-label="{{ trans(key="col_responsibility", lang=lang) }}">{{ c.role }}</td>
-            <td data-label="{{ trans(key="col_implementation", lang=lang) }}">{{ c.today }}</td>
-            <td data-label="{{ trans(key="col_source", lang=lang) }}"><a class="spec-table__link" href="{{ blob ~ c.link }}" rel="noopener">{{ c.link_label }}</a></td>
-          </tr>
+      <div class="prototype">
+        <div class="prototype__text">
+          <h3>{{ x.prototype.title }}</h3>
+          {% for p in x.prototype.paragraphs %}
+          <p>{{ p }}</p>
           {% endfor %}
-        </tbody>
-      </table>
-
-      <div class="verification">
-        <header class="verification__header">
-          <h3>{{ x.architecture.verification_title }}</h3>
-          <p>{{ x.architecture.verification_lede }}</p>
-        </header>
-        <ol class="ruled-cols">
-          {% for v in x.verification %}
-          <li class="ruled-cols__item">
-            <span class="code-mark">{{ v.code }}</span>
-            <h4>{{ v.title }}</h4>
-            <p>{{ v.text }}</p>
-            <a class="arrow-link" href="{{ blob ~ v.link }}" rel="noopener">{{ trans(key="read_spec", lang=lang) }} <span aria-hidden="true">→</span></a>
-          </li>
-          {% endfor %}
-        </ol>
+        </div>
+        <figure class="prototype__figure">
+          <img src="{{ get_url(path="images/concept-render.jpg") }}" width="1792" height="1008"
+               alt="{{ x.prototype.image_alt }}" loading="lazy" decoding="async">
+          <figcaption><span class="fig-label">Fig. 2</span> {{ x.prototype.image_caption }}</figcaption>
+        </figure>
       </div>
     </div>
   </div>
 </section>
 
-<section id="status" class="section" aria-labelledby="status-title">
+{#- With `waitlist_url` set, this is a plain form that posts to it. While it is
+    empty, the input has no `name` (so an address can never end up in a URL) and
+    the script at the end of this block answers a submit with the "not
+    connected" notice. Without JavaScript the notice is shown from the start. -#}
+{%- set notice -%}
+<p>{{ x.waitlist.not_connected }} <a href="{{ config.extra.repo_url }}" rel="noopener">{{ x.waitlist.not_connected_link }}</a>.</p>
+{%- endset -%}
+<section id="waitlist" class="section" aria-labelledby="waitlist-title">
   <div class="container section__grid">
     <p class="section__index" aria-hidden="true">03 /</p>
     <div class="section__body">
-      <header class="section__header">
-        <h2 id="status-title">{{ x.status.title }}</h2>
-        <p class="section__lede">{{ x.status.lede }}</p>
-      </header>
-      {#- The column headings carry the meaning; the [OK] / [  ] markers repeat
-          it visually, so they are hidden from assistive technology. -#}
-      <div class="ledger">
-        <div class="ledger__col ledger__col--done">
-          <h3 class="ledger__title">{{ trans(key="works_today", lang=lang) }}</h3>
-          <ul class="ledger__list">
-            {% for item in x.status.works %}<li><span class="ledger__mark" aria-hidden="true">[OK]</span><span>{{ item }}</span></li>{% endfor %}
-          </ul>
+      <div class="waitlist">
+        <div class="waitlist__text">
+          <h2 id="waitlist-title">{{ x.waitlist.title }}</h2>
+          <p>{{ x.waitlist.lede }}</p>
         </div>
-        <div class="ledger__col ledger__col--todo">
-          <h3 class="ledger__title">{{ trans(key="still_pending", lang=lang) }}</h3>
-          <ul class="ledger__list">
-            {% for item in x.status.pending %}<li><span class="ledger__mark" aria-hidden="true">[&nbsp;&nbsp;]</span><span>{{ item }}</span></li>{% endfor %}
-          </ul>
-        </div>
+        <form class="waitlist__form"{% if waitlist_url %} action="{{ waitlist_url }}" method="post"{% else %} action="#waitlist" data-not-connected{% endif %}>
+          <label for="waitlist-email">{{ x.waitlist.email_label }}</label>
+          <div class="waitlist__row">
+            <input id="waitlist-email" type="email"{% if waitlist_url %} name="{{ config.extra.waitlist_email_field }}"{% endif %} autocomplete="email" placeholder="{{ x.waitlist.email_placeholder }}" required>
+            <button class="btn btn--primary" type="submit">{{ trans(key="join_waitlist", lang=lang) }}</button>
+          </div>
+          {%- if not waitlist_url %}
+          <div class="waitlist__status" role="status"><div class="waitlist__notice" hidden>{{ notice | safe }}</div></div>
+          <noscript><div class="waitlist__notice">{{ notice | safe }}</div></noscript>
+          {%- endif %}
+        </form>
       </div>
-      <p class="ledger__note">{{ x.status.note_roadmap }} <a href="{{ blob }}ROADMAP.md" rel="noopener">ROADMAP.md</a>{{ x.status.note_changelog }} <a href="{{ blob }}CHANGELOG.md" rel="noopener">CHANGELOG.md</a>.</p>
-      {% if section.content %}
-      <div class="try-it prose" role="region" aria-label="{{ trans(key="try_simulation", lang=lang) }}">
-        {{ section.content | safe }}
-      </div>
-      {% endif %}
     </div>
   </div>
 </section>
 
-<section id="blog" class="section" aria-labelledby="blog-title">
+<section id="open" class="section" aria-labelledby="open-title">
   <div class="container section__grid">
     <p class="section__index" aria-hidden="true">04 /</p>
+    <div class="section__body bridge">
+      <div class="bridge__text">
+        <h2 id="open-title">{{ x.open.title }}</h2>
+        <p class="section__lede">{{ x.open.text }}</p>
+        <div class="hero__actions">
+          <a class="btn btn--primary" href="{{ build_url }}">{{ trans(key="see_how_made", lang=lang) }} <span aria-hidden="true">→</span></a>
+          <a class="btn btn--secondary" href="{{ config.extra.repo_url }}" rel="noopener">{{ <github_mark /> }} {{ trans(key="view_github", lang=lang) }}</a>
+        </div>
+      </div>
+      <ul class="bridge__index">
+        {% for l in x.open.links %}
+        <li>
+          <a href="{{ build_url }}#{{ l.anchor }}">{{ l.title }} <span aria-hidden="true">→</span></a>
+          <p>{{ l.text }}</p>
+        </li>
+        {% endfor %}
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="blog" class="section section--last" aria-labelledby="blog-title">
+  <div class="container section__grid">
+    <p class="section__index" aria-hidden="true">05 /</p>
     <div class="section__body">
       <header class="section__header section__header--row">
         <h2 id="blog-title">{{ trans(key="latest_posts", lang=lang) }}</h2>
@@ -192,16 +161,17 @@
   </div>
 </section>
 
-<section class="cta" aria-labelledby="cta-title">
-  <div class="container cta__inner">
-    <div class="cta__text">
-      <h2 id="cta-title">{{ x.cta.title }}</h2>
-      <p>{{ x.cta.text }}</p>
-    </div>
-    <div class="cta__actions">
-      <a class="btn btn--primary" href="{{ config.extra.issues_url }}" rel="noopener">{{ trans(key="open_issue", lang=lang) }}</a>
-      <a class="arrow-link" href="{{ config.extra.repo_url }}" rel="noopener">{{ trans(key="browse_code", lang=lang) }} <span aria-hidden="true">→</span></a>
-    </div>
-  </div>
-</section>
+{%- if not waitlist_url %}
+<script>
+  // The waitlist has no endpoint yet, so nothing is stored or sent: say so.
+  (function () {
+    var form = document.querySelector("form[data-not-connected]");
+    if (!form) return;
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      form.querySelector(".waitlist__notice").hidden = false;
+    });
+  })();
+</script>
+{%- endif %}
 {% endblock content %}

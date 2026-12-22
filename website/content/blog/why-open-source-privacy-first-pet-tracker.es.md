@@ -52,7 +52,7 @@ Los protocolos abiertos, los formatos de datos abiertos y un backend de código 
 
 No hace falta ninguna suscripción del fabricante para usar el dispositivo ni el software. Una salvedad honesta: si el diseño final usa una radio celular, de todos modos necesitarás un plan de datos, del operador que elijas. La idea es que el proyecto aloje el backend por comodidad, con todo su código publicado; todavía no hay un despliegue alojado por el proyecto.
 
-### Hackeable
+### Abierto para entender y extender
 
 El proyecto está hecho para entenderse, repararse, modificarse y ampliarse. El firmware es Rust `#![no_std]`, sin heap y sin `unsafe`, y toda su lógica de dominio y de drivers vive en crates portables que se compilan y prueban en una computadora común. Solo un crate delgado de placa toca los periféricos del ESP32-S3.
 

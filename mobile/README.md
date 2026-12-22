@@ -2,15 +2,17 @@
 
 The React Native app (iOS and Android) for owners. The plan, scope and
 milestones are in [`docs/mobile-app-plan.md`](../docs/mobile-app-plan.md).
-This is **M1**: on top of the M0 scaffold (build-time configuration, typed
-API contracts), sign-in with Google, Apple, demo accounts and development
-sessions, a session kept in the Keychain / Keystore across restarts, and an
-overview of the account's devices kept current by the live WebSocket.
+This is **M2**: on top of sign-in, the stored session and the live WebSocket
+(M1), a live map of the account's pets with a camera that follows one of
+them, route history with playback, and collar management (tracking mode,
+token rotation, add and delete).
 
 | Path | What |
 | --- | --- |
 | `src/config.ts` | `API_BASE_URL`, `WS_BASE_URL`, `GOOGLE_MAPS_API_KEY` and their dev defaults |
 | `src/domain/types.ts` | JSON contracts mirrored from `backend/lib/internet_of_dogs/domain/*.ex`, the controllers and `events.ex` (WebSocket frames) |
+| `src/domain/format.ts` | Ages, distances, speeds, battery; when a collar counts as online, low on battery or lost |
+| `src/domain/geo.ts` | Distances, map regions, route statistics, and thinning a route before it is drawn |
 | `src/domain/limits.ts` | Backend validation bounds (config intervals, radii, TTLs, query limits) |
 | `src/api/client.ts` | `fetch` wrapper: Bearer token, `ApiError`, `401` hook, timeouts |
 | `src/api/endpoints.ts` | Typed `/health` and `/api/v1/*` methods (`api.health()`, `api.createZone()`, ...) |
@@ -18,12 +20,16 @@ overview of the account's devices kept current by the live WebSocket.
 | `src/api/sessionStorage.ts` | The `pts_...` session token in the Keychain / Keystore (`react-native-keychain`) |
 | `src/api/ws.ts` | `LiveSocketClient`: `/api/v1/ws` with the Bearer token, backoff from 1 s to 30 s, heartbeat, reconnect on foreground |
 | `src/api/wsCacheSync.ts`, `src/api/queryKeys.ts` | WebSocket events applied to the TanStack Query cache |
+| `src/api/queries.ts`, `src/hooks/` | Queries shared by several components, and the hooks that read them |
 | `src/state/authStore.ts` | Zustand session store: restore, sign-in (OAuth, demo, dev), sign-out, `401` handling |
+| `src/state/mapStore.ts` | Zustand map store: selected pet, follow mode, live or history, playback |
 | `src/state/queryClient.ts` | TanStack Query defaults (retries only for connectivity and `5xx`) |
 | `src/services.tsx` | The app's singletons (API client, stores, socket) and their React context |
-| `src/screens/` | `auth/SignInScreen.tsx`, `home/HomeScreen.tsx` |
-| `src/ui/` | Theme (light/dark) and `Button` |
-| `App.tsx` | Providers and the session gate (splash, sign-in or overview) |
+| `src/navigation/` | `RootNavigator`: the Map and Settings tabs, with the collar screens stacked over them |
+| `src/screens/` | `auth/SignInScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
+| `src/components/` | Map markers and route line, pet card, one-time token |
+| `src/ui/` | Theme (light/dark), `Button`, `SegmentedControl` |
+| `App.tsx` | Providers and the session gate (splash, sign-in or `RootNavigator`) |
 | `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, WebSocket, AppState, browser and token storage |
 
 ### Sign-in with Google and Apple
@@ -39,6 +45,23 @@ URL type, since the authentication session catches the redirect itself. The
 providers' setup is unchanged (see
 [`docs/oauth-setup.md`](../docs/oauth-setup.md#the-mobile-app)); a backend
 with only demo or development sign-in works too.
+
+### Map and history
+
+- **Maps**: Apple Maps on iOS, Google Maps on Android, which needs
+  `GOOGLE_MAPS_API_KEY` (below).
+- **Online**: a collar is online while its last fix is at most
+  `max(2 × its reporting interval, 10 min)` old, the backend's own rule
+  (`Domain.Admin.operational_status/3`), so an `eco` collar or a sleeping pet
+  is not shown as offline while it works as configured.
+- **History**: a range loads at most 1000 fixes, and the API answers the
+  oldest of the range first. When a range has more, the sheet says that the
+  latest ones are missing.
+- **Performance**: a route is thinned to at most 500 vertices (keeping its
+  corners) and sent to the native map once; a playback step only moves the
+  position marker. Statistics and playback use every fix.
+- **Collar tokens** (`ptk_...`) are shown once and kept only in the screen's
+  state, never in the query cache.
 
 ## Requirements
 
@@ -63,7 +86,7 @@ three names, see `babel.config.js`):
 | --- | --- | --- |
 | `API_BASE_URL` | iOS Simulator: `http://localhost:8080`; Android Emulator: `http://10.0.2.2:8080` | The backend from `backend/docker-compose.yml` on this machine. A physical device needs the machine's LAN address or an HTTPS URL. |
 | `WS_BASE_URL` | `API_BASE_URL` with `http` → `ws`, `https` → `wss` | Only needed when the WebSockets live elsewhere. |
-| `GOOGLE_MAPS_API_KEY` | unset | Optional until the maps land (M2). It ends up in the app bundle like every client key, so restrict it to the app's package and signing certificate. |
+| `GOOGLE_MAPS_API_KEY` | unset | Needed for the map on Android, where Gradle also writes it into the manifest: set it for the Android build (`npm run android`) as well as for Metro. Without it the Android map stays empty. It ends up in the app like every client key, so restrict it to the app's package and signing certificate. |
 
 Metro caches transformed files, so restart it with `--reset-cache` after
 changing a variable:

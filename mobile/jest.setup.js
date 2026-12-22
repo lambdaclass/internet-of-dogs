@@ -61,6 +61,87 @@ jest.mock('react-native-inappbrowser-reborn', () => {
   return { __esModule: true, default: InAppBrowser, InAppBrowser };
 });
 
+// The native map does not exist under Jest. Every component renders a plain
+// `View` with the props it was given, so tests can read a marker's coordinate
+// and fire map events; the camera methods are spies shared by every map
+// (`jest.requireMock('react-native-maps').__camera`).
+jest.mock('react-native-maps', () => {
+  const { createElement, useEffect, useImperativeHandle } = require('react');
+  const { View } = require('react-native');
+  const camera = {
+    animateCamera: jest.fn(),
+    animateToRegion: jest.fn(),
+    fitToCoordinates: jest.fn(),
+  };
+  const passthrough = name => {
+    const Component = props => createElement(View, props);
+    Component.displayName = name;
+    return Component;
+  };
+  const MapView = ({ ref, onMapReady, ...props }) => {
+    useImperativeHandle(ref, () => camera, []);
+    useEffect(() => {
+      onMapReady?.();
+      // Once, like the native event.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+    return createElement(View, props);
+  };
+  return {
+    __esModule: true,
+    default: MapView,
+    MapView,
+    Marker: passthrough('Marker'),
+    Polyline: passthrough('Polyline'),
+    Circle: passthrough('Circle'),
+    Polygon: passthrough('Polygon'),
+    Callout: passthrough('Callout'),
+    PROVIDER_DEFAULT: undefined,
+    PROVIDER_GOOGLE: 'google',
+    __camera: camera,
+  };
+});
+
+// Native screen containers: plain views that pass on `aria-hidden`, so a
+// screen under another one is hidden from queries as it is on a phone.
+jest.mock('react-native-screens', () => {
+  const { createElement } = require('react');
+  const { Text, View } = require('react-native');
+  const container = name => {
+    const Component = ({ children, style, 'aria-hidden': hidden }) =>
+      createElement(View, { style, 'aria-hidden': hidden }, children);
+    Component.displayName = name;
+    return Component;
+  };
+  const ScreenStackItem = ({ children, headerConfig, ...props }) =>
+    createElement(
+      View,
+      { 'aria-hidden': props['aria-hidden'] },
+      headerConfig && !headerConfig.hidden
+        ? createElement(Text, null, headerConfig.title)
+        : null,
+      children,
+    );
+  return {
+    __esModule: true,
+    enableScreens: jest.fn(),
+    screensEnabled: () => true,
+    compatibilityFlags: {},
+    isSearchBarAvailableForCurrentPlatform: false,
+    Screen: container('Screen'),
+    ScreenContainer: container('ScreenContainer'),
+    ScreenStack: container('ScreenStack'),
+    ScreenStackItem,
+    ScreenFooter: container('ScreenFooter'),
+    ScreenStackHeaderBackButtonImage: container('HeaderBackButtonImage'),
+    ScreenStackHeaderCenterView: container('HeaderCenterView'),
+    ScreenStackHeaderLeftView: container('HeaderLeftView'),
+    ScreenStackHeaderRightView: container('HeaderRightView'),
+    ScreenStackHeaderSearchBarView: container('HeaderSearchBarView'),
+    SearchBar: container('SearchBar'),
+  };
+});
+
 // WebSockets are always injected (`LiveSocketClient`'s `createSocket`) in
 // tests; a test that forgets to fails loudly instead of touching the network.
 globalThis.WebSocket = jest.fn(() => {

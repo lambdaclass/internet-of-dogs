@@ -72,6 +72,15 @@ def enableProguardInReleaseBuilds = false
  */
 def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
 
+/**
+ * The Google Maps key, from the same GOOGLE_MAPS_API_KEY environment variable
+ * the JavaScript bundle reads (src/config.ts), or a Gradle property of that
+ * name (-P or ~/.gradle/gradle.properties). The map view throws when the
+ * manifest has no key at all, so without one a placeholder keeps the app
+ * running, with an empty map.
+ */
+def googleMapsApiKey = System.getenv("GOOGLE_MAPS_API_KEY") ?: findProperty("GOOGLE_MAPS_API_KEY") ?: "GOOGLE_MAPS_API_KEY_NOT_SET"
+
 android {
     ndkVersion rootProject.ext.ndkVersion
     buildToolsVersion rootProject.ext.buildToolsVersion
@@ -84,6 +93,7 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+        manifestPlaceholders = [googleMapsApiKey: googleMapsApiKey]
     }
     signingConfigs {
         debug {

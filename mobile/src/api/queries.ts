@@ -1,0 +1,64 @@
+/**
+ * TanStack Query definitions shared by more than one component, so they all
+ * read (and the WebSocket updates, `./wsCacheSync.ts`) the same cache entry.
+ */
+
+import { queryOptions } from '@tanstack/react-query';
+
+import type { TelemetryPoint, Uuid } from '../domain/types';
+import { HISTORY_RANGE_MS, type HistoryRange } from '../state/mapStore';
+import { ApiError } from './client';
+import type { Api } from './endpoints';
+import { queryKeys } from './queryKeys';
+
+export function devicesQuery(api: Api) {
+  return queryOptions({
+    queryKey: queryKeys.devices,
+    queryFn: api.listDevices,
+  });
+}
+
+/** The latest fix, or `null` when the device has none yet (the API's `404`). */
+export function latestTelemetryQuery(api: Api, deviceId: Uuid) {
+  return queryOptions({
+    queryKey: queryKeys.latestTelemetry(deviceId),
+    queryFn: async (): Promise<TelemetryPoint | null> => {
+      try {
+        return (await api.latestTelemetry(deviceId)).telemetry;
+      } catch (error) {
+        if (error instanceof ApiError && error.isNotFound) {
+          return null;
+        }
+        throw error;
+      }
+    },
+  });
+}
+
+/**
+ * Fixes asked for per history range. The API answers the *oldest* ones of
+ * the range first, so a reply this long may be missing the latest part of
+ * it, and the playback sheet says so.
+ */
+export const HISTORY_POINT_LIMIT = 1000;
+
+/** The route of the `range` that ends at `to` (epoch ms). */
+export function historyQuery(
+  api: Api,
+  deviceId: Uuid,
+  range: HistoryRange,
+  to: number,
+) {
+  const query = {
+    from: new Date(to - HISTORY_RANGE_MS[range]),
+    to: new Date(to),
+    limit: HISTORY_POINT_LIMIT,
+  };
+  return queryOptions({
+    queryKey: queryKeys.history(deviceId, query),
+    queryFn: () => api.history(deviceId, query),
+    // The range is fixed in the past: only an event that invalidates it
+    // (a fix uploaded late, a reconnection) makes it stale.
+    staleTime: Infinity,
+  });
+}

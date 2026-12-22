@@ -1,7 +1,7 @@
 /**
  * The app's long-lived services, created once and shared through React
- * context: the API client and endpoints, the query cache, the session store
- * and the live-updates socket. Tests build their own with fakes
+ * context: the API client and endpoints, the query cache, the session and
+ * map stores and the live-updates socket. Tests build their own with fakes
  * (`createAppServices`) and pass them to `<App services={...} />`.
  */
 
@@ -22,6 +22,7 @@ import {
   type AuthBrowser,
   type AuthStore,
 } from './state/authStore';
+import { createMapStore, type MapStore } from './state/mapStore';
 import { createQueryClient } from './state/queryClient';
 
 export interface AppServices {
@@ -29,6 +30,7 @@ export interface AppServices {
   api: Api;
   queryClient: QueryClient;
   authStore: AuthStore;
+  mapStore: MapStore;
   liveSocket: LiveSocketClient;
   /** The `AppState` that drives TanStack Query's focus manager. */
   appState: AppStateLike;
@@ -73,6 +75,7 @@ export function createAppServices(
       storage: overrides.storage ?? keychainSessionStorage,
       browser: overrides.browser ?? systemBrowser,
     }),
+    mapStore: createMapStore(),
     liveSocket: overrides.liveSocket ?? new LiveSocketClient(),
     appState: overrides.appState ?? AppState,
   };

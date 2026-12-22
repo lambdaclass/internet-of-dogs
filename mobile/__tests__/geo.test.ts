@@ -1,0 +1,146 @@
+import {
+  boundsForCoordinates,
+  computeRouteStats,
+  decimateRoute,
+  distanceMeters,
+  MAX_ROUTE_VERTICES,
+  MIN_REGION_DELTA,
+  type Coordinate,
+} from '../src/domain/geo';
+import { fix, LUNA, walk } from '../test-utils/fixtures';
+
+const at = (latitude: number, longitude: number): Coordinate => ({
+  latitude,
+  longitude,
+});
+
+describe('distanceMeters', () => {
+  it('measures great-circle distances', () => {
+    // One degree along a meridian: R * pi / 180.
+    expect(distanceMeters(at(0, 0), at(1, 0))).toBeCloseTo(111_195, 0);
+    expect(distanceMeters(at(60, 0), at(60, 1))).toBeCloseTo(55_597, -1);
+    // Buenos Aires to Madrid, about 10 040 km.
+    const km = distanceMeters(at(-34.6037, -58.3816), at(40.4168, -3.7038));
+    expect(km / 1000).toBeGreaterThan(10_000);
+    expect(km / 1000).toBeLessThan(10_100);
+  });
+
+  it('is zero for the same place, and short across the antimeridian', () => {
+    expect(distanceMeters(at(10, 20), at(10, 20))).toBe(0);
+    expect(distanceMeters(at(0, 179.5), at(0, -179.5))).toBeCloseTo(111_195, 0);
+  });
+
+  it('survives antipodes', () => {
+    expect(distanceMeters(at(0, 0), at(0, 180))).toBeCloseTo(20_015_115, -1);
+  });
+});
+
+describe('boundsForCoordinates', () => {
+  it('has no region without coordinates', () => {
+    expect(boundsForCoordinates([])).toBeNull();
+  });
+
+  it('shows some surroundings of a single place', () => {
+    expect(boundsForCoordinates([at(-34.6, -58.4)])).toEqual({
+      latitude: -34.6,
+      longitude: expect.closeTo(-58.4, 9),
+      latitudeDelta: MIN_REGION_DELTA,
+      longitudeDelta: MIN_REGION_DELTA,
+    });
+  });
+
+  it('centers on the extremes, with padding', () => {
+    const region = boundsForCoordinates([at(10, 20), at(12, 26), at(11, 21)]);
+    expect(region?.latitude).toBeCloseTo(11);
+    expect(region?.longitude).toBeCloseTo(23);
+    expect(region?.latitudeDelta).toBeCloseTo(2.6);
+    expect(region?.longitudeDelta).toBeCloseTo(7.8);
+  });
+
+  it('crosses the antimeridian instead of going around the world', () => {
+    const region = boundsForCoordinates([at(0, 179), at(0, -178)]);
+    expect(region?.longitude).toBeCloseTo(-179.5);
+    expect(region?.longitudeDelta).toBeCloseTo(3.9);
+  });
+
+  it('never exceeds the globe', () => {
+    const region = boundsForCoordinates([at(-89, -90), at(89, 80)]);
+    expect(region?.latitudeDelta).toBe(180);
+    expect(region?.longitudeDelta).toBeLessThanOrEqual(360);
+  });
+
+  it('handles routes longer than the argument limit of a call', () => {
+    const many = Array.from({ length: 200_000 }, () => at(1, 2));
+    expect(boundsForCoordinates(many)?.latitude).toBe(1);
+  });
+});
+
+describe('computeRouteStats', () => {
+  it('sums the legs, and takes the time and the reported maximum speed', () => {
+    const stats = computeRouteStats(walk(LUNA, 5, 60));
+    expect(stats.count).toBe(5);
+    expect(stats.distanceM).toBeCloseTo(4 * 111.195, 1);
+    expect(stats.durationMs).toBe(4 * 60_000);
+    expect(stats.maxSpeedMps).toBe(2);
+  });
+
+  it('is empty for no fixes, and still for one without a speed', () => {
+    expect(computeRouteStats([])).toEqual({
+      count: 0,
+      distanceM: 0,
+      durationMs: 0,
+      maxSpeedMps: null,
+    });
+    expect(computeRouteStats([fix(LUNA)])).toEqual({
+      count: 1,
+      distanceM: 0,
+      durationMs: 0,
+      maxSpeedMps: null,
+    });
+  });
+});
+
+describe('decimateRoute', () => {
+  /** A wandering route: no two legs in line. */
+  const wiggle = (count: number) =>
+    Array.from({ length: count }, (_, index) =>
+      at(
+        -34.6 + index * 0.0002,
+        -58.4 + Math.sin(index) * 0.002 + Math.cos(index / 7) * 0.003,
+      ),
+    );
+
+  it('returns a short route as it is', () => {
+    const route = wiggle(MAX_ROUTE_VERTICES);
+    expect(decimateRoute(route)).toBe(route);
+  });
+
+  it('caps a long route and keeps its ends and its order', () => {
+    const route = wiggle(5000);
+    const drawn = decimateRoute(route);
+    expect(drawn.length).toBeLessThanOrEqual(MAX_ROUTE_VERTICES);
+    expect(drawn.length).toBeGreaterThan(2);
+    expect(drawn[0]).toBe(route[0]);
+    expect(drawn[drawn.length - 1]).toBe(route[route.length - 1]);
+    const order = drawn.map(point => route.indexOf(point));
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it('keeps corners and drops points in line', () => {
+    const east = Array.from({ length: 50 }, (_, i) => at(0, i * 0.0001));
+    const north = Array.from({ length: 50 }, (_, i) =>
+      at((i + 1) * 0.0001, 49 * 0.0001),
+    );
+    const route = [...east, ...north];
+    expect(decimateRoute(route, 10)).toEqual([route[0], route[49], route[99]]);
+  });
+
+  it('ends for a pet that did not move', () => {
+    const still = Array.from({ length: 1000 }, () => at(1, 1));
+    expect(decimateRoute(still)).toHaveLength(2);
+  });
+
+  it('never goes below the two ends', () => {
+    expect(decimateRoute(wiggle(10), 1)).toHaveLength(2);
+  });
+});

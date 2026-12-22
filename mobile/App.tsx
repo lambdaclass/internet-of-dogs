@@ -1,9 +1,8 @@
 /**
- * Internet of Dogs mobile app (M1): restores the stored session, shows the
- * sign-in screen or the signed-in overview, and keeps the live-updates
- * WebSocket connected while signed in, applying its events to the
- * TanStack Query cache. Navigation and the map arrive in M2
- * (docs/mobile-app-plan.md).
+ * Internet of Dogs mobile app (docs/mobile-app-plan.md): restores the stored
+ * session, shows the sign-in screen or the signed-in app (`RootNavigator`:
+ * map, collars, settings), and keeps the live-updates WebSocket connected
+ * while signed in, applying its events to the TanStack Query cache.
  *
  * @format
  */
@@ -23,8 +22,8 @@ import { useStore } from 'zustand';
 
 import { syncQueryCache } from './src/api/wsCacheSync';
 import { queryKeys } from './src/api/queryKeys';
+import { RootNavigator } from './src/navigation/RootNavigator';
 import { SignInScreen } from './src/screens/auth/SignInScreen';
-import { HomeScreen } from './src/screens/home/HomeScreen';
 import {
   getAppServices,
   ServicesProvider,
@@ -55,7 +54,8 @@ function App({ services }: AppProps) {
 }
 
 function SessionGate() {
-  const { authStore, liveSocket, queryClient, appState } = useServices();
+  const { authStore, mapStore, liveSocket, queryClient, appState } =
+    useServices();
   const status = useStore(authStore, state => state.status);
   const token = useStore(authStore, state => state.token);
 
@@ -99,8 +99,9 @@ function SessionGate() {
     if (status === 'unauthenticated') {
       queryClient.removeQueries({ queryKey: queryKeys.devices });
       queryClient.removeQueries({ queryKey: queryKeys.community });
+      mapStore.getState().reset();
     }
-  }, [status, queryClient]);
+  }, [status, queryClient, mapStore]);
 
   useEffect(() => () => liveSocket.disconnect(), [liveSocket]);
 
@@ -110,7 +111,7 @@ function SessionGate() {
     case 'unauthenticated':
       return <SignInScreen />;
     case 'authenticated':
-      return <HomeScreen />;
+      return <RootNavigator />;
   }
 }
 

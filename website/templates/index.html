@@ -14,7 +14,7 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="container hero__grid">
     <div class="hero__copy">
-      <h1 id="hero-title" class="hero__title">{{ x.headline }}</h1>
+      <h1 id="hero-title" class="hero__title">{{ x.headline | escape_html | replace(from="\n", to="<br>") | safe }}</h1>
       <p class="hero__lede">{{ x.lede }}</p>
       <div class="hero__actions">
         <a class="btn btn--primary" href="#waitlist">{{ trans(key="join_waitlist", lang=lang) }}</a>

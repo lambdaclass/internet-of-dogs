@@ -4,7 +4,7 @@ description = "An open GPS tracker for dogs with a pet community behind it: live
 template = "index.html"
 
 [extra]
-headline = "An open GPS tracker with a pet community behind it"
+headline = "A GPS tracker for your dog.\nWith a pet community behind it."
 lede = "See where your dog is, and have neighbors to help if they ever go missing. We are building a pet community, and the whole thing is open."
 
 # The hero illustration: a made-up neighborhood, drawn in templates/components.html.

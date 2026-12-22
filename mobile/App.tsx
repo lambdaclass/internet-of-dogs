@@ -1,8 +1,9 @@
 /**
  * Internet of Dogs mobile app (docs/mobile-app-plan.md): restores the stored
  * session, shows the sign-in screen or the signed-in app (`RootNavigator`:
- * map, collars, settings), and keeps the live-updates WebSocket connected
- * while signed in, applying its events to the TanStack Query cache.
+ * map, alerts, community, collars, settings), and keeps the live-updates
+ * WebSocket connected while signed in, applying its events to the TanStack
+ * Query cache, and this install registered for push notifications.
  *
  * @format
  */
@@ -22,6 +23,7 @@ import { useStore } from 'zustand';
 
 import { syncQueryCache } from './src/api/wsCacheSync';
 import { queryKeys } from './src/api/queryKeys';
+import { usePushNotifications } from './src/hooks/usePushNotifications';
 import { RootNavigator } from './src/navigation/RootNavigator';
 import { SignInScreen } from './src/screens/auth/SignInScreen';
 import {
@@ -104,6 +106,8 @@ function SessionGate() {
   }, [status, queryClient, mapStore]);
 
   useEffect(() => () => liveSocket.disconnect(), [liveSocket]);
+
+  usePushNotifications();
 
   switch (status) {
     case 'loading':

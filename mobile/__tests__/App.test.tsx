@@ -1,7 +1,7 @@
 /**
  * The whole app with fake services: session restore, sign-in, the live map
- * kept current by WebSocket events, the settings tab, sign-out and expired
- * sessions.
+ * kept current by WebSocket events, the tabs, push notifications, sign-out
+ * and expired sessions.
  *
  * @format
  */
@@ -19,9 +19,10 @@ import App from '../App';
 import type { FetchResponse } from '../src/api/client';
 import { queryKeys } from '../src/api/queryKeys';
 import { reply, type Reply } from '../test-utils/fetch';
-import { device, fix, LUNA, REX } from '../test-utils/fixtures';
+import { alert, device, fix, LUNA, REX } from '../test-utils/fixtures';
 import {
   createTestServices,
+  FakePush,
   OTHER_TOKEN,
   OWNER,
   session,
@@ -33,6 +34,9 @@ const ME = 'GET /api/v1/auth/me';
 const DEVICES = 'GET /api/v1/devices';
 const PROVIDERS = 'GET /api/v1/auth/providers';
 const LOGOUT = 'POST /api/v1/auth/logout';
+const REGISTER_PUSH = 'POST /api/v1/push/mobile-tokens';
+const PUSH_ID = '0b6f1c52-5a7e-4c1b-9d55-2f7a4a1c9e10';
+const DELETE_PUSH = `DELETE /api/v1/push/mobile-tokens/${PUSH_ID}`;
 
 const signedInRoutes: Record<string, Reply | Reply[]> = {
   [ME]: reply(200, { owner: OWNER, demo_mode: false }),
@@ -40,6 +44,12 @@ const signedInRoutes: Record<string, Reply | Reply[]> = {
   [`GET /api/v1/devices/${LUNA}/latest`]: reply(200, {
     telemetry: fix(LUNA, { recorded_at: '2026-12-22T10:00:00Z' }),
   }),
+  [`GET /api/v1/devices/${LUNA}/alerts`]: reply(200, {
+    device_id: LUNA,
+    alerts: [alert('a1', LUNA)],
+  }),
+  [REGISTER_PUSH]: reply(201, { id: PUSH_ID }),
+  [DELETE_PUSH]: reply(204),
   // No demo accounts: tests that end on the sign-in screen have nothing
   // left loading once the provider buttons show.
   [PROVIDERS]: reply(200, {
@@ -64,7 +74,7 @@ async function start(options: TestServiceOptions = {}) {
     /** Switch to the Settings tab, once signed in. */
     openSettings: async () =>
       user.press(
-        await screen.findByRole('button', { name: 'Settings, tab, 2 of 2' }),
+        await screen.findByRole('button', { name: 'Settings, tab, 4 of 4' }),
       ),
   };
 }
@@ -233,6 +243,102 @@ it('a refused socket with a valid session stays signed in', async () => {
   ).toBeOnTheScreen();
   expect(fetch.requests(ME)).toHaveLength(2);
   expect(screen.getByText(OWNER.email)).toBeOnTheScreen();
+});
+
+it('has a tab for each part of the app', async () => {
+  const { user } = await start();
+  await screen.findByTestId('alerts-badge');
+  for (const name of [
+    'Map, tab, 1 of 4',
+    'Alerts, tab, 1 not acknowledged',
+    'Community, tab, 3 of 4',
+    'Settings, tab, 4 of 4',
+  ]) {
+    expect(screen.getByRole('button', { name })).toBeOnTheScreen();
+  }
+
+  await user.press(screen.getByRole('button', { name: /^Community/ }));
+  expect(await screen.findByTestId('community-map')).toBeOnTheScreen();
+  await user.press(screen.getByRole('button', { name: /^Alerts/ }));
+  expect(await screen.findByTestId('alert-a1')).toBeOnTheScreen();
+});
+
+describe('push notifications', () => {
+  const twoPets = {
+    [DEVICES]: reply(200, {
+      devices: [device(LUNA, 'Luna'), device(REX, 'Rex')],
+    }),
+  };
+  const tapped = { device_id: REX, alert_id: 'a1' };
+
+  it('registers this install once signed in, and removes it on sign-out', async () => {
+    const { user, fetch, storage, openSettings } = await start({
+      pushAdapter: new FakePush(),
+    });
+    await openSettings();
+    expect(await screen.findByText(/^On\. This phone/)).toBeOnTheScreen();
+    expect(storage.pushTokenId).toBe(PUSH_ID);
+
+    await user.press(screen.getByRole('button', { name: 'Sign out' }));
+    await screen.findByRole('button', { name: 'Continue with Google' });
+    const order = fetch.sent.map(
+      ({ method, url }) => `${method} ${url.replace(/^http:\/\/[^/]+/, '')}`,
+    );
+    expect(order).toContain(DELETE_PUSH);
+    expect(order.indexOf(DELETE_PUSH)).toBeLessThan(order.indexOf(LOGOUT));
+    expect(storage.pushTokenId).toBeNull();
+  });
+
+  it('does not ask anything before signing in', async () => {
+    const pushAdapter = new FakePush();
+    await start({ storedToken: null, pushAdapter });
+    await screen.findByRole('button', { name: 'Continue with Google' });
+    expect(pushAdapter.requestPermission).not.toHaveBeenCalled();
+    expect(pushAdapter.getToken).not.toHaveBeenCalled();
+  });
+
+  it('notices a permission given in the system settings', async () => {
+    const pushAdapter = new FakePush({ permission: 'denied' });
+    const { appState, openSettings } = await start({ pushAdapter });
+    await openSettings();
+    expect(await screen.findByText(/^Off\. Allow/)).toBeOnTheScreen();
+
+    pushAdapter.permission = 'granted';
+    await act(async () => {
+      appState.change('background');
+      appState.change('active');
+    });
+    expect(await screen.findByText(/^On\. This phone/)).toBeOnTheScreen();
+  });
+
+  it('a tapped alert opens its pet on the map, over any screen', async () => {
+    const pushAdapter = new FakePush();
+    const { user, services } = await start({ pushAdapter, routes: twoPets });
+    await user.press(await screen.findByRole('button', { name: 'Details' }));
+    expect(await screen.findByText('hw-luna')).toBeOnTheScreen();
+
+    await act(async () => pushAdapter.tap(tapped));
+    expect(await screen.findByTestId(`pet-card-${REX}`)).toBeSelected();
+    expect(services.mapStore.getState().selectedDeviceId).toBe(REX);
+    // Back on the only map, not on a second one over the collar's screen.
+    expect(screen.queryByText('hw-luna')).not.toBeOnTheScreen();
+    expect(
+      screen.getAllByTestId('map', { includeHiddenElements: true }),
+    ).toHaveLength(1);
+
+    // From another tab too.
+    await user.press(screen.getByRole('button', { name: /^Settings/ }));
+    expect(screen.queryByTestId('map')).not.toBeOnTheScreen();
+    await act(async () => pushAdapter.tap({ ...tapped, device_id: LUNA }));
+    expect(await screen.findByTestId(`pet-card-${LUNA}`)).toBeSelected();
+  });
+
+  it('the alert that launched the app opens its pet once restored', async () => {
+    const pushAdapter = new FakePush();
+    pushAdapter.launchedBy = tapped;
+    await start({ pushAdapter, routes: twoPets });
+    expect(await screen.findByTestId(`pet-card-${REX}`)).toBeSelected();
+  });
 });
 
 it('signing in connects the socket with the new session', async () => {

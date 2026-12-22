@@ -1,6 +1,12 @@
 /** Backend objects for tests, complete and overridable. */
 
-import type { Device, DeviceConfig, TelemetryPoint } from '../src/domain/types';
+import type {
+  Alert,
+  CommunityPet,
+  Device,
+  DeviceConfig,
+  TelemetryPoint,
+} from '../src/domain/types';
 
 export const LUNA = '3f2b8f6e-1c1a-4c3e-9a7e-0c9b1f2d4e5a';
 export const REX = '7a1c2d3e-4f50-4617-8293-a4b5c6d7e8f9';
@@ -65,6 +71,48 @@ export function fix(
     speed_mps: null,
     battery_pct: 82,
     signal_rssi: null,
+    ...overrides,
+  };
+}
+
+export function alert(
+  id: string,
+  deviceId: string,
+  overrides: Partial<Alert> = {},
+): Alert {
+  const recordedAt = overrides.recorded_at ?? new Date().toISOString();
+  return {
+    id,
+    device_id: deviceId,
+    safe_zone_id: null,
+    alert_type: 'exited_safe_zone',
+    message: "Luna left safe zone 'Home' (120.0 m from center)",
+    latitude: -34.6037,
+    longitude: -58.3816,
+    recorded_at: recordedAt,
+    created_at: recordedAt,
+    acknowledged_at: null,
+    ...overrides,
+  };
+}
+
+/** Shared with the community at an approximate position, unless overridden. */
+export function communityPet(
+  id: string,
+  name: string,
+  overrides: Partial<CommunityPet> = {},
+): CommunityPet {
+  return {
+    pet_id: id,
+    name,
+    owner_handle: null,
+    status: overrides.is_lost ? 'lost' : 'community',
+    is_lost: false,
+    latitude: -34.6,
+    longitude: -58.38,
+    is_approximate: !overrides.is_lost,
+    approximate_radius_m: overrides.is_lost ? null : 150,
+    recorded_at: new Date().toISOString(),
     ...overrides,
   };
 }

@@ -1,22 +1,29 @@
 /**
  * The app's long-lived services, created once and shared through React
  * context: the API client and endpoints, the query cache, the session and
- * map stores and the live-updates socket. Tests build their own with fakes
+ * map stores, push notifications and the live-updates socket. Tests build their own with fakes
  * (`createAppServices`) and pass them to `<App services={...} />`.
  */
 
 import React, { createContext, useContext, type ReactNode } from 'react';
-import { AppState } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import InAppBrowser from 'react-native-inappbrowser-reborn';
 import type { QueryClient } from '@tanstack/react-query';
 
 import { apiClient, type ApiClient } from './api/client';
 import { createApi, type Api } from './api/endpoints';
 import {
+  createPushNotifications,
+  unavailablePush,
+  type PushAdapter,
+  type PushNotifications,
+} from './api/pushNotifications';
+import {
   sessionStorage as keychainSessionStorage,
   type SessionStorage,
 } from './api/sessionStorage';
 import { LiveSocketClient, type AppStateLike } from './api/ws';
+import { PUSH_DEVICE_LABEL_MAX_LENGTH } from './domain/limits';
 import {
   createAuthStore,
   type AuthBrowser,
@@ -31,6 +38,7 @@ export interface AppServices {
   queryClient: QueryClient;
   authStore: AuthStore;
   mapStore: MapStore;
+  push: PushNotifications;
   liveSocket: LiveSocketClient;
   /** The `AppState` that drives TanStack Query's focus manager. */
   appState: AppStateLike;
@@ -41,6 +49,7 @@ export interface AppServiceOverrides {
   queryClient?: QueryClient;
   storage?: SessionStorage;
   browser?: AuthBrowser;
+  pushAdapter?: PushAdapter;
   liveSocket?: LiveSocketClient;
   appState?: AppServices['appState'];
 }
@@ -60,11 +69,38 @@ const systemBrowser: AuthBrowser = {
     }),
 };
 
+/**
+ * The phone's push notifications. No native library is installed yet, so
+ * this build has none. With `expo-notifications` it becomes
+ * `createExpoPushAdapter(Notifications, { projectId })`
+ * (`./api/expoPushAdapter.ts`), and nothing else changes.
+ */
+const systemPush: PushAdapter = unavailablePush;
+
+/** `Google Pixel 9`, `iPhone`: which phone a push token belongs to. */
+function deviceLabel(): string {
+  const label =
+    Platform.OS === 'android'
+      ? `${Platform.constants.Manufacturer} ${Platform.constants.Model}`
+      : Platform.OS === 'ios' && Platform.isPad
+      ? 'iPad'
+      : 'iPhone';
+  return label.slice(0, PUSH_DEVICE_LABEL_MAX_LENGTH);
+}
+
 export function createAppServices(
   overrides: AppServiceOverrides = {},
 ): AppServices {
   const client = overrides.client ?? apiClient;
   const api = createApi(client);
+  const storage = overrides.storage ?? keychainSessionStorage;
+  const push = createPushNotifications({
+    adapter: overrides.pushAdapter ?? systemPush,
+    api,
+    storage,
+    platform: Platform.OS === 'android' ? 'android' : 'ios',
+    deviceLabel: deviceLabel(),
+  });
   return {
     client,
     api,
@@ -72,10 +108,12 @@ export function createAppServices(
     authStore: createAuthStore({
       client,
       api,
-      storage: overrides.storage ?? keychainSessionStorage,
+      storage,
       browser: overrides.browser ?? systemBrowser,
+      push,
     }),
     mapStore: createMapStore(),
+    push,
     liveSocket: overrides.liveSocket ?? new LiveSocketClient(),
     appState: overrides.appState ?? AppState,
   };

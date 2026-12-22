@@ -11,7 +11,12 @@
  * Web Push, webhooks and deliveries (web dashboard), and `/api/v1/admin/*`.
  */
 
-import { apiClient, type ApiClient, type Query } from './client';
+import {
+  apiClient,
+  type ApiClient,
+  type Query,
+  type RequestOptions,
+} from './client';
 import type {
   Alert,
   AlertsQuery,
@@ -261,8 +266,16 @@ export function createApi(client: ApiClient) {
       request<MobilePushToken>('POST', '/api/v1/push/mobile-tokens', payload),
 
     /** `DELETE /api/v1/push/mobile-tokens/:id` (`204`): call on sign-out. */
-    deleteMobileToken: (tokenId: Uuid) =>
-      request<void>('DELETE', `/api/v1/push/mobile-tokens/${segment(tokenId)}`),
+    deleteMobileToken: (
+      tokenId: Uuid,
+      options?: Pick<RequestOptions, 'timeoutMs'>,
+    ) =>
+      request<void>(
+        'DELETE',
+        `/api/v1/push/mobile-tokens/${segment(tokenId)}`,
+        undefined,
+        options,
+      ),
   };
 }
 

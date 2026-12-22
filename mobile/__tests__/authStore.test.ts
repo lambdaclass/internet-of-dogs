@@ -41,8 +41,9 @@ function setup(
   const api = createApi(client);
   const storage = new MemoryStorage(options.storedToken ?? null);
   const browser = options.browser ?? fakeBrowser();
-  const store = createAuthStore({ client, api, storage, browser });
-  return { store, client, api, storage, browser, fetch };
+  const push = { unregister: jest.fn(async () => {}) };
+  const store = createAuthStore({ client, api, storage, browser, push });
+  return { store, client, api, storage, browser, push, fetch };
 }
 
 const meReply = reply(200, { owner: OWNER, demo_mode: false });
@@ -412,6 +413,24 @@ describe('signOut', () => {
     expect(client.getAuthToken()).toBeNull();
   });
 
+  it('removes the push token first, while the session still works', async () => {
+    const { store, client, push, fetch } = await signedIn({
+      [LOGOUT]: reply(204),
+    });
+    let during: { token: string | null; logouts: number } | undefined;
+    push.unregister.mockImplementationOnce(async () => {
+      during = {
+        token: client.getAuthToken(),
+        logouts: fetch.requests(LOGOUT).length,
+      };
+    });
+
+    await store.getState().signOut();
+
+    expect(during).toEqual({ token: TOKEN, logouts: 0 });
+    expect(fetch.requests(LOGOUT)).toHaveLength(1);
+  });
+
   it('works offline, and when the session had already expired', async () => {
     for (const logout of [
       new TypeError('Network request failed'),
@@ -429,10 +448,16 @@ describe('signOut', () => {
 
   it('shows progress while the server is asked', async () => {
     let respond: (response: FetchResponse) => void = () => {};
-    const slowLogout: Reply = () =>
-      new Promise<FetchResponse>(resolve => {
+    let asked: () => void = () => {};
+    const askedToLogOut = new Promise<void>(resolve => {
+      asked = resolve;
+    });
+    const slowLogout: Reply = () => {
+      asked();
+      return new Promise<FetchResponse>(resolve => {
         respond = resolve;
       });
+    };
     const { store } = await signedIn({ [LOGOUT]: slowLogout });
 
     const signingOut = store.getState().signOut();
@@ -441,6 +466,8 @@ describe('signOut', () => {
       pending: 'sign_out',
     });
 
+    await askedToLogOut;
+    expect(store.getState().pending).toBe('sign_out');
     respond(reply(204));
     await signingOut;
     expect(store.getState()).toMatchObject({
@@ -497,6 +524,59 @@ describe('any 401 signs out', () => {
 
     // Signed out: nothing to verify.
     await expect(store.getState().verifySession()).resolves.toBe(false);
+  });
+});
+
+describe('updateProfile', () => {
+  const PATCH_ME = 'PATCH /api/v1/auth/me';
+  const renamed = { ...OWNER, community_handle: 'ana' };
+
+  it('saves the handle and shows the new owner', async () => {
+    const { store, fetch } = setup({
+      storedToken: TOKEN,
+      routes: {
+        [ME]: meReply,
+        [PATCH_ME]: reply(200, { owner: renamed, demo_mode: false }),
+      },
+    });
+    await store.getState().bootstrap();
+    await store.getState().updateProfile({ community_handle: 'ana' });
+    expect(fetch.requests(PATCH_ME)[0]?.json).toEqual({
+      community_handle: 'ana',
+    });
+    expect(store.getState().owner).toEqual(renamed);
+  });
+
+  it('a refusal rejects and changes nothing', async () => {
+    const { store } = setup({
+      storedToken: TOKEN,
+      routes: { [ME]: meReply, [PATCH_ME]: reply(400, { error: 'Too long' }) },
+    });
+    await store.getState().bootstrap();
+    await expect(
+      store.getState().updateProfile({ community_handle: 'x'.repeat(41) }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(store.getState()).toMatchObject({ owner: OWNER, error: null });
+  });
+
+  it('a reply after signing out does not bring the owner back', async () => {
+    let respond: (response: FetchResponse) => void = () => {};
+    const { store } = setup({
+      storedToken: TOKEN,
+      routes: {
+        [ME]: meReply,
+        [PATCH_ME]: () =>
+          new Promise<FetchResponse>(resolve => {
+            respond = resolve;
+          }),
+      },
+    });
+    await store.getState().bootstrap();
+    const saving = store.getState().updateProfile({ community_handle: 'ana' });
+    await store.getState().signOut();
+    respond(reply(200, { owner: renamed, demo_mode: false }));
+    await saving;
+    expect(store.getState().owner).toBeNull();
   });
 });
 

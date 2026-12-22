@@ -9,7 +9,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Platform,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -21,6 +20,7 @@ import { useStore } from 'zustand';
 
 import { describeError } from '../../api/client';
 import { PetCard } from '../../components/device/PetCard';
+import { MapToggle } from '../../components/map/MapToggle';
 import { PetMarker } from '../../components/map/PetMarker';
 import { PlaybackMarker } from '../../components/map/PlaybackMarker';
 import { RoutePolyline } from '../../components/map/RoutePolyline';
@@ -130,7 +130,15 @@ export function LiveMapScreen() {
                 ) : null;
               })}
         </MapView>
-        {isHistory ? null : <FollowToggle following={followMode} />}
+        {isHistory ? null : (
+          <MapToggle
+            text={followMode ? 'Following' : 'Follow'}
+            accessibilityLabel="Follow the selected pet"
+            checked={followMode}
+            onChange={mapStore.getState().setFollowMode}
+            testID="follow-toggle"
+          />
+        )}
       </View>
       <View style={{ backgroundColor: colors.background }}>
         {isHistory && selected !== undefined ? (
@@ -232,36 +240,6 @@ function useCamera({
   return { mapRef, onMapReady: () => setReady(true) };
 }
 
-function FollowToggle({ following }: { following: boolean }) {
-  const { mapStore } = useServices();
-  const colors = usePalette();
-  return (
-    <Pressable
-      accessibilityRole="switch"
-      accessibilityLabel="Follow the selected pet"
-      accessibilityState={{ checked: following }}
-      onPress={() => mapStore.getState().setFollowMode(!following)}
-      style={[
-        styles.follow,
-        {
-          backgroundColor: following ? colors.accent : colors.card,
-          borderColor: colors.border,
-        },
-      ]}
-      testID="follow-toggle"
-    >
-      <Text
-        style={[
-          styles.followText,
-          { color: following ? colors.onAccent : colors.text },
-        ]}
-      >
-        {following ? 'Following' : 'Follow'}
-      </Text>
-    </Pressable>
-  );
-}
-
 function PetStrip({
   devices,
   latest,
@@ -342,20 +320,6 @@ const styles = StyleSheet.create({
   },
   map: {
     flex: 1,
-  },
-  follow: {
-    position: 'absolute',
-    right: 12,
-    bottom: 12,
-    minHeight: 44,
-    justifyContent: 'center',
-    borderRadius: 22,
-    borderWidth: 1,
-    paddingHorizontal: 16,
-  },
-  followText: {
-    fontSize: 14,
-    fontWeight: '600',
   },
   panel: {
     padding: 12,

@@ -1,6 +1,7 @@
 /**
- * One collar: what the server knows about it, its tracking mode, a new
- * upload token, and deleting it.
+ * One collar: what the server knows about it, reporting its pet lost, its
+ * tracking mode, who sees it on the community map, a new upload token, and
+ * deleting it.
  */
 
 import React, { useState } from 'react';
@@ -19,6 +20,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ApiError, describeError } from '../../api/client';
 import { queryKeys } from '../../api/queryKeys';
 import { applyWsEvent } from '../../api/wsCacheSync';
+import { LostPetSection } from '../../components/device/LostPetSection';
+import { SharingSection } from '../../components/device/SharingSection';
 import { TokenReveal } from '../../components/device/TokenReveal';
 import { formatTrackingMode } from '../../domain/format';
 import type { BatteryTier, Device, TrackingMode } from '../../domain/types';
@@ -139,7 +142,9 @@ export function DeviceDetailScreen({ navigation, route }: Props) {
         />
       </View>
 
+      <LostPetSection device={device} />
       <TrackingModeSection device={device} />
+      <SharingSection device={device} />
       <TokenSection device={device} />
 
       {remove.isError ? (

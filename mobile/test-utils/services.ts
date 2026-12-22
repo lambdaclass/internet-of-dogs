@@ -1,11 +1,17 @@
 /**
  * App services wired to fakes: a scripted `fetch`, in-memory session
- * storage, a scripted system browser, fake WebSockets and `AppState`.
+ * storage, a scripted system browser, a phone with (or, by default, without)
+ * push notifications, fake WebSockets and `AppState`.
  */
 
 import { QueryClient } from '@tanstack/react-query';
 
 import { createApiClient } from '../src/api/client';
+import type {
+  PushAdapter,
+  PushChannel,
+  PushPermission,
+} from '../src/api/pushNotifications';
 import type { SessionStorage } from '../src/api/sessionStorage';
 import { LiveSocketClient } from '../src/api/ws';
 import type { Owner, SessionResponse } from '../src/domain/types';
@@ -60,6 +66,72 @@ export class MemoryStorage implements SessionStorage {
     this.clears += 1;
     this.token = null;
   });
+
+  pushTokenId: string | null = null;
+
+  loadPushTokenId = jest.fn(async () => this.pushTokenId);
+
+  savePushTokenId = jest.fn(async (id: string) => {
+    if (this.failSave) {
+      throw new Error('Keychain unavailable');
+    }
+    this.pushTokenId = id;
+  });
+
+  clearPushTokenId = jest.fn(async () => {
+    this.pushTokenId = null;
+  });
+}
+
+export const PUSH_TOKEN = 'ExponentPushToken[abc123]';
+
+/** A phone whose person answers `answer` when asked for the permission. */
+export class FakePush implements PushAdapter {
+  available = true;
+  permission: PushPermission = 'undetermined';
+  answer: PushPermission = 'granted';
+  channels: PushChannel[] = [];
+  /** The `data` of the notification that launched the app. */
+  launchedBy: unknown;
+  private readonly listeners = new Set<(data: unknown) => void>();
+
+  constructor(
+    overrides: Partial<Pick<FakePush, 'answer' | 'permission'>> = {},
+  ) {
+    Object.assign(this, overrides);
+  }
+
+  isAvailable = jest.fn(async () => this.available);
+
+  createChannel = jest.fn(async (channel: PushChannel) => {
+    this.channels.push(channel);
+  });
+
+  getPermission = jest.fn(async () => this.permission);
+
+  requestPermission = jest.fn(async () => {
+    this.permission = this.answer;
+    return this.permission;
+  });
+
+  getToken = jest.fn(async () => PUSH_TOKEN);
+
+  onTap = (listener: (data: unknown) => void) => {
+    this.listeners.add(listener);
+    if (this.launchedBy !== undefined) {
+      listener(this.launchedBy);
+    }
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  /** The person taps a notification with this `data`. */
+  tap(data: unknown): void {
+    for (const listener of [...this.listeners]) {
+      listener(data);
+    }
+  }
 }
 
 export function fakeBrowser(
@@ -88,6 +160,8 @@ export interface TestServiceOptions {
   routes?: Record<string, Reply | Reply[]>;
   storedToken?: string | null;
   browser?: AuthBrowser;
+  /** Defaults to a build without push notifications. */
+  pushAdapter?: PushAdapter;
 }
 
 export function createTestServices(options: TestServiceOptions = {}) {
@@ -124,6 +198,7 @@ export function createTestServices(options: TestServiceOptions = {}) {
     queryClient,
     storage,
     browser,
+    pushAdapter: options.pushAdapter,
     liveSocket,
     appState,
   });

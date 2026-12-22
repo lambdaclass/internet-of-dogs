@@ -4,6 +4,7 @@
  * with one prefix. The cached value of each key is noted next to it.
  */
 
+import type { CommunityFilter } from '../domain/community';
 import type { HistoryQuery, Uuid } from '../domain/types';
 
 export const queryKeys = {
@@ -42,8 +43,14 @@ export const queryKeys = {
   /** `AlertsResponse` (`GET .../alerts?limit=`), newest first. */
   alerts: (deviceId: Uuid, limit?: number) =>
     ['devices', deviceId, 'alerts', { limit: limit ?? null }] as const,
-  /** Every community map query (prefix); values are `CommunityPetsResponse`. */
+  /** Every community map query (prefix). */
   community: ['community'] as const,
+  /**
+   * `CommunityPetsResult` (`GET /api/v1/community/pets` of each area). Live
+   * updates read the filter back from the key (`./wsCacheSync.ts`).
+   */
+  communityPets: (filter: CommunityFilter) =>
+    ['community', 'pets', filter] as const,
 };
 
 function timestampKey(value: string | Date | undefined): string | null {

@@ -1,11 +1,11 @@
 /**
  * Geometry of fixes and routes: distances, the map region that frames some
- * coordinates, route statistics, and thinning a long route before it is
- * drawn. Pure, and structurally typed: a `TelemetryPoint` is a `Coordinate`,
+ * coordinates and the bounding boxes a region covers, route statistics, and
+ * thinning a long route before it is drawn. Pure, and structurally typed: a `TelemetryPoint` is a `Coordinate`,
  * and so is `react-native-maps`' `LatLng`.
  */
 
-import type { TelemetryPoint } from './types';
+import type { CommunityBoundingBox, TelemetryPoint } from './types';
 
 export interface Coordinate {
   latitude: number;
@@ -83,6 +83,57 @@ export function boundsForCoordinates(
     latitudeDelta: delta(maxLat - minLat, 180),
     longitudeDelta: delta(east - west, 360),
   };
+}
+
+/** About 1 m: finer digits would only make every small pan a new request. */
+const roundDegrees = (degrees: number) => Math.round(degrees * 1e5) / 1e5;
+
+/**
+ * The bounding boxes that cover what the map shows, for
+ * `GET /api/v1/community/pets`: one, or two when the region crosses the
+ * antimeridian, since the API requires `min_lng <= max_lng` (first the part
+ * up to 180, then the part from -180).
+ */
+export function boundingBoxesForRegion(
+  region: MapRegion,
+): CommunityBoundingBox[] {
+  const latitudes = {
+    min_lat: roundDegrees(
+      Math.max(-90, region.latitude - region.latitudeDelta / 2),
+    ),
+    max_lat: roundDegrees(
+      Math.min(90, region.latitude + region.latitudeDelta / 2),
+    ),
+  };
+  // On Android the span is `east - west`, negative across the antimeridian.
+  const span =
+    region.longitudeDelta < 0
+      ? region.longitudeDelta + 360
+      : region.longitudeDelta;
+  if (span >= 360) {
+    return [{ ...latitudes, min_lng: -180, max_lng: 180 }];
+  }
+  const west = roundDegrees(wrapLongitude(region.longitude - span / 2));
+  const east = roundDegrees(west + span);
+  return east <= 180
+    ? [{ ...latitudes, min_lng: west, max_lng: east }]
+    : [
+        { ...latitudes, min_lng: west, max_lng: 180 },
+        { ...latitudes, min_lng: -180, max_lng: roundDegrees(east - 360) },
+      ];
+}
+
+/** Whether a place is in the box, edges included (as in the backend). */
+export function boxContains(
+  box: CommunityBoundingBox,
+  { latitude, longitude }: Coordinate,
+): boolean {
+  return (
+    latitude >= box.min_lat &&
+    latitude <= box.max_lat &&
+    longitude >= box.min_lng &&
+    longitude <= box.max_lng
+  );
 }
 
 export interface RouteStats {

@@ -19,8 +19,14 @@ import {
   parseOAuthCallback,
   providerDisplayName,
 } from '../api/oauth';
+import type { PushNotifications } from '../api/pushNotifications';
 import type { SessionStorage } from '../api/sessionStorage';
-import type { AuthProviderName, Owner, SessionResponse } from '../domain/types';
+import type {
+  AuthProviderName,
+  Owner,
+  ProfilePatch,
+  SessionResponse,
+} from '../domain/types';
 
 export type AuthStatus = 'loading' | 'unauthenticated' | 'authenticated';
 
@@ -42,10 +48,17 @@ export interface AuthDependencies {
   client: Pick<ApiClient, 'baseUrl' | 'setAuthToken' | 'onUnauthorized'>;
   api: Pick<
     Api,
-    'me' | 'logout' | 'demoLogin' | 'devSession' | 'exchangeMobileOAuthCode'
+    | 'me'
+    | 'patchMe'
+    | 'logout'
+    | 'demoLogin'
+    | 'devSession'
+    | 'exchangeMobileOAuthCode'
   >;
-  storage: SessionStorage;
+  storage: Pick<SessionStorage, 'loadToken' | 'saveToken' | 'clearToken'>;
   browser: AuthBrowser;
+  /** Signing out removes the push token while the session can still do it. */
+  push: Pick<PushNotifications, 'unregister'>;
 }
 
 export interface AuthState {
@@ -69,6 +82,8 @@ export interface AuthState {
    * still valid; a `401` signs out through the client's `401` hook.
    */
   verifySession(): Promise<boolean>;
+  /** Change the owner's profile. Rejects with the `ApiError` of a refusal. */
+  updateProfile(patch: ProfilePatch): Promise<void>;
   clearError(): void;
 }
 
@@ -78,7 +93,7 @@ export const SESSION_EXPIRED_MESSAGE =
   'Your session has expired. Please sign in again.';
 
 export function createAuthStore(deps: AuthDependencies): AuthStore {
-  const { client, api, storage, browser } = deps;
+  const { client, api, storage, browser, push } = deps;
 
   const store = createStore<AuthState>()((set, get) => {
     const signedOut = (error: string | null = null): Partial<AuthState> => ({
@@ -229,6 +244,8 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
           return;
         }
         set({ pending: 'sign_out', error: null });
+        // Before the session ends: this phone must stop getting its alerts.
+        await push.unregister();
         try {
           // Ends the session on the server; offline it simply expires.
           await api.logout();
@@ -254,6 +271,15 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
             });
           }
           return false;
+        }
+      },
+
+      updateProfile: async patch => {
+        const { token } = get();
+        const { owner } = await api.patchMe(patch);
+        // Not into another session, or none.
+        if (get().token === token) {
+          set({ owner });
         }
       },
 

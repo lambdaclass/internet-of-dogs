@@ -1,5 +1,7 @@
 import {
+  boundingBoxesForRegion,
   boundsForCoordinates,
+  boxContains,
   computeRouteStats,
   decimateRoute,
   distanceMeters,
@@ -73,6 +75,76 @@ describe('boundsForCoordinates', () => {
     const many = Array.from({ length: 200_000 }, () => at(1, 2));
     expect(boundsForCoordinates(many)?.latitude).toBe(1);
   });
+});
+
+describe('boundingBoxesForRegion', () => {
+  const region = (
+    latitude: number,
+    longitude: number,
+    latitudeDelta: number,
+    longitudeDelta: number,
+  ) => ({ latitude, longitude, latitudeDelta, longitudeDelta });
+
+  it('is one box around the center', () => {
+    expect(boundingBoxesForRegion(region(-34.6, -58.4, 0.2, 0.4))).toEqual([
+      { min_lat: -34.7, max_lat: -34.5, min_lng: -58.6, max_lng: -58.2 },
+    ]);
+  });
+
+  it.each([
+    ['centered east of it', region(-17, 179, 2, 6), 176, -178],
+    ['centered west of it', region(-17, -179, 2, 6), 178, -176],
+    ['centered on it', region(-17, 180, 2, 6), 177, -177],
+    // Google's map on Android reports `east - west`: -177 - 177.
+    ['with a negative span', region(-17, 180, 2, -354), 177, -177],
+  ])('splits at the antimeridian, %s', (_name, visible, west, east) => {
+    expect(boundingBoxesForRegion(visible)).toEqual([
+      { min_lat: -18, max_lat: -16, min_lng: west, max_lng: 180 },
+      { min_lat: -18, max_lat: -16, min_lng: -180, max_lng: east },
+    ]);
+  });
+
+  it('does not split a region that only touches the antimeridian', () => {
+    expect(boundingBoxesForRegion(region(0, 175, 2, 10))).toEqual([
+      { min_lat: -1, max_lat: 1, min_lng: 170, max_lng: 180 },
+    ]);
+    expect(boundingBoxesForRegion(region(0, -175, 2, 10))).toEqual([
+      { min_lat: -1, max_lat: 1, min_lng: -180, max_lng: -170 },
+    ]);
+  });
+
+  it('never leaves the globe', () => {
+    expect(boundingBoxesForRegion(region(60, 20, 170, 360))).toEqual([
+      { min_lat: -25, max_lat: 90, min_lng: -180, max_lng: 180 },
+    ]);
+  });
+
+  it('only makes boxes the API accepts, wherever the map is', () => {
+    for (let longitude = -180; longitude <= 180; longitude += 7.3) {
+      for (const span of [0.000001, 0.01, 12.34567, 179.9, 359.99]) {
+        const boxes = boundingBoxesForRegion(region(88, longitude, 9, span));
+        for (const box of boxes) {
+          expect(box.min_lat).toBeLessThanOrEqual(box.max_lat);
+          expect(box.max_lat).toBeLessThanOrEqual(90);
+          expect(box.min_lng).toBeGreaterThanOrEqual(-180);
+          expect(box.min_lng).toBeLessThanOrEqual(box.max_lng);
+          expect(box.max_lng).toBeLessThanOrEqual(180);
+          // The backend does not read exponents such as 1e-7.
+          expect(Object.values(box).join()).not.toContain('e');
+        }
+        const width = boxes.reduce((sum, b) => sum + b.max_lng - b.min_lng, 0);
+        expect(width).toBeCloseTo(span, 4);
+      }
+    }
+  });
+});
+
+it('boxContains includes the edges', () => {
+  const box = { min_lat: -18, max_lat: -16, min_lng: 177, max_lng: 180 };
+  expect(boxContains(box, at(-17, 178))).toBe(true);
+  expect(boxContains(box, at(-18, 180))).toBe(true);
+  expect(boxContains(box, at(-17, -179))).toBe(false);
+  expect(boxContains(box, at(-15, 178))).toBe(false);
 });
 
 describe('computeRouteStats', () => {

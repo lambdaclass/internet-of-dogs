@@ -1,3 +1,5 @@
+import { compareAlerts, formatAlertType } from '../src/domain/alerts';
+import { mergeCommunityPets } from '../src/domain/community';
 import {
   effectiveIntervalSeconds,
   formatAgo,
@@ -5,13 +7,19 @@ import {
   formatDateTime,
   formatDistance,
   formatDuration,
+  formatRemaining,
   formatSpeed,
   formatTrackingMode,
   isDeviceLost,
   isDeviceOnline,
   isLowBattery,
 } from '../src/domain/format';
-import { deviceConfig, LUNA } from '../test-utils/fixtures';
+import {
+  alert,
+  communityPet,
+  deviceConfig,
+  LUNA,
+} from '../test-utils/fixtures';
 
 const NOW = Date.parse('2026-12-22T12:00:00Z');
 const ago = (seconds: number) => new Date(NOW - seconds * 1000).toISOString();
@@ -95,6 +103,45 @@ it.each([
   [null, '—'],
 ])('formats a duration of %p ms as "%s"', (ms, expected) => {
   expect(formatDuration(ms)).toBe(expected);
+});
+
+it('formats the time left to the minute', () => {
+  expect(formatRemaining(23 * 3600_000 + 59 * 60_000 + 20_000)).toBe(
+    '23 h 59 min',
+  );
+  expect(formatRemaining(24 * 3600_000 - 1)).toBe('24 h');
+  expect(formatRemaining(59_000)).toBe('less than a minute');
+  expect(formatRemaining(-5)).toBe('less than a minute');
+});
+
+it('names the alert types, also the ones added later', () => {
+  expect(formatAlertType('exited_safe_zone')).toBe('Left safe zone');
+  expect(formatAlertType('critical_battery')).toBe('Critical battery');
+  expect(formatAlertType('lost_pet')).toBe('Lost pet');
+});
+
+it('orders alerts by when they happened, then by when they were stored', () => {
+  const at = (id: string, recorded_at: string, created_at: string) =>
+    alert(id, LUNA, { recorded_at, created_at });
+  const ids = [
+    at('old', '2026-12-22T09:00:00Z', '2026-12-22T11:00:00Z'),
+    at('first', '2026-12-22T10:00:00Z', '2026-12-22T10:00:01Z'),
+    at('second', '2026-12-22T10:00:00Z', '2026-12-22T10:00:02Z'),
+  ]
+    .sort(compareAlerts)
+    .map(({ id }) => id);
+  expect(ids).toEqual(['second', 'first', 'old']);
+});
+
+it('merges replies about the same pet into its latest version', () => {
+  const before = communityPet('p1', 'Toby', {
+    recorded_at: '2026-12-22T10:00:00Z',
+  });
+  const after = { ...before, recorded_at: '2026-12-22T10:01:00Z' };
+  const kira = communityPet('p2', 'Kira');
+  expect(mergeCommunityPets([[before, kira], [after]])).toEqual([after, kira]);
+  expect(mergeCommunityPets([[after], [before]])).toEqual([after]);
+  expect(mergeCommunityPets([])).toEqual([]);
 });
 
 it('names the tracking modes', () => {

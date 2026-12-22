@@ -164,7 +164,11 @@ it('updates the marker when the mode changes and the pet is found', async () => 
 
   await receive({
     type: 'device_updated',
-    device: device(REX, 'Rex', { is_lost: false }),
+    // Marking it as found also ends the live tracking.
+    device: device(REX, 'Rex', {
+      is_lost: false,
+      config: deviceConfig(REX, { config_version: 3 }),
+    }),
   });
   expect(screen.getByLabelText('Rex, online, Normal mode')).toBeOnTheScreen();
 });

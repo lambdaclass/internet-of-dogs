@@ -39,6 +39,8 @@ export const POLYGON_MAX_VERTICES = 256;
 /** `Domain.Device`: lost report duration in hours. */
 export const LOST_TTL_DEFAULT_HOURS = 24;
 export const LOST_TTL_MAX_HOURS = 168;
+/** The durations the app offers. */
+export const LOST_TTL_OPTIONS_HOURS = [24, 48, 72] as const;
 
 /** `Domain.Owner`: lengths in Unicode code points, after trimming. */
 export const COMMUNITY_HANDLE_MAX_LENGTH = 40;

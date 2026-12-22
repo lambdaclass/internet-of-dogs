@@ -1,0 +1,260 @@
+/**
+ * Typed `/health` and `/api/v1/*` endpoints for owner sessions
+ * (`backend/lib/internet_of_dogs_web/router.ex`). Every method resolves with
+ * the response body exactly as the backend sends it (see
+ * `../domain/types.ts`) and rejects with `ApiError`. Path parameters are
+ * URL-encoded.
+ *
+ * Not covered on purpose: the collar uploads (`/api/v1/telemetry*`, collar
+ * tokens only), the browser OAuth redirects (`/api/v1/auth/oauth/*`, M1),
+ * Web Push, webhooks and deliveries (web dashboard), and `/api/v1/admin/*`.
+ */
+
+import { apiClient, type ApiClient, type Query } from './client';
+import type {
+  Alert,
+  AlertsQuery,
+  AlertsResponse,
+  AuthProviders,
+  CommunityPetsQuery,
+  CommunityPetsResponse,
+  DemoAccountsResponse,
+  DemoLoginPayload,
+  DevSessionPayload,
+  Device,
+  DeviceConfig,
+  DeviceConfigPatch,
+  DeviceCreatePayload,
+  DevicesResponse,
+  DeviceWithToken,
+  HealthStatus,
+  HistoryQuery,
+  HistoryResponse,
+  LatestTelemetryResponse,
+  LostReportPayload,
+  MeResponse,
+  MobilePushToken,
+  MobilePushTokenPayload,
+  MobilePushTokensResponse,
+  ProfilePatch,
+  RotateTokenResponse,
+  SafeZone,
+  SafeZoneCreatePayload,
+  SafeZonePatchPayload,
+  SafeZonesResponse,
+  SessionResponse,
+  SharingPatch,
+  Uuid,
+} from '../domain/types';
+
+const segment = encodeURIComponent;
+
+const devicePath = (deviceId: Uuid) => `/api/v1/devices/${segment(deviceId)}`;
+
+const timestamp = (value: string | Date | undefined) =>
+  value instanceof Date ? value.toISOString() : value;
+
+function historyQuery(query: HistoryQuery): Query {
+  return {
+    from: timestamp(query.from),
+    to: timestamp(query.to),
+    limit: query.limit,
+  };
+}
+
+function communityQuery(query: CommunityPetsQuery): Query {
+  const { area } = query;
+  const base = { lost_only: query.lost_only, limit: query.limit };
+  if (area === undefined) {
+    return base;
+  }
+  if ('radius_m' in area) {
+    return { ...base, lat: area.lat, lng: area.lng, radius_m: area.radius_m };
+  }
+  return {
+    ...base,
+    min_lat: area.min_lat,
+    max_lat: area.max_lat,
+    min_lng: area.min_lng,
+    max_lng: area.max_lng,
+  };
+}
+
+export function createApi(client: ApiClient) {
+  const { request } = client;
+
+  return {
+    // Health -----------------------------------------------------------------
+
+    /** `GET /health`. A `503` resolves with the `degraded` body instead of rejecting. */
+    health: () =>
+      request<HealthStatus>('GET', '/health', undefined, {
+        acceptStatus: [503],
+      }),
+
+    // Authentication -------------------------------------------------------
+
+    /** `GET /api/v1/auth/providers` (public). */
+    providers: () => request<AuthProviders>('GET', '/api/v1/auth/providers'),
+
+    /** `GET /api/v1/auth/me`. */
+    me: () => request<MeResponse>('GET', '/api/v1/auth/me'),
+
+    /** `PATCH /api/v1/auth/me`: set or clear (`null`) the community handle. */
+    patchMe: (patch: ProfilePatch) =>
+      request<MeResponse>('PATCH', '/api/v1/auth/me', patch),
+
+    /** `POST /api/v1/auth/logout` (`204`): ends this session only. */
+    logout: () => request<void>('POST', '/api/v1/auth/logout'),
+
+    /** `GET /api/v1/auth/demo-accounts` (`404` unless `DEMO_MODE`). */
+    demoAccounts: () =>
+      request<DemoAccountsResponse>('GET', '/api/v1/auth/demo-accounts'),
+
+    /** `POST /api/v1/auth/demo-login` (`DEMO_MODE`, `@demo.local` accounts only). */
+    demoLogin: (payload: DemoLoginPayload) =>
+      request<SessionResponse>('POST', '/api/v1/auth/demo-login', payload),
+
+    /** `POST /api/v1/auth/dev-session` (`DEV_AUTH_ENABLED`, never in production). */
+    devSession: (payload: DevSessionPayload) =>
+      request<SessionResponse>('POST', '/api/v1/auth/dev-session', payload),
+
+    // Devices --------------------------------------------------------------
+
+    /** `GET /api/v1/devices`. */
+    listDevices: () => request<DevicesResponse>('GET', '/api/v1/devices'),
+
+    /** `GET /api/v1/devices/:id`. */
+    getDevice: (deviceId: Uuid) => request<Device>('GET', devicePath(deviceId)),
+
+    /** `POST /api/v1/devices` (`201`): the only response with the collar token. */
+    createDevice: (payload: DeviceCreatePayload) =>
+      request<DeviceWithToken>('POST', '/api/v1/devices', payload),
+
+    /** `DELETE /api/v1/devices/:id` (`204`). */
+    deleteDevice: (deviceId: Uuid) =>
+      request<void>('DELETE', devicePath(deviceId)),
+
+    /** `POST /api/v1/devices/:id/rotate-token`: the old token stops working. */
+    rotateDeviceToken: (deviceId: Uuid) =>
+      request<RotateTokenResponse>(
+        'POST',
+        `${devicePath(deviceId)}/rotate-token`,
+      ),
+
+    /** `GET /api/v1/devices/:id/config`. */
+    getDeviceConfig: (deviceId: Uuid) =>
+      request<DeviceConfig>('GET', `${devicePath(deviceId)}/config`),
+
+    /** `PATCH /api/v1/devices/:id/config`: answers the new config (bumped `config_version`). */
+    patchDeviceConfig: (deviceId: Uuid, patch: DeviceConfigPatch) =>
+      request<DeviceConfig>('PATCH', `${devicePath(deviceId)}/config`, patch),
+
+    /** `PATCH /api/v1/devices/:id/sharing`: answers the updated device. */
+    patchSharing: (deviceId: Uuid, patch: SharingPatch) =>
+      request<Device>('PATCH', `${devicePath(deviceId)}/sharing`, patch),
+
+    /**
+     * `POST /api/v1/devices/:id/lost`: report the pet lost (or renew the
+     * report). Without a payload no body is sent and the TTL is 24 h.
+     */
+    markLost: (deviceId: Uuid, payload?: LostReportPayload) =>
+      request<Device>('POST', `${devicePath(deviceId)}/lost`, payload),
+
+    /** `DELETE /api/v1/devices/:id/lost`: the pet was found. Answers the device. */
+    clearLost: (deviceId: Uuid) =>
+      request<Device>('DELETE', `${devicePath(deviceId)}/lost`),
+
+    // Telemetry ------------------------------------------------------------
+
+    /** `GET /api/v1/devices/:id/latest` (`404` when the device has no fix yet). */
+    latestTelemetry: (deviceId: Uuid) =>
+      request<LatestTelemetryResponse>('GET', `${devicePath(deviceId)}/latest`),
+
+    /** `GET /api/v1/devices/:id/history?from=&to=&limit=`. */
+    history: (deviceId: Uuid, query: HistoryQuery = {}) =>
+      request<HistoryResponse>(
+        'GET',
+        `${devicePath(deviceId)}/history`,
+        undefined,
+        { query: historyQuery(query) },
+      ),
+
+    // Safe zones -----------------------------------------------------------
+
+    /** `GET /api/v1/devices/:id/safe-zones`. */
+    listZones: (deviceId: Uuid) =>
+      request<SafeZonesResponse>('GET', `${devicePath(deviceId)}/safe-zones`),
+
+    /** `POST /api/v1/devices/:id/safe-zones` (`201`). */
+    createZone: (deviceId: Uuid, payload: SafeZoneCreatePayload) =>
+      request<SafeZone>('POST', `${devicePath(deviceId)}/safe-zones`, payload),
+
+    /** `PATCH /api/v1/devices/:id/safe-zones/:zone_id`. */
+    patchZone: (deviceId: Uuid, zoneId: Uuid, patch: SafeZonePatchPayload) =>
+      request<SafeZone>(
+        'PATCH',
+        `${devicePath(deviceId)}/safe-zones/${segment(zoneId)}`,
+        patch,
+      ),
+
+    /** `DELETE /api/v1/devices/:id/safe-zones/:zone_id` (`204`). */
+    deleteZone: (deviceId: Uuid, zoneId: Uuid) =>
+      request<void>(
+        'DELETE',
+        `${devicePath(deviceId)}/safe-zones/${segment(zoneId)}`,
+      ),
+
+    // Alerts ---------------------------------------------------------------
+
+    /** `GET /api/v1/devices/:id/alerts?limit=`, newest first. */
+    listAlerts: (deviceId: Uuid, query: AlertsQuery = {}) =>
+      request<AlertsResponse>(
+        'GET',
+        `${devicePath(deviceId)}/alerts`,
+        undefined,
+        {
+          query: { limit: query.limit },
+        },
+      ),
+
+    /** `POST /api/v1/devices/:id/alerts/:alert_id/ack`: idempotent. */
+    ackAlert: (deviceId: Uuid, alertId: Uuid) =>
+      request<Alert>(
+        'POST',
+        `${devicePath(deviceId)}/alerts/${segment(alertId)}/ack`,
+      ),
+
+    // Community map --------------------------------------------------------
+
+    /** `GET /api/v1/community/pets` with an optional bounding box or circle. */
+    communityPets: (query: CommunityPetsQuery = {}) =>
+      request<CommunityPetsResponse>(
+        'GET',
+        '/api/v1/community/pets',
+        undefined,
+        {
+          query: communityQuery(query),
+        },
+      ),
+
+    // Native push ----------------------------------------------------------
+
+    /** `GET /api/v1/push/mobile-tokens`. */
+    listMobileTokens: () =>
+      request<MobilePushTokensResponse>('GET', '/api/v1/push/mobile-tokens'),
+
+    /** `POST /api/v1/push/mobile-tokens` (`201`): register or update this install's token. */
+    createMobileToken: (payload: MobilePushTokenPayload) =>
+      request<MobilePushToken>('POST', '/api/v1/push/mobile-tokens', payload),
+
+    /** `DELETE /api/v1/push/mobile-tokens/:id` (`204`): call on sign-out. */
+    deleteMobileToken: (tokenId: Uuid) =>
+      request<void>('DELETE', `/api/v1/push/mobile-tokens/${segment(tokenId)}`),
+  };
+}
+
+export type Api = ReturnType<typeof createApi>;
+
+/** The app-wide API, on the shared `apiClient`. */
+export const api: Api = createApi(apiClient);

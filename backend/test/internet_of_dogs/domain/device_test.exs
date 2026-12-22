@@ -5,6 +5,7 @@ defmodule InternetOfDogs.Domain.DeviceTest do
   Every Gleam test is ported. `to_json key order` is extra: the Gleam suite
   only checks the device JSON through decoders, which ignore key order, so it
   pins the order of `device.to_json_fields` and `device.with_token_to_json`.
+  Favorites and ring requests are newer than the Gleam backend.
   """
 
   use ExUnit.Case, async: true
@@ -118,7 +119,9 @@ defmodule InternetOfDogs.Domain.DeviceTest do
       approximate_location: false,
       is_lost: true,
       lost_since: Time.from_unix_seconds(1_767_225_700),
-      lost_expires_at: Time.from_unix_seconds(1_767_312_100)
+      lost_expires_at: Time.from_unix_seconds(1_767_312_100),
+      is_favorite: true,
+      ring_requested_at: Time.from_unix_seconds(1_767_225_800)
     }
   end
 
@@ -162,7 +165,10 @@ defmodule InternetOfDogs.Domain.DeviceTest do
          {:ok, lost_since} <-
            Decode.field(data, "lost_since", Decode.optional(&Decode.string/1)),
          {:ok, lost_expires_at} <-
-           Decode.field(data, "lost_expires_at", Decode.optional(&Decode.string/1)) do
+           Decode.field(data, "lost_expires_at", Decode.optional(&Decode.string/1)),
+         {:ok, is_favorite} <- Decode.field(data, "is_favorite", &Decode.bool/1),
+         {:ok, ring_requested_at} <-
+           Decode.field(data, "ring_requested_at", Decode.optional(&Decode.string/1)) do
       parse = fn raw ->
         assert {:ok, parsed} = Time.parse_rfc3339(raw)
         parsed
@@ -186,7 +192,9 @@ defmodule InternetOfDogs.Domain.DeviceTest do
          approximate_location: approximate_location,
          is_lost: is_lost,
          lost_since: option_map(lost_since, parse),
-         lost_expires_at: option_map(lost_expires_at, parse)
+         lost_expires_at: option_map(lost_expires_at, parse),
+         is_favorite: is_favorite,
+         ring_requested_at: option_map(ring_requested_at, parse)
        }}
     end
   end
@@ -212,6 +220,11 @@ defmodule InternetOfDogs.Domain.DeviceTest do
 
     assert parse_at(encoded, ["lost_since"], Decode.optional(&Decode.string/1)) ===
              {:ok, nil}
+
+    never_rung = %{original | is_favorite: false, ring_requested_at: nil}
+    encoded = Jason.encode!(Device.to_json(never_rung))
+    assert parse(encoded, &decode_device(&1, original)) === {:ok, never_rung}
+    assert %{"is_favorite" => false, "ring_requested_at" => nil} = Jason.decode!(encoded)
   end
 
   test "lost request" do
@@ -268,7 +281,8 @@ defmodule InternetOfDogs.Domain.DeviceTest do
         ~s("eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,) <>
         ~s("gnss_timeout_warm_s":75,"gnss_timeout_cold_s":90,"max_batches_per_wake":8},) <>
         ~s("map_visibility":"lost_only","approximate_location":false,"is_lost":true,) <>
-        ~s("lost_since":"2026-01-01T00:01:40Z","lost_expires_at":"2026-01-02T00:01:40Z")
+        ~s("lost_since":"2026-01-01T00:01:40Z","lost_expires_at":"2026-01-02T00:01:40Z",) <>
+        ~s("is_favorite":true,"ring_requested_at":"2026-01-01T00:03:20Z")
 
     assert Jason.encode!(Device.to_json(sample_device())) === "{" <> fields <> "}"
 
@@ -287,7 +301,109 @@ defmodule InternetOfDogs.Domain.DeviceTest do
              "approximate_location",
              "is_lost",
              "lost_since",
-             "lost_expires_at"
+             "lost_expires_at",
+             "is_favorite",
+             "ring_requested_at"
            ]
+  end
+
+  # Favorites -------------------------------------------------------------------
+
+  test "favorite patch" do
+    parse_favorite = fn body ->
+      assert {:ok, patch} = parse(body, &Device.decode_favorite_patch/1)
+      Device.validate_favorite_patch(patch)
+    end
+
+    assert parse(~s({"is_favorite": true}), &Device.decode_favorite_patch/1) ===
+             {:ok, %{fields: ["is_favorite"], is_favorite: true}}
+
+    assert parse_favorite.(~s({"is_favorite": true})) === {:ok, true}
+    assert parse_favorite.(~s({"is_favorite": false})) === {:ok, false}
+
+    # Unknown keys are rejected, whatever their position in the object.
+    for body <- [
+          ~s({"is_favorite": true, "colour": "red"}),
+          ~s({"colour": "red", "is_favorite": false})
+        ] do
+      assert parse_favorite.(body) === {:error, "Unknown field: colour (allowed: is_favorite)"}
+    end
+  end
+
+  test "favorite patch requires a boolean" do
+    for {body, message} <- [
+          {"{}", "Missing required field: is_favorite"},
+          {~s({"favorite": true}), "Missing required field: is_favorite"},
+          {~s({"is_favorite": null}), "Invalid field is_favorite: expected boolean, got null"},
+          {~s({"is_favorite": "true"}),
+           "Invalid field is_favorite: expected boolean, got string"},
+          {~s({"is_favorite": 1}), "Invalid field is_favorite: expected boolean, got integer"},
+          {"[]", "Request body must be a JSON object"},
+          {"true", "Request body must be a JSON object"}
+        ] do
+      assert {:error, error} = parse(body, &Device.decode_favorite_patch/1), body
+      assert Decode.describe(error) === message, body
+    end
+  end
+
+  # Ring requests ---------------------------------------------------------------
+
+  @millisecond 1_000_000
+
+  # `ring_retry_after_seconds/2`, `milliseconds` after the last ring request.
+  defp ring_after(milliseconds) do
+    rung_at = Time.from_unix_seconds(1_767_225_800)
+    Device.ring_retry_after_seconds(rung_at, rung_at + milliseconds * @millisecond)
+  end
+
+  test "a device that never rang may ring" do
+    assert Device.ring_cooldown_seconds() === 15
+    assert Device.ring_retry_after_seconds(nil, Time.now()) === :ok
+  end
+
+  test "ring cooldown" do
+    for {milliseconds, expected} <- [
+          {0, {:cooldown, 15}},
+          {1, {:cooldown, 15}},
+          {999, {:cooldown, 15}},
+          {1_000, {:cooldown, 14}},
+          {1_001, {:cooldown, 14}},
+          {14_000, {:cooldown, 1}},
+          {14_100, {:cooldown, 1}},
+          {14_999, {:cooldown, 1}},
+          {15_000, :ok},
+          {15_001, :ok},
+          {3_600_000, :ok}
+        ] do
+      assert ring_after(milliseconds) === expected, "#{milliseconds} ms"
+    end
+
+    # To the nanosecond.
+    rung_at = Time.from_unix_seconds(1_767_225_800)
+    ready_at = rung_at + 15_000 * @millisecond
+    assert Device.ring_retry_after_seconds(rung_at, ready_at - 1) === {:cooldown, 1}
+    assert Device.ring_retry_after_seconds(rung_at, ready_at) === :ok
+  end
+
+  test "waiting retry_after seconds is always enough, and never a second too long" do
+    for milliseconds <- 0..14_999//7 do
+      assert {:cooldown, seconds} = ring_after(milliseconds)
+      assert seconds in 1..15
+      assert ring_after(milliseconds + seconds * 1_000) === :ok
+      assert {:cooldown, _} = ring_after(milliseconds + (seconds - 1) * 1_000)
+    end
+  end
+
+  test "ring cooldown with a request ahead of the clock" do
+    # Up to one cooldown ahead (a concurrent request that won the row lock, or
+    # another server's clock): the full cooldown, never more than 15 s.
+    for milliseconds <- [-1, -500, -14_100, -15_000] do
+      assert ring_after(milliseconds) === {:cooldown, 15}, "#{milliseconds} ms"
+    end
+
+    # Further ahead the clock was set back: never blocks the owner.
+    for milliseconds <- [-15_001, -60_000, -86_400_000] do
+      assert ring_after(milliseconds) === :ok, "#{milliseconds} ms"
+    end
   end
 end

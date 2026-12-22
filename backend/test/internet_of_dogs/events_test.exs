@@ -58,7 +58,9 @@ defmodule InternetOfDogs.EventsTest do
       approximate_location: true,
       is_lost: false,
       lost_since: nil,
-      lost_expires_at: nil
+      lost_expires_at: nil,
+      is_favorite: false,
+      ring_requested_at: nil
     }
   end
 
@@ -585,6 +587,18 @@ defmodule InternetOfDogs.EventsTest do
                Jason.encode!(Device.to_json(make_device(device_a()))) <> "}"
 
     assert parse(updated(device_a()))["device"]["map_visibility"] === "community"
+  end
+
+  test "device_updated JSON carries favorite toggles and ring requests" do
+    device = %{make_device(device_a()) | is_favorite: true, ring_requested_at: at(90)}
+    json = parse({:device_updated, owner_a(), device})
+
+    assert {json["type"], json["device"]["is_favorite"], json["device"]["ring_requested_at"]} ===
+             {"device_updated", true, "2026-01-01T00:01:30Z"}
+
+    # Neither is something other owners hear about.
+    assert Events.audience({:device_updated, owner_a(), device}) ===
+             {:private, owner_a(), device_a()}
   end
 
   test "community_pet_updated JSON" do

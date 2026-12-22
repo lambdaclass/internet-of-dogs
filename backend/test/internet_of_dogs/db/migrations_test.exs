@@ -300,7 +300,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "009_oauth_identities",
              "010_mobile_push_tokens",
              "011_raise_gnss_timeout_warm_default",
-             "012_mobile_oauth_handoff"
+             "012_mobile_oauth_handoff",
+             "013_device_favorites_and_ring"
            ]
 
     for migration <- loaded do
@@ -327,7 +328,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       oauth,
       mobile_push,
       warm_timeout,
-      mobile_oauth
+      mobile_oauth,
+      favorites_and_ring
     ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
@@ -782,11 +784,21 @@ defmodule InternetOfDogs.DB.MigrationsTest do
 
     assert codes_index ==
              "CREATE INDEX IF NOT EXISTS idx_oauth_mobile_codes_expires_at\n    ON oauth_mobile_codes (expires_at)"
+
+    # 013 adds the favorite flag and the time of the last ring request, then
+    # the index that serves an owner's device list, favorites first.
+    assert favorites_and_ring.statements == [
+             "ALTER TABLE devices\n" <>
+               "    ADD COLUMN IF NOT EXISTS is_favorite BOOLEAN NOT NULL DEFAULT FALSE,\n" <>
+               "    ADD COLUMN IF NOT EXISTS ring_requested_at TIMESTAMPTZ",
+             "CREATE INDEX IF NOT EXISTS idx_devices_owner_favorite_created\n" <>
+               "    ON devices (owner_id, is_favorite DESC, created_at DESC, id)"
+           ]
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
-    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4]
+    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2]
   end
 
   test "load/1 of a missing directory" do

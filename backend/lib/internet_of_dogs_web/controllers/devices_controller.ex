@@ -8,6 +8,8 @@ defmodule InternetOfDogsWeb.DevicesController do
 
   use Phoenix.Controller, formats: [:json]
 
+  import Plug.Conn, only: [put_resp_header: 3]
+
   alias InternetOfDogs.{Context, Events}
   alias InternetOfDogs.DB.Devices
   alias InternetOfDogs.Domain.{Device, DeviceConfig, DeviceToken, Sharing, Time}
@@ -45,7 +47,10 @@ defmodule InternetOfDogsWeb.DevicesController do
     end
   end
 
-  @doc "`GET /api/v1/devices`: the caller's devices only."
+  @doc """
+  `GET /api/v1/devices`: the caller's devices only, favorites first, then
+  newest first.
+  """
   def index(conn, _params) do
     with {:ok, owner} <- Auth.require_owner(conn) do
       case Devices.list_for_owner(owner.id) do
@@ -226,6 +231,82 @@ defmodule InternetOfDogsWeb.DevicesController do
       id
       |> Devices.clear_lost(owner.id, Time.now(), Context.get().secret_key_base)
       |> respond_updated(conn, owner, false)
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc """
+  `PATCH /api/v1/devices/:id/favorite` with `{"is_favorite": boolean}`
+
+  Favorites come first in `GET /api/v1/devices`; other owners never see the
+  flag. Always publishes `device_updated` to the owner, even when the value
+  does not change.
+  """
+  def update_favorite(conn, %{"id" => raw_id}) do
+    with {:ok, owner} <- Auth.require_owner(conn),
+         {:ok, id} <- Guards.uuid(conn, raw_id, "Device id"),
+         {:ok, conn, payload} <- JsonBody.read(conn, &Device.decode_favorite_patch/1),
+         {:ok, is_favorite} <- Guards.valid(conn, Device.validate_favorite_patch(payload)) do
+      case Devices.set_favorite(id, owner.id, is_favorite) do
+        {:ok, updated} ->
+          Events.publish({:device_updated, owner.id, updated})
+          Responses.json(conn, 200, Device.to_json(updated))
+
+        {:error, :not_found} ->
+          Responses.not_found(conn, "Device not found")
+
+        {:error, error} ->
+          Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc """
+  `POST /api/v1/devices/:id/ring`
+
+  Records a request to ring the collar and answers `202`: it is stored
+  (`ring_requested_at`) and published to the owner (`device_updated`), and
+  nothing tells the caller whether the collar has rung. `429` with
+  `retry-after` while the cooldown of the previous request
+  (`Device.ring_cooldown_seconds/0`) runs. A request body is ignored.
+  """
+  def ring(conn, %{"id" => raw_id}) do
+    with {:ok, owner} <- Auth.require_owner(conn),
+         {:ok, id} <- Guards.uuid(conn, raw_id, "Device id") do
+      case Devices.request_ring(id, owner.id, Time.now()) do
+        {:ok, updated} ->
+          Events.publish({:device_updated, owner.id, updated})
+
+          conn
+          |> Responses.no_store()
+          |> Responses.json(
+            202,
+            Jason.OrderedObject.new([
+              {"device", Device.to_json(updated)},
+              {"ring_requested_at", Time.to_rfc3339(updated.ring_requested_at)},
+              {"delivery", "queued"},
+              {"cooldown_seconds", Device.ring_cooldown_seconds()}
+            ])
+          )
+
+        {:error, {:rate_limited, retry_after}} ->
+          conn
+          |> put_resp_header("retry-after", Integer.to_string(retry_after))
+          |> Responses.no_store()
+          |> Responses.error(
+            429,
+            "Collar was rung recently; wait #{retry_after}s before ringing again"
+          )
+
+        {:error, :not_found} ->
+          Responses.not_found(conn, "Device not found")
+
+        {:error, error} ->
+          Responses.database_error(conn, error)
+      end
     else
       {:halt, conn} -> conn
     end

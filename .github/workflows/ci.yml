@@ -106,7 +106,8 @@ jobs:
             005_polygon_safe_zones 006_alert_deliveries_push_and_webhooks \
             007_community_privacy_hardening 008_admin_roles_and_audit \
             009_oauth_identities 010_mobile_push_tokens \
-            011_raise_gnss_timeout_warm_default; do
+            011_raise_gnss_timeout_warm_default 012_mobile_oauth_handoff \
+            013_device_favorites_and_ring; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -219,6 +220,17 @@ jobs:
           expect "devices.gnss_timeout_warm_s defaults to 75" \
             "$(q "SELECT column_default FROM information_schema.columns WHERE table_name = 'devices' AND column_name = 'gnss_timeout_warm_s'")" \
             "75"
+
+          # 013: favorite pets, the last ring request, and the index of an
+          # owner's device list (favorites first).
+          expect "devices.is_favorite is NOT NULL and defaults to false" \
+            "$(q "SELECT is_nullable || ' ' || column_default FROM information_schema.columns WHERE table_name = 'devices' AND column_name = 'is_favorite'")" \
+            "NO false"
+          expect "devices.ring_requested_at is nullable" \
+            "$(q "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'devices' AND column_name = 'ring_requested_at'")" \
+            "YES"
+          expect "idx_devices_owner_favorite_created exists" \
+            "$(q "SELECT count(*) FROM pg_indexes WHERE tablename = 'devices' AND indexname = 'idx_devices_owner_favorite_created'")" 1
 
       - name: Dashboard endpoints require an owner session
         run: |

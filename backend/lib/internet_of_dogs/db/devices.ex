@@ -3,7 +3,8 @@ defmodule InternetOfDogs.DB.Devices do
   Device rows: registration and the owner-scoped dashboard reads and writes,
   the locked read telemetry ingestion starts with, and the per-device state
   it writes back (battery tier, last location, community projection). SQL
-  identical to the original Gleam backend's.
+  identical to the original Gleam backend's, except for favorites and ring
+  requests, which are newer.
 
   Every owner-scoped query filters on `owner_id`, so another owner's device
   is `:not_found`, exactly like one that does not exist.
@@ -21,12 +22,13 @@ defmodule InternetOfDogs.DB.Devices do
     eco_interval_s, stationary_max_interval_s, stationary_radius_m,
     gnss_timeout_warm_s, gnss_timeout_cold_s, max_batches_per_wake,
     owner_id::text, map_visibility, approximate_location,
-    is_lost, lost_since, lost_expires_at\
+    is_lost, lost_since, lost_expires_at,
+    is_favorite, ring_requested_at\
   """
 
   # How many columns `@columns` has; the private columns `lock` adds start
   # at this index.
-  @column_count 22
+  @column_count 24
 
   @typedoc """
   A device row locked for the rest of the transaction, with the private
@@ -72,11 +74,13 @@ defmodule InternetOfDogs.DB.Devices do
     with {:ok, row} <- DB.one(DB.query(sql, params), :conflict), do: {:ok, decode_device(row)}
   end
 
-  @doc "The devices of one owner, newest first."
+  @doc "The devices of one owner: favorites first, then newest first."
   @spec list_for_owner(String.t()) :: {:ok, [Device.t()]} | {:error, DB.error()}
   def list_for_owner(owner_id) do
     sql =
-      "SELECT " <> @columns <> " FROM devices WHERE owner_id = $1 ORDER BY created_at DESC, id"
+      "SELECT " <>
+        @columns <>
+        " FROM devices WHERE owner_id = $1 ORDER BY is_favorite DESC, created_at DESC, id"
 
     DB.all(DB.query(sql, [DB.uuid_param(owner_id)]), &decode_device/1)
   end
@@ -475,6 +479,50 @@ defmodule InternetOfDogs.DB.Devices do
   defp bool_to_int(true), do: 1
   defp bool_to_int(false), do: 0
 
+  # Favorites and ring requests ----------------------------------------------
+
+  @doc """
+  Mark a device of `owner_id` as a favorite, or not. `:not_found` if there is
+  no such device. Setting the value it already has succeeds.
+  """
+  @spec set_favorite(String.t(), String.t(), boolean()) ::
+          {:ok, Device.t()} | {:error, DB.error()}
+  def set_favorite(id, owner_id, is_favorite) do
+    sql =
+      "UPDATE devices SET is_favorite = $3 WHERE id = $1 AND owner_id = $2 RETURNING " <> @columns
+
+    params = [DB.uuid_param(id), DB.uuid_param(owner_id), is_favorite]
+    with {:ok, row} <- DB.one(DB.query(sql, params), :not_found), do: {:ok, decode_device(row)}
+  end
+
+  @doc """
+  Record that `owner_id` asked the collar of a device to ring at `now`, or
+  `{:rate_limited, seconds}` while the cooldown of the previous request runs
+  (`Device.ring_retry_after_seconds/2`). The device row stays locked in
+  between, so of several concurrent requests only one is accepted.
+
+  Only `ring_requested_at` changes: neither the configuration (nor its
+  `config_version`) nor what other owners see.
+  """
+  @spec request_ring(String.t(), String.t(), Time.t()) ::
+          {:ok, Device.t()} | {:error, {:rate_limited, pos_integer()} | DB.error()}
+  def request_ring(id, owner_id, now) do
+    DB.transaction(fn ->
+      with {:ok, locked} <- lock_owned(id, owner_id) do
+        case Device.ring_retry_after_seconds(locked.device.ring_requested_at, now) do
+          :ok -> store_ring_request(id, now)
+          {:cooldown, retry_after} -> {:error, {:rate_limited, retry_after}}
+        end
+      end
+    end)
+  end
+
+  defp store_ring_request(id, now) do
+    sql = "UPDATE devices SET ring_requested_at = $2 WHERE id = $1 RETURNING " <> @columns
+    params = [DB.uuid_param(id), DB.timestamp_param(now)]
+    with {:ok, row} <- DB.one(DB.query(sql, params), :not_found), do: {:ok, decode_device(row)}
+  end
+
   # Tokens, ingestion state and deletion -------------------------------------
 
   @doc """
@@ -573,7 +621,9 @@ defmodule InternetOfDogs.DB.Devices do
          approximate_location,
          is_lost,
          lost_since,
-         lost_expires_at
+         lost_expires_at,
+         is_favorite,
+         ring_requested_at
        ]) do
     {:ok, battery_tier} = Battery.tier_from_string(battery_tier)
     {:ok, tracking_mode} = DeviceConfig.mode_from_string(tracking_mode)
@@ -604,7 +654,9 @@ defmodule InternetOfDogs.DB.Devices do
       approximate_location: approximate_location,
       is_lost: is_lost,
       lost_since: DB.timestamp(lost_since),
-      lost_expires_at: DB.timestamp(lost_expires_at)
+      lost_expires_at: DB.timestamp(lost_expires_at),
+      is_favorite: is_favorite,
+      ring_requested_at: DB.timestamp(ring_requested_at)
     }
   end
 end

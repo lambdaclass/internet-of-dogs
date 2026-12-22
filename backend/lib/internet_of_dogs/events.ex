@@ -9,6 +9,9 @@ defmodule InternetOfDogs.Events do
   `{:internet_of_dogs_event, event}` message. WebSocket connections
   (`InternetOfDogsWeb.LiveSocket`) are the subscribers.
 
+  `:device_updated` is published for sharing changes, lost reports, favorite
+  toggles and ring requests.
+
   Events are tenant-scoped. Private events (everything about a device
   except community map updates) carry the device's owner and only reach that
   owner's subscriptions; community events (`:community_pet_updated`,
@@ -46,7 +49,8 @@ defmodule InternetOfDogs.Events do
   Something that changed in the API's data. The second element is always
   the owner of the device the event is about.
 
-  - `:device_updated`: a device's sharing settings or lost report changed;
+  - `:device_updated`: a device's sharing settings or lost report changed,
+    the owner set or cleared it as a favorite, or asked its collar to ring;
   - `:config_updated`: a device's remote configuration changed (new
     `config_version`);
   - `:telemetry_ingested`: one stored point (a batch publishes one per

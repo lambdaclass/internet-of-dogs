@@ -2,22 +2,26 @@
 
 The React Native app (iOS and Android) for owners. The plan, scope and
 milestones are in [`docs/mobile-app-plan.md`](../docs/mobile-app-plan.md).
-This is **M2**: on top of sign-in, the stored session and the live WebSocket
-(M1), a live map of the account's pets with a camera that follows one of
-them, route history with playback, and collar management (tracking mode,
-token rotation, add and delete).
+On top of sign-in and the live WebSocket (M1) and the live map, route history
+and collar management (M2), it has the **M3 and M4** features except safe
+zones: the alerts inbox, the community map, lost reports and sharing
+controls, and push notifications, which still need their native library (see
+[Push notifications](#push-notifications)). Creating and editing safe zones
+is not in the app yet.
 
 | Path | What |
 | --- | --- |
 | `src/config.ts` | `API_BASE_URL`, `WS_BASE_URL`, `GOOGLE_MAPS_API_KEY` and their dev defaults |
 | `src/domain/types.ts` | JSON contracts mirrored from `backend/lib/internet_of_dogs/domain/*.ex`, the controllers and `events.ex` (WebSocket frames) |
 | `src/domain/format.ts` | Ages, distances, speeds, battery; when a collar counts as online, low on battery or lost |
-| `src/domain/geo.ts` | Distances, map regions, route statistics, and thinning a route before it is drawn |
+| `src/domain/geo.ts` | Distances, map regions and the bounding boxes they cover, route statistics, and thinning a route before it is drawn |
+| `src/domain/alerts.ts`, `src/domain/community.ts` | Alert names and order; which community pets belong in a list |
 | `src/domain/limits.ts` | Backend validation bounds (config intervals, radii, TTLs, query limits) |
 | `src/api/client.ts` | `fetch` wrapper: Bearer token, `ApiError`, `401` hook, timeouts |
 | `src/api/endpoints.ts` | Typed `/health` and `/api/v1/*` methods (`api.health()`, `api.createZone()`, ...) |
 | `src/api/oauth.ts` | Mobile OAuth start URL and `internetofdogs://auth/callback` parsing |
-| `src/api/sessionStorage.ts` | The `pts_...` session token in the Keychain / Keystore (`react-native-keychain`) |
+| `src/api/sessionStorage.ts` | The `pts_...` session token, and the id of the registered push token, in the Keychain / Keystore (`react-native-keychain`) |
+| `src/api/pushNotifications.ts`, `src/api/expoPushAdapter.ts` | Push permission, Android channels, token registration and taps, behind a `PushAdapter`; the adapter for `expo-notifications` |
 | `src/api/ws.ts` | `LiveSocketClient`: `/api/v1/ws` with the Bearer token, backoff from 1 s to 30 s, heartbeat, reconnect on foreground |
 | `src/api/wsCacheSync.ts`, `src/api/queryKeys.ts` | WebSocket events applied to the TanStack Query cache |
 | `src/api/queries.ts`, `src/hooks/` | Queries shared by several components, and the hooks that read them |
@@ -25,12 +29,12 @@ token rotation, add and delete).
 | `src/state/mapStore.ts` | Zustand map store: selected pet, follow mode, live or history, playback |
 | `src/state/queryClient.ts` | TanStack Query defaults (retries only for connectivity and `5xx`) |
 | `src/services.tsx` | The app's singletons (API client, stores, socket) and their React context |
-| `src/navigation/` | `RootNavigator`: the Map and Settings tabs, with the collar screens stacked over them |
-| `src/screens/` | `auth/SignInScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
-| `src/components/` | Map markers and route line, pet card, one-time token |
+| `src/navigation/` | `RootNavigator`: the Map, Alerts, Community and Settings tabs, with the collar screens stacked over them; `navigationRef`, for navigating from a tapped notification |
+| `src/screens/` | `auth/SignInScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `alerts/AlertsScreen`, `community/CommunityMapScreen`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
+| `src/components/` | Map markers and route line, pet card, lost report and sharing controls, one-time token |
 | `src/ui/` | Theme (light/dark), `Button`, `SegmentedControl` |
 | `App.tsx` | Providers and the session gate (splash, sign-in or `RootNavigator`) |
-| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, WebSocket, AppState, browser and token storage |
+| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, WebSocket, AppState, browser, push notifications and token storage |
 
 ### Sign-in with Google and Apple
 
@@ -62,6 +66,45 @@ with only demo or development sign-in works too.
   position marker. Statistics and playback use every fix.
 - **Collar tokens** (`ptk_...`) are shown once and kept only in the screen's
   state, never in the query cache.
+
+### Alerts
+
+The inbox merges the latest 50 alerts of every pet, newest first. The number
+on the Alerts tab counts the ones among them that are not acknowledged.
+Pressing an alert shows its pet on the live map.
+
+### Community map
+
+- It asks for the pets in the visible area 400 ms after the map stops moving,
+  at most 200 per request, and says when an area has more.
+- The API requires `min_lng <= max_lng`, so an area that crosses the
+  antimeridian is asked for in two requests, and their pets are merged.
+- Live events add, move and remove pets in the areas already loaded, without
+  another request.
+- The dashed outline of an approximate position is drawn on iOS only: Google
+  Maps on Android shows the same circle with a solid one.
+
+### Push notifications
+
+The app's side is complete and tested against fakes, but **no build receives
+push notifications yet**: `expo-notifications` is not installed, so Settings
+says that they are not available. The Expo SDK for React Native 0.89 is 59,
+still a pre-release (`expo@next`) in December 2026. To turn them on:
+
+1. Add `expo` 59 and `expo-notifications` 59 with their native setup
+   (`npx install-expo-modules@latest`).
+2. Create an EAS project with FCM and APNs credentials. Android also needs its
+   `google-services.json`, iOS the Push Notifications capability.
+3. In `src/services.tsx`, set `systemPush` to
+   `createExpoPushAdapter(Notifications, { projectId })`.
+
+What then happens: after signing in, the app creates the Android channels
+`geofence_alerts` and `battery_alerts`, asks for permission once, and
+registers its token (`POST /api/v1/push/mobile-tokens`) on every start.
+Signing out deletes the token first, while the session is still valid. A
+session that expires cannot delete it, so that phone keeps getting the
+account's alerts until somebody signs in to the account and out again.
+Tapping a notification opens the pet on the map.
 
 ## Requirements
 

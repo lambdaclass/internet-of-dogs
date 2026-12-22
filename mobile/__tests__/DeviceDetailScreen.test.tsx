@@ -1,7 +1,13 @@
-import { act, screen, userEvent, waitFor } from '@testing-library/react-native';
+import {
+  act,
+  fireEvent,
+  screen,
+  userEvent,
+  waitFor,
+} from '@testing-library/react-native';
 
 import { queryKeys } from '../src/api/queryKeys';
-import type { DevicesResponse } from '../src/domain/types';
+import type { Device, DevicesResponse } from '../src/domain/types';
 import { DeviceDetailScreen } from '../src/screens/device/DeviceDetailScreen';
 import type { FetchResponse } from '../src/api/client';
 import { reply, type Reply } from '../test-utils/fetch';
@@ -20,15 +26,21 @@ const DEVICES = 'GET /api/v1/devices';
 const CONFIG = `PATCH /api/v1/devices/${LUNA}/config`;
 const ROTATE = `POST /api/v1/devices/${LUNA}/rotate-token`;
 const DELETE = `DELETE /api/v1/devices/${LUNA}`;
+const SHARING = `PATCH /api/v1/devices/${LUNA}/sharing`;
+const REPORT = `POST /api/v1/devices/${LUNA}/lost`;
+const FOUND = `DELETE /api/v1/devices/${LUNA}/lost`;
 
 const luna = device(LUNA, 'Luna', { battery_tier: 'low' });
 const rex = device(REX, 'Rex');
 
 afterEach(() => jest.restoreAllMocks());
 
-async function start(routes: Record<string, Reply | Reply[]> = {}) {
+async function start(
+  routes: Record<string, Reply | Reply[]> = {},
+  shown: Device = luna,
+) {
   const context = createTestServices({
-    routes: { [DEVICES]: reply(200, { devices: [luna, rex] }), ...routes },
+    routes: { [DEVICES]: reply(200, { devices: [shown, rex] }), ...routes },
   });
   const alerts = spyOnAlert();
   await renderStackScreen(
@@ -213,4 +225,177 @@ it('says when the collar was deleted elsewhere', async () => {
   expect(screen.getByRole('alert')).toHaveTextContent(
     'This collar no longer exists.',
   );
+});
+
+describe('sharing', () => {
+  const visibility = (name: string) =>
+    screen.getByRole('radio', { name: `Visibility: ${name}` });
+  const approximate = () =>
+    screen.getByRole('switch', { name: 'Approximate location' });
+
+  it('changes who sees the pet, and explains it', async () => {
+    let respond: (response: FetchResponse) => void = () => {};
+    const context = await start({
+      [SHARING]: () =>
+        new Promise<FetchResponse>(resolve => {
+          respond = resolve;
+        }),
+    });
+    const { user, fetch } = context;
+    expect(visibility('Lost only')).toBeChecked();
+    // Only pets that are always on the map can be shown approximately.
+    expect(approximate()).toBeDisabled();
+    expect(
+      screen.getByText(/Hidden from other users unless/),
+    ).toBeOnTheScreen();
+
+    await user.press(visibility('Community'));
+    expect(fetch.requests(SHARING)[0]?.json).toEqual({
+      map_visibility: 'community',
+    });
+    // Shown at once, and locked until the server answers.
+    expect(visibility('Community')).toBeChecked();
+    expect(visibility('Private')).toBeDisabled();
+
+    await act(async () =>
+      respond(reply(200, { ...luna, map_visibility: 'community' })),
+    );
+    await waitFor(() => expect(approximate()).toBeEnabled());
+    expect(cachedDevices(context)?.[0]?.map_visibility).toBe('community');
+    expect(screen.getByText(/an area of about 150 m/)).toBeOnTheScreen();
+
+    // The current one is not a change.
+    await user.press(visibility('Community'));
+    expect(fetch.requests(SHARING)).toHaveLength(1);
+  });
+
+  it('turns the approximate location off', async () => {
+    const shared = { ...luna, map_visibility: 'community' } as const;
+    const { fetch } = await start(
+      { [SHARING]: reply(200, { ...shared, approximate_location: false }) },
+      shared,
+    );
+    expect(approximate()).toHaveProp('value', true);
+    await fireEvent(approximate(), 'valueChange', false);
+    expect(
+      await screen.findByText(/always see Luna's exact location/),
+    ).toBeOnTheScreen();
+    expect(approximate()).toHaveProp('value', false);
+    expect(fetch.requests(SHARING)[0]?.json).toEqual({
+      approximate_location: false,
+    });
+  });
+
+  it('goes back when the change fails, and says why', async () => {
+    const { user } = await start({
+      [SHARING]: reply(500, { error: 'Internal server error' }),
+    });
+    await user.press(visibility('Private'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not change the sharing: Internal server error',
+    );
+    expect(visibility('Lost only')).toBeChecked();
+  });
+});
+
+describe('lost pet', () => {
+  const inHours = (hours: number) =>
+    new Date(Date.now() + hours * 3600_000).toISOString();
+  const lostFor = (hours: number, overrides: Partial<Device> = {}): Device => ({
+    ...luna,
+    is_lost: true,
+    lost_since: new Date().toISOString(),
+    lost_expires_at: inHours(hours),
+    config: deviceConfig(LUNA, { tracking_mode: 'live', config_version: 2 }),
+    ...overrides,
+  });
+  const button = (name: string) => screen.getByRole('button', { name });
+  const noButton = (name: string) =>
+    expect(screen.queryByRole('button', { name })).not.toBeOnTheScreen();
+
+  it('reports it for the chosen time after confirmation', async () => {
+    const { user, alerts, fetch } = await start({
+      [REPORT]: reply(200, lostFor(48)),
+    });
+    noButton('Mark as Found');
+    expect(
+      screen.getByRole('radio', { name: 'Report lasts: 24 h' }),
+    ).toBeChecked();
+    await user.press(screen.getByRole('radio', { name: 'Report lasts: 48 h' }));
+    await user.press(button('Report Lost'));
+
+    expect(alerts.alert).toHaveBeenCalledWith(
+      'Report Luna as lost?',
+      expect.stringMatching(/next 48 hours, other users will see.*exact/),
+      expect.anything(),
+    );
+    expect(alerts.button('Cancel').style).toBe('cancel');
+    expect(fetch.requests(REPORT)).toHaveLength(0);
+
+    await act(() => alerts.button('Report Lost').onPress?.());
+    expect(await screen.findByTestId('lost-banner')).toHaveTextContent(
+      /Reported lost until 20\d\d-\d\d-\d\d \d\d:\d\d.*Expires in 2 d\. Its exact location is shown/,
+    );
+    expect(fetch.requests(REPORT)[0]?.json).toEqual({ ttl_hours: 48 });
+    noButton('Report Lost');
+    // The server switched the collar to live tracking.
+    expect(mode('Live')).toBeChecked();
+  });
+
+  it('warns that a private pet stays hidden', async () => {
+    const { user, alerts } = await start(
+      { [REPORT]: reply(200, lostFor(24, { map_visibility: 'private' })) },
+      { ...luna, map_visibility: 'private' },
+    );
+    await user.press(button('Report Lost'));
+    expect(alerts.alert.mock.lastCall?.[1]).toContain(
+      'will not appear on the community map',
+    );
+    await act(() => alerts.button('Report Lost').onPress?.());
+    expect(await screen.findByTestId('lost-banner')).toHaveTextContent(
+      /Private: not shown on the community map/,
+    );
+  });
+
+  it('marks it as found', async () => {
+    const context = await start({ [FOUND]: reply(200, luna) }, lostFor(5));
+    await context.user.press(button('Mark as Found'));
+    expect(
+      await screen.findByRole('button', { name: 'Report Lost' }),
+    ).toBeOnTheScreen();
+    expect(context.fetch.requests(FOUND)).toHaveLength(1);
+    expect(screen.queryByTestId('lost-banner')).not.toBeOnTheScreen();
+    expect(cachedDevices(context)?.[0]?.is_lost).toBe(false);
+  });
+
+  it('an expired report can be renewed or cleared', async () => {
+    await start({}, lostFor(-3));
+    expect(screen.queryByTestId('lost-banner')).not.toBeOnTheScreen();
+    expect(
+      screen.getByText(/The lost report expired 3 h ago/),
+    ).toBeOnTheScreen();
+    expect(button('Report Lost')).toBeEnabled();
+    expect(button('Mark as Found')).toBeEnabled();
+  });
+
+  it('says when either request fails', async () => {
+    const { user, alerts } = await start(
+      {
+        [REPORT]: new TypeError('Network request failed'),
+        [FOUND]: reply(500, { error: 'Internal server error' }),
+      },
+      lostFor(-3),
+    );
+    await user.press(button('Report Lost'));
+    await act(() => alerts.button('Report Lost').onPress?.());
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /Could not report Luna as lost: Could not reach the server/,
+    );
+    await user.press(button('Mark as Found'));
+    expect(
+      await screen.findByText(
+        'Could not mark Luna as found: Internal server error',
+      ),
+    ).toBeOnTheScreen();
+  });
 });

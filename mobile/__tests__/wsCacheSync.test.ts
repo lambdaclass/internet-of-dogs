@@ -187,6 +187,24 @@ describe('devices', () => {
     expect(devices()).toEqual([device(B, 'Rex'), lost]);
   });
 
+  it('a late device_updated does not undo a newer config', () => {
+    const changed = { ...config(A, 3), tracking_mode: 'eco' } as const;
+    const current = device(A, 'Luna', { config: changed });
+    queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
+      devices: [current],
+    });
+    queryClient.setQueryData(queryKeys.device(A), current);
+
+    applyWsEvent(queryClient, {
+      type: 'device_updated',
+      device: device(A, 'Luna', { is_lost: true, config: config(A, 2) }),
+    });
+
+    const expected = { ...current, is_lost: true };
+    expect(devices()).toEqual([expected]);
+    expect(queryClient.getQueryData(queryKeys.device(A))).toEqual(expected);
+  });
+
   it('device_deleted removes it from the list and drops its queries', () => {
     queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
       devices: [device(B, 'Rex'), device(A, 'Luna')],
@@ -444,34 +462,77 @@ it('alert_acknowledged replaces the alert', () => {
 });
 
 describe('community', () => {
-  const key = [...queryKeys.community, { lost_only: true }];
-  const pets = () => queryClient.getQueryData<CommunityPetsResponse>(key)?.pets;
+  // Buenos Aires, and Fiji on both sides of the antimeridian.
+  const HERE = { min_lat: -35, max_lat: -34, min_lng: -59, max_lng: -58 };
+  const FIJI = [
+    { min_lat: -18, max_lat: -16, min_lng: 177, max_lng: 180 },
+    { min_lat: -18, max_lat: -16, min_lng: -180, max_lng: -178 },
+  ];
+  const all = queryKeys.communityPets({ lost_only: false, areas: [HERE] });
+  const lostOnly = queryKeys.communityPets({ lost_only: true, areas: [HERE] });
+  const fiji = queryKeys.communityPets({ lost_only: false, areas: FIJI });
+
+  const names = (key: readonly unknown[]) =>
+    queryClient
+      .getQueryData<CommunityPetsResponse>(key)
+      ?.pets.map(({ name }) => name);
+  const publish = (published: CommunityPet) =>
+    applyWsEvent(queryClient, {
+      type: 'community_pet_updated',
+      pet: published,
+    });
 
   beforeEach(() => {
-    queryClient.setQueryData<CommunityPetsResponse>(key, {
-      pets: [pet('p1', 'Toby')],
+    for (const key of [all, lostOnly]) {
+      queryClient.setQueryData(key, {
+        pets: [pet('p1', 'Toby')],
+        truncated: true,
+      });
+    }
+    queryClient.setQueryData(fiji, { pets: [], truncated: false });
+  });
+
+  it('moves a listed pet, and keeps the rest of the result', () => {
+    publish({ ...pet('p1', 'Toby'), latitude: -34.7 });
+    expect(queryClient.getQueryData(all)).toEqual({
+      pets: [{ ...pet('p1', 'Toby'), latitude: -34.7 }],
+      truncated: true,
     });
   });
 
-  it('updates a listed pet and removes a pet', () => {
-    applyWsEvent(queryClient, {
-      type: 'community_pet_updated',
-      pet: { ...pet('p1', 'Toby'), latitude: -34.7 },
-    });
-    expect(pets()?.[0]?.latitude).toBe(-34.7);
-    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
+  it('adds a pet only to the lists whose area and filter include it', () => {
+    publish(pet('p2', 'Kira'));
+    publish({ ...pet('p3', 'Milo'), is_lost: false, status: 'community' });
+    expect(names(all)).toEqual(['Milo', 'Kira', 'Toby']);
+    expect(names(lostOnly)).toEqual(['Kira', 'Toby']);
+    expect(names(fiji)).toEqual([]);
 
+    publish({ ...pet('p4', 'Bula'), latitude: -17, longitude: -179 });
+    expect(names(fiji)).toEqual(['Bula']);
+    expect(names(all)).toHaveLength(3);
+  });
+
+  it('drops a pet that was found from the lost ones, and one that left the area', () => {
+    publish({ ...pet('p1', 'Toby'), is_lost: false, status: 'community' });
+    expect(names(lostOnly)).toEqual([]);
+    expect(names(all)).toEqual(['Toby']);
+
+    publish({ ...pet('p1', 'Toby'), latitude: -30 });
+    expect(names(all)).toEqual([]);
+  });
+
+  it('removes a pet that is no longer shared, everywhere', () => {
     applyWsEvent(queryClient, { type: 'community_pet_removed', pet_id: 'p1' });
-    expect(pets()).toEqual([]);
+    expect(names(all)).toEqual([]);
+    expect(names(lostOnly)).toEqual([]);
   });
 
-  it('a pet not listed yet only marks the lists stale', () => {
-    applyWsEvent(queryClient, {
-      type: 'community_pet_updated',
-      pet: pet('p2', 'Kira'),
-    });
-    expect(pets()?.map(p => p.pet_id)).toEqual(['p1']);
-    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+  it('does not create a list nobody has loaded', () => {
+    queryClient.removeQueries({ queryKey: queryKeys.community });
+    publish(pet('p1', 'Toby'));
+    expect(
+      queryClient.getQueriesData({ queryKey: queryKeys.community }),
+    ).toEqual([]);
   });
 });
 

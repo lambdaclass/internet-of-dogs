@@ -5,13 +5,13 @@
  * | Event | Cache |
  * | --- | --- |
  * | `connected` | every device, device and community query is invalidated: events may have been missed while disconnected |
- * | `device_created` / `device_updated` | upserted into the device list (newest first) and the device |
+ * | `device_created` / `device_updated` | upserted into the device list (newest first) and the device, keeping a newer `config` |
  * | `device_deleted` | removed from the list; the device's queries are dropped |
  * | `config_updated` | the device's config, and `config` inside the list and the device, unless the cache is newer (`config_version`) |
  * | `safe_zone_created` / `_updated` / `_deleted` | the device's zone list (oldest first) |
  * | `telemetry` | the device's latest fix (unless the cache has a newer one); history marked stale; triggered alerts added; a battery alert refetches the device list (`battery_tier`) |
  * | `alert_acknowledged` | the alert in the device's alert lists |
- * | `community_pet_updated` / `_removed` | the pet in the community lists (a pet not listed yet only marks them stale) |
+ * | `community_pet_updated` / `_removed` | the pet in each community list: added, updated or removed, as the list's areas and filter say |
  * | `pong` | nothing |
  *
  * Only caches that exist are changed: an event about data no screen has
@@ -21,9 +21,15 @@
 
 import type { QueryClient } from '@tanstack/react-query';
 
+import { compareAlerts } from '../domain/alerts';
+import {
+  matchesCommunityFilter,
+  type CommunityFilter,
+} from '../domain/community';
 import type {
   Alert,
   AlertsResponse,
+  CommunityPet,
   CommunityPetsResponse,
   Device,
   DeviceConfig,
@@ -64,13 +70,26 @@ function isNewerConfig(
   );
 }
 
+/**
+ * Replace the device, but keep a newer config: the reply to one request (a
+ * lost report) may arrive after the reply to a later one (another mode).
+ */
 function setDevice(queryClient: QueryClient, device: Device): void {
-  queryClient.setQueryData<DevicesResponse>(queryKeys.devices, data =>
-    data === undefined
-      ? data
-      : { ...data, devices: upsertById(data.devices, device, 'start') },
-  );
-  queryClient.setQueryData<Device>(queryKeys.device(device.id), device);
+  const merge = (cached: Device | undefined): Device =>
+    cached === undefined || isNewerConfig(device.config, cached.config)
+      ? device
+      : { ...device, config: cached.config };
+  queryClient.setQueryData<DevicesResponse>(queryKeys.devices, data => {
+    if (data === undefined) {
+      return data;
+    }
+    const cached = data.devices.find(({ id }) => id === device.id);
+    return {
+      ...data,
+      devices: upsertById(data.devices, merge(cached), 'start'),
+    };
+  });
+  queryClient.setQueryData<Device>(queryKeys.device(device.id), merge);
 }
 
 function removeDevice(queryClient: QueryClient, deviceId: Uuid): void {
@@ -131,20 +150,12 @@ function updateAlerts(
   );
 }
 
-/** Newest first, like `GET .../alerts` (`recorded_at DESC, created_at DESC`). */
-function byRecency(a: Alert, b: Alert): number {
-  return (
-    Date.parse(b.recorded_at) - Date.parse(a.recorded_at) ||
-    Date.parse(b.created_at) - Date.parse(a.created_at)
-  );
-}
-
 function addAlerts(alerts: Alert[], added: readonly Alert[]): Alert[] {
   let next = alerts;
   for (const alert of added) {
     next = upsertById(next, alert, 'start');
   }
-  return [...next].sort(byRecency);
+  return [...next].sort(compareAlerts);
 }
 
 function setLatest(queryClient: QueryClient, point: TelemetryPoint): void {
@@ -159,13 +170,46 @@ function setLatest(queryClient: QueryClient, point: TelemetryPoint): void {
   );
 }
 
-function updateCommunity(
-  queryClient: QueryClient,
-  update: (data: CommunityPetsResponse) => CommunityPetsResponse,
-): void {
+/**
+ * Put `pet` in the community lists it belongs to and take it out of the
+ * others: it may have moved out of an area, or been found.
+ */
+function setCommunityPet(queryClient: QueryClient, pet: CommunityPet): void {
+  const lists = queryClient.getQueriesData<CommunityPetsResponse>({
+    queryKey: queryKeys.community,
+  });
+  for (const [queryKey, data] of lists) {
+    // See `queryKeys.communityPets`.
+    const filter = queryKey[2] as CommunityFilter | undefined;
+    if (data === undefined || filter === undefined) {
+      continue;
+    }
+    const index = data.pets.findIndex(({ pet_id }) => pet_id === pet.pet_id);
+    const pets = [...data.pets];
+    if (!matchesCommunityFilter(pet, filter)) {
+      if (index === -1) {
+        continue;
+      }
+      pets.splice(index, 1);
+    } else if (index === -1) {
+      pets.unshift(pet);
+    } else {
+      pets[index] = pet;
+    }
+    queryClient.setQueryData<CommunityPetsResponse>(queryKey, {
+      ...data,
+      pets,
+    });
+  }
+}
+
+function removeCommunityPet(queryClient: QueryClient, petId: Uuid): void {
   queryClient.setQueriesData<CommunityPetsResponse>(
     { queryKey: queryKeys.community },
-    data => (data === undefined ? data : update(data)),
+    data =>
+      data === undefined
+        ? data
+        : { ...data, pets: data.pets.filter(pet => pet.pet_id !== petId) },
   );
 }
 
@@ -238,35 +282,11 @@ export function applyWsEvent(queryClient: QueryClient, event: WsEvent): void {
         ),
       );
       return;
-    case 'community_pet_updated': {
-      let listed = false;
-      updateCommunity(queryClient, data => {
-        const index = data.pets.findIndex(
-          pet => pet.pet_id === event.pet.pet_id,
-        );
-        if (index === -1) {
-          return data;
-        }
-        listed = true;
-        const pets = [...data.pets];
-        pets[index] = event.pet;
-        return { ...data, pets };
-      });
-      if (!listed) {
-        // Whether a new pet belongs in a list depends on its area and
-        // filters: let the next fetch decide.
-        queryClient.invalidateQueries({
-          queryKey: queryKeys.community,
-          refetchType: 'none',
-        });
-      }
+    case 'community_pet_updated':
+      setCommunityPet(queryClient, event.pet);
       return;
-    }
     case 'community_pet_removed':
-      updateCommunity(queryClient, data => ({
-        ...data,
-        pets: data.pets.filter(pet => pet.pet_id !== event.pet_id),
-      }));
+      removeCommunityPet(queryClient, event.pet_id);
       return;
   }
 }

@@ -1,11 +1,17 @@
 /**
- * The signed-in app: the Map and Settings tabs, and the collar screens
- * stacked over them. Signing out unmounts it, so the next session starts on
+ * The signed-in app: the Map, Alerts, Community and Settings tabs, and the
+ * collar screens stacked over them. Signing out unmounts it, so the next session starts on
  * the map again.
  */
 
 import React, { useMemo } from 'react';
-import { useColorScheme } from 'react-native';
+import {
+  StyleSheet,
+  Text,
+  useColorScheme,
+  View,
+  type ColorValue,
+} from 'react-native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import {
   DarkTheme,
@@ -15,11 +21,15 @@ import {
 } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 
+import { useAlerts } from '../hooks/useAlerts';
+import { AlertsScreen } from '../screens/alerts/AlertsScreen';
+import { CommunityMapScreen } from '../screens/community/CommunityMapScreen';
 import { AddDeviceScreen } from '../screens/device/AddDeviceScreen';
 import { DeviceDetailScreen } from '../screens/device/DeviceDetailScreen';
 import { LiveMapScreen } from '../screens/map/LiveMapScreen';
 import { SettingsScreen } from '../screens/settings/SettingsScreen';
 import { usePalette } from '../ui/theme';
+import { navigationRef } from './navigationRef';
 import type { MainTabParamList, RootStackParamList } from './types';
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -45,7 +55,7 @@ export function RootNavigator() {
   }, [dark, colors]);
 
   return (
-    <NavigationContainer theme={theme}>
+    <NavigationContainer ref={navigationRef} theme={theme}>
       <Stack.Navigator>
         <Stack.Screen
           name="Main"
@@ -68,18 +78,81 @@ export function RootNavigator() {
 }
 
 function MainTabs() {
+  const { unacknowledged } = useAlerts();
   return (
     <Tabs.Navigator screenOptions={TAB_OPTIONS}>
       <Tabs.Screen name="Map" component={LiveMapScreen} />
+      <Tabs.Screen
+        name="Alerts"
+        component={AlertsScreen}
+        options={unacknowledged === 0 ? undefined : alertsTab(unacknowledged)}
+      />
+      <Tabs.Screen name="Community" component={CommunityMapScreen} />
       <Tabs.Screen name="Settings" component={SettingsScreen} />
     </Tabs.Navigator>
   );
 }
+
+const styles = StyleSheet.create({
+  tabLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  badgedLabel: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  badge: {
+    minWidth: 18,
+    borderRadius: 9,
+    paddingHorizontal: 5,
+    fontSize: 11,
+    lineHeight: 18,
+    fontWeight: '700',
+    textAlign: 'center',
+    overflow: 'hidden',
+  },
+});
 
 /** Text tabs: the app has no icon set yet, and the default icon is a placeholder. */
 const TAB_OPTIONS = {
   headerShown: false,
   tabBarIconStyle: { display: 'none' },
   tabBarLabelPosition: 'beside-icon',
-  tabBarLabelStyle: { fontSize: 15, fontWeight: '600' },
+  tabBarLabelStyle: styles.tabLabel,
 } as const;
+
+/** React Navigation's own `tabBarBadge` is part of the icon, which is hidden. */
+const alertsTab = (unacknowledged: number) => ({
+  tabBarAccessibilityLabel: `Alerts, tab, ${unacknowledged} not acknowledged`,
+  tabBarLabel: ({ color }: { color: ColorValue }) => (
+    <BadgedLabel text="Alerts" color={color} count={unacknowledged} />
+  ),
+});
+
+function BadgedLabel({
+  text,
+  color,
+  count,
+}: {
+  text: string;
+  color: ColorValue;
+  count: number;
+}) {
+  const colors = usePalette();
+  return (
+    <View style={styles.badgedLabel}>
+      <Text style={[styles.tabLabel, { color }]}>{text}</Text>
+      <Text
+        style={[
+          styles.badge,
+          { color: colors.card, backgroundColor: colors.error },
+        ]}
+        testID="alerts-badge"
+      >
+        {count > 99 ? '99+' : count}
+      </Text>
+    </View>
+  );
+}

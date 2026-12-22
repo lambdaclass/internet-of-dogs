@@ -7,6 +7,8 @@ import type { Uuid } from '../domain/types';
 
 export type MainTabParamList = {
   Map: undefined;
+  Alerts: undefined;
+  Community: undefined;
   Settings: undefined;
 };
 

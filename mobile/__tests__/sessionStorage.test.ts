@@ -1,8 +1,12 @@
 import * as Keychain from 'react-native-keychain';
 
 import {
+  clearPushTokenId,
   clearToken,
+  loadPushTokenId,
   loadToken,
+  PUSH_TOKEN_SERVICE,
+  savePushTokenId,
   saveToken,
   SESSION_SERVICE,
 } from '../src/api/sessionStorage';
@@ -66,4 +70,28 @@ it('a refused write is an error', async () => {
   await expect(saveToken(TOKEN)).rejects.toThrow(
     'The session could not be stored',
   );
+});
+
+it('keeps the push token id next to the session, not in its place', async () => {
+  const id = '0b6f1c52-5a7e-4c1b-9d55-2f7a4a1c9e10';
+  await saveToken(TOKEN);
+  await expect(loadPushTokenId()).resolves.toBeNull();
+
+  await savePushTokenId(id);
+  await expect(loadPushTokenId()).resolves.toBe(id);
+  await expect(loadToken()).resolves.toBe(TOKEN);
+
+  await clearPushTokenId();
+  await expect(loadPushTokenId()).resolves.toBeNull();
+  await expect(loadToken()).resolves.toBe(TOKEN);
+});
+
+it('ignores a push token id that is not one, and reports a refused write', async () => {
+  await Keychain.setGenericPassword('push-token-id', '../devices', {
+    service: PUSH_TOKEN_SERVICE,
+  });
+  await expect(loadPushTokenId()).resolves.toBeNull();
+
+  mocked.setGenericPassword.mockResolvedValueOnce(false);
+  await expect(savePushTokenId('x')).rejects.toThrow('could not be stored');
 });

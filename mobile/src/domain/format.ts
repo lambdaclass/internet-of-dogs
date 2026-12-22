@@ -9,6 +9,7 @@ import type {
   BatteryTier,
   Device,
   DeviceConfig,
+  MapVisibility,
   Rfc3339,
   TrackingMode,
 } from './types';
@@ -130,6 +131,13 @@ export function formatDuration(ms: Maybe<number>): string {
   return join(`${days} d`, hours % 24, 'h');
 }
 
+/** Time left, to the minute: `23 h 59 min`, `less than a minute`. */
+export function formatRemaining(ms: number): string {
+  return ms < 60_000
+    ? 'less than a minute'
+    : formatDuration(Math.round(ms / 60_000) * 60_000);
+}
+
 const TRACKING_MODE_LABELS: Record<TrackingMode, string> = {
   normal: 'Normal',
   live: 'Live',
@@ -138,6 +146,16 @@ const TRACKING_MODE_LABELS: Record<TrackingMode, string> = {
 
 export function formatTrackingMode(mode: TrackingMode): string {
   return TRACKING_MODE_LABELS[mode];
+}
+
+const MAP_VISIBILITY_LABELS: Record<MapVisibility, string> = {
+  private: 'Private',
+  lost_only: 'Lost only',
+  community: 'Community',
+};
+
+export function formatMapVisibility(visibility: MapVisibility): string {
+  return MAP_VISIBILITY_LABELS[visibility];
 }
 
 // Status ---------------------------------------------------------------------

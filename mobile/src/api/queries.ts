@@ -5,7 +5,16 @@
 
 import { queryOptions } from '@tanstack/react-query';
 
-import type { TelemetryPoint, Uuid } from '../domain/types';
+import { mergeCommunityPets, type CommunityFilter } from '../domain/community';
+import {
+  ALERTS_LIMIT_DEFAULT,
+  COMMUNITY_LIMIT_DEFAULT,
+} from '../domain/limits';
+import type {
+  CommunityPetsResponse,
+  TelemetryPoint,
+  Uuid,
+} from '../domain/types';
 import { HISTORY_RANGE_MS, type HistoryRange } from '../state/mapStore';
 import { ApiError } from './client';
 import type { Api } from './endpoints';
@@ -60,5 +69,38 @@ export function historyQuery(
     // The range is fixed in the past: only an event that invalidates it
     // (a fix uploaded late, a reconnection) makes it stale.
     staleTime: Infinity,
+  });
+}
+
+/** The device's latest alerts (`ALERTS_LIMIT_DEFAULT`), newest first. */
+export function alertsQuery(api: Api, deviceId: Uuid) {
+  const query = { limit: ALERTS_LIMIT_DEFAULT };
+  return queryOptions({
+    queryKey: queryKeys.alerts(deviceId, query.limit),
+    queryFn: () => api.listAlerts(deviceId, query),
+  });
+}
+
+export interface CommunityPetsResult extends CommunityPetsResponse {
+  /** An area has more pets than one reply carries: only the latest are listed. */
+  truncated: boolean;
+}
+
+/** Other owners' pets in every area of `filter`, each pet once. */
+export function communityPetsQuery(api: Api, filter: CommunityFilter) {
+  return queryOptions({
+    queryKey: queryKeys.communityPets(filter),
+    queryFn: async (): Promise<CommunityPetsResult> => {
+      const limit = COMMUNITY_LIMIT_DEFAULT;
+      const replies = await Promise.all(
+        filter.areas.map(area =>
+          api.communityPets({ lost_only: filter.lost_only, limit, area }),
+        ),
+      );
+      return {
+        pets: mergeCommunityPets(replies.map(({ pets }) => pets)),
+        truncated: replies.some(({ pets }) => pets.length >= limit),
+      };
+    },
   });
 }

@@ -6,7 +6,8 @@ import { shared, usePalette } from './theme';
 export interface ButtonProps {
   label: string;
   onPress: () => void;
-  variant?: 'primary' | 'secondary';
+  /** `danger`: a destructive action. */
+  variant?: 'primary' | 'secondary' | 'danger';
   disabled?: boolean;
   /** Shows a spinner (and disables the button). */
   busy?: boolean;
@@ -24,7 +25,11 @@ export function Button({
   const colors = usePalette();
   const inactive = disabled || busy;
   const primary = variant === 'primary';
-  const textColor = primary ? colors.onAccent : colors.text;
+  const textColor = primary
+    ? colors.onAccent
+    : variant === 'danger'
+    ? colors.error
+    : colors.text;
 
   return (
     <Pressable

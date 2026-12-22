@@ -10,7 +10,7 @@
 
 import { createStore, type StoreApi } from 'zustand/vanilla';
 
-import { ApiError, type ApiClient } from '../api/client';
+import { ApiError, describeError, type ApiClient } from '../api/client';
 import type { Api } from '../api/endpoints';
 import {
   describeAuthError,
@@ -77,16 +77,6 @@ export type AuthStore = StoreApi<AuthState>;
 export const SESSION_EXPIRED_MESSAGE =
   'Your session has expired. Please sign in again.';
 
-function messageOf(error: unknown, fallback: string): string {
-  if (error instanceof ApiError) {
-    if (error.isConnectivity) {
-      return 'Could not reach the server. Check your connection and try again.';
-    }
-    return error.message;
-  }
-  return error instanceof Error ? error.message : fallback;
-}
-
 export function createAuthStore(deps: AuthDependencies): AuthStore {
   const { client, api, storage, browser } = deps;
 
@@ -134,7 +124,7 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
         }
         await startSession(session);
       } catch (error) {
-        set({ pending: null, error: messageOf(error, fallback) });
+        set({ pending: null, error: describeError(error, fallback) });
       }
     }
 
@@ -178,7 +168,7 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
             status: 'authenticated',
             owner: null,
             token,
-            error: messageOf(error, 'Could not load your account.'),
+            error: describeError(error, 'Could not load your account.'),
           });
         }
       },
@@ -259,7 +249,9 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
           return true;
         } catch (error) {
           if (!(error instanceof ApiError && error.isUnauthorized)) {
-            set({ error: messageOf(error, 'Could not load your account.') });
+            set({
+              error: describeError(error, 'Could not load your account.'),
+            });
           }
           return false;
         }

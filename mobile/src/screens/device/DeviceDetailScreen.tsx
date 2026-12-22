@@ -1,0 +1,281 @@
+/**
+ * One collar: what the server knows about it, its tracking mode, a new
+ * upload token, and deleting it.
+ */
+
+import React, { useState } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
+import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { ApiError, describeError } from '../../api/client';
+import { queryKeys } from '../../api/queryKeys';
+import { applyWsEvent } from '../../api/wsCacheSync';
+import { TokenReveal } from '../../components/device/TokenReveal';
+import { formatTrackingMode } from '../../domain/format';
+import type { BatteryTier, Device, TrackingMode } from '../../domain/types';
+import { useDevices } from '../../hooks/useDevices';
+import type { RootStackParamList } from '../../navigation/types';
+import { useServices } from '../../services';
+import { Button } from '../../ui/Button';
+import { SegmentedControl } from '../../ui/SegmentedControl';
+import { shared, usePalette } from '../../ui/theme';
+
+const TRACKING_MODES: readonly TrackingMode[] = ['normal', 'live', 'eco'];
+
+const BATTERY_TIER_LABELS: Record<BatteryTier, string> = {
+  normal: 'Normal',
+  low: 'Low',
+  critical: 'Critical',
+};
+
+type Props = NativeStackScreenProps<RootStackParamList, 'DeviceDetail'>;
+
+export function DeviceDetailScreen({ navigation, route }: Props) {
+  const { deviceId } = route.params;
+  const { api } = useServices();
+  const queryClient = useQueryClient();
+  const colors = usePalette();
+  const insets = useSafeAreaInsets();
+  const devices = useDevices();
+  const device = devices.data?.devices.find(({ id }) => id === deviceId);
+
+  const remove = useMutation({
+    mutationFn: async () => {
+      try {
+        await api.deleteDevice(deviceId);
+      } catch (error) {
+        // Already deleted, e.g. from the web dashboard: the same outcome.
+        if (!(error instanceof ApiError && error.isNotFound)) {
+          throw error;
+        }
+      }
+    },
+    onSuccess: () => {
+      if (navigation.isFocused()) {
+        navigation.goBack();
+      }
+      applyWsEvent(queryClient, {
+        type: 'device_deleted',
+        device_id: deviceId,
+      });
+      // Only the list: the prefix would also refetch every pet's data.
+      return queryClient.invalidateQueries({
+        queryKey: queryKeys.devices,
+        exact: true,
+      });
+    },
+  });
+
+  const confirmDelete = () =>
+    Alert.alert(
+      'Delete this collar?',
+      `${
+        device?.name ?? 'The pet'
+      }'s location history, safe zones and alerts are deleted with it. This cannot be undone.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => remove.mutate(),
+        },
+      ],
+    );
+
+  // `device_deleted` may arrive before the reply to our own request.
+  if (device === undefined) {
+    const loading = devices.isPending || remove.isPending || remove.isSuccess;
+    return (
+      <View style={[shared.screen, shared.content]}>
+        {loading ? (
+          <ActivityIndicator accessibilityLabel="Loading the collar" />
+        ) : (
+          <Text accessibilityRole="alert" style={{ color: colors.error }}>
+            {devices.data === undefined
+              ? `Could not load the collar: ${describeError(devices.error)}`
+              : 'This collar no longer exists.'}
+          </Text>
+        )}
+      </View>
+    );
+  }
+
+  return (
+    <ScrollView
+      style={[shared.screen, { backgroundColor: colors.background }]}
+      contentContainerStyle={[
+        shared.content,
+        { paddingBottom: insets.bottom + 24 },
+      ]}
+    >
+      <Text
+        accessibilityRole="header"
+        style={[shared.title, { color: colors.text }]}
+      >
+        {device.name}
+      </Text>
+      <View style={[shared.card, { backgroundColor: colors.card }]}>
+        <Fact label="Hardware ID" value={device.hardware_id} />
+        <Fact
+          label="Battery"
+          value={BATTERY_TIER_LABELS[device.battery_tier]}
+        />
+        <Fact
+          label="Configuration version"
+          value={String(device.config.config_version)}
+        />
+        <Fact
+          label="Upload token"
+          value={device.has_token ? 'Set' : 'Not set'}
+        />
+      </View>
+
+      <TrackingModeSection device={device} />
+      <TokenSection device={device} />
+
+      {remove.isError ? (
+        <Text accessibilityRole="alert" style={{ color: colors.error }}>
+          Could not delete the collar: {describeError(remove.error)}
+        </Text>
+      ) : null}
+      <Button
+        label="Delete Collar"
+        variant="danger"
+        busy={remove.isPending}
+        onPress={confirmDelete}
+      />
+    </ScrollView>
+  );
+}
+
+function Fact({ label, value }: { label: string; value: string }) {
+  const colors = usePalette();
+  return (
+    <View accessible style={styles.fact}>
+      <Text style={{ color: colors.muted }}>{label}</Text>
+      <Text selectable style={[styles.value, { color: colors.text }]}>
+        {value}
+      </Text>
+    </View>
+  );
+}
+
+function TrackingModeSection({ device }: { device: Device }) {
+  const { api } = useServices();
+  const queryClient = useQueryClient();
+  const colors = usePalette();
+  const change = useMutation({
+    mutationFn: (trackingMode: TrackingMode) =>
+      api.patchDeviceConfig(device.id, { tracking_mode: trackingMode }),
+    // The same update as the live event, which may arrive first: the cache
+    // keeps whichever `config_version` is newer.
+    onSuccess: config =>
+      applyWsEvent(queryClient, { type: 'config_updated', config }),
+  });
+  const mode = device.config.tracking_mode;
+
+  return (
+    <View style={[shared.card, { backgroundColor: colors.card }]}>
+      <Text style={[shared.sectionTitle, { color: colors.muted }]}>
+        Tracking mode
+      </Text>
+      <SegmentedControl
+        label="Tracking mode"
+        options={TRACKING_MODES}
+        value={change.isPending ? change.variables : mode}
+        onChange={next => {
+          if (next !== mode) {
+            change.mutate(next);
+          }
+        }}
+        format={formatTrackingMode}
+        disabled={change.isPending}
+      />
+      <Text style={[shared.small, { color: colors.muted }]}>
+        Live reports most often and uses the most battery; Eco the least. The
+        collar switches the next time it connects.
+      </Text>
+      {change.isError ? (
+        <Text accessibilityRole="alert" style={{ color: colors.error }}>
+          Could not change the mode: {describeError(change.error)}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function TokenSection({ device }: { device: Device }) {
+  const { api } = useServices();
+  const queryClient = useQueryClient();
+  const colors = usePalette();
+  const [token, setToken] = useState<string | null>(null);
+  const rotate = useMutation({
+    mutationFn: async () => {
+      const { device_token } = await api.rotateDeviceToken(device.id);
+      // Not returned: the mutation cache would keep the secret.
+      setToken(device_token);
+    },
+    // `has_token` changes with a collar's first token.
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.devices,
+        exact: true,
+      });
+    },
+  });
+
+  const confirmRotate = () =>
+    Alert.alert(
+      'Rotate the token?',
+      `The current token stops working immediately. ${device.name}'s collar cannot send its location until it has the new one.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Rotate',
+          style: 'destructive',
+          onPress: () => rotate.mutate(),
+        },
+      ],
+    );
+
+  if (token !== null) {
+    return <TokenReveal token={token} onDone={() => setToken(null)} />;
+  }
+  return (
+    <>
+      {rotate.isError ? (
+        <Text accessibilityRole="alert" style={{ color: colors.error }}>
+          Could not rotate the token: {describeError(rotate.error)}
+        </Text>
+      ) : null}
+      <Button
+        label="Rotate Token"
+        variant="secondary"
+        busy={rotate.isPending}
+        onPress={confirmRotate}
+      />
+    </>
+  );
+}
+
+const styles = StyleSheet.create({
+  fact: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  value: {
+    flexShrink: 1,
+    fontWeight: '600',
+    textAlign: 'right',
+  },
+});

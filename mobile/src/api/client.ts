@@ -81,6 +81,20 @@ export class ApiError extends Error {
   }
 }
 
+/** What to tell the person about a failed request (or any other error). */
+export function describeError(
+  error: unknown,
+  fallback = 'Something went wrong. Please try again.',
+): string {
+  if (error instanceof ApiError) {
+    if (error.isConnectivity) {
+      return 'Could not reach the server. Check your connection and try again.';
+    }
+    return error.message;
+  }
+  return error instanceof Error ? error.message : fallback;
+}
+
 export interface UnauthorizedEvent {
   method: HttpMethod;
   path: string;

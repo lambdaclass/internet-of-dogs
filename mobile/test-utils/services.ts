@@ -115,6 +115,8 @@ export function createTestServices(options: TestServiceOptions = {}) {
         retryDelay: 0,
         gcTime: Infinity,
       },
+      // Its timer would keep Jest running for minutes after the last test.
+      mutations: { gcTime: Infinity },
     },
   });
   const services = createAppServices({

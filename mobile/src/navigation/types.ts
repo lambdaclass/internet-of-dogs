@@ -1,0 +1,20 @@
+/** The signed-in screens and their parameters (`./RootNavigator.tsx`). */
+
+import type { NavigatorScreenParams } from '@react-navigation/native';
+import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+
+import type { Uuid } from '../domain/types';
+
+export type MainTabParamList = {
+  Map: undefined;
+  Settings: undefined;
+};
+
+export type RootStackParamList = {
+  Main: NavigatorScreenParams<MainTabParamList> | undefined;
+  DeviceDetail: { deviceId: Uuid };
+  AddDevice: undefined;
+};
+
+/** For `useNavigation` in any signed-in screen: the tabs are inside the stack. */
+export type RootNavigation = NativeStackNavigationProp<RootStackParamList>;

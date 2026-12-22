@@ -1,6 +1,7 @@
 /**
- * The whole app with fake services: session restore, sign-in, the live
- * overview kept current by WebSocket events, sign-out and expired sessions.
+ * The whole app with fake services: session restore, sign-in, the live map
+ * kept current by WebSocket events, the settings tab, sign-out and expired
+ * sessions.
  *
  * @format
  */
@@ -17,8 +18,8 @@ import {
 import App from '../App';
 import type { FetchResponse } from '../src/api/client';
 import { queryKeys } from '../src/api/queryKeys';
-import type { Device, DeviceConfig, TelemetryPoint } from '../src/domain/types';
 import { reply, type Reply } from '../test-utils/fetch';
+import { device, fix, LUNA, REX } from '../test-utils/fixtures';
 import {
   createTestServices,
   OTHER_TOKEN,
@@ -28,71 +29,16 @@ import {
   type TestServiceOptions,
 } from '../test-utils/services';
 
-const LUNA = '3f2b8f6e-1c1a-4c3e-9a7e-0c9b1f2d4e5a';
-const REX = '7a1c2d3e-4f50-4617-8293-a4b5c6d7e8f9';
-
 const ME = 'GET /api/v1/auth/me';
 const DEVICES = 'GET /api/v1/devices';
 const PROVIDERS = 'GET /api/v1/auth/providers';
 const LOGOUT = 'POST /api/v1/auth/logout';
 
-function config(deviceId: string): DeviceConfig {
-  return {
-    device_id: deviceId,
-    config_version: 1,
-    tracking_mode: 'normal',
-    normal_interval_s: 300,
-    live_interval_s: 10,
-    eco_interval_s: 1800,
-    stationary_max_interval_s: 3600,
-    stationary_radius_m: 25,
-    gnss_timeout_warm_s: 75,
-    gnss_timeout_cold_s: 90,
-    max_batches_per_wake: 4,
-  };
-}
-
-function device(id: string, name: string): Device {
-  return {
-    id,
-    name,
-    hardware_id: `hw-${name.toLowerCase()}`,
-    created_at: '2026-12-01T10:00:00Z',
-    has_token: true,
-    battery_tier: 'normal',
-    config: config(id),
-    map_visibility: 'lost_only',
-    approximate_location: true,
-    is_lost: false,
-    lost_since: null,
-    lost_expires_at: null,
-  };
-}
-
-function fix(
-  deviceId: string,
-  lat: number,
-  recordedAt: string,
-): TelemetryPoint {
-  return {
-    device_id: deviceId,
-    recorded_at: recordedAt,
-    received_at: recordedAt,
-    latitude: lat,
-    longitude: -58.3816,
-    altitude_m: null,
-    accuracy_m: 12,
-    speed_mps: null,
-    battery_pct: 82,
-    signal_rssi: null,
-  };
-}
-
 const signedInRoutes: Record<string, Reply | Reply[]> = {
   [ME]: reply(200, { owner: OWNER, demo_mode: false }),
   [DEVICES]: reply(200, { devices: [device(LUNA, 'Luna')] }),
   [`GET /api/v1/devices/${LUNA}/latest`]: reply(200, {
-    telemetry: fix(LUNA, -34.6037, '2026-12-22T10:00:00Z'),
+    telemetry: fix(LUNA, { recorded_at: '2026-12-22T10:00:00Z' }),
   }),
   // No demo accounts: tests that end on the sign-in screen have nothing
   // left loading once the provider buttons show.
@@ -111,21 +57,33 @@ async function start(options: TestServiceOptions = {}) {
     routes: { ...signedInRoutes, ...options.routes },
   });
   await render(<App services={context.services} />);
-  return { ...context, user: userEvent.setup() };
+  const user = userEvent.setup();
+  return {
+    ...context,
+    user,
+    /** Switch to the Settings tab, once signed in. */
+    openSettings: async () =>
+      user.press(
+        await screen.findByRole('button', { name: 'Settings, tab, 2 of 2' }),
+      ),
+  };
 }
 
-it('restores a stored session and shows the overview', async () => {
-  const { sockets, fetch } = await start();
+it('restores a stored session and shows the map, then the settings', async () => {
+  const { sockets, fetch, openSettings } = await start();
 
-  expect(await screen.findByText(OWNER.display_name)).toBeOnTheScreen();
-  expect(screen.getByText(OWNER.email)).toBeOnTheScreen();
-  expect(await screen.findByText('Luna')).toBeOnTheScreen();
-  expect(
-    await screen.findByText('-34.60370, -58.38160 · ±12 m · 82 %'),
-  ).toBeOnTheScreen();
+  expect(await screen.findByTestId(`marker-${LUNA}`)).toHaveProp('coordinate', {
+    latitude: -34.6037,
+    longitude: -58.3816,
+  });
+  expect(screen.getByText('Luna')).toBeOnTheScreen();
   expect(fetch.requests(DEVICES)[0]?.headers.Authorization).toBe(
     `Bearer ${TOKEN}`,
   );
+
+  await openSettings();
+  expect(screen.getByText(OWNER.display_name)).toBeOnTheScreen();
+  expect(screen.getByText(OWNER.email)).toBeOnTheScreen();
 
   // The live socket connects with the session token.
   expect(sockets.last().token).toBe(TOKEN);
@@ -146,7 +104,7 @@ it('shows a splash while the session is restored', async () => {
   await act(async () =>
     respond(reply(200, { owner: OWNER, demo_mode: false })),
   );
-  expect(await screen.findByText(OWNER.display_name)).toBeOnTheScreen();
+  expect(await screen.findByText('Luna')).toBeOnTheScreen();
 });
 
 it('without a stored session shows the sign-in screen, and no socket', async () => {
@@ -160,7 +118,7 @@ it('without a stored session shows the sign-in screen, and no socket', async () 
 
 it('applies live updates without refetching', async () => {
   const { sockets, fetch } = await start();
-  await screen.findByText('-34.60370, -58.38160 · ±12 m · 82 %');
+  await screen.findByTestId(`marker-${LUNA}`);
   const latest = `GET /api/v1/devices/${LUNA}/latest`;
   const deviceFetches = fetch.requests(DEVICES).length;
   const latestFetches = fetch.requests(latest).length;
@@ -171,21 +129,24 @@ it('applies live updates without refetching', async () => {
     expect(fetch.requests(latest)).toHaveLength(latestFetches + 1),
   );
   expect(fetch.requests(DEVICES)).toHaveLength(deviceFetches + 1);
-  await waitFor(() =>
-    expect(screen.getByLabelText('Live updates: Live')).toBeOnTheScreen(),
-  );
 
   await act(() =>
     sockets.last().receive({
       type: 'telemetry',
-      telemetry: fix(LUNA, -34.61, '2026-12-22T10:05:00Z'),
+      telemetry: fix(LUNA, {
+        latitude: -34.61,
+        recorded_at: '2026-12-22T10:05:00Z',
+      }),
       geofence_status: [],
       alerts_triggered: [],
     }),
   );
-  expect(
-    await screen.findByText('-34.61000, -58.38160 · ±12 m · 82 %'),
-  ).toBeOnTheScreen();
+  await waitFor(() =>
+    expect(screen.getByTestId(`marker-${LUNA}`)).toHaveProp(
+      'coordinate',
+      expect.objectContaining({ latitude: -34.61 }),
+    ),
+  );
 
   await act(() =>
     sockets
@@ -193,9 +154,7 @@ it('applies live updates without refetching', async () => {
       .receive({ type: 'device_created', device: device(REX, 'Rex') }),
   );
   expect(await screen.findByText('Rex')).toBeOnTheScreen();
-  expect(await screen.findByTestId(`fix-${REX}`)).toHaveTextContent(
-    'No fix yet',
-  );
+  expect(await screen.findByText('No fix yet')).toBeOnTheScreen();
 
   await act(() =>
     sockets.last().receive({ type: 'device_deleted', device_id: LUNA }),
@@ -209,9 +168,12 @@ it('applies live updates without refetching', async () => {
 });
 
 it('signs out: ends the session, closes the socket, forgets the data', async () => {
-  const { user, sockets, storage, fetch, services } = await start();
-  await screen.findByText('Luna');
+  const { user, sockets, storage, fetch, services, openSettings } =
+    await start();
+  await user.press(await screen.findByText('Luna'));
+  expect(services.mapStore.getState().selectedDeviceId).toBe(LUNA);
   const socket = sockets.last();
+  await openSettings();
 
   await user.press(screen.getByRole('button', { name: 'Sign out' }));
 
@@ -222,6 +184,7 @@ it('signs out: ends the session, closes the socket, forgets the data', async () 
   expect(socket.closedWith).toBe(1000);
   expect(storage.token).toBeNull();
   expect(services.queryClient.getQueryData(queryKeys.devices)).toBeUndefined();
+  expect(services.mapStore.getState().selectedDeviceId).toBeNull();
   expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
 });
 
@@ -259,8 +222,9 @@ it('a refused socket checks the session, and signs out when it is gone', async (
 });
 
 it('a refused socket with a valid session stays signed in', async () => {
-  const { sockets, fetch } = await start();
+  const { sockets, fetch, openSettings } = await start();
   await screen.findByText('Luna');
+  await openSettings();
 
   await act(() => sockets.last().refuse401());
 
@@ -268,7 +232,7 @@ it('a refused socket with a valid session stays signed in', async () => {
     await screen.findByLabelText('Live updates: Reconnecting…'),
   ).toBeOnTheScreen();
   expect(fetch.requests(ME)).toHaveLength(2);
-  expect(screen.getByText('Luna')).toBeOnTheScreen();
+  expect(screen.getByText(OWNER.email)).toBeOnTheScreen();
 });
 
 it('signing in connects the socket with the new session', async () => {
@@ -304,9 +268,10 @@ it('signing in connects the socket with the new session', async () => {
 });
 
 it('offline at start: stays signed in and offers to retry', async () => {
-  const { user, fetch } = await start({
+  const { user, fetch, openSettings } = await start({
     routes: { [ME]: new TypeError('Network request failed') },
   });
+  await openSettings();
 
   expect(await screen.findByTestId('session-error')).toHaveTextContent(
     /Could not reach the server/,

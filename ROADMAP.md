@@ -1490,6 +1490,13 @@ and brownout budget, and a monthly cellular data estimate; its section 7 maps
 each estimate to the M4 or H1 measurement that replaces it. See
 [CHANGELOG.md](CHANGELOG.md).
 
+[research/hybrid-positioning.md](research/hybrid-positioning.md) ([#80])
+extends this baseline beyond a sky-facing GNSS patch with a four-layer
+cascade: BLE proximity, then a passive Wi-Fi BSSID scan, then
+orientation-tolerant GNSS, then cellular positioning (LBS). It is a proposal:
+the firmware uses neither the ESP32-S3 radio nor `AT+CENG`, and the backend
+calls no geolocation service. Its three bench experiments are listed under H1.
+
 #### H1: Dev-kit bench validation. `Next` (gated on hardware in hand; runs alongside M3)
 
 Acceptance criteria:
@@ -1511,6 +1518,38 @@ Acceptance criteria:
   SIM/operator, location class, and date. Attach time, TTFF, PSM current, and
   bytes per upload replace the matching estimates through the bridge table in
   [research/power-budget.md](research/power-budget.md) (section 7).
+
+Next bench experiments on the dev kit, with no new PCB. Procedures and
+decision rules are fixed in
+[research/hybrid-positioning.md](research/hybrid-positioning.md#7-next-experiments-no-new-pcb)
+(section 7). Results go to `docs/BENCHMARKS.md` with the row metadata above,
+and never include real BSSIDs, SSIDs, cell ids, TACs, or coordinates. B runs
+first (largest modeled saving), A can run alongside it, and C waits for the
+antennas to be bought.
+
+- **Experiment A (`AT+CENG=1,1`):** measure serving-cell and neighbor-cell
+  reporting on Movistar Argentina's LTE Cat-M1 network at 5 or more sites, and
+  test whether HERE Network Positioning and Unwired Labs resolve those cells,
+  with the serving cell alone and with neighbors. The command has never been
+  sent to the board, so whether it reports any neighbor there is unknown.
+- **Experiment B (ESP32-S3 passive Wi-Fi BSSID scan):** measure BSSID count,
+  scan duration, and current draw, indoors and outdoors, for channels 1/6/11
+  (0.9 s at 300 ms per channel) versus a full 13-channel sweep (3.9 s at the
+  same dwell). Both durations are dwell time only, without radio start-up. The
+  scan needs `esp-radio`, which requires a heap, while the firmware's recorded
+  decision is no allocation. That trade-off
+  ([section 3.5](research/hybrid-positioning.md#35-firmware-cost-this-breaks-the-no-heap-rule))
+  does not block the experiment, but has to be settled before the scan becomes
+  a product feature.
+- **Experiment C (GNSS antenna tilt A/B):** compare the fix rate and TTFF of an
+  orientation-tolerant U.FL antenna (helical or flex; chip optional) with the
+  supplied 18x18 mm ceramic patch at 0, 90, and 180 degrees of tilt, with at
+  least 30 cold starts per combination. Check DC continuity from center pin to
+  shield before connecting any antenna: `BLDO2` feeds 3.3 V through 10 ohms
+  onto the center pin of the GNSS U.FL connector, so a DC-shorted antenna would
+  draw about 330 mA
+  ([section 4.2](research/hybrid-positioning.md#42-hazard-the-gnss-connector-carries-33-v)).
+  The result informs the H2 antenna choice.
 
 #### H2: Custom PCB rev 1, antenna tuning, IP67 enclosure. `Planned` (after H1's radio decision)
 
@@ -1691,3 +1730,6 @@ Sequencing, in order:
 [#51]: https://github.com/lambdaclass/internet-of-dogs/pull/51
 [#53]: https://github.com/lambdaclass/internet-of-dogs/pull/53
 [#55]: https://github.com/lambdaclass/internet-of-dogs/pull/55
+[#57]: https://github.com/lambdaclass/internet-of-dogs/pull/57
+[#61]: https://github.com/lambdaclass/internet-of-dogs/pull/61
+[#80]: https://github.com/lambdaclass/internet-of-dogs/pull/80

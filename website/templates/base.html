@@ -132,6 +132,7 @@
   {%- endif %}
   <link rel="icon" href="{{ get_url(path="favicon.svg") }}" type="image/svg+xml">
   <link rel="stylesheet" href="{{ get_url(path="css/style.css", cachebust=true) }}">
+  {% block head %}{% endblock head %}
   <link rel="alternate" type="application/atom+xml" title="{{ config.title }} — {{ trans(key="feed_atom", lang=lang) }}" href="{{ get_url(path="atom.xml", lang=lang, trailing_slash=false) }}">
   <link rel="alternate" type="application/rss+xml" title="{{ config.title }} — {{ trans(key="feed_rss", lang=lang) }}" href="{{ get_url(path="rss.xml", lang=lang, trailing_slash=false) }}">
 
@@ -159,13 +160,13 @@
   <meta property="article:tag" content="{{ tag }}">
   {%- endfor %}{% endif %}
 </head>
-<body>
+<body class="{% block body_class %}{% endblock body_class %}">
   <a class="skip-link" href="#main">{{ trans(key="skip_to_content", lang=lang) }}</a>
 
   <header class="site-header">
     <div class="container site-header__inner">
       <a class="brand" href="{{ home_url }}">
-        {{ <logo size={34} /> }}
+        {% block symbol_34 %}{{ <logo size={34} /> }}{% endblock symbol_34 %}
         <span class="brand__name">Internet <span class="brand__of">of</span> Dogs</span>
       </a>
 
@@ -176,6 +177,7 @@
 
       <nav id="site-nav" class="site-nav" aria-label="{{ trans(key="nav_main_label", lang=lang) }}">
         <ul class="site-nav__list">
+          {% block navigation %}
           <li><a href="{{ home_url }}"{% if path_now == home_path %} aria-current="page"{% endif %}>{{ trans(key="nav_home", lang=lang) }}</a></li>
           <li><a href="{{ build_url }}"{% if path_now is starting_with(pat=home_path ~ "build/") %} aria-current="page"{% endif %}>{{ trans(key="nav_build", lang=lang) }}</a></li>
           <li><a href="{{ blog_url }}"{% if path_now is starting_with(pat=home_path ~ "blog/") %} aria-current="page"{% endif %}>{{ trans(key="nav_blog", lang=lang) }}</a></li>
@@ -185,6 +187,7 @@
               <span>GitHub</span>
             </a>
           </li>
+          {% endblock navigation %}
         </ul>
       </nav>
 
@@ -205,10 +208,10 @@
     <div class="container site-footer__inner">
       <div class="site-footer__brand">
         <a class="brand brand--footer" href="{{ home_url }}">
-          {{ <logo size={28} /> }}
+          {% block symbol_28 %}{{ <logo size={28} /> }}{% endblock symbol_28 %}
           <span class="brand__name">Internet <span class="brand__of">of</span> Dogs</span>
         </a>
-        <p>{{ trans(key="footer_tagline", lang=lang) }}</p>
+        <p>{% block tagline %}{{ trans(key="footer_tagline", lang=lang) }}{% endblock tagline %}</p>
       </div>
       <nav class="site-footer__links" aria-label="{{ trans(key="footer_nav_label", lang=lang) }}">
         <ul>

@@ -3,114 +3,497 @@
 {#- The product landing, for pet owners. Its copy lives in the front matter of
     content/_index.md and its translation content/_index.es.md; short UI strings
     come from `trans`. The technical landing is templates/build.html.
-    Sections are numbered in a left gutter (01 / … 03 /) instead of carrying
-    eyebrow labels; the numbers are decorative, so they are hidden from
-    assistive technology. -#}
+    The page has its own stylesheet (static/css/landing.css) and a warm, light
+    palette in both color schemes; the script at the end of the block runs the
+    scroll reveals, the video controls, and the neighborhood demo. Without
+    JavaScript, and with reduced motion, everything is visible and still. -#}
+{% block head %}<link rel="stylesheet" href="{{ get_url(path="css/landing.css", cachebust=true) }}">{% endblock head %}
+{% block body_class %}landing{% endblock body_class %}
+
+{% block symbol_34 %}{{ <dog_mark /> }}{% endblock symbol_34 %}
+{% block symbol_28 %}{{ <dog_mark /> }}{% endblock symbol_28 %}
+{% block tagline %}{{ section.extra.nav.tagline }}{% endblock tagline %}
+{% block navigation %}
+  {% set links = section.extra.nav %}
+  <li><a href="#demo">{{ links.demo }}</a></li>
+  <li><a href="#collar">{{ links.collar }}</a></li>
+  <li><a href="#community">{{ links.privacy }}</a></li>
+  <li><a href="#faq">{{ links.faq }}</a></li>
+  <li><a href="#waitlist" class="nav-cta">{% if config.extra.waitlist_url %}{{ section.extra.hero.join }}{% else %}{{ links.updates }}{% endif %}</a></li>
+{% endblock navigation %}
+
 {% block content %}
 {%- set x = section.extra -%}
 {%- set build_url = get_url(path="@/build/_index.md", lang=lang) -%}
 {%- set waitlist_url = config.extra.waitlist_url -%}
+{%- set img = get_url(path="images/landing") ~ "/" -%}
 
-<section class="hero" aria-labelledby="hero-title">
-  <div class="container hero__grid">
-    <div class="hero__copy">
-      <h1 id="hero-title" class="hero__title">{{ x.headline | escape_html | replace(from="\n", to="<br>") | safe }}</h1>
-      <p class="hero__lede">{{ x.lede }}</p>
-      <div class="hero__actions">
-        <a class="btn btn--primary" href="#waitlist">{{ trans(key="join_waitlist", lang=lang) }}</a>
-        <a class="btn btn--secondary" href="{{ build_url }}">{{ trans(key="see_how_made", lang=lang) }} <span aria-hidden="true">→</span></a>
+<section class="lhero" aria-labelledby="hero-title">
+  <div class="container lhero__inner">
+    <div class="lhero__copy">
+      <a class="lhero__eyebrow" href="#collar">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M8 16a6 6 0 0 1 0-8m8 0a6 6 0 0 1 0 8M5 19A10 10 0 0 1 5 5m14 0a10 10 0 0 1 0 14"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/>
+        </svg>{{ x.announce }}
+      </a>
+      {% set lines = x.headline | split(pat="
+") %}
+      <h1 id="hero-title" class="lhero__title">{{ lines[0] }}<br><span>{{ lines[1] }}</span></h1>
+      <p class="lhero__lede">{{ x.lede }}</p>
+      <div class="lhero__actions">
+        <a class="btn btn--dark" href="#demo"><span class="play-ico" aria-hidden="true"></span>{{ x.hero.watch_demo }}</a>
+        <a class="btn btn--ghost" href="#collar">{{ x.nav.collar }} <span aria-hidden="true">↓</span></a>
       </div>
     </div>
-    <figure class="hero__figure">
-      {{ <community_map alt={x.map.alt} lost={x.map.lost} /> }}
-      <figcaption><span class="fig-label">Fig. 1</span> {{ x.map.caption }}</figcaption>
+    <div class="lhero__stage">
+      <video class="lhero__media" width="720" height="720" muted loop playsinline preload="none"
+        aria-label="{{ x.hero.alt }}" poster="{{ img ~ x.hero.photo }}.webp" src="{{ img }}luna.mp4"></video>
+      <button class="hero-toggle film-control" type="button" hidden>
+        <span class="demo__toggle-ico" aria-hidden="true"></span><span class="visually-hidden">{{ x.demo.play }}</span>
+      </button>
+      <div class="lhero__chip" aria-hidden="true">
+        <span class="lhero__chip-pin">{{ <logo size={34} /> }}</span>
+        <strong>{{ x.hero.pet }}</strong>
+        <span class="lhero__chip-live"><span class="dot"></span>{{ x.hero.chip_live }}</span>
+        <span class="lhero__zone">{{ x.hero.chip_zone }}</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<ul class="container strip">
+  {% for item in x.strip.items %}
+  <li>
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      {% if loop.index == 1 %}<path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="3"/>
+      {% elif loop.index == 2 %}<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M2 10h20M6 15h4M3 22 21 2"/>
+      {% elif loop.index == 3 %}<rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/>
+      {% else %}<path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/>
+      {% endif %}
+    </svg>
+    {{ item }}
+  </li>
+  {% endfor %}
+</ul>
+
+<section id="demo" class="demo" aria-labelledby="demo-title" data-state="park" data-step="0">
+  <div class="container">
+    <header class="demo__header reveal">
+      <h2 id="demo-title"><span class="demo__q">{{ x.demo.title }}</span> <span class="demo__a">{{ x.demo.answer }}</span></h2>
+      <p>{{ x.demo.lede }}</p>
+    </header>
+
+    <div class="demo__stage reveal">
+      <div class="demo__map">
+        {{ <hood_map home={x.demo.home} park={x.demo.park} pet={x.demo.pet} portrait={img ~ "portrait.webp"} label={x.demo.map_alt} /> }}
+      </div>
+
+      <div class="demo__chat" aria-hidden="true">
+        <img src="{{ img ~ x.demo.family_photo }}.webp" width="56" height="56" loading="lazy" alt="">
+        <p class="bubble bubble--q">{{ x.demo.chat_q }}</p>
+        <p class="bubble bubble--a">{{ x.demo.chat_a }}</p>
+      </div>
+
+      <div class="phone" aria-hidden="true">
+        <div class="phone__screen">
+          <div class="phone__bar"><span>9:41</span><span class="phone__island"></span><span class="phone__batt"></span></div>
+          <div class="phone__top">
+            <img class="phone__avatar" src="{{ img }}portrait.webp" alt="" width="36" height="36">
+            <span class="phone__who"><strong>{{ x.demo.pet }}</strong>
+              <span data-s="park">{{ x.demo.status_park }}</span><span data-s="coming">{{ x.demo.status_coming }}</span><span data-s="home">{{ x.demo.status_home }}</span>
+            </span>
+            <span class="phone__live"><span class="dot"></span></span>
+          </div>
+          <div class="phone__map">
+            {{ <hood_map home={x.demo.home} park={x.demo.park} pet={x.demo.pet} portrait={img ~ "portrait.webp"} /> }}
+            <div class="phone__notif"><span class="phone__notif-ico">{{ <logo size={18} /> }}</span><span><strong>{{ x.demo.notif_title }}</strong><span>{{ x.demo.notif_text }}</span></span></div>
+          </div>
+          <div class="phone__sheet">
+            <span class="phone__sheet-dot"></span>
+            <span><span data-s="park">{{ x.demo.sheet_park }}</span><span data-s="coming">{{ x.demo.sheet_coming }}</span><span data-s="home">{{ x.demo.sheet_home }}</span></span>
+          </div>
+        </div>
+      </div>
+
+      <figure class="demo__reunion" style="background-image:url('{{ img ~ x.demo.reunion_photo }}.webp')" aria-hidden="true">
+        <video muted playsinline preload="none" poster="{{ img ~ x.demo.reunion_photo }}.webp" src="{{ img }}reunion.mp4" aria-label="{{ x.demo.reunion_alt }}"></video>
+        <figcaption>{{ x.demo.reunion_caption }}</figcaption>
+      </figure>
+        <button class="demo__toggle film-control" data-replay="{{ x.demo.replay }}" type="button" data-play="{{ x.demo.play }}" data-pause="{{ x.demo.pause }}" hidden>
+          <span class="demo__toggle-ico" aria-hidden="true"></span><span class="visually-hidden">{{ x.demo.pause }}</span>
+        </button>
+    </div>
+
+    <ol class="demo__steps reveal">
+      {% for st in x.demo.steps %}
+      <li><button class="demo__step" type="button" data-step="{{ loop.index0 }}"{% if loop.first %} aria-current="step"{% endif %}>
+        <span class="demo__step-bar" aria-hidden="true"><span></span></span>
+        <span class="demo__step-n" aria-hidden="true">{{ loop.index }}</span>
+        <strong>{{ st.title }}</strong>
+        <span class="demo__step-text">{{ st.text }}</span>
+      </button></li>
+      {% endfor %}
+    </ol>
+    <a class="demo__next" href="#collar">{{ x.product.cta }} <span aria-hidden="true">↓</span></a>
+  </div>
+</section>
+
+<section id="collar" class="lsec product" aria-labelledby="product-title">
+  <div class="container product__grid reveal">
+    <h2 id="product-title">{{ x.product.title }}</h2>
+    <figure class="product__gallery">
+      {% for f in x.product.features %}
+      <img src="{{ img ~ f.photo }}.webp" loading="lazy" alt="{{ f.alt }}"{% if not loop.first %} hidden{% endif %}>
+      {% endfor %}
+      <figcaption>{{ x.product.note }}</figcaption>
     </figure>
-  </div>
-</section>
-
-<section id="community" class="section" aria-labelledby="community-title">
-  <div class="container section__grid">
-    <p class="section__index" aria-hidden="true">01 /</p>
-    <div class="section__body">
-      <header class="section__header">
-        <h2 id="community-title">{{ x.why.title }}</h2>
-        <p class="section__lede">{{ x.why.lede }}</p>
-      </header>
-      <ul class="ruled-cols">
-        {% for r in x.reasons %}
-        <li class="ruled-cols__item">
-          <h3>{{ r.title }}</h3>
-          <p>{{ r.text }}</p>
-        </li>
-        {% endfor %}
-      </ul>
+    <div class="product__options">
+      {% for f in x.product.features %}
+      <details name="features"{% if loop.first %} open{% endif %}>
+        <summary>{{ f.title }}<span class="faq__plus" aria-hidden="true"></span></summary>
+        <p>{{ f.text }}</p>
+      </details>
+      {% endfor %}
     </div>
   </div>
 </section>
 
-<section id="overview" class="section" aria-labelledby="overview-title">
-  <div class="container section__grid">
-    <p class="section__index" aria-hidden="true">02 /</p>
-    <div class="section__body">
-      <header class="section__header">
-        <h2 id="overview-title">{{ x.overview.title }}</h2>
-        <p class="section__lede">{{ x.overview.lede }}</p>
-      </header>
-      <ul class="ruled-grid">
-        {% for f in x.features %}
-        <li class="ruled-grid__item">
-          <h3>{{ f.title }}</h3>
-          <p>{{ f.text }}</p>
-        </li>
+<section id="community" class="lsec privacy" aria-labelledby="privacy-title">
+  <div class="container">
+    <header class="lsec__header reveal">
+      <h2 id="privacy-title">{{ x.privacy.title }}</h2>
+      <p>{{ x.privacy.lede }}</p>
+    </header>
+    <div class="privacy__box reveal">
+      {% for o in x.privacy.options %}
+      <input class="visually-hidden privacy__radio" type="radio" name="privacy" id="pv-{{ o.key }}"{% if loop.first %} checked{% endif %}>
+      {% endfor %}
+      <div class="privacy__options">
+        {% for o in x.privacy.options %}
+        <label class="privacy__option privacy__option--{{ o.key }}" for="pv-{{ o.key }}">
+          <span class="privacy__mark" aria-hidden="true"></span>
+          <span><strong>{{ o.label }}</strong>{% if o.badge %} <em class="privacy__badge">{{ o.badge }}</em>{% endif %}
+          <span class="privacy__text">{{ o.text }}</span></span>
+        </label>
         {% endfor %}
-      </ul>
+      </div>
+      <div class="privacy__view" aria-live="polite">
+        <p class="privacy__viewer">{{ x.privacy.viewer }}</p>
+        <svg class="pvmap" viewBox="235 45 400 300" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+          <use href="#hood-streets"/>
+          <g class="pvmap__approx"><circle cx="435" cy="205" r="83"/></g>
+          <g class="pvmap__pin" transform="translate(411 160) scale(1.5)"><path d="M16 1.5C9.9 1.5 5 6.3 5 12.3c0 8.1 9.6 17.3 10.1 17.7a1.3 1.3 0 0 0 1.8 0C17.4 29.6 27 20.4 27 12.3 27 6.3 22.1 1.5 16 1.5Z"/><circle cx="16" cy="12" r="4.4"/></g>
+        </svg>
+        <p class="privacy__caption"><span class="pv-s pv-s--lost_only">{{ x.privacy.hidden }}</span><span class="pv-s pv-s--community">{{ x.privacy.approx }}</span><span class="pv-s pv-s--help">{{ x.privacy.exact }}</span></p>
+      </div>
     </div>
   </div>
 </section>
 
-{#- With `waitlist_url` set, this is a plain form that posts to it. While it is
-    empty, the input has no `name` (so an address can never end up in a URL) and
-    the script at the end of this block answers a submit with the "not
-    connected" notice. Without JavaScript the notice is shown from the start. -#}
-{%- set notice -%}
-<p>{{ x.waitlist.not_connected }} <a href="{{ config.extra.repo_url }}" rel="noopener">{{ x.waitlist.not_connected_link }}</a>.</p>
-{%- endset -%}
-<section id="waitlist" class="section section--last" aria-labelledby="waitlist-title">
-  <div class="container section__grid">
-    <p class="section__index" aria-hidden="true">03 /</p>
-    <div class="section__body">
-      <div class="waitlist">
+<section id="open" class="lsec open" aria-labelledby="open-title">
+  <div class="container open__grid">
+    <header class="lsec__header reveal">
+      <h2 id="open-title">{{ x.open.title }}</h2>
+      <p>{{ x.open.lede }}</p>
+      <a class="btn btn--dark" href="{{ build_url }}">{{ trans(key="see_how_made", lang=lang) }} <span aria-hidden="true">→</span></a>
+    </header>
+  </div>
+</section>
+
+<section id="faq" class="lsec faq" aria-labelledby="faq-title">
+  <div class="container faq__grid">
+    <h2 id="faq-title" class="reveal">{{ x.faq.title }}</h2>
+    <div class="faq__list reveal">
+      {% for f in x.faq.items %}
+      <details class="faq__item"{% if loop.first %} open{% endif %}>
+        <summary>{{ f.q }}<span class="faq__plus" aria-hidden="true"></span></summary>
+        <p>{{ f.a }}</p>
+      </details>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+
+<section id="waitlist" class="lsec lwait" aria-labelledby="waitlist-title">
+  <div class="container">
+    <div class="lwait__box reveal">
+      <img class="lwait__photo" src="{{ img ~ x.waitlist.photo }}.webp" alt="{{ x.waitlist.photo_alt }}" loading="lazy">
+      <div class="lwait__body">
         <div class="waitlist__text">
           <h2 id="waitlist-title">{{ x.waitlist.title }}</h2>
-          <p>{{ x.waitlist.lede }}</p>
+          <p>{% if waitlist_url %}{{ x.waitlist.open_lede }}{% else %}{{ x.waitlist.lede }}{% endif %}</p>
         </div>
-        <form class="waitlist__form"{% if waitlist_url %} action="{{ waitlist_url }}" method="post"{% else %} action="#waitlist" data-not-connected{% endif %}>
+        {% if waitlist_url %}
+        <form class="waitlist__form" action="{{ waitlist_url }}" method="post">
           <label for="waitlist-email">{{ x.waitlist.email_label }}</label>
           <div class="waitlist__row">
-            <input id="waitlist-email" type="email"{% if waitlist_url %} name="{{ config.extra.waitlist_email_field }}"{% endif %} autocomplete="email" placeholder="{{ x.waitlist.email_placeholder }}" required>
-            <button class="btn btn--primary" type="submit">{{ trans(key="join_waitlist", lang=lang) }}</button>
+            <input id="waitlist-email" type="email" name="{{ config.extra.waitlist_email_field }}" autocomplete="email" placeholder="{{ x.waitlist.email_placeholder }}" required>
+            <button class="btn btn--primary" type="submit">{{ x.waitlist.join }}</button>
           </div>
-          {%- if not waitlist_url %}
-          <div class="waitlist__status" role="status"><div class="waitlist__notice" hidden>{{ notice | safe }}</div></div>
-          <noscript><div class="waitlist__notice">{{ notice | safe }}</div></noscript>
-          {%- endif %}
         </form>
+        {% else %}
+        <a class="btn btn--primary" href="{{ get_url(path="@/blog/_index.md", lang=lang) }}">{{ x.waitlist.updates }} <span aria-hidden="true">→</span></a>
+        {% endif %}
       </div>
     </div>
   </div>
 </section>
 
-{%- if not waitlist_url %}
 <script>
-  // The waitlist has no endpoint yet, so nothing is stored or sent: say so.
+  // Landing behavior. Everything here is an enhancement: the page reads the
+  // same without it.
   (function () {
-    var form = document.querySelector("form[data-not-connected]");
-    if (!form) return;
-    form.addEventListener("submit", function (event) {
-      event.preventDefault();
-      form.querySelector(".waitlist__notice").hidden = false;
+    var root = document.documentElement;
+    var motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    var still = motion.matches;
+    root.classList.add("landing-js");
+
+    // Header: clear over the hero photo, solid once the page scrolls.
+    var header = document.querySelector(".site-header");
+    function onScroll() { header.classList.toggle("is-stuck", window.scrollY > 24); }
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+
+    // Scroll reveals.
+    var reveals = document.querySelectorAll(".reveal");
+    if (still || !("IntersectionObserver" in window)) {
+      reveals.forEach(function (el) { el.classList.add("is-in"); });
+    } else {
+      var seen = new IntersectionObserver(function (entries) {
+        entries.forEach(function (e) {
+          if (e.isIntersecting) { e.target.classList.add("is-in"); seen.unobserve(e.target); }
+        });
+      }, { rootMargin: "0px 0px -8% 0px", threshold: 0.08 });
+      reveals.forEach(function (el) { seen.observe(el); });
+    }
+
+    var pictures = document.querySelectorAll(".product__gallery img");
+    var features = document.querySelectorAll(".product__options details");
+    features.forEach(function (feature, i) {
+      feature.addEventListener("toggle", function () {
+        if (!feature.open && document.querySelector(".product__options details[open]")) return;
+        pictures.forEach(function (picture, j) { picture.hidden = j !== (feature.open ? i : 0); });
+      });
     });
+
+    // The neighborhood demo. One clock drives both maps (the big one and the
+    // phone's): Luna plays in the park, walks home, and arrives.
+    var demo = document.getElementById("demo");
+    if (!demo) return;
+    var maps = Array.prototype.map.call(demo.querySelectorAll("svg.hm"), function (svg) {
+      return {
+        svg: svg,
+        phone: !!svg.closest(".phone"),
+        dog: svg.querySelector(".hm-dog"),
+        walker: svg.querySelector(".hm-walker"),
+        r1: svg.querySelector(".hm-route--1"),
+        r2: svg.querySelector(".hm-route--2")
+      };
+    });
+    // On a narrow screen the big map is a portrait crop that keeps the house
+    // and the park in view.
+    var narrow = window.matchMedia("(max-width: 760px)");
+    function frameMap() {
+      maps.forEach(function (m) {
+        if (!m.phone) m.svg.setAttribute("viewBox", narrow.matches ? "90 -58 592 740" : "0 45 960 510");
+      });
+    }
+    frameMap();
+    if (narrow.addEventListener) narrow.addEventListener("change", frameMap);
+    var len1 = maps[0].r1.getTotalLength();
+    var len2 = maps[0].r2.getTotalLength();
+    maps.forEach(function (m) {
+      m.r2.style.strokeDasharray = len2;
+      m.r2.style.strokeDashoffset = len2;
+    });
+    // The last chapter holds the notification before cutting to the reunion.
+    var T = [0, 3.5, 10, 16.5];
+    var cut = 11.5;
+    var reunion = demo.querySelector(".demo__reunion");
+    var clip = reunion.querySelector("video");
+    var hero = document.querySelector(".lhero__media");
+    var heroButton = document.querySelector(".hero-toggle");
+    var heroPlaying = !still, heroVisible = false;
+    var finished = false;
+    var previewOnly = false;
+    var steps = demo.querySelectorAll(".demo__step");
+    var toggle = demo.querySelector(".demo__toggle");
+    var clock = 0, last = 0, playing = !still, visible = false, raf = 0;
+    var walker = { x: 423, y: 213 };
+
+    function label(button, active) {
+      button.querySelector(".visually-hidden").textContent = toggle.dataset[active ? "pause" : "play"];
+      button.classList.toggle("is-paused", !active);
+    }
+
+    function syncHero() {
+      label(heroButton, heroPlaying);
+      if (heroPlaying && heroVisible && !document.hidden) {
+        hero.play().catch(function () {
+          if (heroVisible && !document.hidden && hero.paused) {
+            heroPlaying = false;
+            label(heroButton, false);
+          }
+        });
+      } else hero.pause();
+    }
+    heroButton.hidden = false;
+    heroButton.addEventListener("click", function () {
+      heroPlaying = !heroPlaying;
+      syncHero();
+    });
+
+    function syncReunion() {
+      var show = clock >= cut;
+      demo.classList.toggle("show-reunion", show);
+      reunion.setAttribute("aria-hidden", String(!show));
+      clip.hidden = previewOnly;
+      if (show && playing && visible && !document.hidden && !finished) {
+        if (clip.paused && !clip.ended) clip.play().catch(function (error) {
+          if (error.name !== "AbortError") clip.hidden = true;
+        });
+      } else {
+        clip.pause();
+      }
+    }
+
+    function ease(p) { return p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2; }
+
+    function render() {
+      var t = clock;
+      var step = t < T[1] ? 0 : t < T[2] ? 1 : 2;
+      var p, pt, trail = 0;
+      if (step === 0) {
+        p = (t / T[1]);
+        pt = maps[0].r1.getPointAtLength(len1 * p);
+      } else {
+        p = Math.min(1, (t - T[1]) / (T[2] - T[1] - 0.6));
+        trail = len2 * ease(p);
+        pt = maps[0].r2.getPointAtLength(trail);
+      }
+      // The walker trails a little behind, and stops at the garden gate.
+      var k = !playing || still ? 1 : 0.06;
+      var tx = pt.x - 12, ty = pt.y + 8;
+      if (step === 2 || (step === 1 && p > 0.92)) { tx = 287; ty = 397; }
+      walker.x += (tx - walker.x) * k; walker.y += (ty - walker.y) * k;
+      maps.forEach(function (m) {
+        m.dog.setAttribute("transform", "translate(" + pt.x.toFixed(1) + " " + pt.y.toFixed(1) + ")");
+        m.walker.setAttribute("cx", walker.x.toFixed(1));
+        m.walker.setAttribute("cy", walker.y.toFixed(1));
+        m.r2.style.strokeDashoffset = (len2 - trail).toFixed(1);
+        if (m.phone) {
+          // The phone follows the dog, a little zoomed in.
+          var w = 420, h = 520;
+          var inset = 10 + 65 * (trail / len2);
+          m.svg.setAttribute("viewBox", (pt.x - w / 2).toFixed(1) + " " + (pt.y - h / 2 - inset).toFixed(1) + " " + w + " " + h);
+        }
+      });
+      var state = step === 0 ? "park" : (step === 2 || p >= 1) ? "home" : "coming";
+      if (demo.getAttribute("data-state") !== state) demo.setAttribute("data-state", state);
+      if (demo.classList.contains("show-reunion") !== (clock >= cut)) syncReunion();
+      if (demo.getAttribute("data-step") !== String(step)) {
+        demo.setAttribute("data-step", step);
+        steps.forEach(function (b, i) {
+          if (i === step) b.setAttribute("aria-current", "step"); else b.removeAttribute("aria-current");
+        });
+      }
+      steps.forEach(function (b, i) {
+        var f = i < step ? 1 : i > step ? 0 : (t - T[i]) / (T[i + 1] - T[i]);
+        b.style.setProperty("--p", f.toFixed(3));
+      });
+    }
+
+    function frame(now) {
+      raf = 0;
+      if (playing && visible && !document.hidden) {
+        clock = Math.min(T[3], clock + Math.min(0.1, (now - last) / 1000));
+        last = now;
+        render();
+        if (clock >= T[3]) {
+          finished = true;
+          setPlaying(false);
+        } else raf = requestAnimationFrame(frame);
+      }
+    }
+    function kick() {
+      if (!raf && playing && visible && !document.hidden) { last = performance.now(); raf = requestAnimationFrame(frame); }
+    }
+    function setPlaying(on) {
+      playing = on;
+      demo.classList.toggle("is-paused", !on);
+      label(toggle, on);
+      if (finished) toggle.querySelector(".visually-hidden").textContent = toggle.dataset.replay;
+      demo.classList.toggle("is-finished", finished);
+      syncReunion();
+      kick();
+    }
+    steps.forEach(function (b, i) {
+      b.addEventListener("click", function () {
+        if (finished) {
+          finished = false;
+          playing = !still;
+        }
+        previewOnly = !playing && i === 2;
+        if (clip.readyState) clip.currentTime = 0;
+        // When paused, each step shows a representative frame.
+        clock = !playing ? (T[i] + T[i + 1]) / 2 : T[i] + 0.01;
+        walker = { x: i === 0 ? 423 : 430, y: i === 0 ? 213 : 215 };
+        render();
+        setPlaying(playing);
+      });
+    });
+    if (toggle) {
+      toggle.hidden = false;
+      toggle.addEventListener("click", function () {
+        if (finished || previewOnly) {
+          previewOnly = false;
+          clock = finished ? 0 : cut;
+          finished = false;
+          if (clip.readyState) clip.currentTime = 0;
+          render();
+        }
+        setPlaying(!playing);
+      });
+    }
+    if ("IntersectionObserver" in window) {
+      new IntersectionObserver(function (entries) {
+        visible = entries[0].intersectionRatio >= 0.35;
+        if (visible && playing && clip.preload === "none") clip.preload = "auto";
+        syncReunion();
+        kick();
+      }, { threshold: [0, 0.35] }).observe(demo.querySelector(".demo__stage"));
+      new IntersectionObserver(function (entries) {
+        heroVisible = entries[0].isIntersecting;
+        syncHero();
+      }).observe(hero);
+    } else {
+      visible = heroVisible = true;
+      syncHero();
+    }
+    document.addEventListener("visibilitychange", function () {
+      syncHero();
+      syncReunion();
+      kick();
+    });
+    document.querySelectorAll('a[href="#demo"]').forEach(function (link) {
+      link.addEventListener("click", function () {
+        if (finished) toggle.click();
+      });
+    });
+    if (still) clock = (T[1] + T[2]) / 2;
+    render();
+    setPlaying(!still);
+    if (motion.addEventListener) {
+      motion.addEventListener("change", function (e) {
+        still = e.matches;
+        if (still) {
+          heroPlaying = false;
+          syncHero();
+          setPlaying(false);
+          reveals.forEach(function (el) { el.classList.add("is-in"); });
+        }
+      });
+    }
   })();
 </script>
-{%- endif %}
 {% endblock content %}

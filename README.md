@@ -215,6 +215,14 @@ Tracking answers *"Where is the dog?"*; behavioral intelligence would also try t
 [CHANGELOG.md](CHANGELOG.md) records what has landed on `main`, with test counts, image sizes, and whether each number was measured or quoted.
 This README does not duplicate their contents.
 
+## References
+
+### Other products
+
+- **Aura Ring**
+  - https://x.com/heypcbai/status/2134759771001761927
+  - https://x.com/GZhan57/status/2134858659238998361
+
 ## Contributing
 
 The project is at an early stage, which makes this the best time to shape its direction. We are especially interested in:

@@ -92,15 +92,34 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
     assert conn.resp_body == ~s({"providers":["apple"],"demo_mode":false,"dev_auth_enabled":true})
   end
 
-  test "start refuses any return_to but / and /admin, before the database" do
+  test "start refuses any return_to but /, /admin and mobile, before the database" do
     for provider <- ["google", "apple"],
-        return_to <- ["https://evil.example", "//evil.example", "/other", "/admin/x", "%2Fadmin"] do
+        return_to <- [
+          "https://evil.example",
+          "//evil.example",
+          "/other",
+          "/admin/x",
+          "%2Fadmin",
+          "MOBILE",
+          "/mobile",
+          "internetofdogs://auth/callback",
+          "evilapp://auth/callback"
+        ] do
       path = "/api/v1/auth/oauth/#{provider}/start?return_to=" <> URI.encode_www_form(return_to)
       conn = get(build_conn(), path)
       assert conn.status == 400, path
-      assert error_message(conn) == "return_to must be / or /admin"
+      assert error_message(conn) == "return_to must be /, /admin or mobile"
       assert get_resp_header(conn, "cache-control") == ["no-store"]
       assert get_resp_header(conn, "set-cookie") == []
+    end
+  end
+
+  test "start accepts return_to=mobile: the sign-in reaches the transaction store" do
+    for provider <- ["google", "apple"] do
+      # The database is next: with none running, the request crashes.
+      assert_error_sent(500, fn ->
+        get(build_conn(), "/api/v1/auth/oauth/#{provider}/start?return_to=mobile")
+      end)
     end
   end
 
@@ -146,6 +165,46 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
       |> with_cookie("a=b; pt_oauth_tx=" <> Pkce.hash_state(state))
       |> get("/api/v1/auth/oauth/google/callback?code=abc&state=" <> state)
     end)
+  end
+
+  test "a mobile sign-in's callback without its transaction reports to the app" do
+    alias InternetOfDogs.OAuth.MobileCode
+
+    state = MobileCode.mark_state(Pkce.generate_state())
+    app_error = "internetofdogs://auth/callback?auth_error=invalid_state"
+
+    # No (or another sign-in's) pt_oauth_tx cookie: refused before the
+    # transaction store, and the failure goes to the app, not the dashboard.
+    for cookie <- [nil, "pt_oauth_tx=" <> Pkce.hash_state(Pkce.generate_state())] do
+      conn = if cookie, do: with_cookie(build_conn(), cookie), else: build_conn()
+      conn = get(conn, "/api/v1/auth/oauth/google/callback?code=abc&state=" <> state)
+      assert_redirect(conn, 302, app_error)
+      assert get_resp_header(conn, "set-cookie") == [@google_clear]
+    end
+
+    # Only a state that starts with the exact marker counts.
+    for other <- ["mobile", "MOBILE." <> Pkce.generate_state(), "x" <> state] do
+      conn =
+        get(
+          build_conn(),
+          "/api/v1/auth/oauth/google/callback?state=" <> URI.encode_www_form(other)
+        )
+
+      assert_redirect(conn, 302, "/?auth_error=invalid_state")
+    end
+
+    # The marker never skips the cookie check: with it, the state goes on to
+    # the transaction store, which alone decides whether the sign-in is mobile.
+    assert_error_sent(500, fn ->
+      build_conn()
+      |> with_cookie("pt_oauth_tx=" <> Pkce.hash_state(state))
+      |> get("/api/v1/auth/oauth/google/callback?code=abc&state=" <> state)
+    end)
+
+    # Apple (303), with COOKIE_SECURE so the cookie is checked.
+    configure(%{"COOKIE_SECURE" => "true"})
+    conn = apple_post(build_conn(), "code=abc&state=" <> state)
+    assert_redirect(conn, 303, app_error)
   end
 
   test "an Apple callback without a state is invalid (303, so the browser GETs)" do
@@ -194,6 +253,81 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
     assert conn.status == 413
     assert error_message(conn) == "Request body is too large"
     assert get_resp_header(conn, "cache-control") == ["no-store"]
+  end
+
+  # POST /api/v1/auth/oauth/mobile-exchange ----------------------------------------
+
+  @exchange "/api/v1/auth/oauth/mobile-exchange"
+  @invalid_code "Invalid or expired sign-in code"
+
+  defp exchange(body, content_type \\ "application/json") do
+    build_conn()
+    |> put_req_header("content-type", content_type)
+    |> post(@exchange, body)
+  end
+
+  defp assert_exchange_error(conn, status, message, label) do
+    assert conn.status == status, label
+    assert error_message(conn) == message, label
+    assert get_resp_header(conn, "cache-control") == ["no-store"], label
+    assert get_resp_header(conn, "set-cookie") == [], label
+  end
+
+  test "the mobile exchange takes a JSON object with a string code" do
+    for {body, message} <- [
+          {"{}", "Missing required field: code"},
+          {~s({"state":"x"}), "Missing required field: code"},
+          {~s({"code":1}), "Invalid field code: expected string, got integer"},
+          {~s({"code":null}), "Invalid field code: expected string, got null"},
+          {~s({"code":["ptm_"]}), "Invalid field code: expected string, got array"},
+          {"[]", "Request body must be a JSON object"},
+          {"{", "Request body must be valid JSON"},
+          {"", "Request body must be valid JSON"}
+        ] do
+      assert_exchange_error(exchange(body), 400, message, body)
+    end
+
+    for content_type <- ["text/plain", "application/x-www-form-urlencoded"] do
+      conn = exchange(Jason.encode!(%{"code" => "ptm_x"}), content_type)
+      assert_exchange_error(conn, 415, "Unsupported media type", content_type)
+      assert get_resp_header(conn, "accept") == ["application/json"]
+    end
+  end
+
+  test "a malformed code is 401, before the database" do
+    hex = String.duplicate("0f", 32)
+
+    # A 401 (rather than a crash) shows the code was never looked up.
+    for code <- [
+          "",
+          "ptm_",
+          "ptm_" <> String.slice(hex, 1..-1//1),
+          "ptm_" <> String.upcase(hex),
+          "pts_" <> hex,
+          "ptk_" <> hex,
+          "ptm_" <> hex <> "\n",
+          "ptm_" <> hex <> "'; DROP TABLE oauth_mobile_codes; --",
+          "code"
+        ] do
+      conn = exchange(Jason.encode!(%{"code" => code}))
+      assert_exchange_error(conn, 401, @invalid_code, inspect(code))
+    end
+  end
+
+  test "a well-formed code reaches the code store" do
+    code = InternetOfDogs.OAuth.MobileCode.generate()
+
+    # The database is next: with none running, the request crashes.
+    assert_error_sent(500, fn -> exchange(Jason.encode!(%{"code" => code})) end)
+  end
+
+  test "the mobile exchange is POST only, every answer not cacheable" do
+    for method <- [:get, :put, :patch, :delete, :options] do
+      conn = dispatch(build_conn(), @endpoint, method, @exchange)
+      assert conn.status == 405, "#{method}"
+      assert get_resp_header(conn, "allow") == ["POST"]
+      assert get_resp_header(conn, "cache-control") == ["no-store"]
+    end
   end
 
   test "the sign-in routes keep their 405s with providers configured" do

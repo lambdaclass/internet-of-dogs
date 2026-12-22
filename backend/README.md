@@ -983,9 +983,10 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/static/*` | 200 | 404 |
 | `GET` | `/health` | 200 | 503 if the database is unreachable |
 | `GET` | `/api/v1/auth/providers` | 200 (`providers`, `demo_mode`, `dev_auth_enabled`) | |
-| `GET` | `/api/v1/auth/oauth/:provider/start?return_to=/\|/admin` | 302 to Google or Apple (`provider` is `google` or `apple`) | 400 (other `return_to`), 404 (provider not configured) |
-| `GET` | `/api/v1/auth/oauth/google/callback` | 302 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>` | 404 (Google not configured) |
-| `POST` | `/api/v1/auth/oauth/apple/callback` | 303 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>` (Apple's `form_post`) | 404 (Apple not configured), 413 |
+| `GET` | `/api/v1/auth/oauth/:provider/start?return_to=/\|/admin\|mobile` | 302 to Google or Apple (`provider` is `google` or `apple`) | 400 (other `return_to`), 404 (provider not configured) |
+| `GET` | `/api/v1/auth/oauth/google/callback` | 302 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>`; for `return_to=mobile`, 302 to `internetofdogs://auth/callback?code=<code>` (no cookie) or `?auth_error=<code>` | 404 (Google not configured) |
+| `POST` | `/api/v1/auth/oauth/apple/callback` | 303 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>` (Apple's `form_post`); for `return_to=mobile`, 303 to the app as for Google | 404 (Apple not configured), 413 |
+| `POST` | `/api/v1/auth/oauth/mobile-exchange` | 200 (`owner`, `session_token`; no cookie), body `{"code": "ptm_..."}` | 400, 401 (unknown, expired or used code), 413, 415 |
 | `POST` | `/api/v1/auth/dev-session` | 200 (`owner`, `session_token`, cookie), body `{"email": "...", "display_name": "..."}` (`display_name` optional), only with `DEV_AUTH_ENABLED=true` | 400, 403 (cross-origin `Origin`), 404 (development sign-in off, always in production), 413, 415 |
 | `POST` | `/api/v1/auth/logout` | 204 (clears the cookie) | 401, 403 (cross-origin cookie request) |
 | `GET` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 401 |
@@ -1140,6 +1141,20 @@ known provider identity signs in to its account; otherwise only an email the
 provider marks as verified can link the identity to an existing account or
 create one. A failed sign-in redirects with `?auth_error=` `cancelled`,
 `invalid_state`, `unverified_email`, `account_conflict` or `provider_error`.
+
+The mobile app starts the same flow with `return_to=mobile` in the system
+browser (ASWebAuthenticationSession or a Custom Tab). Its `state` starts
+with `mobile.`, so even a callback whose transaction is gone reports back to
+the app. A successful callback sets no cookie: it stores a single-use code
+(`ptm_` and 64 hex digits; only its SHA-256 is kept, for 120 seconds) in the
+same transaction that signs in, and redirects to
+`internetofdogs://auth/callback?code=<code>`; failures go to
+`internetofdogs://auth/callback?auth_error=<code>`. The app then calls
+`POST /api/v1/auth/oauth/mobile-exchange` with `{"code": "..."}`, which
+deletes the code and starts a session in one transaction and answers
+`{"owner": ..., "session_token": "pts_..."}` (`Cache-Control: no-store`), the
+shape of the development and demo sign-ins. A used, expired, unknown or
+malformed code is `401 {"error": "Invalid or expired sign-in code"}`.
 
 [../docs/oauth-setup.md](../docs/oauth-setup.md) covers how it works in
 detail, every setting and production check, step-by-step Google Cloud and
@@ -2154,7 +2169,8 @@ INFO Applied migration 008_admin_roles_and_audit
 INFO Applied migration 009_oauth_identities
 INFO Applied migration 010_mobile_push_tokens
 INFO Applied migration 011_raise_gnss_timeout_warm_default
-INFO Database schema is up to date: 11 migration(s) applied now, 0 already applied
+INFO Applied migration 012_mobile_oauth_handoff
+INFO Database schema is up to date: 12 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -2318,8 +2334,13 @@ Tables:
   `email_verified` the provider last asserted.
 - **`oauth_transactions`** (migration `009`): the single-use state of each
   sign-in in progress (the SHA-256 of `state`, the nonce, the PKCE verifier,
-  and `return_to`, which a `CHECK` limits to `/` and `/admin`), deleted by
-  its callback or once expired.
+  and `return_to`, which a `CHECK` limits to `/` and `/admin`, and since
+  migration `012` also `mobile`), deleted by its callback or once expired.
+- **`oauth_mobile_codes`** (migration `012`): the single-use codes that hand
+  a mobile sign-in from the browser to the app: the SHA-256 of the code
+  (primary key, 64 lowercase hex digits by `CHECK`), its owner (`ON DELETE
+  CASCADE`), `expires_at` (indexed) and `created_at`. The exchange deletes
+  the code; expired ones are deleted whenever a new one is stored.
 - **`owner_sessions`**: the SHA-256 of each session token (primary key), its
   owner (`ON DELETE CASCADE`), `created_at`, and `expires_at`, with indexes on
   `owner_id` and `expires_at`.

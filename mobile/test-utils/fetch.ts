@@ -77,3 +77,65 @@ export function scriptedFetch(...replies: Reply[]) {
     },
   };
 }
+
+/**
+ * A `fetch` that answers by `"METHOD /path"` (query string ignored), for
+ * screens whose requests run concurrently. A route with a list answers its
+ * entries in order and then repeats the last one; an unknown route is
+ * `404 {"error": "Not found"}`.
+ */
+export function routedFetch(routes: Record<string, Reply | Reply[]> = {}) {
+  const table = new Map<string, Reply[]>(
+    Object.entries(routes).map(([route, replies]) => [
+      route,
+      Array.isArray(replies) ? [...replies] : [replies],
+    ]),
+  );
+  const sent: SentRequest[] = [];
+
+  const fetchImpl = jest.fn<Promise<FetchResponse>, [string, FetchInit]>(
+    async (url, init) => {
+      sent.push({
+        url,
+        method: init.method,
+        headers: { ...init.headers },
+        body: init.body,
+        json: init.body === undefined ? undefined : JSON.parse(init.body),
+        signal: init.signal,
+      });
+      const path = url.replace(/^[a-z]+:\/\/[^/]+/i, '').split('?')[0];
+      const queue = table.get(`${init.method} ${path}`);
+      const next =
+        queue === undefined
+          ? reply(404, { error: 'Not found' })
+          : queue.length > 1
+          ? queue.shift()
+          : queue[0];
+      if (next === undefined) {
+        throw new Error(`No reply for ${init.method} ${path}`);
+      }
+      if (next instanceof Error) {
+        throw next;
+      }
+      return typeof next === 'function' ? next(url, init) : next;
+    },
+  );
+
+  return {
+    fetchImpl: fetchImpl as FetchLike & typeof fetchImpl,
+    sent,
+    /** Replace (or add) the answers of a route. */
+    route(route: string, replies: Reply | Reply[]) {
+      table.set(route, Array.isArray(replies) ? [...replies] : [replies]);
+    },
+    /** The requests sent to `"METHOD /path"`. */
+    requests(route: string): SentRequest[] {
+      return sent.filter(
+        request =>
+          `${request.method} ${
+            request.url.replace(/^[a-z]+:\/\/[^/]+/i, '').split('?')[0]
+          }` === route,
+      );
+    },
+  };
+}

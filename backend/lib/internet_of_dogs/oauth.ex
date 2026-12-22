@@ -15,6 +15,9 @@ defmodule InternetOfDogs.OAuth do
      `id_token`, verifies it against the provider's cached JWK Set (one
      forced refresh when it names an unknown key), and resolves it to an
      owner with a new session (`InternetOfDogs.DB.OAuth.resolve_or_create_owner/1`).
+     A mobile sign-in (`return_to` `mobile`) gets a single-use code
+     instead of the session (`InternetOfDogs.OAuth.MobileCode`), which the
+     app trades for one with `exchange_mobile_code/1`.
 
   Failures come back as reasons for the server log; `error_code/1` maps
   them to the few fixed codes the browser sees (`?auth_error=...`).
@@ -23,7 +26,7 @@ defmodule InternetOfDogs.OAuth do
   alias InternetOfDogs.Context
   alias InternetOfDogs.DB.OAuth, as: Store
   alias InternetOfDogs.Domain.SessionToken
-  alias InternetOfDogs.OAuth.{Client, JwksCache, Jwt, Pkce}
+  alias InternetOfDogs.OAuth.{Client, JwksCache, Jwt, MobileCode, Pkce}
 
   @transaction_ttl_s 600
   @clock_skew_s 60
@@ -31,13 +34,21 @@ defmodule InternetOfDogs.OAuth do
 
   @type provider :: Client.provider()
 
-  @typedoc "A finished sign-in: the owner, its new session token, and how it was resolved."
+  @typedoc """
+  A finished sign-in: the owner, how it was resolved, and its new session
+  token (`session_token`), or for a mobile sign-in the code that the app
+  exchanges for one (`mobile_code`).
+  """
   @type signed_in :: %{
-          owner: InternetOfDogs.Domain.Owner.t(),
-          session_token: String.t(),
-          created: boolean(),
-          linked: boolean()
+          required(:owner) => InternetOfDogs.Domain.Owner.t(),
+          required(:created) => boolean(),
+          required(:linked) => boolean(),
+          optional(:session_token) => String.t(),
+          optional(:mobile_code) => String.t()
         }
+
+  @typedoc "A session started by exchanging a mobile sign-in code."
+  @type exchanged :: %{owner: InternetOfDogs.Domain.Owner.t(), session_token: String.t()}
 
   @doc "How long a started sign-in stays valid, in seconds."
   @spec transaction_ttl_seconds() :: pos_integer()
@@ -67,8 +78,11 @@ defmodule InternetOfDogs.OAuth do
           {:ok, %{authorize_url: String.t(), state_hash: String.t()}}
           | {:error, InternetOfDogs.DB.error()}
   def begin(provider, config, redirect_uri, return_to) do
+    state = Pkce.generate_state()
+
     tx = %{
-      state: Pkce.generate_state(),
+      state:
+        if(return_to == MobileCode.return_to(), do: MobileCode.mark_state(state), else: state),
       nonce: Pkce.generate_nonce(),
       code_verifier: Pkce.generate_verifier()
     }
@@ -97,7 +111,8 @@ defmodule InternetOfDogs.OAuth do
   Finish a sign-in whose transaction was consumed: exchange `code`, verify
   the id_token, and resolve the owner (creating it, with
   `preferred_name` or the id_token's `name` as display name, if needed)
-  with a new session.
+  with a new session, or with a new mobile code when the sign-in was
+  started with `return_to=mobile`.
   """
   @spec complete(
           provider(),
@@ -126,7 +141,7 @@ defmodule InternetOfDogs.OAuth do
              :token_exchange
            ),
          {:ok, identity} <- tag(verify(provider, config, id_token, expected), :id_token) do
-      token = SessionToken.generate()
+      {grant, credential} = new_credential(tx.return_to)
 
       sign_in = %{
         provider: provider,
@@ -135,12 +150,44 @@ defmodule InternetOfDogs.OAuth do
         email_verified: identity.email_verified,
         display_name: Client.derive_display_name(preferred_name || identity.name, identity.email),
         admin_emails: context.admin_emails,
-        session_token_hash: SessionToken.hash(token)
+        grant: grant
       }
 
       with {:ok, resolution} <- Store.resolve_or_create_owner(sign_in) do
-        {:ok, Map.put(resolution, :session_token, token)}
+        {:ok, Map.merge(resolution, credential)}
       end
+    end
+  end
+
+  # A web sign-in starts a session; a mobile one gets a code to exchange.
+  defp new_credential(return_to) do
+    if return_to == MobileCode.return_to() do
+      code = MobileCode.generate()
+      {{:mobile_code, MobileCode.hash(code), MobileCode.ttl_seconds()}, %{mobile_code: code}}
+    else
+      token = SessionToken.generate()
+      {{:session, SessionToken.hash(token)}, %{session_token: token}}
+    end
+  end
+
+  @doc """
+  Trade a mobile sign-in code for a new session of its owner. The code
+  works once and only for `MobileCode.ttl_seconds/0`; a malformed code is
+  `:invalid_code` without a database lookup, like a replayed, unknown or
+  expired one.
+  """
+  @spec exchange_mobile_code(term()) ::
+          {:ok, exchanged()} | {:error, :invalid_code | InternetOfDogs.DB.error()}
+  def exchange_mobile_code(code) do
+    if MobileCode.well_formed?(code) do
+      token = SessionToken.generate()
+
+      with {:ok, owner} <-
+             Store.exchange_mobile_code(MobileCode.hash(code), SessionToken.hash(token)) do
+        {:ok, %{owner: owner, session_token: token}}
+      end
+    else
+      {:error, :invalid_code}
     end
   end
 

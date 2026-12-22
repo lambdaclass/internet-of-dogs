@@ -685,7 +685,8 @@ defmodule InternetOfDogsWeb.RouterTest do
     {"/api/v1/auth/oauth/apple/start", "GET"},
     {"/api/v1/auth/oauth/facebook/start", "GET"},
     {"/api/v1/auth/oauth/google/callback", "GET"},
-    {"/api/v1/auth/oauth/apple/callback", "POST"}
+    {"/api/v1/auth/oauth/apple/callback", "POST"},
+    {"/api/v1/auth/oauth/mobile-exchange", "POST"}
   ]
 
   test "sign-in routes answer 405 with their allow header, not cacheable" do
@@ -739,6 +740,7 @@ defmodule InternetOfDogsWeb.RouterTest do
           "/api/v1/auth/oauth/google/start/extra",
           "/api/v1/auth/oauth/facebook/callback",
           "/api/v1/auth/oauth/google/callback/extra",
+          "/api/v1/auth/oauth/mobile-exchange/extra",
           "/api/v1/auth/providers/google"
         ] do
       conn = send_request(:get, path)

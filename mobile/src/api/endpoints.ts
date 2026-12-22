@@ -6,7 +6,8 @@
  * URL-encoded.
  *
  * Not covered on purpose: the collar uploads (`/api/v1/telemetry*`, collar
- * tokens only), the browser OAuth redirects (`/api/v1/auth/oauth/*`, M1),
+ * tokens only), the browser OAuth redirects (`/api/v1/auth/oauth/:provider/start`
+ * and the callbacks, which run in the system browser: see `./oauth.ts`),
  * Web Push, webhooks and deliveries (web dashboard), and `/api/v1/admin/*`.
  */
 
@@ -33,6 +34,7 @@ import type {
   LatestTelemetryResponse,
   LostReportPayload,
   MeResponse,
+  MobileExchangePayload,
   MobilePushToken,
   MobilePushTokenPayload,
   MobilePushTokensResponse,
@@ -118,6 +120,16 @@ export function createApi(client: ApiClient) {
     /** `POST /api/v1/auth/dev-session` (`DEV_AUTH_ENABLED`, never in production). */
     devSession: (payload: DevSessionPayload) =>
       request<SessionResponse>('POST', '/api/v1/auth/dev-session', payload),
+
+    /**
+     * `POST /api/v1/auth/oauth/mobile-exchange`: trade the single-use code of
+     * a Google or Apple sign-in (`return_to=mobile`) for a session. `401`
+     * when the code is invalid, used or expired.
+     */
+    exchangeMobileOAuthCode: (code: string) =>
+      request<SessionResponse>('POST', '/api/v1/auth/oauth/mobile-exchange', {
+        code,
+      } satisfies MobileExchangePayload),
 
     // Devices --------------------------------------------------------------
 

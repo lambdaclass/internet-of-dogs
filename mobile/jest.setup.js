@@ -1,7 +1,86 @@
-/* global jest */
+/* global jest, globalThis */
 // Native safe-area insets are not available under Jest; use the library's mock
 // (fixed insets, children rendered immediately).
 jest.mock(
   'react-native-safe-area-context',
   () => require('react-native-safe-area-context/jest/mock').default,
 );
+
+// The Keychain / Keystore native module does not exist under Jest: an
+// in-memory store per service, with the library's result shapes.
+// `__resetMockKeychain()` empties it.
+jest.mock('react-native-keychain', () => {
+  const entries = new Map();
+  const serviceOf = options => (options && options.service) || 'default';
+  return {
+    __esModule: true,
+    ACCESSIBLE: {
+      WHEN_UNLOCKED: 'AccessibleWhenUnlocked',
+      AFTER_FIRST_UNLOCK: 'AccessibleAfterFirstUnlock',
+      WHEN_PASSCODE_SET_THIS_DEVICE_ONLY:
+        'AccessibleWhenPasscodeSetThisDeviceOnly',
+      WHEN_UNLOCKED_THIS_DEVICE_ONLY: 'AccessibleWhenUnlockedThisDeviceOnly',
+      AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY:
+        'AccessibleAfterFirstUnlockThisDeviceOnly',
+    },
+    setGenericPassword: jest.fn(async (username, password, options) => {
+      const service = serviceOf(options);
+      entries.set(service, { username, password, service, options });
+      return { service, storage: 'keychain' };
+    }),
+    getGenericPassword: jest.fn(async options => {
+      const entry = entries.get(serviceOf(options));
+      return entry
+        ? {
+            username: entry.username,
+            password: entry.password,
+            service: entry.service,
+            storage: 'keychain',
+          }
+        : false;
+    }),
+    resetGenericPassword: jest.fn(async options =>
+      entries.delete(serviceOf(options)),
+    ),
+    __resetMockKeychain: () => entries.clear(),
+  };
+});
+
+// The system-browser sign-in (ASWebAuthenticationSession / Custom Tabs):
+// available, and closed by the user unless a test scripts `openAuth`.
+jest.mock('react-native-inappbrowser-reborn', () => {
+  const InAppBrowser = {
+    isAvailable: jest.fn(() => Promise.resolve(true)),
+    openAuth: jest.fn(() => Promise.resolve({ type: 'cancel' })),
+    closeAuth: jest.fn(),
+    open: jest.fn(() => Promise.resolve({ type: 'cancel' })),
+    close: jest.fn(),
+    warmup: jest.fn(() => Promise.resolve(true)),
+    mayLaunchUrl: jest.fn(),
+  };
+  return { __esModule: true, default: InAppBrowser, InAppBrowser };
+});
+
+// WebSockets are always injected (`LiveSocketClient`'s `createSocket`) in
+// tests; a test that forgets to fails loudly instead of touching the network.
+globalThis.WebSocket = jest.fn(() => {
+  throw new Error('Tests must inject a fake WebSocket (createSocket)');
+});
+
+// TanStack Query delivers cache changes to components from a `setTimeout`
+// batch, outside any `act()`: when a reply lands after a test's last await,
+// React warns that the update was not wrapped in act. Deliver them inside a
+// synchronous `act` (React 19) whenever the act environment is on, so they
+// commit immediately like any other test-driven update. (While RNTL's
+// `waitFor` polls, the environment is off and no warning applies.)
+{
+  const { act } = require('react');
+  const { notifyManager } = require('@tanstack/react-query');
+  notifyManager.setNotifyFunction(notify => {
+    if (globalThis.IS_REACT_ACT_ENVIRONMENT) {
+      act(notify);
+    } else {
+      notify();
+    }
+  });
+}

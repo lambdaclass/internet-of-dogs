@@ -36,12 +36,13 @@ defmodule InternetOfDogs.OAuth.PkceTest do
     refute Pkce.hash_state(state) == Pkce.hash_state(state <> "x")
   end
 
-  test "return_to accepts only / and /admin, defaulting to /" do
+  test "return_to accepts only /, /admin and mobile, defaulting to /" do
     assert Pkce.validate_return_to(nil) == {:ok, "/"}
     assert Pkce.validate_return_to("") == {:ok, "/"}
     assert Pkce.validate_return_to("/") == {:ok, "/"}
     assert Pkce.validate_return_to("/admin") == {:ok, "/admin"}
-    assert Pkce.return_to_values() == ["/", "/admin"]
+    assert Pkce.validate_return_to("mobile") == {:ok, "mobile"}
+    assert Pkce.return_to_values() == ["/", "/admin", "mobile"]
   end
 
   test "return_to refuses everything that could redirect elsewhere" do
@@ -61,7 +62,18 @@ defmodule InternetOfDogs.OAuth.PkceTest do
           "/ ",
           "admin",
           "%2F",
-          "/ADMIN"
+          "/ADMIN",
+          # Only the exact marker selects the mobile handoff; never a URL.
+          "MOBILE",
+          "Mobile",
+          "mobile/",
+          " mobile",
+          "mobile ",
+          "/mobile",
+          "mobile?x=1",
+          "internetofdogs://auth/callback",
+          "internetofdogs:",
+          "evilapp://auth/callback"
         ] do
       assert Pkce.validate_return_to(value) == :error, inspect(value)
     end

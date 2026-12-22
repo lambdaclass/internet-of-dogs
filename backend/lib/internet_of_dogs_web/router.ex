@@ -114,6 +114,12 @@ defmodule InternetOfDogsWeb.Router do
   match :*, "/api/v1/auth/oauth/apple/callback", OAuthController, :method_not_allowed,
     assigns: %{allow: "POST"}
 
+  # The mobile app trades the code of a `return_to=mobile` sign-in for a session.
+  post "/api/v1/auth/oauth/mobile-exchange", OAuthController, :mobile_exchange
+
+  match :*, "/api/v1/auth/oauth/mobile-exchange", OAuthController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
   # Community map.
   get "/api/v1/community/pets", CommunityController, :index
 

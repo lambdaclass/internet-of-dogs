@@ -1,0 +1,529 @@
+import { QueryClient } from '@tanstack/react-query';
+
+import { queryKeys } from '../src/api/queryKeys';
+import { applyWsEvent, syncQueryCache } from '../src/api/wsCacheSync';
+import type { WsEvent } from '../src/api/ws';
+import type {
+  Alert,
+  AlertsResponse,
+  CircleSafeZone,
+  CommunityPet,
+  CommunityPetsResponse,
+  Device,
+  DeviceConfig,
+  DevicesResponse,
+  SafeZonesResponse,
+  TelemetryPoint,
+} from '../src/domain/types';
+
+const A = '3f2b8f6e-1c1a-4c3e-9a7e-0c9b1f2d4e5a';
+const B = '7a1c2d3e-4f50-4617-8293-a4b5c6d7e8f9';
+
+function config(deviceId: string, version = 1): DeviceConfig {
+  return {
+    device_id: deviceId,
+    config_version: version,
+    tracking_mode: 'normal',
+    normal_interval_s: 300,
+    live_interval_s: 10,
+    eco_interval_s: 1800,
+    stationary_max_interval_s: 3600,
+    stationary_radius_m: 25,
+    gnss_timeout_warm_s: 75,
+    gnss_timeout_cold_s: 90,
+    max_batches_per_wake: 4,
+  };
+}
+
+function device(id: string, name: string, extra: Partial<Device> = {}): Device {
+  return {
+    id,
+    name,
+    hardware_id: `hw-${name.toLowerCase()}`,
+    created_at: '2026-12-01T10:00:00Z',
+    has_token: true,
+    battery_tier: 'normal',
+    config: config(id),
+    map_visibility: 'lost_only',
+    approximate_location: true,
+    is_lost: false,
+    lost_since: null,
+    lost_expires_at: null,
+    ...extra,
+  };
+}
+
+function point(
+  deviceId: string,
+  recordedAt: string,
+  lat = -34.6,
+): TelemetryPoint {
+  return {
+    device_id: deviceId,
+    recorded_at: recordedAt,
+    received_at: recordedAt,
+    latitude: lat,
+    longitude: -58.38,
+    altitude_m: null,
+    accuracy_m: 8,
+    speed_mps: null,
+    battery_pct: 80,
+    signal_rssi: null,
+  };
+}
+
+function alert(
+  id: string,
+  recordedAt: string,
+  extra: Partial<Alert> = {},
+): Alert {
+  return {
+    id,
+    device_id: A,
+    safe_zone_id: null,
+    alert_type: 'exited_safe_zone',
+    message: 'Luna left Home',
+    latitude: -34.6,
+    longitude: -58.38,
+    recorded_at: recordedAt,
+    created_at: recordedAt,
+    acknowledged_at: null,
+    ...extra,
+  };
+}
+
+function zone(id: string, name: string): CircleSafeZone {
+  return {
+    id,
+    device_id: A,
+    name,
+    active: true,
+    created_at: '2026-12-01T10:00:00Z',
+    shape: 'circle',
+    center_lat: -34.6,
+    center_lng: -58.38,
+    radius_m: 100,
+  };
+}
+
+function pet(id: string, name: string): CommunityPet {
+  return {
+    pet_id: id,
+    name,
+    owner_handle: null,
+    status: 'lost',
+    is_lost: true,
+    latitude: -34.6,
+    longitude: -58.38,
+    is_approximate: false,
+    approximate_radius_m: null,
+    recorded_at: '2026-12-22T10:00:00Z',
+  };
+}
+
+function telemetry(p: TelemetryPoint, alerts_triggered: Alert[] = []): WsEvent {
+  return {
+    type: 'telemetry',
+    telemetry: p,
+    geofence_status: [],
+    alerts_triggered,
+  };
+}
+
+let queryClient: QueryClient;
+
+beforeEach(() => {
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { gcTime: Infinity, retry: false } },
+  });
+});
+
+afterEach(() => {
+  queryClient.clear();
+});
+
+const devices = () =>
+  queryClient.getQueryData<DevicesResponse>(queryKeys.devices)?.devices;
+
+describe('devices', () => {
+  it('device_created prepends (newest first) and caches the device', () => {
+    queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
+      devices: [device(A, 'Luna')],
+    });
+
+    applyWsEvent(queryClient, {
+      type: 'device_created',
+      device: device(B, 'Rex'),
+    });
+
+    expect(devices()?.map(d => d.name)).toEqual(['Rex', 'Luna']);
+    expect(queryClient.getQueryData(queryKeys.device(B))).toEqual(
+      device(B, 'Rex'),
+    );
+  });
+
+  it('a repeated device_created does not duplicate', () => {
+    queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
+      devices: [device(A, 'Luna')],
+    });
+    applyWsEvent(queryClient, {
+      type: 'device_created',
+      device: device(A, 'Luna'),
+    });
+    expect(devices()).toHaveLength(1);
+  });
+
+  it('device_updated replaces the device in place', () => {
+    queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
+      devices: [device(B, 'Rex'), device(A, 'Luna')],
+    });
+    const lost = device(A, 'Luna', {
+      is_lost: true,
+      lost_since: '2026-12-22T10:00:00Z',
+    });
+
+    applyWsEvent(queryClient, { type: 'device_updated', device: lost });
+
+    expect(devices()).toEqual([device(B, 'Rex'), lost]);
+  });
+
+  it('device_deleted removes it from the list and drops its queries', () => {
+    queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
+      devices: [device(B, 'Rex'), device(A, 'Luna')],
+    });
+    queryClient.setQueryData(
+      queryKeys.latestTelemetry(A),
+      point(A, '2026-12-22T10:00:00Z'),
+    );
+    queryClient.setQueryData(queryKeys.safeZones(A), { safe_zones: [] });
+    queryClient.setQueryData(queryKeys.latestTelemetry(B), null);
+
+    applyWsEvent(queryClient, { type: 'device_deleted', device_id: A });
+
+    expect(devices()?.map(d => d.id)).toEqual([B]);
+    expect(
+      queryClient.getQueryData(queryKeys.latestTelemetry(A)),
+    ).toBeUndefined();
+    expect(queryClient.getQueryData(queryKeys.safeZones(A))).toBeUndefined();
+    expect(queryClient.getQueryData(queryKeys.latestTelemetry(B))).toBeNull();
+    // The list itself survives.
+    expect(devices()).toBeDefined();
+  });
+
+  it('does not create the list when it was never loaded', () => {
+    applyWsEvent(queryClient, {
+      type: 'device_created',
+      device: device(A, 'Luna'),
+    });
+    expect(devices()).toBeUndefined();
+  });
+});
+
+describe('config_updated', () => {
+  it('updates the config cache and the config inside the device', () => {
+    queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
+      devices: [device(A, 'Luna'), device(B, 'Rex')],
+    });
+    queryClient.setQueryData(queryKeys.device(A), device(A, 'Luna'));
+    queryClient.setQueryData(queryKeys.deviceConfig(A), config(A, 1));
+    const live = { ...config(A, 2), tracking_mode: 'live' as const };
+
+    applyWsEvent(queryClient, { type: 'config_updated', config: live });
+
+    expect(queryClient.getQueryData(queryKeys.deviceConfig(A))).toEqual(live);
+    expect(devices()?.[0]?.config).toEqual(live);
+    expect(devices()?.[1]?.config).toEqual(config(B, 1));
+    expect(
+      queryClient.getQueryData<Device>(queryKeys.device(A))?.config,
+    ).toEqual(live);
+  });
+
+  it('never replaces a newer config with an older one', () => {
+    queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
+      devices: [device(A, 'Luna', { config: config(A, 5) })],
+    });
+    queryClient.setQueryData(queryKeys.deviceConfig(A), config(A, 5));
+
+    applyWsEvent(queryClient, { type: 'config_updated', config: config(A, 4) });
+
+    expect(
+      queryClient.getQueryData<DeviceConfig>(queryKeys.deviceConfig(A))
+        ?.config_version,
+    ).toBe(5);
+    expect(devices()?.[0]?.config.config_version).toBe(5);
+  });
+});
+
+describe('safe zones', () => {
+  beforeEach(() => {
+    queryClient.setQueryData<SafeZonesResponse>(queryKeys.safeZones(A), {
+      safe_zones: [zone('z1', 'Home')],
+    });
+  });
+
+  const zones = () =>
+    queryClient.getQueryData<SafeZonesResponse>(queryKeys.safeZones(A))
+      ?.safe_zones;
+
+  it('created appends (oldest first), updated replaces, deleted removes', () => {
+    applyWsEvent(queryClient, {
+      type: 'safe_zone_created',
+      safe_zone: zone('z2', 'Park'),
+    });
+    expect(zones()?.map(z => z.name)).toEqual(['Home', 'Park']);
+
+    applyWsEvent(queryClient, {
+      type: 'safe_zone_updated',
+      safe_zone: { ...zone('z1', 'Home'), active: false },
+    });
+    expect(zones()?.map(z => [z.name, z.active])).toEqual([
+      ['Home', false],
+      ['Park', true],
+    ]);
+
+    applyWsEvent(queryClient, {
+      type: 'safe_zone_deleted',
+      device_id: A,
+      safe_zone_id: 'z1',
+    });
+    expect(zones()?.map(z => z.id)).toEqual(['z2']);
+  });
+
+  it('leaves other devices alone', () => {
+    applyWsEvent(queryClient, {
+      type: 'safe_zone_created',
+      safe_zone: { ...zone('z9', 'Other'), device_id: B },
+    });
+    expect(zones()).toHaveLength(1);
+    expect(queryClient.getQueryData(queryKeys.safeZones(B))).toBeUndefined();
+  });
+});
+
+describe('telemetry', () => {
+  it('sets the latest fix, also when none was cached or there was none', () => {
+    applyWsEvent(queryClient, telemetry(point(A, '2026-12-22T10:00:00Z')));
+    expect(queryClient.getQueryData(queryKeys.latestTelemetry(A))).toEqual(
+      point(A, '2026-12-22T10:00:00Z'),
+    );
+
+    queryClient.setQueryData(queryKeys.latestTelemetry(B), null);
+    applyWsEvent(queryClient, telemetry(point(B, '2026-12-22T10:00:00Z')));
+    expect(queryClient.getQueryData(queryKeys.latestTelemetry(B))).toEqual(
+      point(B, '2026-12-22T10:00:00Z'),
+    );
+  });
+
+  it('a backfilled older point does not replace a newer fix', () => {
+    queryClient.setQueryData(
+      queryKeys.latestTelemetry(A),
+      point(A, '2026-12-22T10:05:00Z', 1),
+    );
+
+    applyWsEvent(queryClient, telemetry(point(A, '2026-12-22T10:00:00Z', 2)));
+    expect(
+      queryClient.getQueryData<TelemetryPoint>(queryKeys.latestTelemetry(A))
+        ?.latitude,
+    ).toBe(1);
+
+    applyWsEvent(queryClient, telemetry(point(A, '2026-12-22T10:06:00Z', 3)));
+    expect(
+      queryClient.getQueryData<TelemetryPoint>(queryKeys.latestTelemetry(A))
+        ?.latitude,
+    ).toBe(3);
+  });
+
+  it('marks history stale without refetching it', async () => {
+    const fetchHistory = jest.fn(async () => ({
+      device_id: A,
+      count: 0,
+      points: [],
+    }));
+    await queryClient.prefetchQuery({
+      queryKey: queryKeys.history(A, { limit: 500 }),
+      queryFn: fetchHistory,
+    });
+    expect(fetchHistory).toHaveBeenCalledTimes(1);
+
+    applyWsEvent(queryClient, telemetry(point(A, '2026-12-22T10:00:00Z')));
+
+    const state = queryClient.getQueryState(
+      queryKeys.history(A, { limit: 500 }),
+    );
+    expect(state?.isInvalidated).toBe(true);
+    expect(fetchHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it('adds triggered alerts to every alert list of the device, newest first', () => {
+    const old = alert('a1', '2026-12-22T09:00:00Z');
+    queryClient.setQueryData<AlertsResponse>(queryKeys.alerts(A), {
+      device_id: A,
+      alerts: [old],
+    });
+    queryClient.setQueryData<AlertsResponse>(queryKeys.alerts(A, 10), {
+      device_id: A,
+      alerts: [],
+    });
+    queryClient.setQueryData<AlertsResponse>(queryKeys.alerts(B), {
+      device_id: B,
+      alerts: [],
+    });
+    const fresh = alert('a2', '2026-12-22T10:00:00Z');
+
+    applyWsEvent(
+      queryClient,
+      telemetry(point(A, '2026-12-22T10:00:00Z'), [fresh]),
+    );
+
+    expect(
+      queryClient.getQueryData<AlertsResponse>(queryKeys.alerts(A))?.alerts,
+    ).toEqual([fresh, old]);
+    expect(
+      queryClient.getQueryData<AlertsResponse>(queryKeys.alerts(A, 10))?.alerts,
+    ).toEqual([fresh]);
+    expect(
+      queryClient.getQueryData<AlertsResponse>(queryKeys.alerts(B))?.alerts,
+    ).toEqual([]);
+
+    // A backfilled batch keeps the order by recorded_at.
+    const backfilled = alert('a3', '2026-12-22T09:30:00Z');
+    applyWsEvent(
+      queryClient,
+      telemetry(point(A, '2026-12-22T09:30:00Z'), [backfilled]),
+    );
+    expect(
+      queryClient
+        .getQueryData<AlertsResponse>(queryKeys.alerts(A))
+        ?.alerts.map(a => a.id),
+    ).toEqual(['a2', 'a3', 'a1']);
+  });
+
+  it('a battery alert refreshes the device list (battery_tier)', () => {
+    queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
+      devices: [device(A, 'Luna')],
+    });
+    queryClient.setQueryData(queryKeys.latestTelemetry(A), null);
+
+    applyWsEvent(queryClient, telemetry(point(A, '2026-12-22T10:00:00Z')));
+    expect(queryClient.getQueryState(queryKeys.devices)?.isInvalidated).toBe(
+      false,
+    );
+
+    applyWsEvent(
+      queryClient,
+      telemetry(point(A, '2026-12-22T10:01:00Z'), [
+        alert('b1', '2026-12-22T10:01:00Z', { alert_type: 'low_battery' }),
+      ]),
+    );
+    expect(queryClient.getQueryState(queryKeys.devices)?.isInvalidated).toBe(
+      true,
+    );
+    // Only the list, not every per-device query below it.
+    expect(
+      queryClient.getQueryState(queryKeys.latestTelemetry(A))?.isInvalidated,
+    ).toBe(false);
+  });
+});
+
+it('alert_acknowledged replaces the alert', () => {
+  const open = alert('a1', '2026-12-22T09:00:00Z');
+  queryClient.setQueryData<AlertsResponse>(queryKeys.alerts(A), {
+    device_id: A,
+    alerts: [open],
+  });
+  const acked = { ...open, acknowledged_at: '2026-12-22T09:05:00Z' };
+
+  applyWsEvent(queryClient, {
+    type: 'alert_acknowledged',
+    device_id: A,
+    alert: acked,
+  });
+
+  expect(
+    queryClient.getQueryData<AlertsResponse>(queryKeys.alerts(A))?.alerts,
+  ).toEqual([acked]);
+});
+
+describe('community', () => {
+  const key = [...queryKeys.community, { lost_only: true }];
+  const pets = () => queryClient.getQueryData<CommunityPetsResponse>(key)?.pets;
+
+  beforeEach(() => {
+    queryClient.setQueryData<CommunityPetsResponse>(key, {
+      pets: [pet('p1', 'Toby')],
+    });
+  });
+
+  it('updates a listed pet and removes a pet', () => {
+    applyWsEvent(queryClient, {
+      type: 'community_pet_updated',
+      pet: { ...pet('p1', 'Toby'), latitude: -34.7 },
+    });
+    expect(pets()?.[0]?.latitude).toBe(-34.7);
+    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(false);
+
+    applyWsEvent(queryClient, { type: 'community_pet_removed', pet_id: 'p1' });
+    expect(pets()).toEqual([]);
+  });
+
+  it('a pet not listed yet only marks the lists stale', () => {
+    applyWsEvent(queryClient, {
+      type: 'community_pet_updated',
+      pet: pet('p2', 'Kira'),
+    });
+    expect(pets()?.map(p => p.pet_id)).toEqual(['p1']);
+    expect(queryClient.getQueryState(key)?.isInvalidated).toBe(true);
+  });
+});
+
+it('connected invalidates device and community data (events may have been missed)', () => {
+  queryClient.setQueryData<DevicesResponse>(queryKeys.devices, { devices: [] });
+  queryClient.setQueryData(queryKeys.latestTelemetry(A), null);
+  queryClient.setQueryData(queryKeys.community, { pets: [] });
+  queryClient.setQueryData(queryKeys.providers, {
+    providers: [],
+    demo_mode: false,
+    dev_auth_enabled: false,
+  });
+
+  applyWsEvent(queryClient, { type: 'connected' });
+
+  expect(queryClient.getQueryState(queryKeys.devices)?.isInvalidated).toBe(
+    true,
+  );
+  expect(
+    queryClient.getQueryState(queryKeys.latestTelemetry(A))?.isInvalidated,
+  ).toBe(true);
+  expect(queryClient.getQueryState(queryKeys.community)?.isInvalidated).toBe(
+    true,
+  );
+  expect(queryClient.getQueryState(queryKeys.providers)?.isInvalidated).toBe(
+    false,
+  );
+});
+
+it('pong changes nothing', () => {
+  queryClient.setQueryData<DevicesResponse>(queryKeys.devices, { devices: [] });
+  applyWsEvent(queryClient, { type: 'pong' });
+  expect(queryClient.getQueryState(queryKeys.devices)?.isInvalidated).toBe(
+    false,
+  );
+});
+
+it('syncQueryCache applies every event of a socket until unsubscribed', () => {
+  let listener: ((event: WsEvent) => void) | undefined;
+  const unsubscribe = jest.fn();
+  const socket = {
+    subscribe: jest.fn((l: (event: WsEvent) => void) => {
+      listener = l;
+      return unsubscribe;
+    }),
+  };
+  queryClient.setQueryData<DevicesResponse>(queryKeys.devices, { devices: [] });
+
+  const stop = syncQueryCache(socket, queryClient);
+  listener?.({ type: 'device_created', device: device(A, 'Luna') });
+  expect(devices()).toHaveLength(1);
+
+  stop();
+  expect(unsubscribe).toHaveBeenCalled();
+});

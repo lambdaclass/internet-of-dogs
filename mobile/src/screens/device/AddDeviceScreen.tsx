@@ -75,6 +75,7 @@ export function AddDeviceScreen({ navigation }: Props) {
             placeholder="Luna"
             placeholderTextColor={colors.muted}
             style={inputStyle}
+            testID="collar-name-input"
             value={name}
           />
           <Text style={{ color: colors.text }}>Hardware ID</Text>
@@ -87,6 +88,7 @@ export function AddDeviceScreen({ navigation }: Props) {
             placeholder="collar-001"
             placeholderTextColor={colors.muted}
             style={inputStyle}
+            testID="hardware-id-input"
             value={hardwareId}
           />
           <Text style={[shared.small, { color: colors.muted }]}>
@@ -102,6 +104,7 @@ export function AddDeviceScreen({ navigation }: Props) {
             busy={create.isPending}
             disabled={incomplete}
             onPress={() => create.mutate()}
+            testID="add-collar"
           />
         </>
       )}

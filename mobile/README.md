@@ -7,7 +7,9 @@ and collar management (M2), it has the **M3 and M4** features except safe
 zones: the alerts inbox, the community map, lost reports and sharing
 controls, and push notifications, which still need their native library (see
 [Push notifications](#push-notifications)). Creating and editing safe zones
-is not in the app yet.
+is not in the app yet. **M5** adds [offline support](#offline), the
+[Maestro end-to-end flows](#end-to-end-tests-maestro) and the native
+configuration for the [stores](#store-release).
 
 | Path | What |
 | --- | --- |
@@ -17,12 +19,13 @@ is not in the app yet.
 | `src/domain/geo.ts` | Distances, map regions and the bounding boxes they cover, route statistics, and thinning a route before it is drawn |
 | `src/domain/alerts.ts`, `src/domain/community.ts` | Alert names and order; which community pets belong in a list |
 | `src/domain/limits.ts` | Backend validation bounds (config intervals, radii, TTLs, query limits) |
-| `src/api/client.ts` | `fetch` wrapper: Bearer token, `ApiError`, `401` hook, timeouts |
+| `src/api/client.ts` | `fetch` wrapper: Bearer token, `ApiError`, `401` and network failure hooks, timeouts |
 | `src/api/endpoints.ts` | Typed `/health` and `/api/v1/*` methods (`api.health()`, `api.createZone()`, ...) |
 | `src/api/oauth.ts` | Mobile OAuth start URL and `internetofdogs://auth/callback` parsing |
 | `src/api/sessionStorage.ts` | The `pts_...` session token, and the id of the registered push token, in the Keychain / Keystore (`react-native-keychain`) |
 | `src/api/pushNotifications.ts`, `src/api/expoPushAdapter.ts` | Push permission, Android channels, token registration and taps, behind a `PushAdapter`; the adapter for `expo-notifications` |
-| `src/api/ws.ts` | `LiveSocketClient`: `/api/v1/ws` with the Bearer token, backoff from 1 s to 30 s, heartbeat, reconnect on foreground |
+| `src/api/ws.ts` | `LiveSocketClient`: `/api/v1/ws` with the Bearer token, backoff from 1 s to 30 s, heartbeat, reconnect on foreground or once the network is back |
+| `src/api/connectivity.ts` | Whether the server can be reached (NetInfo and `GET /health`), for TanStack Query's `onlineManager` |
 | `src/api/wsCacheSync.ts`, `src/api/queryKeys.ts` | WebSocket events applied to the TanStack Query cache |
 | `src/api/queries.ts`, `src/hooks/` | Queries shared by several components, and the hooks that read them |
 | `src/state/authStore.ts` | Zustand session store: restore, sign-in (OAuth, demo, dev), sign-out, `401` handling |
@@ -31,10 +34,11 @@ is not in the app yet.
 | `src/services.tsx` | The app's singletons (API client, stores, socket) and their React context |
 | `src/navigation/` | `RootNavigator`: the Map, Alerts, Community and Settings tabs, with the collar screens stacked over them; `navigationRef`, for navigating from a tapped notification |
 | `src/screens/` | `auth/SignInScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `alerts/AlertsScreen`, `community/CommunityMapScreen`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
-| `src/components/` | Map markers and route line, pet card, lost report and sharing controls, one-time token |
+| `src/components/` | Map markers and route line, pet card, lost report and sharing controls, one-time token, `common/OfflineBanner` and `common/ErrorState` |
 | `src/ui/` | Theme (light/dark), `Button`, `SegmentedControl` |
 | `App.tsx` | Providers and the session gate (splash, sign-in or `RootNavigator`) |
-| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, WebSocket, AppState, browser, push notifications and token storage |
+| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, network, WebSocket, AppState, browser, push notifications and token storage |
+| `.maestro/` | End-to-end flows for a simulator or emulator |
 
 ### Sign-in with Google and Apple
 
@@ -106,6 +110,24 @@ session that expires cannot delete it, so that phone keeps getting the
 account's alerts until somebody signs in to the account and out again.
 Tapping a notification opens the pet on the map.
 
+### Offline
+
+- **Offline means that the server does not answer** `GET /health`, whatever
+  the phone thinks of its network: a backend on the local network works
+  without internet. The app looks when the network changes, when a request
+  gets no answer, when the live socket drops and when it returns to the
+  foreground; while offline it asks again every 10 s. It does not poll while
+  online, and NetInfo's own check, which asks a Google server, is turned off.
+- **Reading**: a banner over the signed-in app says that the data shown is the
+  last loaded. Queries pause, and a screen that has nothing to show says so
+  (`ErrorState`). Back online, they go on, stale data is fetched again and the
+  live socket reconnects at once.
+- **Changes** (acknowledging, reporting lost, deleting, ...) fail at once
+  instead of waiting for a connection, so nothing is sent when nobody expects
+  it any more.
+- The cache is in memory only: started without a connection, the app stays
+  signed in but has nothing to show until it is back online.
+
 ## Requirements
 
 Node.js 22.11 or newer. Running on a simulator also needs the usual React
@@ -161,3 +183,71 @@ npx tsc --noEmit   # strict TypeScript
 npm test           # Jest
 npm run lint       # ESLint
 ```
+
+## End-to-end tests (Maestro)
+
+The flows in `.maestro/` drive the real app on an iOS Simulator or Android
+Emulator against the demo backend. They need the
+[Maestro CLI](https://docs.maestro.dev) (and Java 17 or newer).
+
+| Flow | What |
+| --- | --- |
+| `sign_in_demo.yaml` | Signs in from a clean start with a demo account; the other flows begin with it |
+| `live_map_and_history.yaml` | Picks a pet, replays its route, changes speed and range |
+| `alerts_ack.yaml` | Waits for an alert of Valentina's Coco and acknowledges it |
+| `community_and_lost_mode.yaml` | Community map and its filter; reports Sofía's Luna lost, then found |
+
+1. Start the backend in demo mode, and keep the simulator of the
+   [community map demo](../backend/README.md#community-map-demo) running: it
+   creates the accounts and pets, and makes Coco leave its safe zone about
+   once a minute.
+
+   ```sh
+   cd backend
+   DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up --build -d --wait
+   python3 scripts/simulate_community.py
+   ```
+
+2. In `mobile/`, install the debug build (release builds refuse plain HTTP)
+   with Metro running: `npm start`, then `npm run android` or `npm run ios`.
+3. Run every flow, or one:
+
+   ```sh
+   maestro test .maestro                                                    # Android
+   maestro test -e APP_ID=org.reactjs.native.example.InternetOfDogs .maestro # iOS
+   maestro test .maestro/alerts_ack.yaml
+   ```
+
+`APP_ID` defaults to Android's `com.internetofdogs`. Every flow starts by
+clearing the app's data and, on iOS, the simulator's **whole** Keychain, so do
+not run them on your own phone. They find elements by `testID`;
+`__tests__/maestroFlows.test.js` fails when one they use no longer exists.
+
+## Store release
+
+The display name, permissions, push entitlement and Maps key are configured.
+What a release still needs:
+
+| | iOS | Android |
+| --- | --- | --- |
+| **App ID** | Still the template's `org.reactjs.native.example.InternetOfDogs`: set `PRODUCT_BUNDLE_IDENTIFIER` (Debug and Release) to an identifier registered in the Apple Developer account | `applicationId` is `com.internetofdogs`; it cannot change after the first upload |
+| **Signing** | A development team (paid membership: a free one cannot sign the push entitlement) and a distribution profile | `release` is signed with the public `debug.keystore`: create an upload key, keep it and its passwords out of the repository, and use Play App Signing |
+| **Push** | Turn on Push Notifications for the App ID and create an APNs key (`.p8`) | A Firebase project with this package name: `google-services.json` and an FCM v1 service account key |
+| **Maps** | Apple Maps, no key | A key for Maps SDK for Android, see below |
+| **Version** | `MARKETING_VERSION`, `CURRENT_PROJECT_VERSION` | `versionName`, `versionCode` (higher for every upload) |
+
+- **Server**: build with an `https://` `API_BASE_URL`: the default is only
+  reachable from a simulator, and release builds refuse plain HTTP.
+- **Google Maps key**: restrict it to *Android apps* with the package name and
+  the SHA-1 of every certificate that signs the app (debug, upload and, for
+  installs from Google Play, the Play App Signing one), and to the *Maps SDK
+  for Android* API. Gradle reads `GOOGLE_MAPS_API_KEY` from the environment or
+  from a Gradle property, for example in `~/.gradle/gradle.properties`.
+- **Push entitlement**: `InternetOfDogs.entitlements` says
+  `aps-environment: development`. Xcode replaces it with `production` when it
+  exports for TestFlight or the App Store. The APNs and FCM keys go to the EAS
+  project (see [Push notifications](#push-notifications)).
+- **Location**: the permissions are declared (iOS
+  `NSLocationWhenInUseUsageDescription`; Android coarse and fine), but the app
+  does not ask for the location yet. Until it does, consider leaving the
+  Android ones out of a release: both stores ask what they are for.

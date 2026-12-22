@@ -82,7 +82,7 @@ export function scriptedFetch(...replies: Reply[]) {
  * A `fetch` that answers by `"METHOD /path"` (query string ignored), for
  * screens whose requests run concurrently. A route with a list answers its
  * entries in order and then repeats the last one; an unknown route is
- * `404 {"error": "Not found"}`.
+ * `404 {"error": "Not found"}`. After `setOffline(true)` every request fails.
  */
 export function routedFetch(routes: Record<string, Reply | Reply[]> = {}) {
   const table = new Map<string, Reply[]>(
@@ -92,6 +92,7 @@ export function routedFetch(routes: Record<string, Reply | Reply[]> = {}) {
     ]),
   );
   const sent: SentRequest[] = [];
+  let offline = false;
 
   const fetchImpl = jest.fn<Promise<FetchResponse>, [string, FetchInit]>(
     async (url, init) => {
@@ -103,6 +104,9 @@ export function routedFetch(routes: Record<string, Reply | Reply[]> = {}) {
         json: init.body === undefined ? undefined : JSON.parse(init.body),
         signal: init.signal,
       });
+      if (offline) {
+        throw new TypeError('Network request failed');
+      }
       const path = url.replace(/^[a-z]+:\/\/[^/]+/i, '').split('?')[0];
       const queue = table.get(`${init.method} ${path}`);
       const next =
@@ -124,6 +128,9 @@ export function routedFetch(routes: Record<string, Reply | Reply[]> = {}) {
   return {
     fetchImpl: fetchImpl as FetchLike & typeof fetchImpl,
     sent,
+    setOffline(value: boolean) {
+      offline = value;
+    },
     /** Replace (or add) the answers of a route. */
     route(route: string, replies: Reply | Reply[]) {
       table.set(route, Array.isArray(replies) ? [...replies] : [replies]);

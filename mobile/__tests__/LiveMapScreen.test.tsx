@@ -2,12 +2,15 @@
 
 import React from 'react';
 import {
+  act,
   fireEvent,
   screen,
   userEvent,
   waitFor,
 } from '@testing-library/react-native';
+import { onlineManager } from '@tanstack/react-query';
 
+import { queryKeys } from '../src/api/queryKeys';
 import { syncQueryCache } from '../src/api/wsCacheSync';
 import type { Device, TelemetryPoint } from '../src/domain/types';
 import { RootNavigator } from '../src/navigation/RootNavigator';
@@ -305,4 +308,23 @@ it('says when the pets could not be loaded, and retries', async () => {
   fetch.route(DEVICES, reply(200, { devices: [LUNA_PET.device] }));
   await user.press(screen.getByRole('button', { name: 'Retry' }));
   expect(await screen.findByTestId(`marker-${LUNA}`)).toBeOnTheScreen();
+});
+
+it('offline, does not wait for a fix that cannot load', async () => {
+  const { services } = createTestServices();
+  const { queryClient } = services;
+  queryClient.setQueryData(queryKeys.devices, {
+    devices: [LUNA_PET.device, REX_PET.device],
+  });
+  queryClient.setQueryData(queryKeys.latestTelemetry(REX), REX_PET.point);
+  onlineManager.setOnline(false);
+  await renderWithServices(<RootNavigator />, services);
+
+  expect(screen.getByTestId(`pet-card-${LUNA}`)).toHaveTextContent(
+    /Last fix unavailable/,
+  );
+  expect(screen.getByTestId(`marker-${REX}`)).toBeOnTheScreen();
+  // The camera shows the pets there are.
+  expect(camera.animateToRegion).toHaveBeenCalledTimes(1);
+  await act(() => onlineManager.setOnline(true));
 });

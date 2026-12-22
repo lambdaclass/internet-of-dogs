@@ -20,11 +20,13 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ApiError, describeError } from '../../api/client';
 import { queryKeys } from '../../api/queryKeys';
 import { applyWsEvent } from '../../api/wsCacheSync';
+import { ErrorState } from '../../components/common/ErrorState';
 import { LostPetSection } from '../../components/device/LostPetSection';
 import { SharingSection } from '../../components/device/SharingSection';
 import { TokenReveal } from '../../components/device/TokenReveal';
 import { formatTrackingMode } from '../../domain/format';
 import type { BatteryTier, Device, TrackingMode } from '../../domain/types';
+import { useIsOnline } from '../../hooks/useConnectivity';
 import { useDevices } from '../../hooks/useDevices';
 import type { RootStackParamList } from '../../navigation/types';
 import { useServices } from '../../services';
@@ -48,6 +50,7 @@ export function DeviceDetailScreen({ navigation, route }: Props) {
   const queryClient = useQueryClient();
   const colors = usePalette();
   const insets = useSafeAreaInsets();
+  const online = useIsOnline();
   const devices = useDevices();
   const device = devices.data?.devices.find(({ id }) => id === deviceId);
 
@@ -99,13 +102,19 @@ export function DeviceDetailScreen({ navigation, route }: Props) {
     const loading = devices.isPending || remove.isPending || remove.isSuccess;
     return (
       <View style={[shared.screen, shared.content]}>
-        {loading ? (
+        {devices.data === undefined && (devices.isError || !online) ? (
+          <ErrorState
+            title="Could not load the collar"
+            reason={describeError(devices.error)}
+            retrying={devices.isFetching}
+            onRetry={devices.refetch}
+            testID="collar-error"
+          />
+        ) : loading ? (
           <ActivityIndicator accessibilityLabel="Loading the collar" />
         ) : (
           <Text accessibilityRole="alert" style={{ color: colors.error }}>
-            {devices.data === undefined
-              ? `Could not load the collar: ${describeError(devices.error)}`
-              : 'This collar no longer exists.'}
+            This collar no longer exists.
           </Text>
         )}
       </View>
@@ -123,6 +132,7 @@ export function DeviceDetailScreen({ navigation, route }: Props) {
       <Text
         accessibilityRole="header"
         style={[shared.title, { color: colors.text }]}
+        testID="collar-name"
       >
         {device.name}
       </Text>
@@ -157,6 +167,7 @@ export function DeviceDetailScreen({ navigation, route }: Props) {
         variant="danger"
         busy={remove.isPending}
         onPress={confirmDelete}
+        testID="delete-collar"
       />
     </ScrollView>
   );
@@ -203,6 +214,7 @@ function TrackingModeSection({ device }: { device: Device }) {
           }
         }}
         format={formatTrackingMode}
+        testID="tracking-mode"
         disabled={change.isPending}
       />
       <Text style={[shared.small, { color: colors.muted }]}>
@@ -267,6 +279,7 @@ function TokenSection({ device }: { device: Device }) {
         variant="secondary"
         busy={rotate.isPending}
         onPress={confirmRotate}
+        testID="rotate-token"
       />
     </>
   );

@@ -14,6 +14,8 @@
  *   the current session token, so the app can drop the session and return to
  *   sign-in (M1). A `401` to a request sent with a token that has since been
  *   replaced or cleared does not fire them.
+ * - Calls the `onNetworkFailure` handlers when no response arrived, so the
+ *   app can check whether it is offline (`./connectivity.ts`).
  */
 
 import { config } from '../config';
@@ -154,6 +156,8 @@ export interface ApiClient {
   getAuthToken(): string | null;
   /** Register a `401` handler; returns a function that unregisters it. */
   onUnauthorized(handler: UnauthorizedHandler): () => void;
+  /** Register a handler for requests without a response (network failure or timeout). */
+  onNetworkFailure(handler: () => void): () => void;
   /**
    * Send a request to `path` (which must start with `/`) and resolve with the
    * parsed JSON body, or `undefined` for an empty body (`204`).
@@ -212,6 +216,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
   const defaultTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   let authToken: string | null = null;
   const unauthorizedHandlers = new Set<UnauthorizedHandler>();
+  const networkFailureHandlers = new Set<() => void>();
 
   function notifyUnauthorized(event: UnauthorizedEvent): void {
     for (const handler of [...unauthorizedHandlers]) {
@@ -281,6 +286,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       const what = `${method} ${path}`;
       if (timedOut) {
         const message = `${what} timed out after ${timeoutMs} ms`;
+        networkFailureHandlers.forEach(handler => handler());
         throw fail('timeout', 0, message, { cause });
       }
       if (callerSignal?.aborted) {
@@ -288,6 +294,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       }
       const reason = cause instanceof Error ? cause.message : String(cause);
       const message = `Network request failed (${what}): ${reason}`;
+      networkFailureHandlers.forEach(handler => handler());
       throw fail('network', 0, message, { cause });
     } finally {
       clearTimeout(timer);
@@ -333,6 +340,12 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       unauthorizedHandlers.add(handler);
       return () => {
         unauthorizedHandlers.delete(handler);
+      };
+    },
+    onNetworkFailure: handler => {
+      networkFailureHandlers.add(handler);
+      return () => {
+        networkFailureHandlers.delete(handler);
       };
     },
     request,

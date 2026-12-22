@@ -17,16 +17,17 @@ import MapView, { PROVIDER_GOOGLE } from 'react-native-maps';
 import { useStore } from 'zustand';
 
 import { describeError } from '../../api/client';
+import { ErrorState } from '../../components/common/ErrorState';
 import { CommunityMarker } from '../../components/map/CommunityMarker';
 import { MapToggle } from '../../components/map/MapToggle';
 import { formatAgo } from '../../domain/format';
 import type { MapRegion } from '../../domain/geo';
 import type { CommunityPet, Device } from '../../domain/types';
 import { useCommunityPets } from '../../hooks/useCommunityPets';
+import { useIsOnline } from '../../hooks/useConnectivity';
 import { useDevices, useLatestFixes } from '../../hooks/useDevices';
 import { useNow } from '../../hooks/useNow';
 import { useServices } from '../../services';
-import { Button } from '../../ui/Button';
 import { usePalette } from '../../ui/theme';
 
 const CAMERA_MS = 500;
@@ -39,6 +40,7 @@ const NO_PETS: CommunityPet[] = [];
 export function CommunityMapScreen() {
   const colors = usePalette();
   const now = useNow();
+  const online = useIsOnline();
   const [lostOnly, setLostOnly] = useState(false);
 
   const home = useHomeRegion();
@@ -62,6 +64,8 @@ export function CommunityMapScreen() {
     pet => pet.is_lost || !lostOnly,
   );
   const lost = pets.filter(pet => pet.is_lost).length;
+  // Offline, the pets of the previous area stay on the map.
+  const loaded = query.data !== undefined && !query.isPlaceholderData;
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
@@ -97,18 +101,14 @@ export function CommunityMapScreen() {
         />
       </View>
       <View style={styles.panel}>
-        {query.isError ? (
-          <>
-            <Text accessibilityRole="alert" style={{ color: colors.error }}>
-              Could not load the community pets: {describeError(query.error)}
-            </Text>
-            <Button
-              label="Retry"
-              variant="secondary"
-              busy={query.isFetching}
-              onPress={() => query.refetch()}
-            />
-          </>
+        {query.isError || (!online && !loaded) ? (
+          <ErrorState
+            title="Could not load the community pets"
+            reason={describeError(query.error)}
+            retrying={query.isFetching}
+            onRetry={query.refetch}
+            testID="community-error"
+          />
         ) : query.data === undefined ? (
           <ActivityIndicator accessibilityLabel="Loading the community pets" />
         ) : (

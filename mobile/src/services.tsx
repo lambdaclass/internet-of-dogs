@@ -1,7 +1,8 @@
 /**
  * The app's long-lived services, created once and shared through React
  * context: the API client and endpoints, the query cache, the session and
- * map stores, push notifications and the live-updates socket. Tests build their own with fakes
+ * map stores, push notifications, the live-updates socket and whether the
+ * server can be reached. Tests build their own with fakes
  * (`createAppServices`) and pass them to `<App services={...} />`.
  */
 
@@ -11,6 +12,12 @@ import InAppBrowser from 'react-native-inappbrowser-reborn';
 import type { QueryClient } from '@tanstack/react-query';
 
 import { apiClient, type ApiClient } from './api/client';
+import {
+  createConnectivity,
+  netInfoAdapter,
+  type Connectivity,
+  type ConnectivityAdapter,
+} from './api/connectivity';
 import { createApi, type Api } from './api/endpoints';
 import {
   createPushNotifications,
@@ -40,6 +47,7 @@ export interface AppServices {
   mapStore: MapStore;
   push: PushNotifications;
   liveSocket: LiveSocketClient;
+  connectivity: Connectivity;
   /** The `AppState` that drives TanStack Query's focus manager. */
   appState: AppStateLike;
 }
@@ -51,6 +59,7 @@ export interface AppServiceOverrides {
   browser?: AuthBrowser;
   pushAdapter?: PushAdapter;
   liveSocket?: LiveSocketClient;
+  connectivityAdapter?: ConnectivityAdapter;
   appState?: AppServices['appState'];
 }
 
@@ -101,6 +110,8 @@ export function createAppServices(
     platform: Platform.OS === 'android' ? 'android' : 'ios',
     deviceLabel: deviceLabel(),
   });
+  const liveSocket = overrides.liveSocket ?? new LiveSocketClient();
+  const appState = overrides.appState ?? AppState;
   return {
     client,
     api,
@@ -114,8 +125,15 @@ export function createAppServices(
     }),
     mapStore: createMapStore(),
     push,
-    liveSocket: overrides.liveSocket ?? new LiveSocketClient(),
-    appState: overrides.appState ?? AppState,
+    liveSocket,
+    connectivity: createConnectivity({
+      adapter: overrides.connectivityAdapter ?? netInfoAdapter,
+      client,
+      api,
+      liveSocket,
+      appState,
+    }),
+    appState,
   };
 }
 

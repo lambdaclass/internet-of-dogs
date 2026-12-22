@@ -17,6 +17,7 @@ import { useStore } from 'zustand';
 
 import { describeError } from '../../api/client';
 import { HISTORY_POINT_LIMIT } from '../../api/queries';
+import { ErrorState } from '../../components/common/ErrorState';
 import {
   formatBattery,
   formatDateTime,
@@ -26,6 +27,7 @@ import {
 } from '../../domain/format';
 import { computeRouteStats } from '../../domain/geo';
 import type { TelemetryPoint, Uuid } from '../../domain/types';
+import { useIsOnline } from '../../hooks/useConnectivity';
 import { useHistoryRoute } from '../../hooks/useHistoryRoute';
 import { usePlayback } from '../../hooks/usePlayback';
 import { useServices } from '../../services';
@@ -58,6 +60,7 @@ export function HistoryPlaybackSheet({
 }) {
   const { mapStore } = useServices();
   const colors = usePalette();
+  const online = useIsOnline();
   const range = useStore(mapStore, state => state.historyRange);
   const route = useHistoryRoute(deviceId);
   const points = route.data?.points ?? NO_POINTS;
@@ -77,6 +80,7 @@ export function HistoryPlaybackSheet({
           label="Close"
           variant="secondary"
           onPress={() => mapStore.getState().exitHistory()}
+          testID="history-close"
         />
       </View>
       <SegmentedControl
@@ -85,21 +89,18 @@ export function HistoryPlaybackSheet({
         value={range}
         onChange={mapStore.getState().setHistoryRange}
         format={option => RANGE_LABELS[option]}
+        testID="history-range"
       />
-      {route.isPending ? (
+      {route.data === undefined && (route.isError || !online) ? (
+        <ErrorState
+          title="Could not load the route"
+          reason={describeError(route.error)}
+          retrying={route.isFetching}
+          onRetry={route.refetch}
+          testID="history-error"
+        />
+      ) : route.isPending ? (
         <ActivityIndicator accessibilityLabel="Loading the route" />
-      ) : route.data === undefined ? (
-        <>
-          <Text accessibilityRole="alert" style={{ color: colors.error }}>
-            Could not load the route: {describeError(route.error)}
-          </Text>
-          <Button
-            label="Retry"
-            variant="secondary"
-            busy={route.isFetching}
-            onPress={() => route.refetch()}
-          />
-        </>
       ) : points.length === 0 ? (
         <Text style={{ color: colors.muted }}>
           No fixes in this time range. Try a longer one.
@@ -167,6 +168,7 @@ function Playback({ points }: { points: readonly TelemetryPoint[] }) {
             variant="secondary"
             disabled={index === 0}
             onPress={() => seek(index - 1)}
+            testID="playback-previous"
           />
         </View>
         <View style={styles.grow}>
@@ -174,6 +176,7 @@ function Playback({ points }: { points: readonly TelemetryPoint[] }) {
             label={isPlaying ? 'Pause' : 'Play'}
             disabled={last === 0}
             onPress={togglePlay}
+            testID="playback-toggle"
           />
         </View>
         <View style={styles.grow}>
@@ -182,6 +185,7 @@ function Playback({ points }: { points: readonly TelemetryPoint[] }) {
             variant="secondary"
             disabled={index === last}
             onPress={() => seek(index + 1)}
+            testID="playback-next"
           />
         </View>
       </View>
@@ -191,6 +195,7 @@ function Playback({ points }: { points: readonly TelemetryPoint[] }) {
         value={speed}
         onChange={mapStore.getState().setPlaybackSpeed}
         format={formatPlaybackSpeed}
+        testID="playback-speed"
       />
     </>
   );

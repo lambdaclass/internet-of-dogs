@@ -3,7 +3,8 @@
  * session, shows the sign-in screen or the signed-in app (`RootNavigator`:
  * map, alerts, community, collars, settings), and keeps the live-updates
  * WebSocket connected while signed in, applying its events to the TanStack
- * Query cache, and this install registered for push notifications.
+ * Query cache, this install registered for push notifications, and requests
+ * paused while the server cannot be reached.
  *
  * @format
  */
@@ -23,6 +24,7 @@ import { useStore } from 'zustand';
 
 import { syncQueryCache } from './src/api/wsCacheSync';
 import { queryKeys } from './src/api/queryKeys';
+import { useConnectivity } from './src/hooks/useConnectivity';
 import { usePushNotifications } from './src/hooks/usePushNotifications';
 import { RootNavigator } from './src/navigation/RootNavigator';
 import { SignInScreen } from './src/screens/auth/SignInScreen';
@@ -107,6 +109,7 @@ function SessionGate() {
 
   useEffect(() => () => liveSocket.disconnect(), [liveSocket]);
 
+  useConnectivity();
   usePushNotifications();
 
   switch (status) {

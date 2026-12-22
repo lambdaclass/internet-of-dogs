@@ -67,6 +67,7 @@ export function SharingSection({ device }: { device: Device }) {
           }
         }}
         format={formatMapVisibility}
+        testID="visibility"
         disabled={change.isPending}
       />
       <View style={styles.row}>

@@ -297,6 +297,30 @@ describe('network failures', () => {
     expect(last().signal.aborted).toBe(true);
   });
 
+  it('tells the network failure handlers when no response arrived', async () => {
+    const { client } = setup(
+      new TypeError('Network request failed'),
+      hang,
+      reply(500, { error: 'Internal server error' }),
+      new TypeError('Network request failed'),
+    );
+    const handler = jest.fn();
+    const remove = client.onNetworkFailure(handler);
+
+    await rejection(client.request('GET', '/x'));
+    expect(handler).toHaveBeenCalledTimes(1);
+    await rejection(
+      client.request('GET', '/slow', undefined, { timeoutMs: 5 }),
+    );
+    expect(handler).toHaveBeenCalledTimes(2);
+    await rejection(client.request('GET', '/x'));
+    expect(handler).toHaveBeenCalledTimes(2);
+
+    remove();
+    await rejection(client.request('GET', '/x'));
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
   it('reports a caller abort as aborted, not as a network failure', async () => {
     const { client } = setup(hang);
     const controller = new AbortController();

@@ -6,6 +6,7 @@ import {
   userEvent,
   waitFor,
 } from '@testing-library/react-native';
+import { onlineManager } from '@tanstack/react-query';
 
 import type { FetchResponse } from '../src/api/client';
 import { syncQueryCache } from '../src/api/wsCacheSync';
@@ -283,6 +284,25 @@ it('says when the pets could not be loaded, and retries', async () => {
   fetch.route(PETS, pets(TOBY));
   await user.press(screen.getByRole('button', { name: 'Retry' }));
   expect(await screen.findByTestId('community-toby')).toBeOnTheScreen();
+});
+
+it('offline, says that another area has not loaded, until it does', async () => {
+  await start();
+  await moveMap(BUENOS_AIRES);
+  await screen.findByTestId('community-toby');
+  await act(() => onlineManager.setOnline(false));
+  // This area did load.
+  expect(screen.getByTestId('community-summary')).toBeOnTheScreen();
+
+  await moveMap({ ...BUENOS_AIRES, latitude: -34.7 });
+  expect(await screen.findByTestId('community-error')).toHaveTextContent(
+    /You are offline/,
+  );
+  expect(screen.queryByTestId('community-summary')).not.toBeOnTheScreen();
+  expect(screen.getByTestId('community-toby')).toBeOnTheScreen();
+
+  await act(() => onlineManager.setOnline(true));
+  expect(await screen.findByTestId('community-summary')).toBeOnTheScreen();
 });
 
 describe('the first view', () => {

@@ -24,7 +24,7 @@ export interface LatestFix {
 export interface LatestFixes {
   /** In the order of the devices. */
   fixes: LatestFix[];
-  /** Every device's fix has loaded (or failed to). */
+  /** Every device's fix has loaded, or failed to, or waits for a connection. */
   settled: boolean;
 }
 
@@ -32,11 +32,11 @@ export interface LatestFixes {
 const combineFixes = (
   results: UseQueryResult<TelemetryPoint | null>[],
 ): LatestFixes => ({
-  fixes: results.map(({ data, isError }) => ({
+  fixes: results.map(({ data, isError, isPaused }) => ({
     point: data,
-    failed: isError && data === undefined,
+    failed: (isError || isPaused) && data === undefined,
   })),
-  settled: results.every(result => !result.isPending),
+  settled: results.every(({ isPending, isPaused }) => !isPending || isPaused),
 });
 
 export function useLatestFixes(devices: readonly Device[]): LatestFixes {

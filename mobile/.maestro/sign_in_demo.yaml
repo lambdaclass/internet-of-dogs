@@ -1,0 +1,26 @@
+# Signs in from a clean start with a demo account and waits for its pets. The
+# other flows begin with it, some with another DEMO_EMAIL.
+appId: ${APP_ID || "com.internetofdogs"}
+---
+- launchApp:
+    clearState: true
+    # The session is in the iOS Keychain, which outlives the app's data.
+    clearKeychain: true
+# A debug build may first have to load its bundle from Metro.
+- extendedWaitUntil:
+    visible:
+      id: 'demo-account-.*'
+    timeout: 90000
+- scrollUntilVisible:
+    element:
+      id: 'demo-account-${DEMO_EMAIL || "sofia@demo.local"}'
+- tapOn:
+    id: 'demo-account-${DEMO_EMAIL || "sofia@demo.local"}'
+- extendedWaitUntil:
+    visible:
+      id: 'pet-card-.*'
+    timeout: 20000
+- assertVisible:
+    id: 'tab-map'
+- assertNotVisible:
+    id: 'offline-banner'

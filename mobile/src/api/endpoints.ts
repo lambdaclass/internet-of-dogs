@@ -94,9 +94,10 @@ export function createApi(client: ApiClient) {
     // Health -----------------------------------------------------------------
 
     /** `GET /health`. A `503` resolves with the `degraded` body instead of rejecting. */
-    health: () =>
+    health: (options: Pick<RequestOptions, 'timeoutMs'> = {}) =>
       request<HealthStatus>('GET', '/health', undefined, {
         acceptStatus: [503],
+        ...options,
       }),
 
     // Authentication -------------------------------------------------------

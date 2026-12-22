@@ -24,4 +24,6 @@ it('the app client uses the policy', () => {
   const client = createQueryClient();
   expect(client.getDefaultOptions().queries?.retry).toBe(shouldRetry);
   expect(client.getDefaultOptions().mutations?.retry).toBe(false);
+  // Offline they fail at once instead of being sent later.
+  expect(client.getDefaultOptions().mutations?.networkMode).toBe('always');
 });

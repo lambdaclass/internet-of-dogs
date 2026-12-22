@@ -12,6 +12,8 @@ export interface SegmentedControlProps<T extends string | number> {
   /** The text of an option; defaults to the option itself. */
   format?: (value: T) => string;
   disabled?: boolean;
+  /** Each option's is `<testID>-<option>`. */
+  testID?: string;
 }
 
 /** A row of mutually exclusive options. */
@@ -22,6 +24,7 @@ export function SegmentedControl<T extends string | number>({
   onChange,
   format = String,
   disabled = false,
+  testID,
 }: SegmentedControlProps<T>) {
   const colors = usePalette();
   return (
@@ -46,6 +49,7 @@ export function SegmentedControl<T extends string | number>({
               selected ? { backgroundColor: colors.accent } : null,
               { opacity: pressed || disabled ? 0.6 : 1 },
             ]}
+            testID={testID === undefined ? undefined : `${testID}-${option}`}
           >
             <Text
               style={[

@@ -51,16 +51,6 @@ text = "Con un reporte de mascota perdida, otros dueños ven una alerta y la ubi
 title = "Cuida la batería"
 text = "El collar duerme entre una actualización y otra, y se reporta menos seguido mientras tu perro descansa. Todavía no medimos la autonomía en hardware real, así que no damos una cifra."
 
-[extra.prototype]
-title = "En qué punto estamos"
-paragraphs = [
-  "Esto es un prototipo, no un producto que ya se pueda comprar. La aplicación funciona con collares simulados, y un collar armado con un kit de desarrollo ya hizo su primera caminata a batería, enviando su ubicación por la red celular.",
-  "El kit de desarrollo es demasiado voluminoso para el uso diario. Una unidad compacta y resistente a la intemperie está prevista para un hito de hardware posterior (H2), seguida de pruebas de campo.",
-  "Por ahora la aplicación funciona en el navegador y muestra alertas solo mientras está abierta. El collar también necesita un plan de datos móviles, de cualquier operador.",
-]
-image_alt = "Render conceptual de una caja negra, rectangular y de bordes redondeados, rotulada “LILYGO T-SIM7080G-S3, 18650 battery, PETG case”, con un puerto USB-C, una ventana cuadrada gris claro y ranuras para la correa."
-image_caption = "Render conceptual, no una fotografía: la caja de nuestro kit de desarrollo. Todavía no se imprimió, y no es el collar final."
-
 # El formulario de la lista de espera. Su destino es `waitlist_url`, en config.toml;
 # mientras esté vacío, al enviarlo se muestra `not_connected` y un enlace al repositorio.
 [extra.waitlist]

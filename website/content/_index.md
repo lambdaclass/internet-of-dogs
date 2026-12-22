@@ -49,16 +49,6 @@ text = "Report your dog lost, and other owners see an alert and the exact locati
 title = "Careful with the battery"
 text = "The collar sleeps between updates and checks in less often while your dog rests. We have not measured battery life on real hardware yet, so we do not quote a number."
 
-[extra.prototype]
-title = "Where we are today"
-paragraphs = [
-  "This is a prototype, not a product you can buy yet. The app works with simulated collars, and a collar built on a development kit has done its first walk on battery, sending its location over the mobile network.",
-  "The development kit is too bulky for everyday wear. A compact, weatherproof collar unit is planned for a later hardware milestone (H2), followed by field trials.",
-  "For now the app runs in the browser and shows alerts only while it is open. The collar also needs a mobile data plan, from a carrier of your choice.",
-]
-image_alt = "Concept render of a black, rounded rectangular enclosure labeled “LILYGO T-SIM7080G-S3, 18650 battery, PETG case”, with a USB-C port, a light-gray square window, and strap slots."
-image_caption = "Concept render, not a photograph: the case for our development kit. It has not been printed yet, and it is not the final collar."
-
 # The waitlist form. Where it submits is `waitlist_url` in config.toml; while that
 # is empty, submitting shows `not_connected` plus a link to the repository.
 [extra.waitlist]

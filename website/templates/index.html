@@ -64,20 +64,6 @@
         </li>
         {% endfor %}
       </ul>
-
-      <div class="prototype">
-        <div class="prototype__text">
-          <h3>{{ x.prototype.title }}</h3>
-          {% for p in x.prototype.paragraphs %}
-          <p>{{ p }}</p>
-          {% endfor %}
-        </div>
-        <figure class="prototype__figure">
-          <img src="{{ get_url(path="images/concept-render.jpg") }}" width="1792" height="1008"
-               alt="{{ x.prototype.image_alt }}" loading="lazy" decoding="async">
-          <figcaption><span class="fig-label">Fig. 2</span> {{ x.prototype.image_caption }}</figcaption>
-        </figure>
-      </div>
     </div>
   </div>
 </section>

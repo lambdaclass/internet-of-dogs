@@ -7,7 +7,12 @@ defmodule InternetOfDogs.DB.OAuth do
     (`create_transaction/1`, `consume_transaction/2`);
   - `owner_identities`: which provider subject signs in to which owner,
     and the account resolution of a verified id_token
-    (`resolve_or_create_owner/1`), which also starts the owner's session.
+    (`resolve_or_create_owner/1`), which also starts the owner's session
+    or, for a mobile sign-in, issues its single-use code;
+  - `oauth_mobile_codes` (migration `012_mobile_oauth_handoff`): the codes
+    that hand a finished sign-in over to the mobile app
+    (`create_mobile_code/1`, `consume_mobile_code/1`), which trades one for
+    a session (`exchange_mobile_code/2`).
 
   Every query is parameterised SQL. Accounts are matched by the provider's
   immutable subject first; an email only ever links a provider to an
@@ -35,9 +40,16 @@ defmodule InternetOfDogs.DB.OAuth do
   @type transaction :: %{nonce: String.t(), code_verifier: String.t(), return_to: String.t()}
 
   @typedoc """
+  What a finished sign-in grants: a session (the digest of its new token),
+  or, for the mobile app, a single-use code (its digest and lifetime in
+  seconds) to exchange for a session.
+  """
+  @type grant :: {:session, String.t()} | {:mobile_code, String.t(), pos_integer()}
+
+  @typedoc """
   A verified sign-in: the provider, its subject (`sub`), the normalised
   email and whether the provider verified it, the display name for a new
-  account, the `ADMIN_EMAILS` set and the digest of the new session token.
+  account, the `ADMIN_EMAILS` set and what the sign-in grants.
   """
   @type sign_in :: %{
           provider: provider(),
@@ -46,7 +58,14 @@ defmodule InternetOfDogs.DB.OAuth do
           email_verified: boolean(),
           display_name: String.t(),
           admin_emails: MapSet.t(String.t()),
-          session_token_hash: String.t()
+          grant: grant()
+        }
+
+  @typedoc "A mobile sign-in code to store: its digest, owner and lifetime in seconds."
+  @type new_mobile_code :: %{
+          code_hash: String.t(),
+          owner_id: String.t(),
+          ttl_seconds: pos_integer()
         }
 
   @typedoc """
@@ -132,8 +151,8 @@ defmodule InternetOfDogs.DB.OAuth do
   end
 
   @doc """
-  Resolve a verified sign-in to an owner and start a session for it, in one
-  transaction:
+  Resolve a verified sign-in to an owner and grant it what `sign_in.grant`
+  says (start a session, or issue a mobile code), in one transaction:
 
   1. a known `(provider, subject)` signs in to its owner (the identity's
      stored email is refreshed);
@@ -148,11 +167,16 @@ defmodule InternetOfDogs.DB.OAuth do
   def resolve_or_create_owner(sign_in) do
     DB.transaction(fn ->
       with {:ok, resolution} <- resolve(sign_in),
-           :ok <- Owners.start_session(resolution.owner.id, sign_in.session_token_hash) do
+           :ok <- grant(resolution.owner.id, sign_in.grant) do
         {:ok, resolution}
       end
     end)
   end
+
+  defp grant(owner_id, {:session, token_hash}), do: Owners.start_session(owner_id, token_hash)
+
+  defp grant(owner_id, {:mobile_code, code_hash, ttl_seconds}),
+    do: create_mobile_code(%{code_hash: code_hash, owner_id: owner_id, ttl_seconds: ttl_seconds})
 
   defp resolve(sign_in) do
     case find_by_identity(sign_in.provider, sign_in.subject) do
@@ -282,6 +306,73 @@ defmodule InternetOfDogs.DB.OAuth do
       {:error, _} = error ->
         error
     end
+  end
+
+  @doc """
+  Store a mobile sign-in code, after deleting the expired ones (so codes
+  that were never exchanged do not pile up). Expiry uses the database
+  clock, like `consume_mobile_code/1`.
+  """
+  @spec create_mobile_code(new_mobile_code()) :: :ok | {:error, DB.error()}
+  def create_mobile_code(code) do
+    insert = """
+    INSERT INTO oauth_mobile_codes (code_hash, owner_id, expires_at)
+         VALUES ($1, $2, NOW() + make_interval(secs => $3))\
+    """
+
+    params = [code.code_hash, DB.uuid_param(code.owner_id), code.ttl_seconds]
+
+    with {:ok, _} <- DB.query("DELETE FROM oauth_mobile_codes WHERE expires_at <= NOW()", []),
+         {:ok, _} <- DB.query(insert, params) do
+      :ok
+    end
+  end
+
+  @doc """
+  Take (delete) the unexpired mobile code with this digest and return its
+  owner's id. A code works once: a replayed, unknown or expired code is
+  `:invalid_code`.
+  """
+  @spec consume_mobile_code(String.t()) ::
+          {:ok, String.t()} | {:error, :invalid_code | DB.error()}
+  def consume_mobile_code(code_hash) do
+    sql = """
+    DELETE FROM oauth_mobile_codes
+         WHERE code_hash = $1 AND expires_at > NOW()
+         RETURNING owner_id::text\
+    """
+
+    case DB.one(DB.query(sql, [code_hash]), :invalid_code) do
+      {:ok, [owner_id]} -> {:ok, owner_id}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc """
+  Trade a mobile code for a session, in one transaction: consume the code
+  (`consume_mobile_code/1`) and start a session with this token digest for
+  its owner, whom it returns. When the session cannot be started, the code
+  is kept (the transaction rolls back), so the app can try again.
+  """
+  @spec exchange_mobile_code(String.t(), String.t()) ::
+          {:ok, Owner.t()} | {:error, :invalid_code | DB.error()}
+  def exchange_mobile_code(code_hash, session_token_hash) do
+    DB.transaction(fn ->
+      with {:ok, owner_id} <- consume_mobile_code(code_hash),
+           {:ok, owner} <- find_owner(owner_id),
+           :ok <- Owners.start_session(owner_id, session_token_hash) do
+        {:ok, owner}
+      end
+    end)
+  end
+
+  # The owner of a consumed code; the code's foreign key cascades on delete,
+  # so it exists unless it was deleted in between (then the code is invalid).
+  defp find_owner(owner_id) do
+    sql = "SELECT " <> Owners.qualified_columns("o") <> " FROM owners o WHERE o.id = $1"
+
+    with {:ok, row} <- DB.one(DB.query(sql, [DB.uuid_param(owner_id)]), :invalid_code),
+         do: {:ok, Owners.decode_row(row)}
   end
 
   @doc "The identities linked to an owner, oldest first."

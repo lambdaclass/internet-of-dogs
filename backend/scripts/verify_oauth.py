@@ -125,6 +125,20 @@ pass it as --public-base-url.
    reference the demo password or the password login and registration
    routes; the sign-in links the UI builds (return_to / and /admin) are
    accepted by /start.
+14. Mobile handoff (return_to=mobile). The Google callback (302) and the
+   Apple callback (303) redirect to internetofdogs://auth/callback?code=
+   with a single-use ptm_ code and set no pt_session cookie (pt_oauth_tx
+   is still required and cleared). POST /api/v1/auth/oauth/mobile-exchange
+   trades the code for {"owner", "session_token"} (no cookie, no-store),
+   accepted as a Bearer token by /api/v1/auth/me; the same identity
+   signed in on the web reaches the same owner. Replaying a code, a
+   well-formed unknown code, a malformed code and a session token used as
+   a code are 401; the code itself is no Bearer token. A cancelled,
+   unverified-email or replayed mobile sign-in redirects to
+   internetofdogs://auth/callback?auth_error=<code> without a code, and
+   creates no account (a mobile state is marked "mobile.", so even a
+   callback whose sign-in is gone reports to the app). The exchange answers 405 (allow: POST), 415 and 400
+   like the other JSON endpoints.
 
 Forced JWK Set refreshes are rate-limited (one per provider per 10 s), so
 leave about 10 s between runs against the same API. Every other account is
@@ -205,6 +219,10 @@ CALLBACK = {
 TX_TTL_S = 600
 CLIENT_SECRET_TTL_S = 300
 REFRESH_INTERVAL_S = 10
+MOBILE_EXCHANGE = "/api/v1/auth/oauth/mobile-exchange"
+MOBILE_CALLBACK = "internetofdogs://auth/callback"
+MOBILE_INVALID_CODE = "Invalid or expired sign-in code"
+MOBILE_CODE = re.compile(r"\Aptm_[0-9a-f]{64}\Z")
 TOKEN_CHARS = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")
 HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 SESSION_TOKEN = re.compile(r"\Apts_[0-9a-f]{64}\Z")
@@ -821,11 +839,18 @@ def check_routes(run):
     )
     ok("an unknown provider is 404")
 
-    for return_to in ["https://evil.example", "//evil.example", "/other", "/admin/../x"]:
+    for return_to in [
+        "https://evil.example",
+        "//evil.example",
+        "/other",
+        "/admin/../x",
+        "MOBILE",
+        "internetofdogs://auth/callback",
+    ]:
         path = "/api/v1/auth/oauth/google/start?return_to=" + urllib.parse.quote(return_to, safe="")
         response = run.api("GET", path)
         check(
-            response.status == 400 and response.json() == {"error": "return_to must be / or /admin"},
+            response.status == 400 and response.json() == {"error": "return_to must be /, /admin or mobile"},
             f"return_to={return_to}: expected 400, got {response.status} {response.body!r}",
         )
         check(response.header("Location") is None and not response.all("Set-Cookie"), f"return_to={return_to}")
@@ -1473,6 +1498,141 @@ def check_static_ui(run):
     ok("the UI's sign-in links (google/apple, return_to / and /admin) -> 302 to the provider")
 
 
+def exchange_mobile_code(run, code, content_type="application/json"):
+    """POST /api/v1/auth/oauth/mobile-exchange as the app does (no Origin)."""
+    body = code if content_type != "application/json" or code is None else json.dumps({"code": code})
+    return run.api("POST", MOBILE_EXCHANGE, {"Content-Type": content_type}, body)
+
+
+def expect_mobile_code(label, response, provider):
+    """The callback of a mobile sign-in: a redirect to the app with a code,
+    and no session cookie. Returns the code."""
+    status = 302 if provider == "google" else 303
+    location = response.header("Location") or ""
+    prefix = MOBILE_CALLBACK + "?code="
+    check(
+        response.status == status and location.startswith(prefix),
+        f"{label}: expected {status} to {prefix}..., got {response.status} to {location!r}",
+    )
+    check(response.header("Cache-Control") == "no-store", f"{label}: the callback must be no-store")
+    check(response.session_token() is None, f"{label}: a mobile sign-in must not set pt_session")
+    code = location[len(prefix):]
+    check(MOBILE_CODE.match(code), f"{label}: the code is not ptm_ + 64 hex digits: {code!r}")
+    return code
+
+
+def expect_mobile_error(label, response, provider, code):
+    status = 302 if provider == "google" else 303
+    expected = f"{MOBILE_CALLBACK}?auth_error={code}"
+    check(
+        response.status == status and response.header("Location") == expected,
+        f"{label}: expected {status} to {expected}, got {response.status} to {response.header('Location')}",
+    )
+    check(response.session_token() is None, f"{label}: a failed sign-in must not set pt_session")
+    check(response.header("Cache-Control") == "no-store", f"{label}: the callback must be no-store")
+
+
+def expect_exchanged(run, label, response, owner_id=None):
+    """200 {"owner", "session_token"}: no cookie, a Bearer token for /auth/me."""
+    check(response.status == 200, f"{label}: expected 200, got {response.status} {response.body[:200]!r}")
+    check(response.header("Cache-Control") == "no-store", f"{label}: must be no-store")
+    check(not response.all("Set-Cookie"), f"{label}: the exchange must not set cookies: {response.all('Set-Cookie')}")
+    payload = response.json()
+    check(list(payload) == ["owner", "session_token"], f"{label}: payload keys {list(payload)}")
+    owner = payload["owner"]
+    check(set(owner) == OWNER_KEYS, f"{label}: owner fields {sorted(owner)}")
+    token = payload["session_token"]
+    check(SESSION_TOKEN.match(token), f"{label}: session_token is not pts_ + 64 hex digits")
+    if owner_id is not None:
+        check(owner["id"] == owner_id, f"{label}: signed in to {owner}, expected {owner_id}")
+    check(run.me(token)["id"] == owner["id"], f"{label}: /auth/me with the Bearer token")
+    return token, owner
+
+
+def check_mobile_handoff(run):
+    step("14. Mobile handoff: return_to=mobile -> app callback code -> POST mobile-exchange")
+    email = run.email("mobile")
+    sub = run.sub("mobile")
+    identity = Identity(sub, email, True, {"name": "Mo Bile"})
+    response, started, _ = run.sign_in("google", identity, "mobile")
+    check(started["cookie"] is not None, "a mobile Google sign-in still sets pt_oauth_tx")
+    state = started["params"].get("state", "")
+    check(
+        state.startswith("mobile.") and TOKEN_CHARS.match(state[len("mobile."):]),
+        f"a mobile sign-in's state is mobile. + 256-bit base64url: {state!r}",
+    )
+    code = expect_mobile_code("Google mobile sign-in", response, "google")
+    cleared = response.cookies().get("pt_oauth_tx", "")
+    check("Max-Age=0" in cleared.split("; "), f"the mobile callback must clear pt_oauth_tx: {cleared!r}")
+    unused = run.api("GET", "/api/v1/auth/me", {"Authorization": "Bearer " + code})
+    check(unused.status == 401, f"a mobile code is not a Bearer token: {unused.status}")
+    ok("Google: 302 to internetofdogs://auth/callback?code=ptm_..., no pt_session, pt_oauth_tx cleared")
+
+    token, owner = expect_exchanged(run, "mobile exchange", exchange_mobile_code(run, code))
+    check(owner["email"] == email and owner["display_name"] == "Mo Bile", f"mobile owner: {owner}")
+    check(owner["role"] == "owner", f"mobile owner role: {owner}")
+    mobile_owner_id = owner["id"]
+    ok(f"POST {MOBILE_EXCHANGE} -> 200 owner + pts_ session_token (no cookie); new owner {mobile_owner_id}")
+
+    replay = exchange_mobile_code(run, code)
+    expect_refused("replayed mobile code", replay, 401, MOBILE_INVALID_CODE)
+    check(run.me(token)["id"] == mobile_owner_id, "the first exchange's session survives a replay")
+    ok("the code works once: replaying it -> 401, the session stays valid")
+
+    response, _, _ = run.sign_in("google", Identity(sub, email, True))
+    web = run.me(run.expect_signed_in("Google web sign-in of the mobile account", response, "google"))
+    check(web["id"] == mobile_owner_id, f"the web sign-in must reach the mobile owner: {web}")
+    ok("the same Google identity on the web -> the same owner")
+
+    apple_sub = "001234." + secrets.token_hex(16) + ".7777"
+    response, started, _ = run.sign_in("apple", Identity(apple_sub, email, "true"), "mobile")
+    apple_code = expect_mobile_code("Apple mobile sign-in", response, "apple")
+    expect_exchanged(run, "Apple mobile exchange", exchange_mobile_code(run, apple_code), mobile_owner_id)
+    ok("Apple (303, form_post) -> app callback code; verified email links to the same owner")
+
+    response, _, _ = run.sign_in("google", Identity(sub, email, True, error="access_denied"), "mobile")
+    expect_mobile_error("mobile cancelled", response, "google", "cancelled")
+    response, _, _ = run.sign_in("apple", Identity(apple_sub, None, "true", error="user_cancelled_authorize"), "mobile")
+    expect_mobile_error("Apple mobile cancelled", response, "apple", "cancelled")
+    unverified = run.email("mobile-unverified")
+    response, _, _ = run.sign_in("google", Identity(run.sub("mobile-unverified"), unverified, False), "mobile")
+    expect_mobile_error("mobile unverified", response, "google", "unverified_email")
+    check(owners_matching(run, unverified) == 0, f"an account was created for the unverified {unverified}")
+    started = run.start("google", "mobile")
+    returned = run.authorize(started, Identity(sub, email, True))
+    expect_mobile_code("mobile sign-in", run.callback("google", returned, started=started), "google")
+    expect_mobile_error("replayed mobile state", run.callback("google", returned, started=started), "google", "invalid_state")
+    forged = run.api("GET", CALLBACK["google"] + "?code=x&state=mobile." + secrets.token_urlsafe(32))
+    expect_mobile_error("unknown mobile state", forged, "google", "invalid_state")
+    ok("cancelled / unverified / replayed or unknown mobile sign-ins -> internetofdogs://auth/callback?auth_error=..., no code")
+
+    hex64 = secrets.token_hex(32)
+    for label, value in [
+        ("unknown code", "ptm_" + hex64),
+        ("uppercase code", "ptm_" + hex64.upper()),
+        ("session token as code", token),
+        ("short code", "ptm_" + hex64[:-1]),
+        ("empty code", ""),
+    ]:
+        expect_refused(label, exchange_mobile_code(run, value), 401, MOBILE_INVALID_CODE)
+    ok("unknown, malformed or session-token codes -> 401 Invalid or expired sign-in code")
+
+    expect_refused("exchange without code", run.api("POST", MOBILE_EXCHANGE, {"Content-Type": "application/json"}, "{}"),
+                   400, "Missing required field: code")
+    expect_refused("exchange with invalid JSON", exchange_mobile_code(run, "{", "application/json; charset=utf-8"),
+                   400, "Request body must be valid JSON")
+    expect_refused("exchange as a form", exchange_mobile_code(run, "code=x", "application/x-www-form-urlencoded"),
+                   415, "Unsupported media type")
+    for method in ("GET", "PUT", "DELETE"):
+        response = run.api(method, MOBILE_EXCHANGE)
+        check(
+            response.status == 405 and response.header("Allow") == "POST"
+            and response.header("Cache-Control") == "no-store",
+            f"{method} {MOBILE_EXCHANGE}: expected 405 allow POST no-store, got {response.status} {response.headers}",
+        )
+    ok(f"{MOBILE_EXCHANGE}: 400 missing code / invalid JSON, 415 non-JSON, 405 allow POST, all no-store")
+
+
 def scenarios(run):
     health = run.api("GET", "/health")
     check(health.status == 200, f"GET /health: {health.status}")
@@ -1494,6 +1654,7 @@ def scenarios(run):
     check_dev_session(run)
     check_demo_login(run)
     check_static_ui(run)
+    check_mobile_handoff(run)
     for name, provider in run.idp.providers.items():
         check(not provider.token_failures, f"{name} token endpoint failures: {provider.token_failures}")
     log("All Sign in with Google / Apple checks passed.")

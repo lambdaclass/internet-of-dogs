@@ -41,13 +41,11 @@ The mobile app provides functional parity with the web client (`backend/priv/sta
 ### 3.1 Authentication (`OAuthController`, `AuthController`, `Auth`)
 - **Bearer Tokens Supported:** `InternetOfDogsWeb.Auth` accepts `Authorization: Bearer pts_...` on all protected REST routes and skips browser CSRF `Origin` checks for Bearer-authenticated requests.
 - **Demo & Dev Auth Ready:** `POST /api/v1/auth/demo-login` and `POST /api/v1/auth/dev-session` return JSON with the session token for API clients.
-- **Gap for M1 (OAuth Mobile Callback):** Currently, `OAuthController` (`GET /api/v1/auth/oauth/:provider/start`) sets an `HttpOnly` cookie (`pt_session`) and redirects to `/` or `/admin`. For native mobile sign-in, M1 needs either:
-  - A mobile `return_to` / redirect flow (e.g. `internetofdogs://auth/callback`) or a one-time OAuth code exchange endpoint that returns the `pts_...` token in JSON, **or**
-  - Native Google/Apple ID-token verification endpoint (`POST /api/v1/auth/oauth/mobile`).
+- **OAuth mobile callback (closed in M1):** `GET /api/v1/auth/oauth/:provider/start?return_to=mobile` ends at `internetofdogs://auth/callback?code=ptm_...` (or `?auth_error=<code>`) without a cookie, and `POST /api/v1/auth/oauth/mobile-exchange` trades the single-use, 120-second code for `{"owner", "session_token"}` (migration `012`, details in [oauth-setup.md](oauth-setup.md#the-mobile-app)). Native ID-token verification was not needed.
 
 ### 3.2 Real-Time WebSockets (`LiveSocketController`)
 - `GET /api/v1/ws` (all owner devices + community events) and `GET /api/v1/devices/:id/ws` accept `Authorization: Bearer pts_...`.
-- Verify in M1 integration tests that `require_same_origin` permits native React Native WebSocket handshakes (which omit browser `Origin` headers).
+- `require_same_origin` permits native React Native WebSocket handshakes, which send no `Origin` header (checked in M1 against a running API: Bearer without `Origin` is `101` with a `connected` frame, no credentials `401`, a foreign `Origin` `403`).
 
 ### 3.3 Native Push Notifications (Landed in `#61`)
 - Migration `010_mobile_push_tokens.sql` and `PushController` provide:

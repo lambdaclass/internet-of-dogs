@@ -4,6 +4,7 @@ import type {
   CircleSafeZone,
   HealthStatus,
   MobilePushToken,
+  SessionResponse,
 } from '../src/domain/types';
 import { reply, scriptedFetch } from '../test-utils/fetch';
 
@@ -12,6 +13,7 @@ const DEVICE = '3f2b8f6e-1c1a-4c3e-9a7e-0c9b1f2d4e5a';
 const ZONE = '9d6a1c2e-7b44-4f0e-8a31-5e2f6c7d8b90';
 const ALERT = 'c4e1f2a3-b5d6-47e8-9f01-a2b3c4d5e6f7';
 const TOKEN_ID = '0e1d2c3b-4a59-4687-b7c6-d5e4f3a2b1c0';
+const MOBILE_CODE = `ptm_${'ab'.repeat(32)}`;
 
 function setup(...replies: Parameters<typeof scriptedFetch>) {
   const fetch = scriptedFetch(...replies);
@@ -68,6 +70,13 @@ const calls: Call[] = [
     'POST',
     '/api/v1/auth/dev-session',
     { email: 'dev@example.com', display_name: 'Dev' },
+  ],
+  [
+    'exchangeMobileOAuthCode',
+    api => api.exchangeMobileOAuthCode(MOBILE_CODE),
+    'POST',
+    '/api/v1/auth/oauth/mobile-exchange',
+    { code: MOBILE_CODE },
   ],
   ['listDevices', api => api.listDevices(), 'GET', '/api/v1/devices'],
   [
@@ -213,6 +222,18 @@ const calls: Call[] = [
     `/api/v1/push/mobile-tokens/${TOKEN_ID}`,
   ],
 ];
+
+// Endpoints whose bodies need their own tests (see below) instead of a table row.
+const testedSeparately = ['createZone', 'createMobileToken'];
+
+it('the table covers every endpoint', () => {
+  const { api } = setup();
+  const covered = new Set([
+    ...calls.map(([name]) => name.split(' ')[0]),
+    ...testedSeparately,
+  ]);
+  expect(Object.keys(api).filter(name => !covered.has(name))).toEqual([]);
+});
 
 describe.each(calls)('%s', (_name, invoke, method, path, body) => {
   it(`sends ${method} ${path}`, async () => {
@@ -441,6 +462,37 @@ describe('responses', () => {
     await expect(api.deleteDevice(DEVICE)).resolves.toBeUndefined();
     await expect(api.deleteZone(DEVICE, ZONE)).resolves.toBeUndefined();
     await expect(api.deleteMobileToken(TOKEN_ID)).resolves.toBeUndefined();
+  });
+
+  it('exchangeMobileOAuthCode resolves the session, rejects a used code with 401', async () => {
+    const session: SessionResponse = {
+      owner: {
+        id: '5c1d7a7e-2b9f-4d55-9f43-0f8c2a6d9e11',
+        email: 'ana@example.com',
+        display_name: 'Ana',
+        community_handle: null,
+        role: 'owner',
+        created_at: '2026-12-22T10:00:00.000Z',
+      },
+      session_token: `pts_${'0'.repeat(64)}`,
+    };
+    const { api, last } = setup(
+      reply(200, session),
+      reply(401, { error: 'Invalid or expired sign-in code' }),
+    );
+
+    await expect(api.exchangeMobileOAuthCode(MOBILE_CODE)).resolves.toEqual(
+      session,
+    );
+    // Sent without a session: the app is signed out while it exchanges.
+    expect(last().headers).not.toHaveProperty('Authorization');
+    await expect(
+      api.exchangeMobileOAuthCode(MOBILE_CODE),
+    ).rejects.toMatchObject({
+      kind: 'http',
+      status: 401,
+      message: 'Invalid or expired sign-in code',
+    });
   });
 
   it('latestTelemetry rejects with the backend 404 message when there is no fix', async () => {

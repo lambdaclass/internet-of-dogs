@@ -1,0 +1,129 @@
+/**
+ * App services wired to fakes: a scripted `fetch`, in-memory session
+ * storage, a scripted system browser, fake WebSockets and `AppState`.
+ */
+
+import { QueryClient } from '@tanstack/react-query';
+
+import { createApiClient } from '../src/api/client';
+import type { SessionStorage } from '../src/api/sessionStorage';
+import { LiveSocketClient } from '../src/api/ws';
+import type { Owner, SessionResponse } from '../src/domain/types';
+import { createAppServices } from '../src/services';
+import type { AuthBrowser, AuthBrowserResult } from '../src/state/authStore';
+import { shouldRetry } from '../src/state/queryClient';
+import { FakeAppState, fakeSockets } from './fakeWebSocket';
+import { routedFetch, type Reply } from './fetch';
+
+export const BASE_URL = 'http://10.0.2.2:8080';
+export const TOKEN = `pts_${'1a'.repeat(32)}`;
+export const OTHER_TOKEN = `pts_${'2b'.repeat(32)}`;
+export const MOBILE_CODE = `ptm_${'3c'.repeat(32)}`;
+
+export const OWNER: Owner = {
+  id: '5c1d7a7e-2b9f-4d55-9f43-0f8c2a6d9e11',
+  email: 'ana@example.com',
+  display_name: 'Ana',
+  community_handle: null,
+  role: 'owner',
+  created_at: '2026-12-22T10:00:00.000Z',
+};
+
+export function session(
+  token: string = TOKEN,
+  owner: Owner = OWNER,
+): SessionResponse {
+  return { owner, session_token: token };
+}
+
+export class MemoryStorage implements SessionStorage {
+  token: string | null;
+  saves: string[] = [];
+  clears = 0;
+  failSave = false;
+
+  constructor(token: string | null = null) {
+    this.token = token;
+  }
+
+  loadToken = jest.fn(async () => this.token);
+
+  saveToken = jest.fn(async (token: string) => {
+    if (this.failSave) {
+      throw new Error('Keychain unavailable');
+    }
+    this.saves.push(token);
+    this.token = token;
+  });
+
+  clearToken = jest.fn(async () => {
+    this.clears += 1;
+    this.token = null;
+  });
+}
+
+export function fakeBrowser(
+  ...results: (AuthBrowserResult | Error)[]
+): AuthBrowser & {
+  openAuth: jest.Mock<Promise<AuthBrowserResult>, [string, string]>;
+  isAvailable: jest.Mock<Promise<boolean>, []>;
+} {
+  const queue = [...results];
+  return {
+    isAvailable: jest.fn(async () => true),
+    openAuth: jest.fn(async (_url: string, _redirectUrl: string) => {
+      const next: AuthBrowserResult | Error = queue.shift() ?? {
+        type: 'cancel',
+      };
+      if (next instanceof Error) {
+        throw next;
+      }
+      return next;
+    }),
+  };
+}
+
+export interface TestServiceOptions {
+  /** `"METHOD /path"` -> answers (see `routedFetch`). */
+  routes?: Record<string, Reply | Reply[]>;
+  storedToken?: string | null;
+  browser?: AuthBrowser;
+}
+
+export function createTestServices(options: TestServiceOptions = {}) {
+  const fetch = routedFetch(options.routes);
+  const client = createApiClient({
+    baseUrl: BASE_URL,
+    fetchImpl: fetch.fetchImpl,
+  });
+  const storage = new MemoryStorage(options.storedToken ?? null);
+  const browser = options.browser ?? fakeBrowser();
+  const sockets = fakeSockets();
+  const appState = new FakeAppState();
+  const liveSocket = new LiveSocketClient({
+    url: 'ws://10.0.2.2:8080/api/v1/ws',
+    createSocket: sockets.createSocket,
+    appState,
+    heartbeatIntervalMs: 0,
+    random: () => 0,
+  });
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      // No retry delays in tests; the retry policy itself is unit-tested.
+      queries: {
+        retry: (count, error) => count < 1 && shouldRetry(count, error),
+        retryDelay: 0,
+        gcTime: Infinity,
+      },
+    },
+  });
+  const services = createAppServices({
+    client,
+    queryClient,
+    storage,
+    browser,
+    liveSocket,
+    appState,
+  });
+  return { services, fetch, storage, browser, sockets, appState };
+}

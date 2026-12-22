@@ -25,7 +25,8 @@ Both providers use the OpenID Connect authorization code flow with PKCE:
    which providers are configured and shows a **Continue with Google** or
    **Continue with Apple** button for each.
 2. The button opens `GET /api/v1/auth/oauth/<provider>/start?return_to=/`
-   (or `return_to=/admin`; any other value is `400`). The API stores a
+   (or `return_to=/admin`, or `return_to=mobile` from the mobile app, see
+   [The mobile app](#the-mobile-app); any other value is `400`). The API stores a
    single-use sign-in transaction for 10 minutes (the SHA-256 of a random
    `state`, a `nonce`, and the PKCE code verifier) and redirects (`302`) to
    the provider.
@@ -49,6 +50,37 @@ Both providers use the OpenID Connect authorization code flow with PKCE:
    API log.
 
 Every response of these routes is `cache-control: no-store`.
+
+### The mobile app
+
+The mobile app opens step 2 with `return_to=mobile` in the system browser
+(ASWebAuthenticationSession on iOS, a Custom Tab on Android). The provider
+settings are the same: Google and Apple still return to the API's callbacks
+above, so no app-specific redirect URI is registered with them. What differs
+is how the callback ends:
+
+- The `state` of a mobile sign-in starts with `mobile.`, so a callback whose
+  transaction is unknown (replayed, expired, forged) still reports back to
+  the app instead of the web page.
+- Success sets no cookie. In the same database transaction that signs in, the
+  API stores a single-use code (`ptm_` and 64 hex digits; only its SHA-256,
+  for 120 seconds) and redirects to
+  `internetofdogs://auth/callback?code=<code>` (`302`, or `303` for Apple).
+- A failure redirects to `internetofdogs://auth/callback?auth_error=<code>`
+  with the same codes as the web pages.
+- The app sends the code to `POST /api/v1/auth/oauth/mobile-exchange`
+  (`{"code": "ptm_..."}`). The API deletes the code and starts a session in
+  one transaction and answers `200 {"owner": ..., "session_token":
+  "pts_..."}`. A used, expired, unknown or malformed code is
+  `401 {"error": "Invalid or expired sign-in code"}`. The app keeps the token
+  in the Keychain (iOS) or Keystore (Android) and sends it as
+  `Authorization: Bearer`.
+
+On Android any app can declare the `internetofdogs` scheme, so a malicious
+app installed on the same phone could receive the redirect and race to
+exchange the code (it is single-use and lives 120 seconds). Binding the code
+to a verifier the app generates (PKCE between the app and the API) or
+switching to verified App Links would close that; neither is implemented yet.
 
 ### Accounts are created and linked automatically
 
@@ -531,7 +563,8 @@ docstring has the exact commands, and CI runs it on every pull request.
 | Log: `{:id_token, :expired}` or `:issued_in_future` | The server clock is off by more than a minute: enable NTP on the host. |
 | Log: `{:id_token, :unknown_kid}` or a `{:jwks, ...}` / `:jwks_unavailable` reason | The API could not get the provider's current signing keys. Check outbound HTTPS from the API container to `www.googleapis.com` / `appleid.apple.com`. After a key rotation the API refreshes the keys once, at most once every 10 seconds per provider; a sign-in within those 10 seconds of a failed refresh gets `provider_error`, so retry a little later. |
 | `404 {"error": "OAuth provider is not configured"}` from `/start` or a callback | That provider's variables are not set (or the API was not restarted). Check `GET /api/v1/auth/providers`. |
-| `400 {"error": "return_to must be / or /admin"}` | `/start` only returns to the dashboard or the admin console. |
+| `400 {"error": "return_to must be /, /admin or mobile"}` | `/start` only returns to the dashboard, the admin console, or the mobile app. |
+| The mobile app says "Invalid or expired sign-in code" (`401` from `mobile-exchange`) | The code was already exchanged or is older than 120 seconds: start the sign-in again. |
 | Signed in, but the page shows the sign-in screen again | The browser did not keep the `pt_session` cookie: `COOKIE_SECURE=true` on a plain-HTTP origin (use HTTPS, or `COOKIE_SECURE=false` for local HTTP), or the page is opened on another host than `PUBLIC_BASE_URL`. |
 | `403 {"error": "Cross-origin request rejected"}` on every change behind a proxy or tunnel | The proxy rewrites the `Host` header. Forward the original `Host` (nginx: `proxy_set_header Host $host;`). |
 | The API exits with `Invalid configuration: At least one OAuth provider (Google or Apple) must be configured when APP_ENV=production` | Configure Google, Apple, or both. Production has no other sign-in. |

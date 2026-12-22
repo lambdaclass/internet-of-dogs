@@ -11,9 +11,13 @@
     "test": "jest"
   },
   "dependencies": {
+    "@tanstack/react-query": "^5.108.9",
     "react": "19.3.0",
     "react-native": "0.89.1",
-    "react-native-safe-area-context": "^5.5.2"
+    "react-native-inappbrowser-reborn": "^3.7.1",
+    "react-native-keychain": "^11.0.0",
+    "react-native-safe-area-context": "^5.5.2",
+    "zustand": "^5.1.1"
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",

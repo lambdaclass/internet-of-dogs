@@ -19,7 +19,7 @@ defmodule InternetOfDogs.OAuth.Pkce do
   """
 
   @random_bytes 32
-  @return_to_values ["/", "/admin"]
+  @return_to_values ["/", "/admin", "mobile"]
 
   @doc "A fresh `state`: 32 random bytes, unpadded base64url."
   @spec generate_state() :: String.t()
@@ -43,10 +43,13 @@ defmodule InternetOfDogs.OAuth.Pkce do
     do: Base.url_encode64(:crypto.hash(:sha256, verifier), padding: false)
 
   @doc """
-  The pages a sign-in may return to: only `/` (the dashboard) and `/admin`
-  (the admin console). Anything else, absolute or protocol-relative URLs
-  included, is refused, so the callback can never become an open redirect.
-  A missing or empty value means `/`.
+  Where a sign-in may return to: only `/` (the dashboard), `/admin` (the
+  admin console) and `mobile` (the mobile app, which gets a single-use
+  code on `internetofdogs://auth/callback` instead of a session cookie:
+  `InternetOfDogs.OAuth.MobileCode`). Anything else, absolute or
+  protocol-relative URLs and other app schemes included, is refused, so the
+  callback can never become an open redirect. A missing or empty value
+  means `/`.
   """
   @spec validate_return_to(String.t() | nil) :: {:ok, String.t()} | :error
   def validate_return_to(nil), do: {:ok, "/"}

@@ -105,14 +105,37 @@ export interface DevSessionPayload {
 }
 
 /**
- * The body of a successful demo login or development session
- * (`AuthController.session_response/4`). `session_token` is the `pts_...`
- * Bearer token; it also arrives as the `pt_session` cookie for browsers.
+ * The body of a successful demo login, development session or mobile code
+ * exchange (`AuthController.session_response/4`,
+ * `OAuthController.mobile_exchange/2`). `session_token` is the `pts_...`
+ * Bearer token; demo and development sign-ins also set it as the
+ * `pt_session` cookie for browsers (the mobile exchange sets no cookie).
  */
 export interface SessionResponse {
   owner: Owner;
   session_token: string;
 }
+
+/**
+ * `POST /api/v1/auth/oauth/mobile-exchange`: the single-use `ptm_...` code
+ * that a sign-in started with `return_to=mobile` hands to the app on
+ * `internetofdogs://auth/callback?code=...` (`OAuth.MobileCode`). It works
+ * once, for 2 minutes; anything else is `401`.
+ */
+export interface MobileExchangePayload {
+  code: string;
+}
+
+/**
+ * Why a Google or Apple sign-in failed, as the callback reports it
+ * (`?auth_error=<code>`, `OAuth.error_code/1`, `OAuth.provider_error_code/1`).
+ */
+export type AuthErrorCode =
+  | 'cancelled'
+  | 'invalid_state'
+  | 'unverified_email'
+  | 'provider_error'
+  | 'account_conflict';
 
 // Devices --------------------------------------------------------------------
 

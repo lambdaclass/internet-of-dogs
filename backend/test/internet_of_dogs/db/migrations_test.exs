@@ -299,7 +299,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "008_admin_roles_and_audit",
              "009_oauth_identities",
              "010_mobile_push_tokens",
-             "011_raise_gnss_timeout_warm_default"
+             "011_raise_gnss_timeout_warm_default",
+             "012_mobile_oauth_handoff"
            ]
 
     for migration <- loaded do
@@ -325,7 +326,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       admin,
       oauth,
       mobile_push,
-      warm_timeout
+      warm_timeout,
+      mobile_oauth
     ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
@@ -672,10 +674,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       assert create_tx =~ fragment, fragment
     end
 
-    # The return_to values the API accepts are exactly the ones the table allows.
-    for return_to <- InternetOfDogs.OAuth.Pkce.return_to_values() do
-      assert create_tx =~ "'" <> return_to <> "'"
-    end
+    # 009 allowed the web pages only; 012 (below) adds the mobile handoff.
+    assert create_tx =~ "CHECK (return_to IN ('/', '/admin'))"
 
     assert tx_index ==
              "CREATE INDEX IF NOT EXISTS idx_oauth_transactions_expires_at\n    ON oauth_transactions (expires_at)"
@@ -745,11 +745,48 @@ defmodule InternetOfDogs.DB.MigrationsTest do
     [set_default] = warm_timeout.statements
     assert set_default =~ "SET DEFAULT #{defaults.gnss_timeout_warm_s}"
     assert defaults.gnss_timeout_warm_s <= defaults.gnss_timeout_cold_s
+
+    # 012 swaps the return_to check of 009 for one that also allows the
+    # mobile handoff, then adds the mobile sign-in codes and their expiry
+    # index.
+    assert [drop_return_to, add_return_to, create_codes, codes_index] =
+             mobile_oauth.statements
+
+    assert drop_return_to ==
+             "ALTER TABLE oauth_transactions DROP CONSTRAINT IF EXISTS oauth_transactions_return_to_check"
+
+    assert add_return_to ==
+             "ALTER TABLE oauth_transactions ADD CONSTRAINT oauth_transactions_return_to_check\n" <>
+               "    CHECK (return_to IN ('/', '/admin', 'mobile'))"
+
+    # The return_to values the API accepts are exactly the ones the table allows.
+    allowed = Regex.scan(~r/'([^']*)'/, add_return_to, capture: :all_but_first)
+    assert List.flatten(allowed) == InternetOfDogs.OAuth.Pkce.return_to_values()
+
+    assert InternetOfDogs.OAuth.MobileCode.return_to() in InternetOfDogs.OAuth.Pkce.return_to_values()
+
+    assert String.starts_with?(create_codes, "CREATE TABLE IF NOT EXISTS oauth_mobile_codes (")
+
+    for fragment <- [
+          "code_hash  TEXT PRIMARY KEY CHECK (code_hash ~ '^[0-9a-f]{64}$')",
+          "owner_id   UUID NOT NULL REFERENCES owners (id) ON DELETE CASCADE",
+          "expires_at TIMESTAMPTZ NOT NULL",
+          "created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()"
+        ] do
+      assert create_codes =~ fragment, fragment
+    end
+
+    # The stored digest of a code satisfies the table's check.
+    code_hash = InternetOfDogs.OAuth.MobileCode.hash(InternetOfDogs.OAuth.MobileCode.generate())
+    assert Regex.match?(~r/\A[0-9a-f]{64}\z/, code_hash)
+
+    assert codes_index ==
+             "CREATE INDEX IF NOT EXISTS idx_oauth_mobile_codes_expires_at\n    ON oauth_mobile_codes (expires_at)"
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
-    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1]
+    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4]
   end
 
   test "load/1 of a missing directory" do

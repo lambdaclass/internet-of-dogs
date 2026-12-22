@@ -4,7 +4,7 @@ Phase 1 hardware research, component trade-offs, power budgets, and prototyping 
 
 > **Status:** working research document. No final hardware selection has been locked in yet; figures below are datasheet typicals and first-order estimates to guide Phase 1 decisions and Phase 2 dev-kit benchmarks.
 
-For how these targets compare with commercial trackers (Tractive, Fi, PitPat, Garmin, AirTag) on weight, battery, cost, and lock-in, see [COMPARISONS.md](COMPARISONS.md). For the full phase-by-phase wake-cycle energy model, battery-sizing matrix, peak-current/brownout analysis, and monthly cellular data estimate across the dev kit and rev 1 candidates, see [power-budget.md](power-budget.md).
+For how these targets compare with commercial trackers (Tractive, Fi, PitPat, Garmin, AirTag) on weight, battery, cost, and lock-in, see [COMPARISONS.md](COMPARISONS.md). For the full phase-by-phase wake-cycle energy model, battery-sizing matrix, peak-current/brownout analysis, and monthly cellular data estimate across the dev kit and rev 1 candidates, see [power-budget.md](power-budget.md). For how BLE, Wi-Fi BSSID scanning, and cellular positioning would back up GNSS when the antenna cannot see the sky, with antenna and receiver options and the next bench experiments, see [hybrid-positioning.md](hybrid-positioning.md).
 
 ## 1. Physical and mechanical constraints
 

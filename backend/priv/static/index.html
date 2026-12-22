@@ -590,7 +590,8 @@
           </section>
 
           <!-- Safe Zones -->
-          <section class="sheet-card" aria-labelledby="zones-label">
+          <!-- Hidden while SAFE_ZONES_UI_ENABLED is false in app.js, which also toggles it. -->
+          <section id="safe-zones-section" class="sheet-card" aria-labelledby="zones-label" hidden>
             <div class="sheet-card__head">
               <h3 id="zones-label" class="sheet-card__title" data-icon="shield">
                 Safe Zones <span id="zone-count" class="count"></span>

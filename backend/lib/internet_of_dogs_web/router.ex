@@ -172,6 +172,16 @@ defmodule InternetOfDogsWeb.Router do
   match :*, "/api/v1/devices/:id/lost", ErrorController, :method_not_allowed,
     assigns: %{allow: "DELETE, POST"}
 
+  patch "/api/v1/devices/:id/favorite", DevicesController, :update_favorite
+
+  match :*, "/api/v1/devices/:id/favorite", ErrorController, :method_not_allowed,
+    assigns: %{allow: "PATCH"}
+
+  post "/api/v1/devices/:id/ring", DevicesController, :ring
+
+  match :*, "/api/v1/devices/:id/ring", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
   post "/api/v1/devices/:id/rotate-token", DevicesController, :rotate_token
 
   match :*, "/api/v1/devices/:id/rotate-token", ErrorController, :method_not_allowed,

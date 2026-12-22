@@ -34,6 +34,10 @@ collar protocol:
    and re-entry raises entered_safe_zone. Polygon PATCHes: moving the
    vertices resets the zone's state, renaming does not, and circle fields or
    a shape change get 400.
+10. Favorites and ring requests: marking the pet as a favorite lists it before
+    a newer device and clearing it restores the order, and invalid bodies get
+    400. A ring request gets 202 (queued), and another one within the 15 s
+    cooldown gets 429 with Retry-After.
 
 Around the collar protocol it checks owner accounts and tenant isolation:
 
@@ -77,8 +81,9 @@ live toggle) and none of Owner A's private events.
 
 To drive a device created elsewhere (for example in the web dashboard), pass
 --device-id and, if the device has a token, --device-token. The simulator then
-skips registration, token rotation, and every community map, lost-report and
-handle step, appends its points after the device's latest one, and only checks
+skips registration, token rotation, and every community map, lost-report,
+handle, favorite and ring step, appends its points after the device's latest
+one, and only checks
 what this run created. Such a device belongs to an owner, so pass that owner's
 session with --session-token (pts_...), or their email with --owner-email to
 start a development session for them.
@@ -185,6 +190,7 @@ APPROXIMATE_RADIUS_M = 150
 # Coordinates are rounded to 6 decimals (about 0.1 m).
 DISTANCE_TOLERANCE_M = 1.0
 COMMUNITY_EVENTS = ("community_pet_updated", "community_pet_removed")
+RING_COOLDOWN_SECONDS = 15
 OWNER_KEYS = {"id", "email", "display_name", "community_handle", "role", "created_at"}
 HANDLE_LENGTH_ERROR = "community_handle must be between 1 and 40 characters long"
 # The community map grid (domain/community.gleam): 150 m rows, each split into
@@ -872,6 +878,8 @@ def scenario(state, listeners):
     set_community_handle(state)
     change_sharing(state)
     verify_polygon_zones(state)
+    toggle_favorite(state)
+    ring_collar(state)
 
     if args.verify_ws:
         all_devices, this_device = listeners
@@ -1100,6 +1108,10 @@ def register_device(state):
     check(
         device["is_lost"] is False and device["lost_since"] is None and device["lost_expires_at"] is None,
         f"a new device must not be lost: {device}",
+    )
+    check(
+        device["is_favorite"] is False and device["ring_requested_at"] is None,
+        f"a new device must be neither a favorite nor rung: {device}",
     )
     state.device, state.token, state.created = device, token, True
     state.config = device["config"]
@@ -1870,6 +1882,8 @@ def check_tenant_isolation(state):
         ("POST", base + "/lost", None, "Device not found"),
         ("POST", base + "/lost", {"ttl_hours": 1}, "Device not found"),
         ("DELETE", base + "/lost", None, "Device not found"),
+        ("PATCH", base + "/favorite", {"is_favorite": True}, "Device not found"),
+        ("POST", base + "/ring", None, "Device not found"),
         ("GET", base + "/safe-zones", None, "Device not found"),
         ("POST", base + "/safe-zones", zone, "Device not found"),
         ("PATCH", zone_path, {"active": False}, "Device not found"),
@@ -2368,6 +2382,120 @@ def verify_polygon_events(run):
     for message in zone_events:
         counts[message["type"]] = counts.get(message["type"], 0) + 1
     ok(f"{len(events)} events, identical to the REST responses: " + ", ".join(f"{k} x{v}" for k, v in counts.items()))
+
+
+# Favorites and ring requests -------------------------------------------------------
+
+
+def listing_order(devices):
+    """The order of GET /api/v1/devices: favorites first, then newest first,
+    then by id."""
+
+    def created(device):
+        # Timestamps drop trailing zeros of the fraction (or all of it).
+        seconds, _, fraction = device["created_at"].rstrip("Z").partition(".")
+        return seconds, fraction.ljust(9, "0")
+
+    newest_first = sorted(sorted(devices, key=lambda device: device["id"]), key=created, reverse=True)
+    return sorted(newest_first, key=lambda device: not device["is_favorite"])
+
+
+def toggle_favorite(state):
+    """PATCH /api/v1/devices/:id/favorite: favorites are listed first."""
+    if not state.created:
+        return
+    api, b, args = state.api, state.owner_b, state.args
+    device_path = f"/api/v1/devices/{state.device_id}"
+    path = f"{device_path}/favorite"
+    step("Favorite pets (PATCH /favorite)")
+    before = api.expect(200, "GET", device_path)
+    rejected = [
+        ({}, "Missing required field: is_favorite"),
+        ({"is_favorite": None}, "expected boolean, got null"),
+        ({"is_favorite": "yes"}, "expected boolean, got string"),
+        ({"is_favorite": 1}, "expected boolean, got integer"),
+        ({"is_favorite": True, "colour": "red"}, "Unknown field: colour"),
+    ]
+    for body, message in rejected:
+        api.expect_error(400, "PATCH", path, message, body=body)
+    api.expect_error(400, "PATCH", "/api/v1/devices/not-a-uuid/favorite", "valid UUID", body={"is_favorite": True})
+    api.expect_error(404, "PATCH", f"/api/v1/devices/{uuid.uuid4()}/favorite", "Device not found", body={"is_favorite": True})
+    b.expect_error(404, "PATCH", path, "Device not found", body={"is_favorite": True})
+    api.expect(405, "POST", path, body={"is_favorite": True})
+    check(api.last_headers.get("allow") == "PATCH", f"405 allow header: {api.last_headers}")
+    check(api.expect(200, "GET", device_path) == before, "rejected favorite requests must change nothing")
+    ok(f"{len(rejected)} invalid bodies -> 400, unknown device and Owner B -> 404, POST -> 405 (allow: PATCH)")
+
+    # A newer device, listed before the simulated one until that is a favorite.
+    newer = api.expect(
+        201,
+        "POST",
+        "/api/v1/devices",
+        body={"name": f"{args.device_name} newer", "hardware_id": f"sim-newer-{uuid.uuid4().hex[:12]}"},
+    )
+
+    def patch_favorite(value):
+        updated = api.expect(200, "PATCH", path, body={"is_favorite": value})
+        check(updated == {**before, "is_favorite": value}, f"PATCH favorite {value} returned {updated}")
+        state.expect_event(
+            "device_updated", f"device_updated is_favorite={value}", payload={"type": "device_updated", "device": updated}
+        )
+        listed = api.expect(200, "GET", "/api/v1/devices")["devices"]
+        check(updated in listed, f"GET /devices does not show is_favorite={value}: {listed}")
+        ids = [device["id"] for device in listed]
+        check(ids == [device["id"] for device in listing_order(listed)], f"GET /devices is out of order: {listed}")
+        return ids.index(state.device_id), ids.index(newer["id"])
+
+    mine, other = patch_favorite(True)
+    check(mine < other, f"the favorite must be listed before the newer device: {mine} > {other}")
+    ok("is_favorite=true: listed before a newer device")
+    mine, other = patch_favorite(False)
+    check(other < mine, f"without favorites the newer device must come first: {other} > {mine}")
+    ok("is_favorite=false: the newer device is listed first again")
+    api.expect(204, "DELETE", f"/api/v1/devices/{newer['id']}")
+
+
+def ring_collar(state):
+    """POST /api/v1/devices/:id/ring: 202, then 429 during the cooldown."""
+    if not state.created:
+        return
+    api, b = state.api, state.owner_b
+    device_path = f"/api/v1/devices/{state.device_id}"
+    path = f"{device_path}/ring"
+    step("Ring the collar (POST /ring)")
+    before = api.expect(200, "GET", device_path)
+    check(before["ring_requested_at"] is None, f"rejected ring requests must change nothing: {before}")
+    api.expect_error(400, "POST", "/api/v1/devices/not-a-uuid/ring", "valid UUID")
+    api.expect_error(404, "POST", f"/api/v1/devices/{uuid.uuid4()}/ring", "Device not found")
+    api.expect(405, "GET", path)
+    check(api.last_headers.get("allow") == "POST", f"405 allow header: {api.last_headers}")
+
+    rung = api.expect(202, "POST", path)
+    check(api.last_headers.get("cache-control") == "no-store", f"a ring response must not be cached: {api.last_headers}")
+    rung_at = rung.get("ring_requested_at")
+    skew = abs((parse_timestamp(rung_at, "POST /ring") - datetime.now(timezone.utc)).total_seconds())
+    check(skew < 300, f"ring_requested_at {rung_at} is {skew:.0f} s away from this machine's clock")
+    # Nothing else changes: not the configuration, nor its config_version.
+    expected = {
+        "device": {**before, "ring_requested_at": rung_at},
+        "ring_requested_at": rung_at,
+        "delivery": "queued",
+        "cooldown_seconds": RING_COOLDOWN_SECONDS,
+    }
+    check(rung == expected, f"POST /ring: expected {expected}, got {rung}")
+    state.expect_event("device_updated", "device_updated ring", payload={"type": "device_updated", "device": rung["device"]})
+    ok(f"202 queued, ring_requested_at={rung_at}, cooldown_seconds={RING_COOLDOWN_SECONDS}; nothing else changed")
+
+    api.expect_error(429, "POST", path, "Collar was rung recently")
+    retry_after = api.last_headers.get("retry-after", "")
+    check(
+        retry_after.isdigit() and 1 <= int(retry_after) <= RING_COOLDOWN_SECONDS,
+        f"429 must carry Retry-After 1..{RING_COOLDOWN_SECONDS}, got {retry_after!r}",
+    )
+    # Owner B cannot tell a device that was just rung from an unknown one.
+    b.expect_error(404, "POST", path, "Device not found")
+    check(api.expect(200, "GET", device_path) == rung["device"], "a refused ring request must change nothing")
+    ok(f"again -> 429 (Retry-After: {retry_after}); Owner B -> 404; ring_requested_at unchanged")
 
 
 # WebSocket verification ----------------------------------------------------------

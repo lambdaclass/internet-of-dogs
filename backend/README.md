@@ -328,6 +328,12 @@ answers `404`):
     inside with no alert, then `entered_safe_zone`. Moving a polygon's
     vertices resets its state (the next point is a baseline, not an exit), a
     rename does not, and circle fields or a shape change get `400`.
+15. Favorites and ring requests: invalid `PATCH /favorite` bodies get `400`.
+    With a newer second device (deleted afterwards), a favorite is listed
+    first in `GET /api/v1/devices`, and the newer device is first again once
+    the flag is cleared. `POST /ring` answers `202` and changes only
+    `ring_requested_at`; again within the cooldown it gets `429` with
+    `Retry-After`.
 
 Around those steps it checks tenant isolation and the community map:
 
@@ -341,8 +347,9 @@ Around those steps it checks tenant isolation and the community map:
 - Once reported lost, Owner B sees the exact position with `is_lost: true`
   and `status: "lost"`, also with `?lost_only=true`.
 - Owner B gets `404` on every endpoint of Owner A's device (REST, including
-  `POST`/`DELETE /lost`, and the device WebSocket), exactly as for an unknown
-  device, never sees it in `GET /api/v1/devices`, and changes nothing.
+  `POST`/`DELETE /lost`, `PATCH /favorite`, `POST /ring`, and the device
+  WebSocket), exactly as for an unknown device, never sees it in
+  `GET /api/v1/devices`, and changes nothing.
 
 It exits `0` when every check passes and `1` on the first failure.
 
@@ -366,10 +373,10 @@ its points after the device's latest one, and only checks what it created. The
 device belongs to an owner, so pass that owner's `--session-token` (or their
 `--owner-email`, which starts a development session for that account). Pass
 `--device-token` if the device
-has a token (`has_token: true`). The community map, lost report, and
-community handle steps only run for a device the simulator registered
-itself, so a device created elsewhere keeps its sharing settings and lost
-state.
+has a token (`has_token: true`). The community map, lost report, community
+handle, favorite, and ring steps only run for a device the simulator
+registered itself, so a device created elsewhere keeps its sharing settings
+and lost state.
 
 `--verify-ws` adds WebSocket checks. The simulator uses a small RFC 6455
 client built on the Python standard library. It:
@@ -381,8 +388,8 @@ client built on the Python standard library. It:
    and a point to it, then deletes both.
 4. Asserts that `/api/v1/ws` received every event for the device in the
    predicted order: `device_created` (without the token), `safe_zone_created`,
-   `device_updated` for every sharing change and lost report, one `telemetry`
-   event per stored point (single and batch uploads, each identical to the
+   `device_updated` for every sharing change, lost report, favorite toggle,
+   and accepted ring request, one `telemetry` event per stored point (single and batch uploads, each identical to the
    REST response minus `config`, plus `type`, including the zone and battery
    alerts), `config_updated` for the switch to `live` and each `live` ↔
    `normal` change made by the lost endpoints, three `safe_zone_updated`, and
@@ -900,7 +907,7 @@ database write has committed:
 | `config_updated` | `PATCH /api/v1/devices/:id/config`, or `POST`/`DELETE /api/v1/devices/:id/lost` when they switch `tracking_mode` | `{"type": "config_updated", "config": <device config>}` |
 | `telemetry` | Each point stored by `POST /api/v1/telemetry` or `POST /api/v1/telemetry/batch` | `{"type": "telemetry", "telemetry": {...}, "geofence_status": [...], "alerts_triggered": [...]}` |
 | `alert_acknowledged` | `POST /api/v1/devices/:id/alerts/:alert_id/ack` | `{"type": "alert_acknowledged", "device_id": "<uuid>", "alert": <alert>}` |
-| `device_updated` | `PATCH /api/v1/devices/:id/sharing` (always), `POST`/`DELETE /api/v1/devices/:id/lost` (when the device changed) | `{"type": "device_updated", "device": <device>}` |
+| `device_updated` | `PATCH /api/v1/devices/:id/sharing` (always), `POST`/`DELETE /api/v1/devices/:id/lost` (when the device changed), `PATCH /api/v1/devices/:id/favorite` (always), `POST /api/v1/devices/:id/ring` (when accepted) | `{"type": "device_updated", "device": <device>}` |
 | `community_pet_updated` | What other owners see of another owner's pet changed (`/api/v1/ws` only): it appeared (shared, or reported lost), its approximate position moved to a new cell, its exact position moved (lost, or `approximate_location: false`), it was reported lost or found, its accuracy setting changed, or its owner's community handle changed. Never for `tracking_mode` changes, a renewed lost report, or fixes that leave the published state unchanged | `{"type": "community_pet_updated", "pet": <community pet>}` |
 | `community_pet_removed` | Another owner's pet left the community map: made private, `lost_only` and marked found (or its expired report noticed at its next fix), or deleted (`/api/v1/ws` only) | `{"type": "community_pet_removed", "pet_id": "<uuid>"}` |
 
@@ -995,7 +1002,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/auth/demo-login` | 200 (`owner`, `session_token`, cookie), body `{"email": "...@demo.local"}`, only with `DEMO_MODE=true` | 400, 403 (not a `@demo.local` email, or a cross-origin `Origin`), 404 (demo mode off, or no such account), 415 |
 | `GET` | `/api/v1/community/pets` | 200 | 400 (invalid filter), 401 |
 | `POST` | `/api/v1/devices` | 201 (includes `device_token`) | 400, 409 (duplicate `hardware_id`), 415 |
-| `GET` | `/api/v1/devices` | 200 | |
+| `GET` | `/api/v1/devices` | 200 (`devices`, favorites first, then newest first) | |
 | `GET` | `/api/v1/devices/:id` | 200 | 400 (malformed UUID), 404 |
 | `DELETE` | `/api/v1/devices/:id` | 204 | 400, 404 |
 | `POST` | `/api/v1/devices/:id/rotate-token` | 200 | 400, 404 |
@@ -1004,6 +1011,8 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `PATCH` | `/api/v1/devices/:id/sharing` | 200 (the device) | 400, 404, 415 |
 | `POST` | `/api/v1/devices/:id/lost` | 200 (the device) | 400, 404, 415 |
 | `DELETE` | `/api/v1/devices/:id/lost` | 200 (the device) | 400, 404 |
+| `PATCH` | `/api/v1/devices/:id/favorite` | 200 (the device) | 400, 404, 415 |
+| `POST` | `/api/v1/devices/:id/ring` | 202 (`device`, `ring_requested_at`, `delivery`, `cooldown_seconds`) | 400, 404, 429 (rung less than 15 s ago, with `Retry-After`) |
 | `POST` | `/api/v1/devices/:id/safe-zones` | 201 | 400, 404 |
 | `GET` | `/api/v1/devices/:id/safe-zones` | 200 | 400, 404 |
 | `PATCH` | `/api/v1/devices/:id/safe-zones/:zone_id` | 200 | 400, 404, 415 |
@@ -1234,7 +1243,7 @@ curl -X POST http://localhost:8080/api/v1/devices \
   -H 'Content-Type: application/json' \
   -d '{"name": "Luna", "hardware_id": "collar-001"}'
 
-curl http://localhost:8080/api/v1/devices          # {"devices": [...]}, newest first
+curl http://localhost:8080/api/v1/devices          # {"devices": [...]}, favorites first, then newest first
 curl http://localhost:8080/api/v1/devices/$DEVICE_ID
 curl -X DELETE http://localhost:8080/api/v1/devices/$DEVICE_ID
 ```
@@ -1255,7 +1264,9 @@ A device:
   "approximate_location": true,
   "is_lost": false,
   "lost_since": null,
-  "lost_expires_at": null
+  "lost_expires_at": null,
+  "is_favorite": false,
+  "ring_requested_at": null
 }
 ```
 
@@ -1289,6 +1300,8 @@ immediately. Both responses carry `Cache-Control: no-store`.
   are `null` while the pet is not reported lost. A report that has expired
   keeps `is_lost: true` until the owner renews or clears it, but no longer
   counts as lost on the community map.
+- `is_favorite` and `ring_requested_at` (`null` if never) are described in
+  [Favorites and ring requests](#favorites-and-ring-requests).
 - Deleting a device also deletes its telemetry, safe zones, zone state, and
   alerts.
 
@@ -1676,6 +1689,33 @@ next fix (or sharing change) re-publishes it as a non-lost pet (approximate
 for `community`, removed for `lost_only`, with the matching WebSocket
 event). The device keeps `is_lost: true` with the old timestamps until the
 owner reports it lost again or marks it found.
+
+### Favorites and ring requests
+
+```sh
+curl -X PATCH http://localhost:8080/api/v1/devices/$DEVICE_ID/favorite \
+  -H 'Content-Type: application/json' -d '{"is_favorite": true}'
+# 200 <device> with "is_favorite": true
+
+curl -X POST http://localhost:8080/api/v1/devices/$DEVICE_ID/ring
+# 202 {"device": <device>, "ring_requested_at": "...", "delivery": "queued", "cooldown_seconds": 15}
+# 429 {"error": "Collar was rung recently; wait 9s before ringing again"}   (Retry-After: 9)
+```
+
+`PATCH /api/v1/devices/:id/favorite` takes exactly `{"is_favorite": boolean}`
+(a missing, `null`, or non-boolean value and unknown fields return `400`).
+`GET /api/v1/devices` lists favorites first.
+
+`POST /api/v1/devices/:id/ring` records the time of the request in
+`ring_requested_at`. A device accepts one request every 15 seconds; until then
+the answer is `429`, and waiting `Retry-After` seconds is enough.
+
+**The collar does not ring yet.** `"delivery": "queued"` means that the API
+stored the request. Upload responses do not carry it (`config` is unchanged)
+and the firmware has no ring command, so nothing delivers it to the collar.
+
+Both publish `device_updated` to the owner. Neither changes `config_version`
+or what other owners see.
 
 ### Latest position, history, and alerts
 
@@ -2170,7 +2210,8 @@ INFO Applied migration 009_oauth_identities
 INFO Applied migration 010_mobile_push_tokens
 INFO Applied migration 011_raise_gnss_timeout_warm_default
 INFO Applied migration 012_mobile_oauth_handoff
-INFO Database schema is up to date: 12 migration(s) applied now, 0 already applied
+INFO Applied migration 013_device_favorites_and_ring
+INFO Database schema is up to date: 13 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -2198,10 +2239,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/012_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/014_add_device_notes.sql`:
 
    ```sql
-   -- 012: free-form notes per device.
+   -- 014: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -2210,7 +2251,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 012_add_device_notes`.
+   reports `Applied migration 014_add_device_notes`.
 
 Rules for migration files:
 

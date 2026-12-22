@@ -74,6 +74,8 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:patch, @base <> "/sharing"},
       {:post, @base <> "/lost"},
       {:delete, @base <> "/lost"},
+      {:patch, @base <> "/favorite"},
+      {:post, @base <> "/ring"},
       {:post, @base <> "/rotate-token"},
       {:get, @base <> "/latest"},
       {:get, @base <> "/history"},
@@ -81,6 +83,8 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:post, @base <> "/alerts/" <> @other <> "/ack"},
       # A malformed id is not even validated before authentication.
       {:get, "/api/v1/devices/not-a-uuid"},
+      {:patch, "/api/v1/devices/not-a-uuid/favorite"},
+      {:post, "/api/v1/devices/not-a-uuid/ring"},
       {:get, "/api/v1/community/pets"},
       # Neither are query parameters.
       {:get, "/api/v1/community/pets?limit=nope"},
@@ -218,6 +222,11 @@ defmodule InternetOfDogsWeb.RouterTest do
           {@base <> "/config", [:post, :put, :delete], "GET, PATCH"},
           {@base <> "/sharing", [:get, :post, :put, :delete], "PATCH"},
           {@base <> "/lost", [:get, :put, :patch], "DELETE, POST"},
+          {@base <> "/favorite", [:get, :post, :put, :delete, :options, :head], "PATCH"},
+          {@base <> "/ring", [:get, :put, :patch, :delete, :options, :head], "POST"},
+          # The id is not validated before the method.
+          {"/api/v1/devices/not-a-uuid/favorite", [:get, :post], "PATCH"},
+          {"/api/v1/devices/not-a-uuid/ring", [:get, :patch], "POST"},
           {@base <> "/rotate-token", [:get, :put, :patch, :delete], "POST"},
           {@base <> "/latest", [:post, :put, :patch, :delete], "GET"},
           {@base <> "/history", [:post, :put, :patch, :delete], "GET"},
@@ -276,6 +285,8 @@ defmodule InternetOfDogsWeb.RouterTest do
     for path <- [
           "/api/v1/devices/" <> @device <> "/nope",
           "/api/v1/devices/" <> @device <> "/alerts/" <> @other,
+          "/api/v1/devices/" <> @device <> "/favorite/nope",
+          "/api/v1/devices/" <> @device <> "/ring/nope",
           "/api/v1/auth",
           "/api/v1/push",
           "/api/v1/push/subscriptions/" <> @other <> "/keys",

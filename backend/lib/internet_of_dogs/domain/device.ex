@@ -1,8 +1,9 @@
 defmodule InternetOfDogs.Domain.Device do
   @moduledoc """
   GPS collars registered with the backend: registration requests, the device
-  JSON sent to its owner, and lost reports. Ported from the original Gleam
-  backend.
+  JSON sent to its owner, lost reports, favorites and the ring cooldown.
+  Ported from the original Gleam backend (favorites and ring requests are
+  newer).
 
   A device is the plain map `InternetOfDogs.DB.Devices` decodes from a
   `devices` row (`t:t/0`).
@@ -13,6 +14,9 @@ defmodule InternetOfDogs.Domain.Device do
   @default_lost_ttl_hours 24
   @max_lost_ttl_hours 168
   @lost_request_fields ["ttl_hours"]
+  @favorite_patch_fields ["is_favorite"]
+  @ring_cooldown_seconds 15
+  @nanos_per_second 1_000_000_000
 
   @typedoc """
   A registered device.
@@ -31,6 +35,10 @@ defmodule InternetOfDogs.Domain.Device do
     while this is still `true`.
   - `lost_since` / `lost_expires_at`: when the current lost report started
     and expires; `nil` while not lost.
+  - `is_favorite`: whether the owner marked the pet as a favorite, which
+    lists it first.
+  - `ring_requested_at`: when the owner last asked the collar to ring; `nil`
+    if never.
   """
   @type t :: %{
           id: Uuid.t(),
@@ -45,7 +53,9 @@ defmodule InternetOfDogs.Domain.Device do
           approximate_location: boolean(),
           is_lost: boolean(),
           lost_since: Time.t() | nil,
-          lost_expires_at: Time.t() | nil
+          lost_expires_at: Time.t() | nil,
+          is_favorite: boolean(),
+          ring_requested_at: Time.t() | nil
         }
 
   @typedoc "The raw body of a `POST /api/v1/devices` request, before validation."
@@ -69,6 +79,12 @@ defmodule InternetOfDogs.Domain.Device do
   of the JSON object, so unknown keys can be rejected.
   """
   @type lost_request :: %{fields: [String.t()], ttl_hours: integer() | nil}
+
+  @typedoc """
+  The raw body of `PATCH /api/v1/devices/:id/favorite`. `fields` lists every
+  key of the JSON object, so unknown keys can be rejected.
+  """
+  @type favorite_patch :: %{fields: [String.t()], is_favorite: boolean()}
 
   # Registration -----------------------------------------------------------
 
@@ -122,7 +138,8 @@ defmodule InternetOfDogs.Domain.Device do
   # JSON -------------------------------------------------------------------
 
   @doc """
-  The public fields of a device, in the Gleam key order. Never includes the
+  The public fields of a device, in the Gleam key order, then the fields
+  added since (`is_favorite`, `ring_requested_at`). Never includes the
   collar token or its digest (nor the owner id), so the result is safe to
   send over REST and WebSockets to the device's owner. Other owners only ever
   see a `t:InternetOfDogs.Domain.Community.pet/0`.
@@ -141,7 +158,9 @@ defmodule InternetOfDogs.Domain.Device do
       {"approximate_location", device.approximate_location},
       {"is_lost", device.is_lost},
       {"lost_since", nullable_time(device.lost_since)},
-      {"lost_expires_at", nullable_time(device.lost_expires_at)}
+      {"lost_expires_at", nullable_time(device.lost_expires_at)},
+      {"is_favorite", device.is_favorite},
+      {"ring_requested_at", nullable_time(device.ring_requested_at)}
     ]
   end
 
@@ -207,4 +226,61 @@ defmodule InternetOfDogs.Domain.Device do
         {:error, "Unknown field: " <> field <> " (allowed: ttl_hours)"}
     end
   end
+
+  # Favorites --------------------------------------------------------------
+
+  @doc """
+  Decode a `PATCH /api/v1/devices/:id/favorite` body. `is_favorite` is
+  required and must be a boolean (`null` is rejected).
+  """
+  @spec decode_favorite_patch(term()) :: Decode.result(favorite_patch())
+  def decode_favorite_patch(body) do
+    with {:ok, fields} <- Decode.object_keys(body),
+         {:ok, is_favorite} <- Decode.field(body, "is_favorite", &Decode.bool/1) do
+      {:ok, %{fields: fields, is_favorite: is_favorite}}
+    end
+  end
+
+  @doc "The new `is_favorite`. Unknown keys are rejected."
+  @spec validate_favorite_patch(favorite_patch()) :: {:ok, boolean()} | {:error, String.t()}
+  def validate_favorite_patch(%{fields: fields, is_favorite: is_favorite}) do
+    with :ok <- Validation.check_patch_fields(fields, @favorite_patch_fields, []),
+         do: {:ok, is_favorite}
+  end
+
+  # Ring requests ----------------------------------------------------------
+
+  @doc "How long an owner waits between two ring requests for one device."
+  @spec ring_cooldown_seconds() :: pos_integer()
+  def ring_cooldown_seconds, do: @ring_cooldown_seconds
+
+  @doc """
+  Whether a device last rung at `ring_requested_at` may ring again at `now`:
+  `:ok`, or `{:cooldown, seconds}` with the whole seconds left (1 to
+  `ring_cooldown_seconds/0`), rounded up so that a request sent after waiting
+  that long is accepted.
+
+  `ring_requested_at` can be ahead of `now`. Up to one cooldown ahead, it is a
+  request that just won the race for the device row (`now` is read before the
+  row is locked) or a small difference between server clocks, so the full
+  cooldown applies. Further ahead, the clock was set back since: the stored
+  time says nothing about the last ring, and honouring it could block the
+  owner for hours, so it is ignored.
+  """
+  @spec ring_retry_after_seconds(Time.t() | nil, Time.t()) :: :ok | {:cooldown, pos_integer()}
+  def ring_retry_after_seconds(nil, _now), do: :ok
+
+  def ring_retry_after_seconds(ring_requested_at, now) do
+    cooldown = @ring_cooldown_seconds * @nanos_per_second
+    elapsed = now - ring_requested_at
+
+    cond do
+      elapsed >= cooldown -> :ok
+      elapsed < -cooldown -> :ok
+      elapsed < 0 -> {:cooldown, @ring_cooldown_seconds}
+      true -> {:cooldown, ceil_seconds(cooldown - elapsed)}
+    end
+  end
+
+  defp ceil_seconds(nanoseconds), do: -Integer.floor_div(-nanoseconds, @nanos_per_second)
 end

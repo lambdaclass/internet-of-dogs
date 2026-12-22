@@ -739,19 +739,6 @@ main:focus {
   margin-bottom: 0.75rem;
 }
 
-.section__header--row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.5rem 1.5rem;
-  max-width: none;
-}
-
-.section__header--row h2 {
-  margin: 0;
-}
-
 .section__lede {
   margin: 0;
   color: var(--text-muted);
@@ -1238,13 +1225,9 @@ main:focus {
 .post-entry__title {
   grid-area: title;
   margin: 0 0 0.35rem;
-  font-size: 1.15rem;
+  font-size: clamp(1.2rem, 1.1rem + 0.4vw, 1.35rem);
   line-height: 1.35;
   letter-spacing: -0.01em;
-}
-
-.post-list:not(.post-list--compact) .post-entry__title {
-  font-size: clamp(1.2rem, 1.1rem + 0.4vw, 1.35rem);
 }
 
 .post-entry__title a {
@@ -1285,15 +1268,6 @@ main:focus {
   margin-top: 0.6rem;
 }
 
-/* On the product landing, one line of summary per post. */
-.post-list--compact .post-entry__summary {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
-  line-clamp: 1;
-  overflow: hidden;
-}
-
 @media (max-width: 640px) {
   .post-entry {
     grid-template-columns: minmax(0, 1fr);
@@ -1309,11 +1283,6 @@ main:focus {
     gap: 1rem;
     margin-bottom: 0.4rem;
     padding-top: 0;
-  }
-
-  .post-list--compact .post-entry__summary {
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
   }
 }
 
@@ -1882,49 +1851,9 @@ pre code {
   margin: 0;
 }
 
-/* ---------- Product landing: bridge to the build page ---------- */
-.bridge {
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-  align-items: start;
-  gap: 2rem clamp(2rem, 4vw, 3.5rem);
-}
-
-.bridge__text h2 {
-  margin-bottom: 0.75rem;
-}
-
-.bridge__index {
-  margin: 0;
-  padding: 0;
-  border-top: 1px solid var(--border);
-  list-style: none;
-}
-
-.bridge__index li {
-  padding: 0.95rem 0 1rem;
-  border-bottom: 1px solid var(--border);
-}
-
-.bridge__index a {
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.bridge__index a:hover {
-  text-decoration: underline;
-}
-
-.bridge__index p {
-  margin: 0.15rem 0 0;
-  color: var(--text-muted);
-  font-size: 0.94rem;
-}
-
 @media (max-width: 860px) {
   .prototype,
-  .waitlist,
-  .bridge {
+  .waitlist {
     grid-template-columns: minmax(0, 1fr);
   }
 }

@@ -3,12 +3,11 @@
 {#- The product landing, for pet owners. Its copy lives in the front matter of
     content/_index.md and its translation content/_index.es.md; short UI strings
     come from `trans`. The technical landing is templates/build.html.
-    Sections are numbered in a left gutter (01 / … 05 /) instead of carrying
+    Sections are numbered in a left gutter (01 / … 03 /) instead of carrying
     eyebrow labels; the numbers are decorative, so they are hidden from
     assistive technology. -#}
 {% block content %}
 {%- set x = section.extra -%}
-{%- set blog = get_section(path="blog/_index.md", lang=lang) -%}
 {%- set build_url = get_url(path="@/build/_index.md", lang=lang) -%}
 {%- set waitlist_url = config.extra.waitlist_url -%}
 
@@ -91,7 +90,7 @@
 {%- set notice -%}
 <p>{{ x.waitlist.not_connected }} <a href="{{ config.extra.repo_url }}" rel="noopener">{{ x.waitlist.not_connected_link }}</a>.</p>
 {%- endset -%}
-<section id="waitlist" class="section" aria-labelledby="waitlist-title">
+<section id="waitlist" class="section section--last" aria-labelledby="waitlist-title">
   <div class="container section__grid">
     <p class="section__index" aria-hidden="true">03 /</p>
     <div class="section__body">
@@ -112,51 +111,6 @@
           {%- endif %}
         </form>
       </div>
-    </div>
-  </div>
-</section>
-
-<section id="open" class="section" aria-labelledby="open-title">
-  <div class="container section__grid">
-    <p class="section__index" aria-hidden="true">04 /</p>
-    <div class="section__body bridge">
-      <div class="bridge__text">
-        <h2 id="open-title">{{ x.open.title }}</h2>
-        <p class="section__lede">{{ x.open.text }}</p>
-        <div class="hero__actions">
-          <a class="btn btn--primary" href="{{ build_url }}">{{ trans(key="see_how_made", lang=lang) }} <span aria-hidden="true">→</span></a>
-          <a class="btn btn--secondary" href="{{ config.extra.repo_url }}" rel="noopener">{{ <github_mark /> }} {{ trans(key="view_github", lang=lang) }}</a>
-        </div>
-      </div>
-      <ul class="bridge__index">
-        {% for l in x.open.links %}
-        <li>
-          <a href="{{ build_url }}#{{ l.anchor }}">{{ l.title }} <span aria-hidden="true">→</span></a>
-          <p>{{ l.text }}</p>
-        </li>
-        {% endfor %}
-      </ul>
-    </div>
-  </div>
-</section>
-
-<section id="blog" class="section section--last" aria-labelledby="blog-title">
-  <div class="container section__grid">
-    <p class="section__index" aria-hidden="true">05 /</p>
-    <div class="section__body">
-      <header class="section__header section__header--row">
-        <h2 id="blog-title">{{ trans(key="latest_posts", lang=lang) }}</h2>
-        <a class="arrow-link" href="{{ blog.permalink | safe }}">{{ trans(key="all_posts", lang=lang) }} <span aria-hidden="true">→</span></a>
-      </header>
-      {% if blog.pages %}
-      <div class="post-list post-list--compact">
-        {% for p in blog.pages[:3] %}
-        {{ <post_entry page={p} heading="h3" with_tags={false} /> }}
-        {% endfor %}
-      </div>
-      {% else %}
-      <p>{{ trans(key="no_posts", lang=lang) }}</p>
-      {% endif %}
     </div>
   </div>
 </section>

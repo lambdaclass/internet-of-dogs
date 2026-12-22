@@ -71,24 +71,4 @@ email_label = "Correo electrónico"
 email_placeholder = "nombre@ejemplo.com"
 not_connected = "El formulario de la lista de espera todavía no está conectado. No guarda ni envía tu correo, así que no quedaste en ninguna lista. Para saber cuándo abre, la opción es"
 not_connected_link = "seguir el repositorio en GitHub"
-
-[extra.open]
-title = "Todo se construye a la vista"
-text = "Construimos todo esto en público, incluidas las partes que todavía no funcionan. Cualquiera puede ver cómo está hecho, revisar cómo se tratan los datos de ubicación o construir el suyo."
-
-# Filas del índice de esta sección. `anchor` es el id de una sección de la página /es/build/.
-[[extra.open.links]]
-title = "Cómo funciona"
-text = "Las cuatro partes del sistema, y cómo las verificamos"
-anchor = "architecture"
-
-[[extra.open.links]]
-title = "Qué funciona hoy"
-text = "Una lista clara de lo que está hecho y lo que falta"
-anchor = "status"
-
-[[extra.open.links]]
-title = "Cómo construir el tuyo"
-text = "Para ejecutarlo en una computadora, con o sin collar"
-anchor = "build-your-own"
 +++

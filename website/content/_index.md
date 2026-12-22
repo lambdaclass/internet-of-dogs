@@ -69,24 +69,4 @@ email_label = "Email"
 email_placeholder = "you@example.com"
 not_connected = "The waitlist form is not connected yet. It does not save or send your email, so you are not on a list. To hear when it opens,"
 not_connected_link = "watch the repository on GitHub"
-
-[extra.open]
-title = "Built in the open"
-text = "We build all of this in public, including the parts that do not work yet. Anyone can see how it is made, check how location data is handled, or build their own."
-
-# Rows of the "Built in the open" index. `anchor` is a section id on the /build/ page.
-[[extra.open.links]]
-title = "How it works"
-text = "The four parts of the system, and how we check them"
-anchor = "architecture"
-
-[[extra.open.links]]
-title = "What works today"
-text = "A plain list of what is done and what is pending"
-anchor = "status"
-
-[[extra.open.links]]
-title = "Build your own"
-text = "Run it on your computer, with or without a collar"
-anchor = "build-your-own"
 +++

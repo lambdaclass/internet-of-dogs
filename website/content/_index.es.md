@@ -6,7 +6,6 @@ template = "index.html"
 # El texto de esta página evita las formas verbales propias de "tú" o de "vos",
 # salvo el botón de la lista de espera ("Anotate"), que está en config.toml.
 [extra]
-status_line = "Prototipo · todavía no está a la venta"
 headline = "Un rastreador GPS abierto, con una comunidad de mascotas detrás"
 lede = "Para saber dónde está tu perro, y contar con los vecinos si alguna vez se pierde. Estamos construyendo una comunidad de mascotas, y todo es abierto."
 

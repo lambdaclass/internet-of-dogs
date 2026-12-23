@@ -1,7 +1,6 @@
 defmodule InternetOfDogs.DB.Telemetry do
   @moduledoc """
-  Telemetry rows: ingestion writes and the dashboard reads. SQL identical to
-  the original Gleam backend's.
+  Telemetry rows: ingestion writes and the dashboard reads.
 
   PostGIS points are built as `ST_MakePoint(longitude, latitude)`.
   """

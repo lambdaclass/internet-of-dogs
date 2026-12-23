@@ -1,35 +1,30 @@
 defmodule InternetOfDogs.Domain.DecodeTest do
   @moduledoc """
-  `Decode.describe/1` and the telemetry decoders against the `400` messages
-  the original Gleam backend sent for a body that is valid JSON but has the
-  wrong shape.
+  `Decode.describe/1` and the telemetry decoders, for a body that is valid
+  JSON but has the wrong shape: the decode error, and the `400` message built
+  from it.
 
-  There is no Gleam test file for this; the expected strings follow from the
-  Gleam source:
-
-  - `web.require_json` responds with `describe_decode_errors(errors)`, which
-    looks only at the first `DecodeError`: an empty path is
-    `Request body must be a JSON object`, `found == "Nothing"` is
+  - `Decode.describe/1` reads one error, `{expected, found, path}`: an empty
+    path is `Request body must be a JSON object`, a `found` of `"Nothing"` is
     `Missing required field: <path>`, anything else is
-    `Invalid field <path>: expected <type>, got <type>` with `describe_type`
-    mapping Gleam type names to JSON ones (`Float` -> `number`, `Int` ->
-    `integer`, `String` -> `string`, `Bool` -> `boolean`, `Nil` -> `null`,
-    `List` -> `array`, `Dict` -> `object`, others verbatim).
-  - gleam_stdlib 1.3.1 `decode`: a missing field is
-    `DecodeError("Field", "Nothing", [name])`; a field read from a non-object
-    is `DecodeError("Dict", <classify data>, [])`; a non-list for
-    `decode.list` is `DecodeError("List", ...)`; failing list items are
-    prefixed with their index and stop the list; errors accumulate in decoder
-    order, so the first error is the first field (in decoder order, not JSON
-    key order) that fails.
-  - `validation.number_decoder` is `one_of(float, [int |> map(int.to_float)])`,
-    which reports the first decoder's error, so non-numbers are `expected
-    number`; `decode.int` rejects any JSON number written with a fraction or
-    exponent (OTP `json:decode` makes it a float), so `50.0` is `expected
-    integer, got number`.
-  - telemetry optional fields use `optional_field(name, None,
-    decode.optional(inner))`: absent and `null` are both `None`; required
-    fields reject `null` (`got null`).
+    `Invalid field <path>: expected <type>, got <type>`, with the decoder's
+    type names mapped to JSON ones (`Float` -> `number`, `Int` -> `integer`,
+    `String` -> `string`, `Bool` -> `boolean`, `Nil` -> `null`, `List` ->
+    `array`, `Dict` -> `object`, `OutOfRange` -> `a number out of range`,
+    others verbatim).
+  - A missing field is `{"Field", "Nothing", [name]}`; a field read from a
+    non-object is `{"Dict", <classify data>, []}`; a non-list given to
+    `Decode.list/1` is `{"List", ...}`; a failing list item is prefixed with
+    its index and stops the list. Decoding stops at the first error, so the
+    error is that of the first field (in decoder order, not JSON key order)
+    that fails.
+  - `Decode.number/1` takes integers and floats alike, so non-numbers are
+    `expected number`; `Decode.int/1` rejects any JSON number written with a
+    fraction or exponent (Jason decodes it as a float), so `50.0` is
+    `expected integer, got number`.
+  - Optional telemetry fields are read with `Decode.nullable_field/3`:
+    absent and `null` are both `nil`; required fields reject `null`
+    (`got null`).
   """
 
   use ExUnit.Case, async: true
@@ -69,8 +64,8 @@ defmodule InternetOfDogs.Domain.DecodeTest do
 
   # describe/1 ---------------------------------------------------------------------
 
-  test "describe maps Gleam type names like web.describe_type" do
-    for {gleam, json} <- [
+  test "describe maps the decoder's type names to JSON ones" do
+    for {name, json} <- [
           {"Float", "number"},
           {"Int", "integer"},
           {"String", "string"},
@@ -79,10 +74,10 @@ defmodule InternetOfDogs.Domain.DecodeTest do
           {"List", "array"},
           {"Dict", "object"}
         ] do
-      assert Decode.describe({gleam, "Bool", ["a"]}) ==
+      assert Decode.describe({name, "Bool", ["a"]}) ==
                "Invalid field a: expected #{json}, got boolean"
 
-      assert Decode.describe({"String", gleam, ["a"]}) ==
+      assert Decode.describe({"String", name, ["a"]}) ==
                "Invalid field a: expected string, got #{json}"
     end
 
@@ -96,7 +91,7 @@ defmodule InternetOfDogs.Domain.DecodeTest do
 
   test "describe: empty path, missing field, nested path" do
     assert Decode.describe({"Dict", "List", []}) == "Request body must be a JSON object"
-    # The empty-path case is checked before "Nothing", as in the Gleam backend.
+    # The empty-path case is checked before "Nothing".
     assert Decode.describe({"Field", "Nothing", []}) == "Request body must be a JSON object"
 
     assert Decode.describe({"Field", "Nothing", ["points", "0", "latitude"]}) ==
@@ -106,7 +101,7 @@ defmodule InternetOfDogs.Domain.DecodeTest do
              "Invalid field points.12.latitude: expected number, got string"
   end
 
-  test "classify uses gleam/dynamic.classify names for JSON values" do
+  test "classify names the type of each JSON value" do
     assert Enum.map(
              Jason.decode!(~s([null, true, false, "s", 1, 1.0, [], {}])),
              &Decode.classify/1

@@ -2,9 +2,7 @@ defmodule InternetOfDogs.DB.Devices do
   @moduledoc """
   Device rows: registration and the owner-scoped dashboard reads and writes,
   the locked read telemetry ingestion starts with, and the per-device state
-  it writes back (battery tier, last location, community projection). SQL
-  identical to the original Gleam backend's, except for favorites and ring
-  requests, which are newer.
+  it writes back (battery tier, last location, community projection).
 
   Every owner-scoped query filters on `owner_id`, so another owner's device
   is `:not_found`, exactly like one that does not exist.

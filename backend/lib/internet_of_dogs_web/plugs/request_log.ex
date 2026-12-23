@@ -1,15 +1,15 @@
 defmodule InternetOfDogsWeb.Plugs.RequestLog do
   @moduledoc """
-  Logs every response as `<status> <METHOD> <path>` (wisp's `log_request`),
-  with the method as received, before HEAD is rewritten to GET.
+  Logs every response as `<status> <METHOD> <path>`, with the method as
+  received, before HEAD is rewritten to GET.
 
   Also drops the `cache-control: max-age=0, private, must-revalidate` header
-  Plug adds to every response by default, which the original Gleam backend
-  never sent; handlers that need one set it explicitly.
+  Plug adds to every response by default; handlers that need one set it
+  explicitly.
 
   The method as received is kept in `conn.private[:internet_of_dogs_method]`:
-  the WebSocket routes reject `HEAD` with `405` like the original Gleam
-  backend, whose WebSocket handling ran before HEAD was answered as GET.
+  the WebSocket routes reject `HEAD` with `405`, and by the time they run
+  `Plug.Head` has rewritten it to `GET`.
 
   A WebSocket upgrade never sends a response through Plug (Bandit writes
   the `101` itself), so `InternetOfDogsWeb.LiveSocketController` logs it.

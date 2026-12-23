@@ -3,7 +3,7 @@
 \*
 \* One collar (one device_id) and one backend, connected by a network that
 \* loses, duplicates, delays and reorders messages. formal/README.md maps
-\* every action below to the Rust and Gleam code it models.
+\* every action below to the Rust and Elixir code it models.
 \*
 \* Collar (tracker-core src/cycle.rs run_wake_cycle, storage src/queue.rs):
 \*  - a bounded FIFO flash queue that evicts the oldest fix when full;
@@ -16,12 +16,12 @@
 \*  - a piggybacked config is adopted only if it is strictly newer
 \*    (DeviceConfig::check_update).
 \*
-\* Backend (ingest.gleam, handlers/telemetry.gleam):
+\* Backend (ingest.ex, controllers/telemetry_controller.ex):
 \*  - a batch with a malformed point is rejected whole with 400;
 \*  - otherwise each point, oldest first, is inserted unless its
 \*    (device_id, recorded_at) already exists, and every newly inserted
-\*    point is evaluated against one safe zone (domain/geofence.gleam) and
-\*    the battery tier (domain/battery.gleam);
+\*    point is evaluated against one safe zone (domain/geofence.ex) and
+\*    the battery tier (domain/battery.ex);
 \*  - 201 if at least one point was inserted, 409 if all were duplicates;
 \*    both carry the current config_version.
 \*
@@ -81,7 +81,7 @@ ASSUME
 
 -----------------------------------------------------------------------------
 \* Battery thresholds, identical in tracker-core src/battery.rs and
-\* domain/battery.gleam.
+\* domain/battery.ex.
 
 LowBatteryPct      == 20   \* at or below: Low
 CriticalBatteryPct == 10   \* at or below: Critical
@@ -90,7 +90,7 @@ CriticalExitPct    == 15   \* Critical returns to Low at or above
 
 Tiers == {"Normal", "Low", "Critical"}
 
-\* battery.gleam next_tier: getting worse is immediate; getting better needs
+\* battery.ex next_tier: getting worse is immediate; getting better needs
 \* the exit threshold.
 NextTier(prev, pct) ==
     CASE prev = "Normal" ->
@@ -103,7 +103,7 @@ NextTier(prev, pct) ==
             IF pct >= LowExitPct THEN "Normal"
             ELSE IF pct >= CriticalExitPct THEN "Low" ELSE "Critical"
 
-\* battery.gleam alert_for: Normal -> Low (low_battery) and
+\* battery.ex alert_for: Normal -> Low (low_battery) and
 \* Normal | Low -> Critical (critical_battery). Nothing else alerts.
 BatteryAlertFor(prev, next) ==
     \/ prev = "Normal" /\ next = "Low"
@@ -536,7 +536,7 @@ RECURSIVE StoreAll(_, _)
 StoreAll(db, pts) ==
     IF pts = <<>> THEN db ELSE StoreAll(StorePoint(db, Head(pts)), Tail(pts))
 
-\* handlers/telemetry.gleam create_batch: 201 if a point was stored,
+\* telemetry_controller.ex create_batch: 201 if a point was stored,
 \* else 409. Both carry the device's config; the broken variant drops it
 \* from the 409.
 Answer(b, inserted) ==

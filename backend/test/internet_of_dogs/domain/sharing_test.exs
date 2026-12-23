@@ -1,12 +1,12 @@
 defmodule InternetOfDogs.Domain.SharingTest do
-  @moduledoc "Ported from the original Gleam backend's tests."
+  @moduledoc "Tests for `InternetOfDogs.Domain.Sharing`."
 
   use ExUnit.Case, async: true
 
   alias InternetOfDogs.Domain.Sharing
 
-  # `json.parse(body, sharing.patch_decoder())`, then `sharing.validate_patch`;
-  # any decoding failure becomes `"decode error"`.
+  # `Sharing.decode_patch/1`, then `Sharing.validate_patch/1`; any decoding
+  # failure becomes `"decode error"`.
   defp parse(body) do
     case body |> Jason.decode!() |> Sharing.decode_patch() do
       {:ok, request} -> Sharing.validate_patch(request)

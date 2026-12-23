@@ -77,8 +77,8 @@ defmodule InternetOfDogs.Domain.Telemetry do
   @doc """
   Decode the per-point fields of a telemetry payload (everything except
   `device_id`, which the caller supplies). Batch uploads use this for each
-  item of `points`. Fields are checked in the Gleam decoder's order, so the
-  first reported problem is the same.
+  item of `points`. Fields are checked in a fixed order, so a payload with
+  several problems always reports the same one.
   """
   @spec decode_point(term(), String.t()) :: Decode.result(request())
   def decode_point(data, device_id) do

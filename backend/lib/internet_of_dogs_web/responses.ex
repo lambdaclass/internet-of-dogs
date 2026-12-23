@@ -46,7 +46,7 @@ defmodule InternetOfDogsWeb.Responses do
   @spec no_store(Plug.Conn.t()) :: Plug.Conn.t()
   def no_store(conn), do: put_resp_header(conn, "cache-control", "no-store")
 
-  @doc "`204 No Content` with an empty body (wisp's `no_content`)."
+  @doc "`204 No Content` with an empty body."
   @spec no_content(Plug.Conn.t()) :: Plug.Conn.t()
   def no_content(conn), do: send_resp(conn, 204, "")
 

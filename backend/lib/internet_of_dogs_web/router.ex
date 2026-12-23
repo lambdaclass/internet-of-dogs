@@ -1,10 +1,10 @@
 defmodule InternetOfDogsWeb.Router do
   @moduledoc """
   Path and method dispatch for the API, the live map and the two WebSocket
-  routes, with the routes and errors of the original Gleam backend.
+  routes.
 
   Every path answers its own methods; any other method gets `405` with an
-  `allow` header (methods sorted, as wisp lists them) and
+  `allow` header (methods in alphabetical order) and
   `{"error": "Method not allowed"}`. Unknown paths get `404`
   `{"error": "Not found"}`. HEAD is answered as GET (`Plug.Head` in the
   endpoint).

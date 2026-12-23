@@ -3,9 +3,9 @@
 //!
 //! One request per connection. The response body is framed by
 //! `Content-Length` or `Transfer-Encoding: chunked`; it is never read "to
-//! end of stream" when the length is known, because the backend (mist)
-//! keeps HTTP/1.1 connections open for 10 s after answering even when the
-//! client asks for `Connection: close`.
+//! end of stream" when the length is known, because a server can keep an
+//! HTTP/1.1 connection open after answering, even when the client asks for
+//! `Connection: close`.
 
 use std::fmt;
 use std::io::{self, Read, Write};

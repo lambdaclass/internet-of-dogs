@@ -1,7 +1,7 @@
 defmodule InternetOfDogs.Domain.WebPushTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests,
-  including the RFC 8291 Appendix A test vector.
+  Tests for `InternetOfDogs.Domain.WebPush`, including the RFC 8291
+  Appendix A test vector.
   """
 
   use ExUnit.Case, async: true
@@ -170,7 +170,7 @@ defmodule InternetOfDogs.Domain.WebPushTest do
     assert topic =~ ~r/\A[0-9a-f]+\z/
   end
 
-  # Not in the Gleam suite: the other `decrypt` errors, with the Gleam messages.
+  # The other `decrypt` errors, with their messages.
   test "malformed messages are rejected" do
     browser = subscriber()
     assert {:ok, body} = WebPush.encrypt("x", browser.public, browser.auth)

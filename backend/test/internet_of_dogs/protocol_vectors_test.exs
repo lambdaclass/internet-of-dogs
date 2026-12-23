@@ -8,7 +8,7 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
   status codes it emits.
 
   The vectors are the authority (`protocol/README.md`). Every vector of every
-  file is checked, with the same assertions as the original Gleam suite.
+  file is checked.
   """
 
   use ExUnit.Case, async: true
@@ -714,7 +714,7 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
     end
   end
 
-  # Entries the Gleam suite leaves to the firmware --------------------------------
+  # Entries about the firmware's side ---------------------------------------------
   # Checked here as far as the backend can observe them, so that every entry of
   # every vector file is visited by this suite.
 
@@ -793,9 +793,8 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
           assert {:error, _} = DeviceConfig.decode(config), name
 
         {"duplicate_key", {:ok, %{"config" => config}}} ->
-          # Jason (like the original Gleam backend's JSON encoder) never
-          # writes a key twice; the collar refuses such a body rather than
-          # guess.
+          # Jason never writes a key twice; the collar refuses such a body
+          # rather than guess.
           assert is_map(config), name
           keys = Regex.scan(~r/"([a-z_]+)":/, raw, capture: :all_but_first)
           assert length(keys) > length(Enum.uniq(keys)), name

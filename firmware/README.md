@@ -81,7 +81,7 @@ flowchart TB
     end
     seq["sequential-storage 8<br/>(embedded-storage-async NorFlash)"]
     board["boards/lilygo-t-sim7080g-s3<br/>esp-hal + esp-rtos + Embassy + esp-storage<br/>real PMU, SPI flash and SIM7080G;<br/>one wake per boot, deep sleep, RTC memory<br/>(xtensa-esp32s3-none-elf, Docker)"]
-    be["backend/ (Gleam + TimescaleDB)<br/>POST /api/v1/telemetry/batch"]
+    be["backend/ (Elixir + TimescaleDB)<br/>POST /api/v1/telemetry/batch"]
     seq --> st
     core --> st
     core --> board

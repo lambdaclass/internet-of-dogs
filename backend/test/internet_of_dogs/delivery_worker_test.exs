@@ -2,10 +2,9 @@ defmodule InternetOfDogs.DeliveryWorkerTest do
   @moduledoc """
   The delivery worker process itself, against an in-memory outbox (the
   `store` option) and sender: when batches run, how they are serialised, and
-  that crashes never take the worker down. The original Gleam backend had no
-  unit test for its delivery actor (its delivery tests drive `attempt`,
-  ported in `InternetOfDogs.Domain.DeliveryTest`); these pin the behaviour
-  documented in `InternetOfDogs.DeliveryWorker`.
+  that crashes never take the worker down. These tests pin the behaviour
+  documented in `InternetOfDogs.DeliveryWorker`; single delivery attempts
+  (`attempt/4`) are tested in `InternetOfDogs.Domain.DeliveryTest`.
   """
 
   # The store is a module, so its state lives in one named Agent.

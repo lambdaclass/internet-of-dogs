@@ -1,20 +1,17 @@
 defmodule InternetOfDogs.Domain.OwnerTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
+  Tests for `InternetOfDogs.Domain.Owner`.
 
-  Gleam's `==` compiles to `=:=` and its `!=` to `/=`, so `==` assertions are
-  ported as `===`. `Error(json.UnableToDecode(_))` is ported as the exact
-  decode error the Gleam decoder reports.
-
-  Added: `validate email matches whole graphemes like gleam`, which pins the
-  grapheme-aware splitting the Gleam tests do not cover.
+  Comparisons use `===`, and a body that fails to decode is compared with the
+  exact decode error. `validate email splits on whole graphemes` pins the
+  grapheme-aware splitting of email addresses.
   """
 
   use ExUnit.Case, async: true
 
   alias InternetOfDogs.Domain.{Owner, Time, Uuid}
 
-  # `json.parse(text, decoder)`.
+  # Decodes JSON text with `decoder`.
   defp parse(text, decoder), do: text |> Jason.decode!() |> decoder.()
 
   test "normalize email" do
@@ -225,10 +222,10 @@ defmodule InternetOfDogs.Domain.OwnerTest do
     assert Owner.demo_email_suffix() === "@demo.local"
   end
 
-  # Not in the Gleam suite -------------------------------------------------------
+  # Graphemes --------------------------------------------------------------------
 
-  test "validate email matches whole graphemes like gleam" do
-    # `string.split` works on graphemes: an "@" or "." followed by a
+  test "validate email splits on whole graphemes" do
+    # `:string.split/3` works on graphemes: an "@" or "." followed by a
     # combining mark is part of another grapheme and splits nothing.
     assert Owner.validate_email("ana@\u0301example.com") ===
              {:error, "email must be a valid email address"}

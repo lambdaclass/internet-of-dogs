@@ -1,12 +1,11 @@
 defmodule InternetOfDogs.Domain.PolygonTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
-  Every Gleam test is ported. Gleam's `==` is `===` here, so `0.0` and `-0.0`
-  differ like they do in the Gleam assertions.
+  Tests for `InternetOfDogs.Domain.Polygon`. Comparisons use `===`, so `0.0`
+  and `-0.0` are told apart.
 
   The randomized property test that exercises `Polygon.contains?/3` (240
-  trials of a seeded LCG over concave and antimeridian rings) lived in the
-  Gleam geofence tests, so it is ported in `geofence_test.exs`.
+  trials of a seeded LCG over concave and antimeridian rings) is in
+  `geofence_test.exs`.
   """
 
   use ExUnit.Case, async: true
@@ -87,8 +86,7 @@ defmodule InternetOfDogs.Domain.PolygonTest do
     message
   end
 
-  # `int.range(from: 0, to: count, with: [], run: ...)`: points on a convex
-  # parabola arc, newest first.
+  # `count` points on a convex parabola arc, newest first.
   defp arc(count) do
     Enum.reduce(0..(count - 1)//1, [], fn i, points ->
       x = i * 0.001

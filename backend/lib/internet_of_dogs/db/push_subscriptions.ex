@@ -2,7 +2,7 @@ defmodule InternetOfDogs.DB.PushSubscriptions do
   @moduledoc """
   Owner Web Push subscriptions. Every query is scoped to the owner, so
   another owner's subscription behaves exactly like one that does not exist
-  (`:not_found`). SQL identical to the original Gleam backend's.
+  (`:not_found`).
   """
 
   alias InternetOfDogs.DB

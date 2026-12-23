@@ -1,10 +1,10 @@
 defmodule InternetOfDogs.Domain.Decode do
   @moduledoc """
-  Type-checked access to decoded JSON values, reporting the first problem the
-  way the original Gleam backend's `gleam/dynamic/decode` decoders do, so `400`
-  messages are identical (see `describe/1`).
+  Type-checked access to decoded JSON values. Only the first problem is
+  reported, and `describe/1` turns it into the `400` message API clients
+  get.
 
-  An error is `{expected, found, path}`: `expected` and `found` are Gleam type
+  An error is `{expected, found, path}`: `expected` and `found` are type
   names (`"Float"`, `"Int"`, `"String"`, `"Bool"`, `"Nil"`, `"List"`,
   `"Dict"`), `found` is `"Nothing"` for a missing field and `"OutOfRange"`
   for an integer too large to be a float, and `path` lists the object keys
@@ -18,7 +18,7 @@ defmodule InternetOfDogs.Domain.Decode do
   @type error :: {String.t(), String.t(), [String.t()]}
   @type result(value) :: {:ok, value} | {:error, error()}
 
-  @doc "The Gleam type name of a decoded JSON value."
+  @doc "The type name of a decoded JSON value, as errors report it."
   @spec classify(term()) :: String.t()
   def classify(nil), do: "Nil"
   def classify(value) when is_boolean(value), do: "Bool"
@@ -41,10 +41,10 @@ defmodule InternetOfDogs.Domain.Decode do
   def field(data, _name, _inner), do: {:error, {"Dict", classify(data), []}}
 
   @doc """
-  A required nested field (`decode.subfield`/`decode.at`): each key of `path`
-  must be present, in an object; the first one missing is reported
-  (`Missing required field: keys`), as is the first value that is not an
-  object (`Invalid field keys: expected object, got string`).
+  A required nested field: each key of `path` must be present, in an object;
+  the first one missing is reported (`Missing required field: keys`), as is
+  the first value that is not an object
+  (`Invalid field keys: expected object, got string`).
   """
   @spec subfield(term(), [String.t()], (term() -> result(v))) :: result(v) when v: var
   def subfield(data, [], inner), do: inner.(data)
@@ -121,9 +121,8 @@ defmodule InternetOfDogs.Domain.Decode do
 
   @doc """
   A JSON number as a float, accepting integer (`150`) and decimal (`150.0`)
-  notation (`validation.number_decoder` in Gleam). JSON cannot express NaN or
-  infinities, and an integer beyond the float range is an error
-  (`"OutOfRange"`), so the result is always finite.
+  notation. JSON cannot express NaN or infinities, and an integer beyond the
+  float range is an error (`"OutOfRange"`), so the result is always finite.
   """
   @spec number(term()) :: result(float())
   def number(value) when is_float(value), do: {:ok, value}
@@ -145,7 +144,7 @@ defmodule InternetOfDogs.Domain.Decode do
     do: {:error, {expected, found, [key | path]}}
 
   @doc """
-  A short message for API clients, `web.describe_decode_errors` in Gleam:
+  A short message for API clients:
 
   - `Request body must be a JSON object` when the body itself has the wrong type;
   - `Missing required field: points.0.latitude`;

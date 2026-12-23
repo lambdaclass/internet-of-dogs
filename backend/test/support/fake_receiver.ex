@@ -1,7 +1,6 @@
 defmodule InternetOfDogs.FakeReceiver do
   @moduledoc """
-  An in-memory HTTP receiver for delivery tests, with no sockets: ported
-  from the original Gleam backend's test receiver.
+  An in-memory HTTP receiver for delivery tests, with no sockets.
 
   It is a process that answers every request from a script of responses per
   delivery id, after checking the request with a channel-specific `check` (a

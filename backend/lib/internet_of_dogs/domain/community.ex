@@ -1,7 +1,6 @@
 defmodule InternetOfDogs.Domain.Community do
   @moduledoc """
-  The community pet map: what other owners may see of a device. Ported from
-  the original Gleam backend.
+  The community pet map: what other owners may see of a device.
 
   What other owners see is a *materialized projection*: telemetry ingestion
   and the sharing and lost endpoints compute it with `project_for_storage/1`
@@ -39,7 +38,7 @@ defmodule InternetOfDogs.Domain.Community do
   @location_key_label "community-location-v1"
 
   @typedoc """
-  What another owner sees of a pet (Gleam `CommunityPet`).
+  What another owner sees of a pet.
 
   - `owner_handle`: the owner's optional public handle; `nil` shows only the
     pet name.
@@ -62,10 +61,10 @@ defmodule InternetOfDogs.Domain.Community do
         }
 
   @typedoc """
-  How a write changed what other owners see of a pet (Gleam
-  `CommunityDiff`): it appeared on or changed on the community map
-  (`{:published, pet}`), it left the map (`:removed`), or nothing other
-  owners see changed and nothing is published (`:unchanged`).
+  How a write changed what other owners see of a pet: it appeared on or
+  changed on the community map (`{:published, pet}`), it left the map
+  (`:removed`), or nothing other owners see changed and nothing is
+  published (`:unchanged`).
   """
   @type diff :: {:published, pet()} | :removed | :unchanged
 
@@ -205,9 +204,10 @@ defmodule InternetOfDogs.Domain.Community do
 
     u = a / 4_294_967_296.0
     v = b / 4_294_967_296.0
-    # Uniform on a disc: r = R * sqrt(u), theta = 2 * pi * v. Gleam's
-    # `float.square_root` is `math:pow(u, 0.5)`, which differs from
-    # `math:sqrt/1` in the last bit for about 0.1% of inputs.
+    # Uniform on a disc: r = R * sqrt(u), theta = 2 * pi * v. The square
+    # root is `math:pow(u, 0.5)`, which differs from `math:sqrt/1` in the
+    # last bit for about 0.1% of inputs: a cell's anchor is static, so the
+    # function must stay the same.
     r = @jitter_radius_m * :math.pow(u, 0.5)
     theta = 2.0 * :math.pi() * v
     fuzzed_lat = grid.center_lat + r * :math.sin(theta) / @metres_per_degree
@@ -244,14 +244,13 @@ defmodule InternetOfDogs.Domain.Community do
     s1 = :math.sin(dlat / 2.0)
     s2 = :math.sin(dlng / 2.0)
     h = s1 * s1 + :math.cos(lat1) * :math.cos(lat2) * s2 * s2
-    # `float.min(h, 1.0)`.
+    # `h`, capped at 1.0.
     capped = if h < 1.0, do: h, else: 1.0
     2.0 * @earth_radius_m * :math.asin(square_root_or_zero(capped))
   end
 
-  # `result.unwrap(float.square_root(x), 0.0)`: gleam_stdlib computes
-  # `math:pow(x, 0.5)` (not `math:sqrt/1`, which differs in the last bit) and
-  # fails for negative input.
+  # The square root as `math:pow(x, 0.5)` (not `math:sqrt/1`, which differs
+  # in the last bit), or 0.0 for negative input.
   defp square_root_or_zero(x) when x < 0.0, do: 0.0
   defp square_root_or_zero(x), do: :math.pow(x, 0.5)
 
@@ -262,7 +261,7 @@ defmodule InternetOfDogs.Domain.Community do
   def status(true), do: "lost"
   def status(false), do: "community"
 
-  @doc "A community pet as JSON, in the Gleam key order."
+  @doc "A community pet as JSON, with its keys in a fixed order."
   @spec to_json(pet()) :: Jason.OrderedObject.t()
   def to_json(pet) do
     Jason.OrderedObject.new([

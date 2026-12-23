@@ -1,12 +1,10 @@
 defmodule InternetOfDogs.Domain.UuidTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
+  Tests for `InternetOfDogs.Domain.Uuid`.
 
-  The Elixir `Uuid.t()` is the canonical string itself, so Gleam's
-  `uuid.to_string(id)` is `id`, and `uuid.to_json(id)` is the string encoded
-  as JSON. Gleam's `uuid.decoder()` only decodes database rows, which Ecto
-  handles in the Elixir port; its JSON uses are replaced by `Uuid.parse/1` on
-  the decoded string.
+  A `Uuid.t()` is the canonical string itself, so its JSON form is that
+  string encoded as JSON, and a UUID in a JSON body is read with
+  `Uuid.parse/1` on the decoded string.
   """
 
   use ExUnit.Case, async: true
@@ -47,21 +45,20 @@ defmodule InternetOfDogs.Domain.UuidTest do
     assert {:ok, id} = Uuid.parse("0f8fad5b-d9cb-469f-a165-70867728950e")
     encoded = Jason.encode!(id)
     assert encoded == "\"0f8fad5b-d9cb-469f-a165-70867728950e\""
-    # Gleam: `json.parse(encoded, uuid.decoder()) == Ok(id)`.
+    # Decoding the JSON string and parsing it gives the id back.
     assert encoded |> Jason.decode!() |> Uuid.parse() == {:ok, id}
   end
 
   test "decoder rejects invalid uuid" do
-    # Gleam asserts the decode error's `expected` is "UUID"; with no Elixir
-    # `uuid.decoder()` counterpart, only the rejection itself is checked.
+    # A decoded JSON string that is not a UUID is rejected by `Uuid.parse/1`.
     assert "\"nope\"" |> Jason.decode!() |> Uuid.parse() == :error
   end
 
-  # Parity additions (not in the Gleam suite) ----------------------------------------
+  # Edge cases -----------------------------------------------------------------------
 
-  # Gleam splits on "-", requires group lengths [8, 4, 4, 4, 12] and checks
-  # every grapheme against "0123456789abcdef" after `string.lowercase`.
-  test "parity: other malformed inputs" do
+  # The whole input must be groups of 8, 4, 4, 4 and 12 ASCII hex digits
+  # joined by "-", once its ASCII letters are lowercased.
+  test "other malformed inputs" do
     for input <- [
           "0f8fad5b-d9cb-469f-a165-70867728950e ",
           "0f8fad5b-d9cb-469f-a165-70867728950e\n",
@@ -79,7 +76,7 @@ defmodule InternetOfDogs.Domain.UuidTest do
     end
   end
 
-  test "parity: mixed case and the nil uuid" do
+  test "mixed case and the nil uuid" do
     assert Uuid.parse("0f8FAD5b-D9cb-469F-a165-70867728950E") ==
              {:ok, "0f8fad5b-d9cb-469f-a165-70867728950e"}
 

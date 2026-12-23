@@ -1,10 +1,8 @@
 defmodule InternetOfDogs.Domain.TelemetryBatchTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
-
-  `json.parse(body, telemetry_batch.request_decoder())` becomes
-  `Jason.decode!(body) |> TelemetryBatch.decode_request()`, and
-  `web.describe_decode_errors` becomes `Decode.describe/1`.
+  Tests for `InternetOfDogs.Domain.TelemetryBatch`. A body is decoded with
+  `Jason.decode!(body) |> TelemetryBatch.decode_request()`, and a decode
+  error is rendered with `Decode.describe/1`.
   """
 
   use ExUnit.Case, async: true
@@ -148,9 +146,9 @@ defmodule InternetOfDogs.Domain.TelemetryBatchTest do
              {:error, "points[1]: speed_mps must be greater than or equal to 0"}
   end
 
-  # Not in the Gleam suite: the device id is checked before the point count,
-  # and the first invalid point (by index) is the one reported.
-  test "parity: validate check order" do
+  # The device id is checked before the point count, and the first invalid
+  # point (by index) is the one reported.
+  test "validate check order" do
     assert TelemetryBatch.validate(%{device_id: "collar-001", points: []}, now()) ==
              {:error, "device_id must be a valid UUID"}
 

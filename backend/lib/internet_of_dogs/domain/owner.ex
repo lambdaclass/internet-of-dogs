@@ -1,11 +1,9 @@
 defmodule InternetOfDogs.Domain.Owner do
   @moduledoc """
   Owner accounts: the people who sign in to the dashboard and own devices.
-  Ported from the original Gleam backend.
 
-  Emails are split and scanned with the same Erlang `string` functions as
-  `gleam/string` (grapheme-aware `string:split/3` and
-  `string:to_graphemes/1`), so the same addresses are accepted.
+  Emails are split and scanned with Erlang's grapheme-aware `string`
+  functions (`string:split/3` and `string:to_graphemes/1`).
   """
 
   alias InternetOfDogs.Domain.{Decode, Time, Validation}
@@ -212,7 +210,7 @@ defmodule InternetOfDogs.Domain.Owner do
     length(labels) >= 2 and Enum.all?(labels, &(&1 != ""))
   end
 
-  # A grapheme that `string.trim` removes entirely.
+  # A grapheme that `Validation.trim/1` removes entirely.
   defp whitespace?(grapheme), do: Validation.trim(:unicode.characters_to_binary([grapheme])) == ""
 
   @doc """

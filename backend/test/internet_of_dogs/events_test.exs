@@ -1,20 +1,17 @@
 defmodule InternetOfDogs.EventsTest do
   @moduledoc """
-  Ported from the original Gleam backend's PubSub tests.
+  Tests for `InternetOfDogs.Events`.
 
-  Like the Gleam tests, which start a PubSub actor per test, every test
-  starts its own `Phoenix.PubSub` server under a unique name and passes it
-  to `InternetOfDogs.Events`. `Phoenix.PubSub` dispatches a local broadcast from
-  the publishing process before `publish/2` returns, so "nothing else
-  arrived" is `refute_received` right after publishing (the Gleam tests
-  first make a synchronous call to the actor for the same guarantee).
+  Every test starts its own `Phoenix.PubSub` server under a unique name and
+  passes it to `InternetOfDogs.Events`. `Phoenix.PubSub` dispatches a local
+  broadcast from the publishing process before `publish/2` returns, so
+  "nothing else arrived" is `refute_received` right after publishing.
 
-  Gleam's `==` compiles to `=:=`, so `==` assertions are ported as `===`.
+  Assertions compare with `===`.
 
-  Not ported: `subscribing_a_dead_process_is_cleaned_up_test`.
   `Phoenix.PubSub` only subscribes the calling process, so a dead process
-  can never be subscribed; `subscriber_that_exits_normally_is_removed_test`
-  and `crashed_subscriber_is_removed_test` cover the cleanup.
+  can never be subscribed; `subscriber that exits normally is removed` and
+  `crashed subscriber is removed` cover the cleanup.
   """
 
   use ExUnit.Case, async: true
@@ -663,8 +660,7 @@ defmodule InternetOfDogs.EventsTest do
     assert Events.event_owner_id(pet_removed(device_a2())) === owner_a()
   end
 
-  # Topics (not in the Gleam suite: the topic layout is specific to
-  # Phoenix.PubSub) ---------------------------------------------------------------
+  # Topics --------------------------------------------------------------------
 
   test "topics" do
     assert Events.topics({:owner_feed, owner_a(), true}) === ["owner:" <> owner_a(), "community"]

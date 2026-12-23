@@ -1,9 +1,8 @@
 defmodule InternetOfDogsWeb.DevicesController do
   @moduledoc """
-  Device endpoints, ported from the original Gleam backend.
-  Every route requires an owner session and only ever touches the caller's
-  own devices: another owner's device answers `404`, exactly like one that
-  does not exist.
+  Device endpoints. Every route requires an owner session and only ever
+  touches the caller's own devices: another owner's device answers `404`,
+  exactly like one that does not exist.
   """
 
   use Phoenix.Controller, formats: [:json]

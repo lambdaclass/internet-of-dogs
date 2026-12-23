@@ -22,7 +22,7 @@ flowchart LR
     sched --> collar["Real firmware stack<br/>tracker-core run_wake_cycle<br/>storage over SimNorFlash<br/>RtcState image, ModemSession"]
     collar -->|"real HTTP/1.1 over TCP"| proxy["Seeded fault proxy<br/>proxy.rs on 127.0.0.1"]
     prng --> proxy
-    proxy -->|"forward, delay, duplicate, PATCH"| backend["Real backend<br/>Gleam + TimescaleDB + PostGIS<br/>or MockBackend with --mock"]
+    proxy -->|"forward, delay, duplicate, PATCH"| backend["Real backend<br/>Elixir + TimescaleDB + PostGIS<br/>or MockBackend with --mock"]
     sched --> api["BackendApi<br/>provisioning, owner PATCHes, reads"]
     api --> backend
     collar -->|"flash scans, RtcState counters"| oracle["Independent reference oracle<br/>oracle.rs"]
@@ -33,7 +33,7 @@ flowchart LR
 
 ### 1.1 Why drive the real cross-language boundary
 
-Before V4, the firmware's view of the backend in CI was `host-sim e2e --mock`, an in-process model written in Rust on the firmware side, and the backend's view of the collar was `simulate_collar.py`. Each side was checked against a model of the other written by the same team that wrote the code under test. V4 instead sends firmware-encoded batches (`sim7080g` encoder, `ModemSession`, `run_wake_cycle`) as real HTTP/1.1 requests over TCP into the Gleam service, which decodes them and commits them in PostgreSQL transactions. That path contains failure classes no in-process mock reproduces faithfully:
+Before V4, the firmware's view of the backend in CI was `host-sim e2e --mock`, an in-process model written in Rust on the firmware side, and the backend's view of the collar was `simulate_collar.py`. Each side was checked against a model of the other written by the same team that wrote the code under test. V4 instead sends firmware-encoded batches (`sim7080g` encoder, `ModemSession`, `run_wake_cycle`) as real HTTP/1.1 requests over TCP into the backend service, which decodes them and commits them in PostgreSQL transactions. That path contains failure classes no in-process mock reproduces faithfully:
 
 - **Serialization and framing.** JSON shapes, number formatting, HTTP framing, and the piggybacked `"config"` member are parsed by the other language's real parser. [PR #13](https://github.com/lambdaclass/internet-of-dogs/pull/13) had to align the batch envelope (`{"device_id", "points"}`) between the two sides, which is exactly the kind of drift a same-language mock hides.
 - **Database semantics.** `PRIMARY KEY (device_id, recorded_at)` is what turns a retry into a `409`; the device row lock (`FOR NO KEY UPDATE`, now in `backend/lib/internet_of_dogs/db/devices.ex`) serializes ingestion against configuration updates; PostGIS `GEOGRAPHY` decides the geofence; the domain layer rejects `recorded_at` more than 5 minutes in the future. A mock can only restate these rules.
@@ -45,9 +45,9 @@ The cost is that the backend is no longer under the simulator's control (section
 
 ### 1.2 Why the oracle is independent of `MockBackend`
 
-`vopr/oracle.rs` never imports `mock_backend`. It replays the proxy's commit log (every batch that reached the backend, in backend order, with the backend's real status) through its own model of `ingest.gleam` (deduplication on `recorded_at`, points sorted oldest first within a batch) and its own geofence and battery-tier state machine, and it learns what was durably queued from flash scans of the raw `SimNorFlash` bytes, not from the firmware's own report.
+`vopr/oracle.rs` never imports `mock_backend`. It replays the proxy's commit log (every batch that reached the backend, in backend order, with the backend's real status) through its own model of the backend's `ingest.ex` (deduplication on `recorded_at`, points sorted oldest first within a batch) and its own geofence and battery-tier state machine, and it learns what was durably queued from flash scans of the raw `SimNorFlash` bytes, not from the firmware's own report.
 
-If the oracle reused the mock's logic, a `--mock` run would compare the mock against itself: a rule both got wrong would pass silently. Keeping three independent statements of the backend's rules (the Gleam code, `MockBackend`, and the oracle) means a mock-only run still compares two independent models, and a live run compares the oracle with the real Gleam code. The price is maintenance: a change to a deduplication or alert rule must be made in all three, plus the TLA+ model. A missed update shows up as a failing VOPR run, which is the intended failure mode.
+If the oracle reused the mock's logic, a `--mock` run would compare the mock against itself: a rule both got wrong would pass silently. Keeping three independent statements of the backend's rules (the backend code, `MockBackend`, and the oracle) means a mock-only run still compares two independent models, and a live run compares the oracle with the real backend code. The price is maintenance: a change to a deduplication or alert rule must be made in all three, plus the TLA+ model. A missed update shows up as a failing VOPR run, which is the intended failure mode.
 
 ### 1.3 Why every dashboard call goes through `BackendApi`
 
@@ -105,7 +105,7 @@ The anti-vacuity check is itself a test: `vopr_all_five_profiles_pass_against_mo
 
 The Home zone is a 150 m circle. Positions are generated 0 to 110 m north of `HOME` (inside) or 200 to 500 m north (outside). The oracle's geofence state machine is fed the generation-time label (`inside`) and never computes a distance. PostGIS evaluates the same points on the WGS 84 spheroid. Near the boundary, a spheroid, a sphere and a flat approximation can disagree, and a disagreement there would be a false VOPR failure that says nothing about delivery or deduplication. The 40 m and 50 m margins keep every point unambiguous for any reasonable model.
 
-The cost is that VOPR cannot find boundary bugs (inclusive versus exclusive comparisons, rounding at the edge), and it uses only the circular Home zone, not the polygon zones of [PR #29](https://github.com/lambdaclass/internet-of-dogs/pull/29). Boundary precision belongs to backend tests that control geometry exactly, such as `backend/test/internet_of_dogs/domain/geofence_test.gleam`, which generates points on polygon vertices and edges.
+The cost is that VOPR cannot find boundary bugs (inclusive versus exclusive comparisons, rounding at the edge), and it uses only the circular Home zone, not the polygon zones of [PR #29](https://github.com/lambdaclass/internet-of-dogs/pull/29). Boundary precision belongs to backend tests that control geometry exactly, such as `backend/test/internet_of_dogs/domain/geofence_test.exs`, which generates points on polygon vertices and edges.
 
 ### 3.3 An oracle that fails closed
 
@@ -138,7 +138,7 @@ V4 reported the gap rather than fixing it, and generated patches keep `max_batch
 
 | | V2: golden protocol vectors | V4: seeded simulation, real code and database | V5: bounded TLA+ model checking |
 | --- | --- | --- | --- |
-| Checks | Byte-level agreement: the Rust encoder and parser and the Gleam decoder against the same `protocol/vectors/*.json`, including bounds, thresholds and status codes. | Real `tracker-core`, `storage` and `sim7080g` against real Gleam, TimescaleDB and PostGIS under loss, delay, reordering, duplication, `5xx`/`429` storms, power cuts at flash operations, and config races. Exactly-once storage, monotonic and bounded convergence, alert counts. | Every behavior of an abstract model within bounds (189,295 distinct states). Safety, and liveness under F1-F8. Eight broken variants must fail; gap 6 must still be found. |
+| Checks | Byte-level agreement: the Rust encoder and parser and the backend decoder against the same `protocol/vectors/*.json`, including bounds, thresholds and status codes. | Real `tracker-core`, `storage` and `sim7080g` against the real backend, TimescaleDB and PostGIS under loss, delay, reordering, duplication, `5xx`/`429` storms, power cuts at flash operations, and config races. Exactly-once storage, monotonic and bounded convergence, alert counts. | Every behavior of an abstract model within bounds (189,295 distinct states). Safety, and liveness under F1-F8. Eight broken variants must fail; gap 6 must still be found. |
 | Misses | Sequencing, state, persistence, faults: any one message can be right while the protocol is wrong. | Sampled, not exhaustive: only the seeds that run. No real modem, TLS or flash. Request-granular interleavings only. No boundary geometry, no polygon zones, no `max_batches_per_wake = 1`. | Bounded: 3 fixes, a 2-fix queue, 2 messages in flight, one owner change, one collar, one zone. Time abstracted. The model links to the code only through a hand-maintained table. |
 | Finds | Encoding drift between the two languages. | Integration bugs in the real code: SQL, locking, serialization, accounting. | Design bugs in the protocol, including ones no seed happened to reach. |
 
@@ -146,7 +146,7 @@ Each layer covers a weakness of another. V5 can prove a property for every inter
 
 ## Sources
 
-- In-repo, on `main` at `345ec91`: `firmware/tools/host-sim/src/vopr/` (`mod.rs`, `prng.rs`, `trace.rs`, `workload.rs`, `proxy.rs`, `oracle.rs`), `firmware/tools/host-sim/src/backend_api.rs`, `firmware/tools/host-sim/tests/vopr_mock.rs`, [ci.yml](../.github/workflows/ci.yml) (job `vopr-e2e`), [vopr-nightly.yml](../.github/workflows/vopr-nightly.yml), `backend/src/internet_of_dogs/db/devices.gleam`, [formal/README.md](../formal/README.md).
+- In-repo, on `main` at `345ec91`: `firmware/tools/host-sim/src/vopr/` (`mod.rs`, `prng.rs`, `trace.rs`, `workload.rs`, `proxy.rs`, `oracle.rs`), `firmware/tools/host-sim/src/backend_api.rs`, `firmware/tools/host-sim/tests/vopr_mock.rs`, [ci.yml](../.github/workflows/ci.yml) (job `vopr-e2e`), [vopr-nightly.yml](../.github/workflows/vopr-nightly.yml), the backend's `db/devices` module (now `backend/lib/internet_of_dogs/db/devices.ex`), [formal/README.md](../formal/README.md).
 - [CHANGELOG.md](../CHANGELOG.md): live and mock trace hashes, sweep timings and fault counts (measured locally, quoted here).
 - Pull requests: [#13](https://github.com/lambdaclass/internet-of-dogs/pull/13), [#20](https://github.com/lambdaclass/internet-of-dogs/pull/20), [#22](https://github.com/lambdaclass/internet-of-dogs/pull/22), [#23](https://github.com/lambdaclass/internet-of-dogs/pull/23), [#26](https://github.com/lambdaclass/internet-of-dogs/pull/26), [#28](https://github.com/lambdaclass/internet-of-dogs/pull/28), [#29](https://github.com/lambdaclass/internet-of-dogs/pull/29).
 - TigerBeetle's VOPR (Viewstamped Operation Replicator), the design this simulator follows: <https://github.com/tigerbeetle/tigerbeetle>.

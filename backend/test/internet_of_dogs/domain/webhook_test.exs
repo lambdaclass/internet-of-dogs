@@ -1,5 +1,5 @@
 defmodule InternetOfDogs.Domain.WebhookTest do
-  @moduledoc "Ported from the original Gleam backend's tests."
+  @moduledoc "Tests for `InternetOfDogs.Domain.Webhook`."
 
   use ExUnit.Case, async: true
 
@@ -74,8 +74,8 @@ defmodule InternetOfDogs.Domain.WebhookTest do
     assert decoded["alert"]["alert_type"] == "low_battery"
   end
 
-  # Not in the Gleam suite: the exact bytes, which receivers sign over.
-  test "payload is the alert JSON in the Gleam field order" do
+  # The exact bytes, which receivers sign over.
+  test "payload is the alert JSON in a fixed field order" do
     assert Webhook.payload(sample_alert()) ==
              ~s[{"event":"alert","delivery_id":"6f1c2b0e-8a8e-4d7a-9a51-0c2f3e9b1d42",] <>
                ~s["alert":{"id":"6f1c2b0e-8a8e-4d7a-9a51-0c2f3e9b1d42",] <>
@@ -101,7 +101,7 @@ defmodule InternetOfDogs.Domain.WebhookTest do
     assert Webhook.verify(@secret, 1_765_000_005, body, signature)
     # No header ever carries the secret itself.
     refute Enum.any?(headers, fn {_, value} -> String.contains?(value, @secret) end)
-    # Not in the Gleam suite: the user agent and the order.
+    # The user agent and the order.
     assert Enum.map(headers, &elem(&1, 0)) == [
              "user-agent",
              "x-internet-of-dogs-event",
@@ -137,7 +137,7 @@ defmodule InternetOfDogs.Domain.WebhookTest do
     created = Jason.encode!(Webhook.created_to_json(hook))
     assert Jason.decode!(created)["secret"] == @secret
 
-    # Not in the Gleam suite: the exact shape.
+    # The exact shape.
     assert created ==
              ~s({"id":"7c9e6679-7425-40de-944b-e07fc1f90ae7","name":"Home automation",) <>
                ~s("url":"https://hooks.example.com/pets","active":true,) <>
@@ -221,8 +221,8 @@ defmodule InternetOfDogs.Domain.WebhookTest do
              {:ok, %{name: "x", url: "http://hooks.example.com", active: false}}
   end
 
-  # Not in the Gleam suite: names are limited to 100 graphemes, and the
-  # first decode error is the one reported.
+  # Names are limited to 100 graphemes, and the first decode error is the one
+  # reported.
   test "names are limited and decode errors come in field order" do
     {:ok, request} =
       decode_request(Jason.encode!(%{name: String.duplicate("é", 101), url: "https://a.example"}))

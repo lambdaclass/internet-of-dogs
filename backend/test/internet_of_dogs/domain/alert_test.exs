@@ -1,5 +1,5 @@
 defmodule InternetOfDogs.Domain.AlertTest do
-  @moduledoc "Ported from the original Gleam backend's tests."
+  @moduledoc "Tests for `InternetOfDogs.Domain.Alert`."
 
   use ExUnit.Case, async: true
 
@@ -70,16 +70,15 @@ defmodule InternetOfDogs.Domain.AlertTest do
       |> Alert.to_json()
       |> Jason.encode!()
 
-    # The Gleam decoder: `decode.field` requires each key to be present
-    # (`Map.fetch!`), `decode.optional(decode.string)` allows `null`.
+    # `Map.fetch!` requires each key to be present, even when its value is
+    # `null`.
     decoded = Jason.decode!(encoded)
 
     assert {Map.fetch!(decoded, "safe_zone_id"), Map.fetch!(decoded, "alert_type"),
             Map.fetch!(decoded, "recorded_at"), Map.fetch!(decoded, "acknowledged_at")} ==
              {nil, "exited_safe_zone", "2026-01-01T00:00:00Z", nil}
 
-    # Not in the Gleam test: the exact encoding, pinning the key order of
-    # `alert.to_json`.
+    # The exact encoding, pinning the key order of `Alert.to_json/1`.
     assert encoded ==
              ~s|{"id":"11111111-2222-4333-8444-555555555555","device_id":"0f8fad5b-d9cb-469f-a165-70867728950e","safe_zone_id":null,"alert_type":"exited_safe_zone","message":"Luna left safe zone 'Home Yard' (312.5 m from center)","latitude":-34.6,"longitude":-58.38,"recorded_at":"2026-01-01T00:00:00Z","created_at":"2026-01-01T00:00:00Z","acknowledged_at":null}|
   end

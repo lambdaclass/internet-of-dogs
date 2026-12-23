@@ -30,7 +30,6 @@ jobs:
       # in protocol/vectors/); any failure fails the build. The context is
       # the repository root, trimmed to the backend project and the vectors
       # by backend/Dockerfile.dockerignore.
-      # The cache scope keeps the Elixir layers apart from the old Gleam ones.
       - name: Build the test stage
         uses: docker/build-push-action@v6
         with:

@@ -7,8 +7,7 @@ defmodule InternetOfDogs.DB.Migrator do
 
   The pool connects asynchronously, so a run that finds no connection is
   retried up to 30 times, one second apart. Any other failure, or running
-  out of attempts, prints the error and halts the VM with status 1, like the
-  Gleam backend.
+  out of attempts, prints the error and halts the VM with status 1.
   """
 
   require Logger

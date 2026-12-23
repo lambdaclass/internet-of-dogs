@@ -57,10 +57,9 @@ alone. The sections below describe the backend's half (see
   Connect id_token checks and Apple client secret of Sign in with Google and
   Apple), with no third-party HTTP or crypto dependency
 
-The backend was first written in [Gleam](https://gleam.run) and reimplemented
-in Elixir with the same wire protocol, JSON bytes, status codes, error
-messages, SQL, and migrations (see [Implementation notes](#implementation-notes)).
-An existing database keeps working unchanged. A stack created before the
+[Implementation notes](#implementation-notes) lists the details of the wire
+format, the migrations, and request handling that clients and existing
+databases depend on. A stack created before the
 project was renamed needs its old Compose project name and credentials (see
 [Upgrading a stack created before the rename](#upgrading-a-stack-created-before-the-rename)).
 
@@ -2186,9 +2185,7 @@ The schema is managed by versioned SQL files in `priv/migrations/`, applied by
 the API itself ([`lib/internet_of_dogs/db/migrations.ex`](lib/internet_of_dogs/db/migrations.ex),
 run at startup by [`lib/internet_of_dogs/db/migrator.ex`](lib/internet_of_dogs/db/migrator.ex)).
 The files are bundled into the release, so no separate migration tool or init
-script is needed. The runner keeps the semantics of the original Gleam
-backend's (same `schema_migrations` table, lock, ordering, statement splitter,
-checksums, and log lines), so databases it migrated start up unchanged:
+script is needed. The runner works like this:
 
 1. The API starts the connection pool, then reads `priv/migrations/*.sql` in
    file name order.
@@ -2453,26 +2450,22 @@ docker compose exec -T db psql -U internet_of_dogs -d internet_of_dogs \
 
 ## Implementation notes
 
-The backend was first written in Gleam (wisp + mist + pog) and reimplemented
-in Elixir in four steps ([#47], [#49], [#51], and the cutover that replaced
-the Gleam sources). Each step was diffed against the running Gleam backend
-(response bodies and headers, WebSocket frames, database rows) before the
-cutover. The behaviour that keeps it a drop-in replacement:
+The details of the implementation that clients, scripts, and existing
+databases depend on:
 
-- **Schema and migrations.** The same `priv/migrations` files, applied by a
-  runner with the same `schema_migrations` table, advisory lock key, lexical
-  ordering, statement splitter, lowercase SHA-256 checksums (with
-  checksum-mismatch and renamed-file detection), single transaction, 30
-  one-second retries while the database starts, and log lines. The HTTP
-  listener only starts after migrations succeed, so a database the Gleam
-  backend migrated starts up with `0 migration(s) applied now`.
-- **JSON.** Response bodies are the same bytes: key order
+- **Schema and migrations.** The `priv/migrations` files are applied by a
+  runner with a `schema_migrations` table, an advisory lock, lexical
+  ordering, a statement splitter, lowercase SHA-256 checksums (with
+  checksum-mismatch and renamed-file detection), a single transaction, and
+  30 one-second retries while the database starts. The HTTP listener only
+  starts after migrations succeed, and a database that is already up to
+  date starts with `0 migration(s) applied now`.
+- **JSON.** Response bodies have a fixed form: key order
   (`Jason.OrderedObject`), float formatting (shortest round trip), RFC 3339
   timestamps with fractional seconds only when non-zero,
   `content-type: application/json; charset=utf-8`, and `{"error": "..."}` for
-  every error, including the `500` of a crash. Decode errors use the same
-  messages and field paths, for example
-  `Missing required field: points.0.longitude`.
+  every error, including the `500` of a crash. Decode errors name the field
+  path, for example `Missing required field: points.0.longitude`.
 - **No `Plug.Parsers`.** A request body is only read by the handler that
   takes one, after routing, so method (`405` + `allow`) and route (`404`)
   checks come first. Then the `Content-Type` check (`415` + `accept`), the
@@ -2480,29 +2473,28 @@ cutover. The behaviour that keeps it a drop-in replacement:
   ([`lib/internet_of_dogs_web/json_body.ex`](lib/internet_of_dogs_web/json_body.ex)).
 - **Paths and static files.** Segments are matched raw after dot-segment
   resolution (`/api/../health` is `/health`; `/heal%74h` is unknown), HEAD is
-  answered as GET, and `/static/*` keeps the MIME table, `ETag` /
-  `If-None-Match`, ranges, and traversal protection of the Gleam backend
+  answered as GET, and `/static/*` has its own MIME table, `ETag` /
+  `If-None-Match`, ranges, and traversal protection
   ([`lib/internet_of_dogs_web/plugs/normalize_path.ex`](lib/internet_of_dogs_web/plugs/normalize_path.ex),
   [`lib/internet_of_dogs_web/static_files.ex`](lib/internet_of_dogs_web/static_files.ex)).
   Responses are never compressed and carry no `vary` header.
-- **Owner auth.** The same `pts_` session digests, so sessions created by
-  the Gleam backend kept working. (Its PBKDF2-SHA256 password sign-in was
-  carried over too, and later replaced by Sign in with Google and Apple.)
-- **Live updates.** The same 11 event types and JSON frames. Filtering is
+- **Owner auth.** A session is a `pts_` token, of which only the SHA-256
+  digest is stored (`owner_sessions.token_hash`). Owners sign in with
+  Google or Apple; there are no passwords.
+- **Live updates.** 11 event types, each one JSON frame. Filtering is
   done per subscriber by a `Phoenix.PubSub.Sender`
   (see [WebSockets](#websockets)), so an owner never receives another
   owner's private events or community frames about their own pets.
 - **URLs and strings.** Webhook URLs, push endpoints, the VAPID `aud`, and
   the same-origin check use OTP's `uri_string` and grapheme-aware `string`
-  functions, as the Gleam standard library did, so edge cases are judged the
-  same way. Request headers are the exception: `Authorization`, `Cookie`,
+  functions. Request headers are the exception: `Authorization`, `Cookie`,
   `X-Device-Token`, `Origin`, and `Host` can carry bytes that are not UTF-8,
   on which those functions raise, so tokens, cookies, and the two sides of
   the same-origin check are handled as bytes and such a header is simply a
   bad credential (`401`) or another origin (`403`). One OTP difference is undone in
   [`lib/internet_of_dogs/domain/url.ex`](lib/internet_of_dogs/domain/url.ex): OTP 28.5
-  rejects ports of more than five digits, which OTP 28.4 (the Gleam image)
-  parsed (`https://h:000443/` is port 443).
+  rejects ports of more than five digits, which OTP 28.4 parsed
+  (`https://h:000443/` is port 443).
 - **Transport errors** of deliveries are stored as OTP prints them (`~0p`),
   so their text can differ between OTP releases (an `ssl` alert names a
   source line of `tls_record.erl`, for example).
@@ -2571,7 +2563,3 @@ backend/
                                # (the shared ../protocol/vectors/*.json); test/support/ holds
                                # the in-memory delivery receiver
 ```
-
-[#47]: https://github.com/lambdaclass/internet-of-dogs/pull/47
-[#49]: https://github.com/lambdaclass/internet-of-dogs/pull/49
-[#51]: https://github.com/lambdaclass/internet-of-dogs/pull/51

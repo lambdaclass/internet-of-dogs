@@ -113,7 +113,7 @@ defmodule InternetOfDogsWeb.Auth do
   requests without it come from scripts and other non-browser clients and
   are allowed. The origin's `host[:port]` must equal the `Host` header,
   case-insensitively; a port is only compared when the origin spells it
-  out (like Gleam's `uri.parse`, no default port is filled in).
+  out (no default port is filled in).
   """
   @spec same_origin?(String.t() | nil, String.t() | nil) :: boolean()
   def same_origin?(nil, _host), do: true
@@ -144,7 +144,7 @@ defmodule InternetOfDogsWeb.Auth do
     end
   end
 
-  # The first header with this (lowercase) name, like Gleam's `list.key_find`.
+  # The first header with this (lowercase) name.
   defp header(headers, name) do
     case List.keyfind(headers, name, 0) do
       {_, value} -> value

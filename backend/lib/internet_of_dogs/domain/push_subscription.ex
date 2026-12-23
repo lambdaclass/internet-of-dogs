@@ -1,7 +1,6 @@
 defmodule InternetOfDogs.Domain.PushSubscription do
   @moduledoc """
-  Browser Web Push subscriptions (`PushSubscription` in the Push API),
-  ported from the original Gleam backend.
+  Browser Web Push subscriptions (`PushSubscription` in the Push API).
 
   A browser subscribes with the server's VAPID public key and hands the
   result to `POST /api/v1/push/subscriptions` in the shape

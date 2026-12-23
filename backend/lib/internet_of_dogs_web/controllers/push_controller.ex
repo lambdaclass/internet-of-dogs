@@ -1,9 +1,9 @@
 defmodule InternetOfDogsWeb.PushController do
   @moduledoc """
-  Push endpoints: the VAPID public key and the caller's browser Web Push
-  subscriptions (ported from the original Gleam backend), and the caller's
-  native mobile push tokens (Expo). Another owner's subscription or token
-  answers `404`, exactly like one that does not exist.
+  Push endpoints: the VAPID public key, the caller's browser Web Push
+  subscriptions and the caller's native mobile push tokens (Expo). Another
+  owner's subscription or token answers `404`, exactly like one that does
+  not exist.
   """
 
   use Phoenix.Controller, formats: [:json]

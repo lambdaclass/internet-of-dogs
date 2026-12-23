@@ -108,7 +108,7 @@ fn check_fields<'v>(value: &'v Value, schema: &[(&str, Kind)]) -> &'v Map<String
             Kind::Number => assert!(field.is_number(), "`{name}` must be a number"),
             Kind::Integer => assert!(
                 field.is_i64() || field.is_u64(),
-                "`{name}` must be an integer (Gleam decode.int)"
+                "`{name}` must be an integer (the backend decodes it as one)"
             ),
         }
     }

@@ -1,8 +1,7 @@
 defmodule InternetOfDogs.Events do
   @moduledoc """
   Live API events over `Phoenix.PubSub` (the server named
-  `InternetOfDogs.PubSub`), ported from the original Gleam backend's PubSub
-  actor.
+  `InternetOfDogs.PubSub`).
 
   HTTP handlers publish an event after the corresponding database write has
   committed, and every subscriber whose filter matches receives it as a
@@ -27,7 +26,7 @@ defmodule InternetOfDogs.Events do
   Topics only narrow the broadcast. Every subscription registers its filter
   with this module as its `Phoenix.PubSub.Sender`, which checks `matches?/2`
   before delivering, so the `"community"` topic never shows an owner their
-  own pets and the Gleam filter semantics hold whatever the topic layout.
+  own pets and the filters hold whatever the topic layout.
 
   Each process holds at most one subscription: subscribing again replaces
   it. `Phoenix.PubSub` (a `Registry`) drops the subscriptions of a process

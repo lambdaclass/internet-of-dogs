@@ -1,5 +1,5 @@
 defmodule InternetOfDogs.Domain.BatteryTest do
-  @moduledoc "Ported from the original Gleam backend's tests."
+  @moduledoc "Tests for `InternetOfDogs.Domain.Battery`."
 
   use ExUnit.Case, async: true
 

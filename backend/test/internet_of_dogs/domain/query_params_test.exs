@@ -1,10 +1,8 @@
 defmodule InternetOfDogs.Domain.QueryParamsTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
-
-  Every Gleam test is ported. The tests under "Query strings" are extra: they
-  cover `QueryParams.from_query_string/1`, the port of `wisp.get_query`
-  (gleam_stdlib's `uri.parse_query`), which the Gleam suite does not test.
+  Tests for `InternetOfDogs.Domain.QueryParams`: the filters of the read
+  endpoints, then, under "Query strings", `QueryParams.from_query_string/1`,
+  which decodes a raw query string with `uri_string:dissect_query/1`.
   """
 
   use ExUnit.Case, async: true
@@ -190,8 +188,6 @@ defmodule InternetOfDogs.Domain.QueryParamsTest do
   end
 
   # Query strings ----------------------------------------------------------------
-  #
-  # Not in the Gleam suite: `from_query_string/1` reproduces `wisp.get_query`.
 
   test "query string pairs keep their order and repeats" do
     assert QueryParams.from_query_string("") === []
@@ -199,7 +195,7 @@ defmodule InternetOfDogs.Domain.QueryParamsTest do
     assert QueryParams.from_query_string("limit=5&lost_only=true&limit=6") ===
              [{"limit", "5"}, {"lost_only", "true"}, {"limit", "6"}]
 
-    # The first of repeated keys wins, as with `list.key_find`.
+    # The first of repeated keys wins.
     assert QueryParams.parse_alerts_limit(QueryParams.from_query_string("limit=5&limit=600")) ===
              {:ok, 5}
 

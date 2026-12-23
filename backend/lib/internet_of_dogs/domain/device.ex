@@ -2,8 +2,6 @@ defmodule InternetOfDogs.Domain.Device do
   @moduledoc """
   GPS collars registered with the backend: registration requests, the device
   JSON sent to its owner, lost reports, favorites and the ring cooldown.
-  Ported from the original Gleam backend (favorites and ring requests are
-  newer).
 
   A device is the plain map `InternetOfDogs.DB.Devices` decodes from a
   `devices` row (`t:t/0`).
@@ -133,15 +131,14 @@ defmodule InternetOfDogs.Domain.Device do
     end
   end
 
-  # `option.unwrap`: `false` is a value, not an absent one.
+  # The default only replaces `nil`: `false` is a value, not an absent one.
   defp unwrap(nil, default), do: default
   defp unwrap(value, _default), do: value
 
   # JSON -------------------------------------------------------------------
 
   @doc """
-  The public fields of a device, in the Gleam key order, then the fields
-  added since (`is_favorite`, `ring_requested_at`). Never includes the
+  The public fields of a device, in a fixed key order. Never includes the
   collar token or its digest (nor the owner id), so the result is safe to
   send over REST and WebSockets to the device's owner. Other owners only ever
   see a `t:InternetOfDogs.Domain.Community.pet/0`.

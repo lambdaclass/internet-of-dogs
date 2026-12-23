@@ -1,9 +1,7 @@
 defmodule InternetOfDogs.Domain.P256 do
   @moduledoc """
-  NIST P-256 (secp256r1) primitives for Web Push over OTP's built-in
-  `:crypto` application (no third-party NIFs), ported from the original
-  Gleam backend's `p256` module and the P-256 and AES-GCM half of its Erlang
-  crypto FFI.
+  NIST P-256 (secp256r1) and AES-128-GCM primitives for Web Push over OTP's
+  built-in `:crypto` application (no third-party NIFs).
 
   Keys use the encodings of the Web Push specifications: a public key is the
   65-byte uncompressed point `<<4, x::binary-32, y::binary-32>>` (RFC 8291
@@ -11,8 +9,8 @@ defmodule InternetOfDogs.Domain.P256 do
   an ES256 signature the 64-byte `R || S` of RFC 7515 (section 3.4) rather
   than the ASN.1 DER `SEQUENCE { r INTEGER, s INTEGER }` OpenSSL produces.
 
-  Functions that can fail return `{:ok, value}` or `:error` (Gleam's
-  `Result(_, Nil)`); malformed input never raises.
+  Functions that can fail return `{:ok, value}` or `:error`; malformed input
+  never raises.
   """
 
   # Order of the P-256 base point: valid private scalars are 1..N-1.

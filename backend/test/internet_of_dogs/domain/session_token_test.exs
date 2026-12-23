@@ -1,15 +1,13 @@
 defmodule InternetOfDogs.Domain.SessionTokenTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
+  Tests for `InternetOfDogs.Domain.SessionToken`.
 
-  Gleam's `==` compiles to `=:=` and its `!=` to `/=`, so `==` assertions are
-  ported as `===` and `!=` assertions as `!==`. `Some(Credential(token,
-  BearerHeader))` is `{token, :bearer}`, `SessionCookie` is `:cookie` and
-  `None` is `nil`.
+  Comparisons use `===` and `!==`. A credential is `{token, :bearer}` from an
+  `Authorization` header or `{token, :cookie}` from the session cookie, and
+  `nil` when the request carries neither.
 
-  Added: `repeated headers`, the `parse_cookies` tests, and the tests of
-  header values that are not UTF-8: headers are raw bytes that anyone can
-  send, so nothing here may raise on them.
+  Headers are raw bytes that anyone can send, so nothing here may raise on a
+  header value that is not UTF-8.
   """
 
   use ExUnit.Case, async: true
@@ -105,7 +103,7 @@ defmodule InternetOfDogs.Domain.SessionTokenTest do
              "pt_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0; Secure"
   end
 
-  # Not in the Gleam suite -------------------------------------------------------
+  # Repeated headers, raw bytes and cookie parsing -------------------------------
 
   test "repeated headers" do
     # The first authorization header with a well-formed bearer token wins.

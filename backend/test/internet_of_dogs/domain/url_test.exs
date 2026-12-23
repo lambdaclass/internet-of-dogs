@@ -1,14 +1,15 @@
 defmodule InternetOfDogs.Domain.UrlTest do
   @moduledoc """
-  `Url.parse/1` against what `gleam_stdlib:uri_parse/1` returns in the Gleam
-  image (OTP 28.4.1). Not in the Gleam suite.
+  `Url.parse/1`: how OTP's `uri_string:parse/1` splits a URL, with the scheme
+  lowercased and absent components as `nil`, and ports of more than five
+  digits, which OTP releases before 28.5 parse and later ones reject.
   """
 
   use ExUnit.Case, async: true
 
   alias InternetOfDogs.Domain.{Url, Webhook}
 
-  test "components, like gleam/uri on Erlang" do
+  test "components, as uri_string:parse/1 splits them" do
     assert Url.parse("HTTPS://user:pw@Push.Example.com:8443/a/b?c=d#e") ==
              {:ok,
               %{

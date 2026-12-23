@@ -1,16 +1,15 @@
 defmodule InternetOfDogs.Domain.SafeZoneTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
-  Every Gleam test is ported. Gleam's `==` is `===` here, and a
-  `json.UnableToDecode([DecodeError(..), ..])` pattern matches the first
-  decode error, `{expected, found, path}`.
+  Tests for `InternetOfDogs.Domain.SafeZone`. Comparisons use `===`, and a
+  body that fails to decode is matched against the first decode error,
+  `{expected, found, path}`.
   """
 
   use ExUnit.Case, async: true
 
   alias InternetOfDogs.Domain.{Decode, SafeZone, Time, Uuid}
 
-  # `json.parse(text, decoder)`.
+  # Decodes JSON text with `decoder`.
   defp parse(text, decoder), do: text |> Jason.decode!() |> decoder.()
 
   defp request(name, center_lat, center_lng, radius_m) do
@@ -171,7 +170,7 @@ defmodule InternetOfDogs.Domain.SafeZoneTest do
 
   defp stored_polygon, do: %{stored_zone() | name: "Park", geometry: {:polygon, triangle()}}
 
-  # `uuid.decoder()`.
+  # A string that is a UUID.
   defp decode_uuid(value) do
     with {:ok, raw} <- Decode.string(value) do
       case Uuid.parse(raw) do
@@ -181,7 +180,7 @@ defmodule InternetOfDogs.Domain.SafeZoneTest do
     end
   end
 
-  # `decode.float`: only JSON numbers written as floats.
+  # Only JSON numbers written as floats.
   defp decode_float(value) when is_float(value), do: {:ok, value}
   defp decode_float(value), do: {:error, {"Float", Decode.classify(value), []}}
 

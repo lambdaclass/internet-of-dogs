@@ -1,8 +1,7 @@
 defmodule InternetOfDogs.DB.Webhooks do
   @moduledoc """
   Owner webhooks. Every query is scoped to the owner, so another owner's
-  webhook behaves exactly like one that does not exist (`:not_found`). SQL
-  identical to the original Gleam backend's.
+  webhook behaves exactly like one that does not exist (`:not_found`).
   """
 
   alias InternetOfDogs.DB

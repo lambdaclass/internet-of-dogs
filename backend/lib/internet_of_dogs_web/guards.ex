@@ -48,9 +48,9 @@ defmodule InternetOfDogsWeb.Guards do
   def valid(conn, {:error, message}), do: {:halt, Responses.bad_request(conn, message)}
 
   @doc """
-  The query parameters of a request, as `wisp.get_query` reads them: every
-  pair in order (the first of a repeated key wins), percent-decoded; a
-  malformed query string counts as empty.
+  The query parameters of a request: every pair in order (the first of a
+  repeated key wins), percent-decoded; a malformed query string counts as
+  empty.
   """
   @spec query_params(Plug.Conn.t()) :: QueryParams.params()
   def query_params(conn), do: QueryParams.from_query_string(conn.query_string)

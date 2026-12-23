@@ -1,9 +1,8 @@
 defmodule InternetOfDogsWeb.ErrorJSON do
   @moduledoc """
   Renders exceptions that escape a handler (configured as the endpoint's
-  `render_errors`). Like the original Gleam backend's crash handling, an
-  unexpected crash is a `500` with `{"error": "Internal server error"}`,
-  never an HTML page or a stack trace.
+  `render_errors`). An unexpected crash is a `500` with
+  `{"error": "Internal server error"}`, never an HTML page or a stack trace.
   """
 
   @messages %{

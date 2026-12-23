@@ -69,9 +69,9 @@ Each record states the options, the decision, why it won, the known costs, and w
 
 | Option | Session model | Downlink (backend to collar) | Backend impact | Fit with a GNSS/LTE-sharing, deep-sleeping collar |
 | --- | --- | --- | --- | --- |
-| **HTTPS (TLS 1.2) + JSON, `POST /api/v1/telemetry/batch` (chosen)** | Stateless: one request per batch, and the response carries the downlink. | A `"config"` member piggybacked on every `201` and `409` response. | Uses the existing Gleam HTTP endpoints and the same token check as the rest of collar ingestion. No new service. | The connection exists only inside the cellular phase of a wake, so nothing has to stay alive across GNSS or sleep. |
-| MQTT over TLS | A persistent broker session: CONNECT, keep-alive pings, subscriptions. | The broker pushes to a subscribed topic, but only while the collar is connected. | Needs a broker, a bridge into the Gleam ingest path, and a second authentication model. Gleam has few MQTT libraries ([backend-and-database.md](backend-and-database.md#known-trade-offs)). | The session drops at every GNSS window and every sleep. Each wake pays for TCP, TLS, and MQTT CONNECT, and receives queued or retained messages only after reconnecting. |
-| CoAP over DTLS (+ CBOR) | UDP request and response with compact headers. | A piggybacked response, or CoAP Observe. | Needs a UDP listener, DTLS, and a CBOR codec on the backend, where Gleam has few CoAP libraries. | Fewer bytes on air and no TCP. NAT bindings expire during sleep, so server push does not survive a sleep either. |
+| **HTTPS (TLS 1.2) + JSON, `POST /api/v1/telemetry/batch` (chosen)** | Stateless: one request per batch, and the response carries the downlink. | A `"config"` member piggybacked on every `201` and `409` response. | Uses the existing HTTP endpoints and the same token check as the rest of collar ingestion. No new service. | The connection exists only inside the cellular phase of a wake, so nothing has to stay alive across GNSS or sleep. |
+| MQTT over TLS | A persistent broker session: CONNECT, keep-alive pings, subscriptions. | The broker pushes to a subscribed topic, but only while the collar is connected. | Needs a broker, a bridge into the backend's ingest path, and a second authentication model. | The session drops at every GNSS window and every sleep. Each wake pays for TCP, TLS, and MQTT CONNECT, and receives queued or retained messages only after reconnecting. |
+| CoAP over DTLS (+ CBOR) | UDP request and response with compact headers. | A piggybacked response, or CoAP Observe. | Needs a UDP listener, DTLS, and a CBOR codec on the backend. | Fewer bytes on air and no TCP. NAT bindings expire during sleep, so server push does not survive a sleep either. |
 
 **Decision:** HTTPS with TLS 1.2 and JSON, sent through the modem's own HTTP client (`AT+SH*`). Collars use only `POST /api/v1/telemetry/batch` with `Authorization: Bearer ptk_<64 lowercase hex>`.
 
@@ -103,7 +103,7 @@ The cost is latency. An update arrives with the next successful upload and takes
 - **One TLS connection per request.** `AT+SHDISC` runs before and after every request, so draining a backlog costs up to `max_batches_per_wake` (default 8) handshakes in one wake. JSON adds bytes per fix compared with CBOR. Data volume per month is unmeasured; [COMPARISONS.md](COMPARISONS.md#assumptions) flags it as an assumption.
 - **TLS lives in the modem.** Certificate validation depends on the SIM7080G firmware's TLS 1.2 implementation and on a CA certificate stored in the modem's file system. The driver has `provision_ca_cert`, but the board does not call it yet (M5).
 - **No server push.** Live mode starts only after the next upload, as described above.
-- **The contract is duplicated by hand.** Rust and Gleam each define the wire format. M3 aligned the batch envelope and verified it end to end on the host, but nothing shared stops future drift (ROADMAP gap 2, milestone V2).
+- **The contract is duplicated by hand.** The Rust firmware and the backend each define the wire format. M3 aligned the batch envelope and verified it end to end on the host, but nothing shared stops future drift (ROADMAP gap 2, milestone V2).
 
 **When to revisit:**
 
@@ -380,7 +380,7 @@ Until a board and SIM are in hand, four tiers of verification stand in for hardw
    - `SimPmu`: a register file that logs writes and flags any DC1 change.
    - The 10-wake `host-sim` scenario combines these with the real controller and stores.
 3. **Live end-to-end integration.** `host-sim e2e` runs the real `tracker-core`, `storage`, and `sim7080g` code over `SimModem` and bridges each upload to an HTTP backend. The bridge checks that the bytes the modem would send equal the bytes the backend received. The modem's real network, TLS, and timing are not exercised.
-   - **Against the Dockerized Gleam + TimescaleDB backend** (`--backend-url`): [PR #13](https://github.com/lambdaclass/internet-of-dogs/pull/13) reports a local pass over 19 wakes (`201` ×10, `409` ×1, `403` ×1 plus recovery). All 16 durably queued fixes were reconciled through `GET /history`, and `exited_safe_zone`, `low_battery`, and `critical_battery` were found through `GET /alerts`. **This run is not in CI.**
+   - **Against the Dockerized backend and TimescaleDB** (`--backend-url`): [PR #13](https://github.com/lambdaclass/internet-of-dogs/pull/13) reports a local pass over 19 wakes (`201` ×10, `409` ×1, `403` ×1 plus recovery). All 16 durably queued fixes were reconciled through `GET /history`, and `exited_safe_zone`, `low_battery`, and `critical_battery` were found through `GET /alerts`. **This run is not in CI.**
    - **Against an in-process mock** (`e2e --mock`): runs in CI `firmware-host`.
 4. **Pinned Docker Xtensa build.** A `--release --locked` build inside the digest-pinned `espressif/idf-rust:esp32s3_1.95.0.0`, with `clippy -D warnings`, followed by an `espflash save-image` check that the image fits in `app0`. [PR #13](https://github.com/lambdaclass/internet-of-dogs/pull/13) reports 463,856 B (14.75 % of the 3 MiB `app0`) from a local build. **This build is not in CI** (V1).
 

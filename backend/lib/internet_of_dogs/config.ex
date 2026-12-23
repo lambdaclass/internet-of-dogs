@@ -1,10 +1,10 @@
 defmodule InternetOfDogs.Config do
   @moduledoc """
-  Runtime configuration read from environment variables, with the same
-  variables, defaults, bounds, error messages and production guards as the
-  original Gleam backend, plus `ADMIN_EMAILS` (the platform admin
-  accounts, see `InternetOfDogs.AdminBootstrap`) and Sign in with Google and
-  Apple:
+  Runtime configuration read from environment variables, with their
+  defaults, bounds, error messages and production guards. It includes
+  `ADMIN_EMAILS` (the platform admin accounts, see
+  `InternetOfDogs.AdminBootstrap`) and the settings of sign-in and of native
+  mobile push:
 
   - `PUBLIC_BASE_URL`: the external origin the OAuth `redirect_uri`s are
     built on (`http://localhost:<PORT>` by default outside production);

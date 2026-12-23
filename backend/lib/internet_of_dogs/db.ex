@@ -2,10 +2,9 @@ defmodule InternetOfDogs.DB do
   @moduledoc """
   Helpers shared by the query modules in `InternetOfDogs.DB.*`.
 
-  All queries are parameterised SQL, identical to the original Gleam
-  backend's. UUIDs are sent as 16-byte binaries (`uuid_param/1`) and read
-  back with an explicit `::text` cast; timestamps cross the boundary as
-  `InternetOfDogs.Domain.Time` nanosecond integers.
+  All queries are parameterised SQL. UUIDs are sent as 16-byte binaries
+  (`uuid_param/1`) and read back with an explicit `::text` cast; timestamps
+  cross the boundary as `InternetOfDogs.Domain.Time` nanosecond integers.
   """
 
   alias InternetOfDogs.Domain.Time

@@ -193,7 +193,7 @@ COMMUNITY_EVENTS = ("community_pet_updated", "community_pet_removed")
 RING_COOLDOWN_SECONDS = 15
 OWNER_KEYS = {"id", "email", "display_name", "community_handle", "role", "created_at"}
 HANDLE_LENGTH_ERROR = "community_handle must be between 1 and 40 characters long"
-# The community map grid (domain/community.gleam): 150 m rows, each split into
+# The community map grid (`Domain.Community`): 150 m rows, each split into
 # 150 m columns at the row's centre latitude.
 METRES_PER_DEGREE = 111_320.0
 CELL_SIZE_M = 150.0
@@ -236,7 +236,7 @@ def haversine_m(a, b):
 
 def community_cell(latitude, longitude):
     """The (row, column) of the server's 150 m community grid cell holding a
-    fix, computed exactly like `community.fuzz` (domain/community.gleam).
+    fix, computed exactly like `Domain.Community.fuzz/4`.
     A non-lost approximate pet is published at one static anchor per (owner,
     cell), within 40 m of the cell centre, so this predicts every change of
     its published point."""

@@ -1,7 +1,7 @@
 defmodule InternetOfDogsWeb.SafeZonesController do
   @moduledoc """
   Safe zone endpoints, scoped to the caller's own devices (`404` for any
-  other device). Ported from the original Gleam backend.
+  other device).
   """
 
   use Phoenix.Controller, formats: [:json]

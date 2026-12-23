@@ -1,6 +1,6 @@
 defmodule InternetOfDogs.DB.Community do
   @moduledoc """
-  Community map queries. SQL identical to the original Gleam backend's.
+  Community map queries.
 
   Every query here reads only the materialized public projection
   (`devices.community_*`, written by `InternetOfDogs.DB.Devices` from

@@ -1,5 +1,5 @@
 defmodule InternetOfDogs.Domain.DeviceTokenTest do
-  @moduledoc "Ported from the original Gleam backend's tests."
+  @moduledoc "Tests for `InternetOfDogs.Domain.DeviceToken`."
 
   use ExUnit.Case, async: true
 

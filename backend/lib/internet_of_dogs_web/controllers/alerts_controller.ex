@@ -1,7 +1,6 @@
 defmodule InternetOfDogsWeb.AlertsController do
   @moduledoc """
-  A device's alerts and their acknowledgement, ported from the original
-  Gleam backend.
+  A device's alerts and their acknowledgement.
   """
 
   use Phoenix.Controller, formats: [:json]

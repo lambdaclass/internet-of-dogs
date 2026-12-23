@@ -1,25 +1,24 @@
 defmodule InternetOfDogs.Domain.DeviceTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
+  Tests for `InternetOfDogs.Domain.Device`.
 
-  Every Gleam test is ported. `to_json key order` is extra: the Gleam suite
-  only checks the device JSON through decoders, which ignore key order, so it
-  pins the order of `device.to_json_fields` and `device.with_token_to_json`.
-  Favorites and ring requests are newer than the Gleam backend.
+  Most tests read the device JSON back through decoders, which ignore key
+  order, so `to_json key order` pins the order of `Device.to_json_fields/1`
+  and `Device.with_token_to_json/2`.
   """
 
   use ExUnit.Case, async: true
 
   alias InternetOfDogs.Domain.{Battery, Decode, Device, DeviceConfig, Sharing, Time, Uuid}
 
-  # `json.parse(text, decoder)`.
+  # Decodes JSON text with `decoder`.
   defp parse(text, decoder), do: text |> Jason.decode!() |> decoder.()
 
-  # `decode.at(path, decoder)`.
+  # Decodes the value under a path of object keys.
   defp at(data, [key], decoder), do: Decode.field(data, key, decoder)
   defp at(data, [key | rest], decoder), do: Decode.field(data, key, &at(&1, rest, decoder))
 
-  # `json.parse(text, decode.at(path, decoder))`.
+  # Decodes the value under a path of object keys in JSON text.
   defp parse_at(text, path, decoder), do: text |> Jason.decode!() |> at(path, decoder)
 
   test "request decoder" do
@@ -103,7 +102,7 @@ defmodule InternetOfDogs.Domain.DeviceTest do
 
   defp sample_device do
     assert {:ok, id} = Uuid.parse("0f8fad5b-d9cb-469f-a165-70867728950e")
-    # `timestamp.from_unix_seconds_and_nanoseconds(1_767_225_600, 123_456_000)`.
+    # 2026-01-01T00:00:00.123456Z.
     created_at = Time.from_unix_seconds(1_767_225_600) + 123_456_000
 
     %{
@@ -125,7 +124,7 @@ defmodule InternetOfDogs.Domain.DeviceTest do
     }
   end
 
-  # `uuid.decoder()`.
+  # A string that is a UUID.
   defp decode_uuid(value) do
     with {:ok, raw} <- Decode.string(value) do
       case Uuid.parse(raw) do
@@ -135,7 +134,7 @@ defmodule InternetOfDogs.Domain.DeviceTest do
     end
   end
 
-  # `sharing.visibility_decoder()`.
+  # A string that is a map visibility.
   defp decode_visibility(value) do
     with {:ok, raw} <- Decode.string(value) do
       case Sharing.visibility_from_string(raw) do
@@ -145,11 +144,11 @@ defmodule InternetOfDogs.Domain.DeviceTest do
     end
   end
 
-  # `option.map`.
+  # Applies `fun` unless the value is `nil`.
   defp option_map(nil, _fun), do: nil
   defp option_map(value, fun), do: fun.(value)
 
-  # The decoder the Gleam test builds to read a device back from its JSON.
+  # Reads a device back from its JSON.
   defp decode_device(data, original) do
     with {:ok, id} <- Decode.field(data, "id", &decode_uuid/1),
          {:ok, name} <- Decode.field(data, "name", &Decode.string/1),
@@ -270,8 +269,8 @@ defmodule InternetOfDogs.Domain.DeviceTest do
     assert without_token === Jason.decode(Jason.encode!(Device.to_json(original)))
   end
 
-  # Not in the Gleam suite: the key order of `device.to_json_fields`, with the
-  # token first in `device.with_token_to_json`.
+  # The key order of `Device.to_json_fields/1`, with the token first in
+  # `Device.with_token_to_json/2`.
   test "to_json key order" do
     fields =
       ~s("id":"0f8fad5b-d9cb-469f-a165-70867728950e","name":"Luna","hardware_id":"collar-001",) <>

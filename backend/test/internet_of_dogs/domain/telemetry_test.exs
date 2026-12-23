@@ -1,11 +1,9 @@
 defmodule InternetOfDogs.Domain.TelemetryTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
-
-  `json.parse(body, telemetry.request_decoder())` becomes
+  Tests for `InternetOfDogs.Domain.Telemetry`. A body is decoded with
   `Jason.decode!(body) |> Telemetry.decode_request()`. Decoded and validated
-  values are compared with `===` so a float field that decoded as an integer
-  (which Gleam's `Float` type rules out) fails the test.
+  values are compared with `===`, so a float field that decoded as an integer
+  fails the test.
   """
 
   use ExUnit.Case, async: true
@@ -146,9 +144,9 @@ defmodule InternetOfDogs.Domain.TelemetryTest do
     assert {:error, _} = Telemetry.validate(%{minimal_request() | signal_rssi: 40_000}, now())
   end
 
-  # Not in the Gleam suite: the `SMALLINT` bounds are inclusive and the message
-  # renders them with `int.to_string`.
-  test "parity: signal rssi smallint bounds and message" do
+  # The `SMALLINT` bounds are inclusive, and the message renders them as plain
+  # integers.
+  test "signal rssi smallint bounds and message" do
     assert {:ok, %{signal_rssi: -32_768}} =
              Telemetry.validate(%{minimal_request() | signal_rssi: -32_768}, now())
 
@@ -161,10 +159,10 @@ defmodule InternetOfDogs.Domain.TelemetryTest do
     end
   end
 
-  # Not in the Gleam suite: with several problems, the first check in the
-  # Gleam `validate` order (device_id, latitude, longitude, recorded_at,
+  # With several problems, the first check in the order of
+  # `Telemetry.validate/2` (device_id, latitude, longitude, recorded_at,
   # accuracy_m, speed_mps, battery_pct, signal_rssi) is reported.
-  test "parity: validate reports the first failing check" do
+  test "validate reports the first failing check" do
     everything_wrong = %{
       minimal_request()
       | device_id: "collar-001",
@@ -241,8 +239,8 @@ defmodule InternetOfDogs.Domain.TelemetryTest do
       signal_rssi: nil
     }
 
-    # The Gleam test decodes these fields with `decode.field`, so each must be
-    # present (`null` for `None`), with `decode.float`/`decode.int` exactness.
+    # `Map.fetch!` requires each field to be present (`null` for `nil`), and
+    # `===` tells floats from integers.
     decoded = point |> Telemetry.to_json() |> Jason.encode!() |> Jason.decode!()
 
     field = &Map.fetch!(decoded, &1)
@@ -253,8 +251,7 @@ defmodule InternetOfDogs.Domain.TelemetryTest do
              {@device_id, "2026-01-01T00:00:00Z", "2026-01-01T00:00:02Z", -34.6037, -58.3816, nil,
               4.5, 80, nil}
 
-    # Not in the Gleam suite: the exact bytes Gleam's `json.to_string` emits
-    # for the same point, pinning the field order.
+    # The exact bytes, pinning the field order.
     assert point |> Telemetry.to_json() |> Jason.encode!() ==
              ~s({"device_id":"0f8fad5b-d9cb-469f-a165-70867728950e",) <>
                ~s("recorded_at":"2026-01-01T00:00:00Z","received_at":"2026-01-01T00:00:02Z",) <>

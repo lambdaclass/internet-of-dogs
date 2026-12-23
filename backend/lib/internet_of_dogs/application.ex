@@ -5,7 +5,7 @@ defmodule InternetOfDogs.Application do
   (`InternetOfDogs.AdminBootstrap`, only when the list is not empty) and only
   then starts PubSub, the JWK Set cache of Google and Apple sign-in
   (`InternetOfDogs.OAuth.JwksCache`), the alert delivery worker and the HTTP
-  endpoint, in the same order as the original Gleam backend's `main`.
+  endpoint, in that order.
 
   Invalid configuration (or a production check failing) prints
   `Invalid configuration: <reason>` and halts with status 1.
@@ -40,8 +40,8 @@ defmodule InternetOfDogs.Application do
     vapid = resolve_vapid(config.vapid)
     Context.put(Context.new(config, secret_key_base(config), vapid))
 
-    # IPv4 on PORT, like the original Gleam backend. No response compression:
-    # wisp never compressed (nor sent `vary: accept-encoding`).
+    # IPv4 on PORT. No response compression, so Bandit does not add
+    # `vary: accept-encoding` to responses either.
     Application.put_env(
       :internet_of_dogs,
       InternetOfDogsWeb.Endpoint,

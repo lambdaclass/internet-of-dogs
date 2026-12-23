@@ -91,22 +91,22 @@ defmodule InternetOfDogs.Domain.Validation do
     end
   end
 
-  @doc "`gleam/float.to_string`: the shortest representation that round-trips."
+  @doc "Format a float as the shortest representation that round-trips."
   @spec float_to_string(float()) :: String.t()
   def float_to_string(value) when is_float(value), do: :erlang.float_to_binary(value, [:short])
 
-  @doc "`gleam/float.to_precision`: round half away from zero to `digits` decimals."
+  @doc "Round half away from zero to `digits` decimals."
   @spec to_precision(float(), pos_integer()) :: float()
   def to_precision(value, digits) when digits > 0 do
     factor = :math.pow(10.0, digits)
     :erlang.float(round(value * factor)) / factor
   end
 
-  @doc "`gleam/string.trim`: Erlang's `string:trim/2` on both ends."
+  @doc "Trim with Erlang's `string:trim/2`, on both ends."
   @spec trim(String.t()) :: String.t()
   def trim(value), do: value |> :string.trim(:leading) |> :string.trim(:trailing)
 
-  @doc "`gleam/int.parse`: `binary_to_integer/1`, an optional sign and digits only."
+  @doc "Parse an integer with `binary_to_integer/1`: an optional sign and digits only."
   @spec parse_int(String.t()) :: {:ok, integer()} | :error
   def parse_int(value) do
     {:ok, :erlang.binary_to_integer(value)}

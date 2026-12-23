@@ -1,8 +1,7 @@
 defmodule InternetOfDogs.Context do
   @moduledoc """
-  Request-independent settings resolved once at startup (the original Gleam
-  backend's `web.Context`), stored in `:persistent_term` so handlers read
-  them without copying.
+  Request-independent settings resolved once at startup, stored in
+  `:persistent_term` so handlers read them without copying.
   """
 
   alias InternetOfDogs.Config

@@ -1,13 +1,11 @@
 defmodule InternetOfDogsWeb.StaticFiles do
   @moduledoc """
-  Serves the live map from `priv/static` under `/static`, reproducing wisp's
-  `serve_static` (wisp 2.2) so headers match the original Gleam backend:
+  Serves the live map from `priv/static` under `/static`:
 
   - the path is taken from the raw request path, percent-decoded, with every
     `..` removed, and joined onto the static directory;
-  - `content-type` comes from the extension with marceau's table (text types
-    and JSON get `; charset=utf-8`, unknown extensions are
-    `application/octet-stream`), plus `.webmanifest`, which marceau lacks;
+  - `content-type` comes from the extension (text types and JSON get
+    `; charset=utf-8`, unknown extensions are `application/octet-stream`);
   - `etag` is `<size hex>-<mtime hex>`; a matching `if-none-match` gets `304`;
   - `range: bytes=...` is honoured with `206`, `416` or `400`.
 
@@ -20,8 +18,8 @@ defmodule InternetOfDogsWeb.StaticFiles do
 
   @prefix "static"
 
-  # The subset of marceau's extension table a static web app plausibly uses,
-  # and the web app manifest's registered type.
+  # The extensions a static web app plausibly uses, the web app manifest's
+  # registered type included.
   @mime_types %{
     "avif" => "image/avif",
     "css" => "text/css",
@@ -127,9 +125,10 @@ defmodule InternetOfDogsWeb.StaticFiles do
             %{
               response
               | status: 206,
-                # wisp checks an explicit range's length against the file size
-                # as if it were an end position, so it can run past the end
-                # of the file; never ask for more bytes than there are.
+                # The check above compares an explicit range's length with
+                # the file size as if it were an end position, so the range
+                # can run past the end of the file; never ask for more bytes
+                # than there are.
                 file: {offset, if(limit, do: min(limit, size - offset), else: :all)},
                 headers:
                   response.headers ++
@@ -155,9 +154,9 @@ defmodule InternetOfDogsWeb.StaticFiles do
   end
 
   # `bytes=<start>-<end>`, `bytes=<start>-` or `bytes=-<tail>`: `{offset,
-  # limit}` where a negative offset counts from the end. As in wisp, the limit
-  # of an explicit range is its length (end - start + 1) but is checked
-  # against the file size like an end position.
+  # limit}` where a negative offset counts from the end. The limit of an
+  # explicit range is its length (end - start + 1), but `send_range/5` checks
+  # it against the file size like an end position.
   defp parse_range("bytes=" <> range) do
     with [start, end_] <- String.split(range, "-", parts: 2) do
       case {start, end_} do
@@ -194,7 +193,7 @@ defmodule InternetOfDogsWeb.StaticFiles do
   defp remove_preceding_slashes("/" <> rest), do: remove_preceding_slashes(rest)
   defp remove_preceding_slashes(path), do: path
 
-  # `filepath.join`: the right side's leading slashes are dropped, and one
+  # Joins two paths: the right side's leading slashes are dropped, and one
   # trailing slash of the result is removed.
   defp join(directory, "/"), do: drop_trailing_slash(directory)
 

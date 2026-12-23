@@ -505,7 +505,7 @@ defmodule InternetOfDogs.DeliveryWorker do
         size = byte_size(Jason.encode!(grapheme)) - 2
 
         if size <= budget,
-          do: json_prefix(rest, budget - size, [acc | grapheme]),
+          do: json_prefix(rest, budget - size, [acc, grapheme]),
           else: IO.iodata_to_binary(acc)
 
       nil ->

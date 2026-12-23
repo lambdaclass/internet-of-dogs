@@ -33,8 +33,9 @@ defmodule InternetOfDogs.DB do
   end
 
   @doc "The only row of a query, or `when_empty` if no row matched."
-  @spec one({:ok, Postgrex.Result.t()} | {:error, error()}, error()) ::
-          {:ok, list()} | {:error, error()}
+  @spec one({:ok, Postgrex.Result.t()} | {:error, error()}, when_empty) ::
+          {:ok, list()} | {:error, error() | when_empty}
+        when when_empty: var
   def one({:ok, %{rows: [row | _]}}, _when_empty), do: {:ok, row}
   def one({:ok, %{rows: []}}, when_empty), do: {:error, when_empty}
   def one({:error, _} = error, _when_empty), do: error

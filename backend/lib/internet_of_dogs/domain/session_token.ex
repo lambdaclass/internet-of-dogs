@@ -35,13 +35,6 @@ defmodule InternetOfDogs.Domain.SessionToken do
   @typedoc "A session token and where the request carried it."
   @type credential :: {String.t(), source()}
 
-  @spec prefix() :: String.t()
-  def prefix, do: @prefix
-
-  @doc "Name of the session cookie."
-  @spec cookie_name() :: String.t()
-  def cookie_name, do: @cookie_name
-
   @doc "Session lifetime: 7 days."
   @spec ttl_seconds() :: pos_integer()
   def ttl_seconds, do: @ttl_seconds

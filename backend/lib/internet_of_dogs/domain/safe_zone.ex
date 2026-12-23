@@ -192,21 +192,6 @@ defmodule InternetOfDogs.Domain.SafeZone do
 
   # Partial updates --------------------------------------------------------
 
-  @doc """
-  The fields `PATCH /api/v1/devices/:id/safe-zones/:zone_id` may change:
-  `name` and `active` for every zone, the circle fields for circles, and
-  `vertices` for polygons.
-  """
-  @spec editable_fields() :: [String.t()]
-  def editable_fields, do: @editable_fields
-
-  @doc """
-  Fields of the safe zone JSON that a patch may echo back but never changes.
-  A `shape` other than the zone's own is rejected.
-  """
-  @spec read_only_fields() :: [String.t()]
-  def read_only_fields, do: @read_only_fields
-
   @doc "Decode a `PATCH` body (`patch_decoder` in Gleam)."
   @spec decode_patch(term()) :: Decode.result(patch_request())
   def decode_patch(json) do

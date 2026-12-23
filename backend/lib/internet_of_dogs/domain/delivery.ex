@@ -17,6 +17,7 @@ defmodule InternetOfDogs.Domain.Delivery do
 
   alias InternetOfDogs.Domain.{Alert, Time, Uuid, Validation}
 
+  # Longest wait between two attempts: 5 minutes.
   @max_backoff_ms 300_000
   @default_list_limit 50
   @max_list_limit 200
@@ -78,12 +79,6 @@ defmodule InternetOfDogs.Domain.Delivery do
 
   @typedoc "Filters for `GET /api/v1/deliveries`."
   @type list_query :: %{alert_id: Uuid.t() | nil, status: status() | nil, limit: 1..200}
-
-  @doc "Longest wait between two attempts: 5 minutes."
-  def max_backoff_ms, do: @max_backoff_ms
-
-  def default_list_limit, do: @default_list_limit
-  def max_list_limit, do: @max_list_limit
 
   @spec channel_to_string(channel()) :: String.t()
   def channel_to_string(:web_push), do: "web_push"
@@ -223,12 +218,10 @@ defmodule InternetOfDogs.Domain.Delivery do
   @spec transport_failure(String.t()) :: outcome()
   def transport_failure(error), do: {:retry, nil, error, nil}
 
-  @doc """
-  The delta-seconds form of `Retry-After`. The HTTP-date form is not
-  supported and falls back to the normal backoff.
-  """
+  # The delta-seconds form of `Retry-After`. The HTTP-date form is not
+  # supported and falls back to the normal backoff.
   @spec parse_retry_after(String.t()) :: non_neg_integer() | nil
-  def parse_retry_after(header) do
+  defp parse_retry_after(header) do
     case Validation.parse_int(Validation.trim(header)) do
       {:ok, seconds} when seconds >= 0 -> seconds
       _ -> nil
@@ -238,7 +231,7 @@ defmodule InternetOfDogs.Domain.Delivery do
   @doc """
   How long to wait before the next attempt, after `attempts` attempts:
   `base_ms * 2^(attempts - 1)`, but at least `Retry-After` when the receiver
-  sent one, and never more than `max_backoff_ms/0`.
+  sent one, and never more than #{div(@max_backoff_ms, 60_000)} minutes.
   """
   @spec next_backoff_ms(pos_integer(), integer(), non_neg_integer() | nil) :: non_neg_integer()
   def next_backoff_ms(base_ms, attempts, retry_after_s) do

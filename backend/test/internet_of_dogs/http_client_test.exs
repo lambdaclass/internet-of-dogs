@@ -110,7 +110,6 @@ defmodule InternetOfDogs.HttpClientTest do
     assert HttpClient.header(response, "retry-after") == {:ok, "5"}
     assert HttpClient.header(response, "x-custom") == {:ok, "Mixed Case"}
     assert HttpClient.header(response, "X-Custom") == :error
-    assert HttpClient.body_excerpt(response) == "ok"
 
     assert_receive {:request, "POST /hook HTTP/1.1", headers, ~s({"event":"alert"})}
     assert {"content-type", "application/json"} in headers
@@ -181,14 +180,5 @@ defmodule InternetOfDogs.HttpClientTest do
 
     assert {:error, _} =
              HttpClient.send(%{request(port) | url: "https://127.0.0.1:#{port}/"}, 2000)
-  end
-
-  test "body excerpts are trimmed, at most 200 characters, and empty for binary bodies" do
-    assert HttpClient.body_excerpt(%{status: 500, headers: [], body: "  oops \n"}) == "oops"
-
-    assert HttpClient.body_excerpt(%{status: 500, headers: [], body: String.duplicate("é", 300)}) ==
-             String.duplicate("é", 200)
-
-    assert HttpClient.body_excerpt(%{status: 500, headers: [], body: <<0xFF, 0xFE>>}) == ""
   end
 end

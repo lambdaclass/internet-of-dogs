@@ -60,13 +60,7 @@ defmodule InternetOfDogs.Domain.Webhook do
         }
 
   # Header names are lowercase, as `httpc` sends them.
-  def signature_header, do: @signature_header
-  def timestamp_header, do: @timestamp_header
   def delivery_id_header, do: @delivery_id_header
-  def event_header, do: @event_header
-  def secret_prefix, do: @secret_prefix
-  def max_name_length, do: @max_name_length
-  def max_url_length, do: @max_url_length
 
   # Requests ---------------------------------------------------------------------
 

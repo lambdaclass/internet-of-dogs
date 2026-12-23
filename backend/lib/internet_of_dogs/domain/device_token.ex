@@ -14,9 +14,6 @@ defmodule InternetOfDogs.Domain.DeviceToken do
 
   @type verdict :: :authorized | :missing_token | :invalid_token
 
-  @spec prefix() :: String.t()
-  def prefix, do: @prefix
-
   @doc "A new random token: `ptk_` followed by 64 lowercase hex digits."
   @spec generate() :: String.t()
   def generate,

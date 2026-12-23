@@ -30,9 +30,9 @@ defmodule InternetOfDogs.AdminBootstrap do
     :ignore
   end
 
-  @doc "Promote the accounts with these emails, logging how many changed."
+  # Promote the accounts with these emails, logging how many changed.
   @spec promote([String.t()]) :: {:ok, non_neg_integer()} | {:error, term()}
-  def promote(emails) do
+  defp promote(emails) do
     case Owners.promote_emails(emails) do
       {:ok, 0} = result ->
         result

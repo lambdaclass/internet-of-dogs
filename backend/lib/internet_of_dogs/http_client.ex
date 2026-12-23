@@ -114,19 +114,6 @@ defmodule InternetOfDogs.HttpClient do
     end
   end
 
-  @doc "A short, printable excerpt of a response body for error messages."
-  @spec body_excerpt(response()) :: String.t()
-  def body_excerpt(response) do
-    if String.valid?(response.body) do
-      case response.body |> InternetOfDogs.Domain.Validation.trim() |> :string.slice(0, 200) do
-        binary when is_binary(binary) -> binary
-        chardata -> :unicode.characters_to_binary(chardata)
-      end
-    else
-      ""
-    end
-  end
-
   defp ensure_started do
     {:ok, _} = Application.ensure_all_started(:inets)
     {:ok, _} = Application.ensure_all_started(:ssl)

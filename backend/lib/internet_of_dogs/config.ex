@@ -158,9 +158,6 @@ defmodule InternetOfDogs.Config do
   """
   def insecure_development_secret, do: @insecure_development_secret
 
-  @doc "Shortest `SECRET_KEY_BASE` accepted in production."
-  def min_production_secret_length, do: @min_production_secret_length
-
   @doc "The Expo Push API's send endpoint, the default `EXPO_PUSH_URL`."
   def default_expo_push_url, do: @default_expo_push_url
 

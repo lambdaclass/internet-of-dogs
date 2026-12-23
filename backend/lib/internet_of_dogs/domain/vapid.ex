@@ -36,10 +36,6 @@ defmodule InternetOfDogs.Domain.Vapid do
   @spec default_subject() :: String.t()
   def default_subject, do: @default_subject
 
-  @doc "How long a signed JWT stays valid, in seconds."
-  @spec jwt_ttl_seconds() :: pos_integer()
-  def jwt_ttl_seconds, do: @jwt_ttl_seconds
-
   @doc "A fresh random key pair."
   @spec generate() :: keypair()
   def generate do

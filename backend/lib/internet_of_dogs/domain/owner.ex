@@ -85,16 +85,6 @@ defmodule InternetOfDogs.Domain.Owner do
   @typedoc "A validated profile update. `community_handle: nil` clears the handle."
   @type profile_patch :: %{community_handle: String.t() | nil}
 
-  @spec max_display_name_length() :: pos_integer()
-  def max_display_name_length, do: @max_display_name_length
-
-  @spec max_community_handle_length() :: pos_integer()
-  def max_community_handle_length, do: @max_community_handle_length
-
-  @doc "The fields `PATCH /api/v1/auth/me` may change."
-  @spec profile_editable_fields() :: [String.t()]
-  def profile_editable_fields, do: @profile_editable_fields
-
   @doc """
   Accounts whose email ends with this suffix are the local demo accounts
   that `scripts/simulate_community.py` seeds. `GET
@@ -176,7 +166,7 @@ defmodule InternetOfDogs.Domain.Owner do
   @doc """
   The display name of a development session account created without one:
   the local part of its (normalised, valid) email, trimmed and cut to
-  `max_display_name_length/0` code points, or `"Dev User"` if nothing is
+  #{@max_display_name_length} code points, or `"Dev User"` if nothing is
   left.
   """
   @spec dev_session_display_name(String.t()) :: String.t()

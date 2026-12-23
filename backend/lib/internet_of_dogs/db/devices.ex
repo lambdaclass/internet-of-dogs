@@ -108,9 +108,9 @@ defmodule InternetOfDogs.DB.Devices do
   @spec lock(String.t()) :: {:ok, locked()} | {:error, DB.error()}
   def lock(id), do: lock_query(id, nil)
 
-  @doc "`lock/1`, scoped to a device of `owner_id` (`:not_found` otherwise)."
+  # `lock/1`, scoped to a device of `owner_id` (`:not_found` otherwise).
   @spec lock_owned(String.t(), String.t()) :: {:ok, locked()} | {:error, DB.error()}
-  def lock_owned(id, owner_id), do: lock_query(id, owner_id)
+  defp lock_owned(id, owner_id), do: lock_query(id, owner_id)
 
   defp lock_query(id, owner_id) do
     sql =

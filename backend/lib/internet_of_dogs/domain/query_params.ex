@@ -45,23 +45,11 @@ defmodule InternetOfDogs.Domain.QueryParams do
   @spec default_history_limit() :: pos_integer()
   def default_history_limit, do: @default_history_limit
 
-  @spec max_history_limit() :: pos_integer()
-  def max_history_limit, do: @max_history_limit
-
   @spec default_alerts_limit() :: pos_integer()
   def default_alerts_limit, do: @default_alerts_limit
 
-  @spec max_alerts_limit() :: pos_integer()
-  def max_alerts_limit, do: @max_alerts_limit
-
   @spec default_community_limit() :: pos_integer()
   def default_community_limit, do: @default_community_limit
-
-  @spec max_community_limit() :: pos_integer()
-  def max_community_limit, do: @max_community_limit
-
-  @spec max_community_radius_m() :: float()
-  def max_community_radius_m, do: @max_community_radius_m
 
   @doc """
   The parameters of a raw (still percent-encoded) query string, as

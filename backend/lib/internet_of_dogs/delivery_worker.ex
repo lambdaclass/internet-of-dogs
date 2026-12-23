@@ -195,12 +195,10 @@ defmodule InternetOfDogs.DeliveryWorker do
 
   # Batches --------------------------------------------------------------------
 
-  @doc """
-  Claim due deliveries and attempt them concurrently. Returns how many were
-  claimed (including ones dead lettered because their target is gone).
-  """
+  # Claim due deliveries and attempt them concurrently. Returns how many were
+  # claimed (including ones dead lettered because their target is gone).
   @spec run_batch(settings(), HttpClient.sender(), module()) :: non_neg_integer()
-  def run_batch(settings, sender, store \\ Deliveries) do
+  defp run_batch(settings, sender, store) do
     case store.claim_due(settings.batch_size, settings.lease_ms) do
       {:error, error} ->
         Logger.warning("Could not claim alert deliveries: " <> inspect(error))

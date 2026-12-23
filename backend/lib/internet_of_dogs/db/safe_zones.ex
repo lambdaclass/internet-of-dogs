@@ -13,12 +13,10 @@ defmodule InternetOfDogs.DB.SafeZones do
   alias InternetOfDogs.DB.Devices
   alias InternetOfDogs.Domain.{Polygon, SafeZone}
 
-  @doc """
-  Largest accepted polygon area, in square metres: just under half of the
-  Earth's surface (about 510 million km²). A ring that PostGIS read as
-  "everything but the drawn shape" would be far larger.
-  """
-  def max_polygon_area_m2, do: 250_000_000_000_000.0
+  # Largest accepted polygon area, in square metres: just under half of the
+  # Earth's surface (about 510 million km²). A ring that PostGIS read as
+  # "everything but the drawn shape" would be far larger.
+  @max_polygon_area_m2 250_000_000_000_000.0
 
   @columns """
   id::text, device_id::text, name, shape,
@@ -229,7 +227,7 @@ defmodule InternetOfDogs.DB.SafeZones do
   # Check a ring that passed `Polygon.validate/1` with PostGIS before storing
   # it: `ST_IsValid` in planar coordinates (shifted to 0..360 when the ring
   # crosses the antimeridian), then the area of the geography that would be
-  # stored, which must be above 0 and below `max_polygon_area_m2/0`.
+  # stored, which must be above 0 and below `@max_polygon_area_m2`.
   defp check_polygon(vertices) do
     sql =
       """
@@ -255,7 +253,7 @@ defmodule InternetOfDogs.DB.SafeZones do
         {:error, {:invalid_geometry, "polygon is not valid: " <> reason}}
 
       {:ok, [true, _, area_m2]}
-      when is_float(area_m2) and area_m2 > 0.0 and area_m2 < 250_000_000_000_000.0 ->
+      when is_float(area_m2) and area_m2 > 0.0 and area_m2 < @max_polygon_area_m2 ->
         :ok
 
       {:ok, [true, _, _]} ->

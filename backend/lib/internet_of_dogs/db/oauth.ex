@@ -10,9 +10,8 @@ defmodule InternetOfDogs.DB.OAuth do
     (`resolve_or_create_owner/1`), which also starts the owner's session
     or, for a mobile sign-in, issues its single-use code;
   - `oauth_mobile_codes` (migration `012_mobile_oauth_handoff`): the codes
-    that hand a finished sign-in over to the mobile app
-    (`create_mobile_code/1`, `consume_mobile_code/1`), which trades one for
-    a session (`exchange_mobile_code/2`).
+    that hand a finished sign-in over to the mobile app, which trades one
+    for a session (`exchange_mobile_code/2`).
 
   Every query is parameterised SQL. Accounts are matched by the provider's
   immutable subject first; an email only ever links a provider to an
@@ -312,13 +311,11 @@ defmodule InternetOfDogs.DB.OAuth do
     end
   end
 
-  @doc """
-  Store a mobile sign-in code, after deleting the expired ones (so codes
-  that were never exchanged do not pile up). Expiry uses the database
-  clock, like `consume_mobile_code/1`.
-  """
+  # Store a mobile sign-in code, after deleting the expired ones (so codes
+  # that were never exchanged do not pile up). Expiry uses the database
+  # clock, like `consume_mobile_code/1`.
   @spec create_mobile_code(new_mobile_code()) :: :ok | {:error, DB.error()}
-  def create_mobile_code(code) do
+  defp create_mobile_code(code) do
     insert = """
     INSERT INTO oauth_mobile_codes (code_hash, owner_id, expires_at)
          VALUES ($1, $2, NOW() + make_interval(secs => $3))\
@@ -332,14 +329,12 @@ defmodule InternetOfDogs.DB.OAuth do
     end
   end
 
-  @doc """
-  Take (delete) the unexpired mobile code with this digest and return its
-  owner's id. A code works once: a replayed, unknown or expired code is
-  `:invalid_code`.
-  """
+  # Take (delete) the unexpired mobile code with this digest and return its
+  # owner's id. A code works once: a replayed, unknown or expired code is
+  # `:invalid_code`.
   @spec consume_mobile_code(String.t()) ::
           {:ok, String.t()} | {:error, :invalid_code | DB.error()}
-  def consume_mobile_code(code_hash) do
+  defp consume_mobile_code(code_hash) do
     sql = """
     DELETE FROM oauth_mobile_codes
          WHERE code_hash = $1 AND expires_at > NOW()

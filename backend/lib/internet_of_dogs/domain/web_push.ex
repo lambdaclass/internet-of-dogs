@@ -30,12 +30,6 @@ defmodule InternetOfDogs.Domain.WebPush do
   @typedoc "The secrets derived for one message (RFC 8291, section 3.4)."
   @type keys :: %{ikm: binary(), prk: binary(), cek: binary(), nonce: binary()}
 
-  @doc """
-  The record size advertised in the header. The whole message is a single
-  record no larger than this.
-  """
-  def record_size, do: @record_size
-
   @doc "Bytes of the `aes128gcm` header: salt, rs, idlen and the 65-byte key."
   def header_size, do: @header_size
 

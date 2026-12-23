@@ -18,19 +18,6 @@ defmodule InternetOfDogs.Domain.P256 do
   # Order of the P-256 base point: valid private scalars are 1..N-1.
   @n 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
 
-  @public_key_size 65
-  @private_key_size 32
-  @signature_size 64
-
-  @doc "Byte length of an uncompressed public point."
-  def public_key_size, do: @public_key_size
-
-  @doc "Byte length of a private scalar."
-  def private_key_size, do: @private_key_size
-
-  @doc "Byte length of an ES256 signature (`R || S`)."
-  def signature_size, do: @signature_size
-
   @doc "A fresh random key pair: `{public_key, private_key}`."
   @spec generate_keypair() :: {binary(), binary()}
   def generate_keypair do

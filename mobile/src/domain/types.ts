@@ -510,6 +510,62 @@ export interface CommunityPetsQuery {
   area?: CommunityBoundingBox | CommunityCircle;
 }
 
+/** `Domain.CommunityReport.kind/0`: its reporter misses the dog, or came across it. */
+export type CommunityReportKind = 'lost' | 'found';
+
+/** `Domain.CommunityReport.status/0`. */
+export type CommunityReportStatus = 'open' | 'resolved';
+
+/** `Domain.CommunityReport.to_json/2`: a dog without a collar that somebody lost or found. */
+export interface CommunityReport {
+  id: Uuid;
+  kind: CommunityReportKind;
+  pet_name: string | null;
+  description: string;
+  contact_note: string | null;
+  latitude: number;
+  longitude: number;
+  status: CommunityReportStatus;
+  /** The reporter's community handle, if they have one; nothing else says who they are. */
+  reporter_handle: string | null;
+  /** Reported by the caller, who alone can resolve it. */
+  is_mine: boolean;
+  expires_at: Rfc3339;
+  created_at: Rfc3339;
+  resolved_at: Rfc3339 | null;
+}
+
+/** `GET /api/v1/community/reports`: open ones only, the caller's own included. */
+export interface CommunityReportsResponse {
+  reports: CommunityReport[];
+  /** More reports match than `limit` lets through. */
+  truncated: boolean;
+}
+
+/** Query of `GET /api/v1/community/reports`. */
+export interface CommunityReportsQuery {
+  /** Both kinds without it. */
+  kind?: CommunityReportKind;
+  /** 1 to 200 (default 200). */
+  limit?: number;
+  area?: CommunityBoundingBox;
+}
+
+/**
+ * `POST /api/v1/community/reports` (`201`). The bounds are in `limits.ts`;
+ * blank optional texts are stored as `null`.
+ */
+export interface CommunityReportCreatePayload {
+  kind: CommunityReportKind;
+  pet_name?: string | null;
+  description: string;
+  contact_note?: string | null;
+  latitude: number;
+  longitude: number;
+  /** 1 to 336 (default 168). */
+  ttl_hours?: number;
+}
+
 // Native push ----------------------------------------------------------------
 
 /** `Domain.MobilePushToken.platform/0`. */

@@ -189,6 +189,48 @@ defmodule InternetOfDogs.Domain.QueryParamsTest do
 
   # Query strings ----------------------------------------------------------------
 
+  test "community reports defaults" do
+    assert QueryParams.parse_community_reports([]) ===
+             {:ok, %{kind: nil, limit: 200, area: :anywhere}}
+  end
+
+  test "community reports kind, limit and bounding box" do
+    assert QueryParams.parse_community_reports([
+             {"kind", "found"},
+             {"limit", "5"},
+             {"min_lat", "-34.7"},
+             {"max_lat", "-34.5"},
+             {"min_lng", "-58.5"},
+             {"max_lng", "-58"}
+           ]) ===
+             {:ok, %{kind: :found, limit: 5, area: {:bounding_box, -34.7, -34.5, -58.5, -58.0}}}
+
+    assert {:ok, %{kind: :lost}} = QueryParams.parse_community_reports([{"kind", "lost"}])
+  end
+
+  test "community reports errors" do
+    for kind <- ["", "all"] do
+      assert QueryParams.parse_community_reports([{"kind", kind}]) ===
+               {:error, "kind must be one of: lost, found"}
+    end
+
+    for limit <- ["0", "201", "x"] do
+      assert QueryParams.parse_community_reports([{"limit", limit}]) ===
+               {:error, "limit must be an integer between 1 and 200"}
+    end
+
+    # Across the antimeridian: two requests.
+    assert QueryParams.parse_community_reports([
+             {"min_lat", "-18"},
+             {"max_lat", "-16"},
+             {"min_lng", "176"},
+             {"max_lng", "-178"}
+           ]) === {:error, "min_lng must be less than or equal to max_lng"}
+
+    assert QueryParams.parse_community_reports([{"max_lat", "1"}]) ===
+             {:error, "min_lat is required together with min_lat, max_lat, min_lng and max_lng"}
+  end
+
   test "query string pairs keep their order and repeats" do
     assert QueryParams.from_query_string("") === []
 

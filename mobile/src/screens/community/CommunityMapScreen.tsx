@@ -1,8 +1,9 @@
 /**
  * The community map: other owners' pets in the visible area, as much of them
- * as their owners share. It opens around the owner's own pets, asks for the
- * pets of whatever area is then on screen, and is kept current by the live
- * WebSocket in between.
+ * as their owners share, and the reports of lost and found dogs that wear no
+ * collar. It opens around the owner's own pets and asks for whatever area is
+ * then on screen. In between, the live WebSocket keeps the pets current; it
+ * says nothing about reports.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -13,21 +14,33 @@ import {
   Text,
   View,
 } from 'react-native';
+import { useNavigation } from '@react-navigation/native';
 import MapView, { PROVIDER_GOOGLE } from 'react-native-maps';
 import { useStore } from 'zustand';
 
 import { describeError } from '../../api/client';
 import { ErrorState } from '../../components/common/ErrorState';
 import { CommunityMarker } from '../../components/map/CommunityMarker';
+import { CommunityReportCard } from '../../components/map/CommunityReportCard';
+import { CommunityReportMarker } from '../../components/map/CommunityReportMarker';
 import { MapToggle } from '../../components/map/MapToggle';
 import { formatAgo } from '../../domain/format';
 import type { MapRegion } from '../../domain/geo';
-import type { CommunityPet, Device } from '../../domain/types';
+import type {
+  CommunityPet,
+  CommunityReport,
+  Device,
+  Uuid,
+} from '../../domain/types';
 import { useCommunityPets } from '../../hooks/useCommunityPets';
+import { useCommunityReports } from '../../hooks/useCommunityReports';
 import { useIsOnline } from '../../hooks/useConnectivity';
 import { useDevices, useLatestFixes } from '../../hooks/useDevices';
 import { useNow } from '../../hooks/useNow';
+import { useVisibleAreas } from '../../hooks/useVisibleAreas';
+import type { RootNavigation } from '../../navigation/types';
 import { useServices } from '../../services';
+import { Button } from '../../ui/Button';
 import { usePalette } from '../../ui/theme';
 
 const CAMERA_MS = 500;
@@ -36,12 +49,15 @@ const HOME_DELTA = 0.1;
 
 const NO_DEVICES: Device[] = [];
 const NO_PETS: CommunityPet[] = [];
+const NO_REPORTS: CommunityReport[] = [];
 
 export function CommunityMapScreen() {
+  const navigation = useNavigation<RootNavigation>();
   const colors = usePalette();
   const now = useNow();
   const online = useIsOnline();
   const [lostOnly, setLostOnly] = useState(false);
+  const [selectedId, setSelectedId] = useState<Uuid | null>(null);
 
   const home = useHomeRegion();
   const [initialRegion] = useState(home);
@@ -58,14 +74,36 @@ export function CommunityMapScreen() {
     }
   }, [ready, home]);
 
-  const query = useCommunityPets(region, lostOnly);
-  // The pets of the previous filter stay until the reply: apply the new one.
-  const pets = (query.data?.pets ?? NO_PETS).filter(
+  const areas = useVisibleAreas(region);
+  const petsQuery = useCommunityPets(areas, lostOnly);
+  const reportsQuery = useCommunityReports(areas, lostOnly);
+  // What the previous filter found stays until the reply: apply the new one.
+  const pets = (petsQuery.data?.pets ?? NO_PETS).filter(
     pet => pet.is_lost || !lostOnly,
   );
+  const reports = (reportsQuery.data?.reports ?? NO_REPORTS).filter(
+    report => report.kind === 'lost' || !lostOnly,
+  );
   const lost = pets.filter(pet => pet.is_lost).length;
-  // Offline, the pets of the previous area stay on the map.
-  const loaded = query.data !== undefined && !query.isPlaceholderData;
+  const selected = reports.find(({ id }) => id === selectedId);
+
+  const petsFailed = hasFailed(petsQuery, online);
+  const reportsFailed = hasFailed(reportsQuery, online);
+  const failed = [
+    petsFailed ? 'the community pets' : null,
+    reportsFailed ? 'the reported dogs' : null,
+  ].filter(what => what !== null);
+  const loadedPets = petsFailed ? undefined : petsQuery.data;
+  const loadedReports = reportsFailed ? undefined : reportsQuery.data;
+
+  const retry = () => {
+    if (petsFailed) {
+      petsQuery.refetch();
+    }
+    if (reportsFailed) {
+      reportsQuery.refetch();
+    }
+  };
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
@@ -91,6 +129,14 @@ export function CommunityMapScreen() {
               age={formatAgo(pet.recorded_at, now)}
             />
           ))}
+          {reports.map(report => (
+            <CommunityReportMarker
+              key={report.id}
+              report={report}
+              selected={report === selected}
+              onSelect={setSelectedId}
+            />
+          ))}
         </MapView>
         <MapToggle
           text="Lost only"
@@ -101,30 +147,63 @@ export function CommunityMapScreen() {
         />
       </View>
       <View style={styles.panel}>
-        {query.isError || (!online && !loaded) ? (
-          <ErrorState
-            title="Could not load the community pets"
-            reason={describeError(query.error)}
-            retrying={query.isFetching}
-            onRetry={query.refetch}
-            testID="community-error"
+        {selected !== undefined ? (
+          <CommunityReportCard
+            key={selected.id}
+            report={selected}
+            now={now}
+            onClose={() => setSelectedId(null)}
           />
-        ) : query.data === undefined ? (
-          <ActivityIndicator accessibilityLabel="Loading the community pets" />
         ) : (
           <>
-            <Text style={{ color: colors.text }} testID="community-summary">
-              {describePets(pets.length, lost, lostOnly)}
-            </Text>
-            {query.data.truncated ? (
+            {failed.length === 0 ? null : (
+              <ErrorState
+                title={`Could not load ${failed.join(' and ')}`}
+                reason={describeError(petsQuery.error ?? reportsQuery.error)}
+                retrying={petsQuery.isFetching || reportsQuery.isFetching}
+                onRetry={retry}
+                testID="community-error"
+              />
+            )}
+            {(!petsFailed && loadedPets === undefined) ||
+            (!reportsFailed && loadedReports === undefined) ? (
+              <ActivityIndicator accessibilityLabel="Loading the community map" />
+            ) : null}
+            {loadedPets === undefined ? null : (
+              <Text style={{ color: colors.text }} testID="community-summary">
+                {describePets(pets.length, lost, lostOnly)}
+              </Text>
+            )}
+            {loadedReports === undefined ? null : (
+              <Text style={{ color: colors.text }} testID="reports-summary">
+                {describeReports(reports)}
+              </Text>
+            )}
+            {loadedPets?.truncated || loadedReports?.truncated ? (
               <Text style={{ color: colors.muted }}>
                 Only the latest ones are shown. Zoom in to see the rest.
               </Text>
             ) : null}
+            <Button
+              label="Report dog"
+              onPress={() => navigation.navigate('ReportDog', { region })}
+              testID="report-dog"
+            />
           </>
         )}
       </View>
     </View>
+  );
+}
+
+/** Offline, what the previous area had stays on the map: this one has nothing. */
+function hasFailed(
+  query: { data: unknown; isError: boolean; isPlaceholderData: boolean },
+  online: boolean,
+): boolean {
+  return (
+    query.isError ||
+    (!online && (query.data === undefined || query.isPlaceholderData))
   );
 }
 
@@ -135,6 +214,19 @@ function describePets(count: number, lost: number, lostOnly: boolean): string {
   }
   const total = `${count} ${kind} ${count === 1 ? 'pet' : 'pets'} in this area`;
   return lostOnly || lost === 0 ? total : `${total}, ${lost} lost`;
+}
+
+/** `1 lost and 2 found dogs reported in this area` */
+function describeReports(reports: readonly CommunityReport[]): string {
+  const counts = (['lost', 'found'] as const).flatMap(kind => {
+    const count = reports.filter(report => report.kind === kind).length;
+    return count === 0 ? [] : [`${count} ${kind}`];
+  });
+  return counts.length === 0
+    ? 'No dogs reported in this area.'
+    : `${counts.join(' and ')} ${
+        reports.length === 1 ? 'dog' : 'dogs'
+      } reported in this area`;
 }
 
 /**

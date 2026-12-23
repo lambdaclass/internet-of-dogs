@@ -11,7 +11,7 @@
  * | `safe_zone_created` / `_updated` / `_deleted` | the device's zone list (oldest first) |
  * | `telemetry` | the device's latest fix (unless the cache has a newer one); history marked stale; triggered alerts added; a battery alert refetches the device list (`battery_tier`) |
  * | `alert_acknowledged` | the alert in the device's alert lists |
- * | `community_pet_updated` / `_removed` | the pet in each community list: added, updated or removed, as the list's areas and filter say |
+ * | `community_pet_updated` / `_removed` | the pet in each list of community pets: added, updated or removed, as the list's areas and filter say |
  * | `pong` | nothing |
  *
  * Only caches that exist are changed: an event about data no screen has
@@ -176,7 +176,7 @@ function setLatest(queryClient: QueryClient, point: TelemetryPoint): void {
  */
 function setCommunityPet(queryClient: QueryClient, pet: CommunityPet): void {
   const lists = queryClient.getQueriesData<CommunityPetsResponse>({
-    queryKey: queryKeys.community,
+    queryKey: queryKeys.communityPetsScope,
   });
   for (const [queryKey, data] of lists) {
     // See `queryKeys.communityPets`.
@@ -205,7 +205,7 @@ function setCommunityPet(queryClient: QueryClient, pet: CommunityPet): void {
 
 function removeCommunityPet(queryClient: QueryClient, petId: Uuid): void {
   queryClient.setQueriesData<CommunityPetsResponse>(
-    { queryKey: queryKeys.community },
+    { queryKey: queryKeys.communityPetsScope },
     data =>
       data === undefined
         ? data

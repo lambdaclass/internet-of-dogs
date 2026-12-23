@@ -5,13 +5,20 @@
 
 import { queryOptions } from '@tanstack/react-query';
 
-import { mergeCommunityPets, type CommunityFilter } from '../domain/community';
+import {
+  mergeCommunityPets,
+  mergeCommunityReports,
+  type CommunityFilter,
+  type CommunityReportsFilter,
+} from '../domain/community';
 import {
   ALERTS_LIMIT_DEFAULT,
   COMMUNITY_LIMIT_DEFAULT,
+  COMMUNITY_REPORTS_LIMIT_MAX,
 } from '../domain/limits';
 import type {
   CommunityPetsResponse,
+  CommunityReportsResponse,
   TelemetryPoint,
   Uuid,
 } from '../domain/types';
@@ -100,6 +107,31 @@ export function communityPetsQuery(api: Api, filter: CommunityFilter) {
       return {
         pets: mergeCommunityPets(replies.map(({ pets }) => pets)),
         truncated: replies.some(({ pets }) => pets.length >= limit),
+      };
+    },
+  });
+}
+
+/** The open reports in every area of `filter`, each once. */
+export function communityReportsQuery(
+  api: Api,
+  { kind, areas }: CommunityReportsFilter,
+) {
+  return queryOptions({
+    queryKey: queryKeys.communityReports({ kind, areas }),
+    queryFn: async (): Promise<CommunityReportsResponse> => {
+      const replies = await Promise.all(
+        areas.map(area =>
+          api.listCommunityReports({
+            kind: kind ?? undefined,
+            limit: COMMUNITY_REPORTS_LIMIT_MAX,
+            area,
+          }),
+        ),
+      );
+      return {
+        reports: mergeCommunityReports(replies.map(({ reports }) => reports)),
+        truncated: replies.some(({ truncated }) => truncated),
       };
     },
   });

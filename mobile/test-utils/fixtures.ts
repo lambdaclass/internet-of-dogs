@@ -3,6 +3,7 @@
 import type {
   Alert,
   CommunityPet,
+  CommunityReport,
   Device,
   DeviceConfig,
   TelemetryPoint,
@@ -115,6 +116,29 @@ export function communityPet(
     is_approximate: !overrides.is_lost,
     approximate_radius_m: overrides.is_lost ? null : 150,
     recorded_at: new Date().toISOString(),
+    ...overrides,
+  };
+}
+
+/** Another person's open report of a lost dog, unless overridden. */
+export function communityReport(
+  id: string,
+  overrides: Partial<CommunityReport> = {},
+): CommunityReport {
+  return {
+    id,
+    kind: 'lost',
+    pet_name: null,
+    description: 'Brown, medium sized, red scarf',
+    contact_note: null,
+    latitude: -34.6,
+    longitude: -58.38,
+    status: 'open',
+    reporter_handle: null,
+    is_mine: false,
+    expires_at: new Date(Date.now() + 168 * 3600_000).toISOString(),
+    created_at: new Date().toISOString(),
+    resolved_at: null,
     ...overrides,
   };
 }

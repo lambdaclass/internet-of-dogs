@@ -1006,6 +1006,9 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/api/v1/auth/demo-accounts` | 200 (`demo_mode`, `accounts`), only with `DEMO_MODE=true` | 404 (demo mode off) |
 | `POST` | `/api/v1/auth/demo-login` | 200 (`owner`, `session_token`, cookie), body `{"email": "...@demo.local"}`, only with `DEMO_MODE=true` | 400, 403 (not a `@demo.local` email, or a cross-origin `Origin`), 404 (demo mode off, or no such account), 415 |
 | `GET` | `/api/v1/community/pets` | 200 | 400 (invalid filter), 401 |
+| `GET` | `/api/v1/community/reports` | 200 (`reports`, `truncated`) | 400 (invalid filter), 401 |
+| `POST` | `/api/v1/community/reports` | 201 (the report) | 400, 401, 403 (cross-origin cookie request), 415 |
+| `POST` | `/api/v1/community/reports/:id/resolve` | 200 (the report) | 400 (malformed UUID), 401, 403 (cross-origin cookie request), 404 (unknown, or another owner's) |
 | `POST` | `/api/v1/devices` | 201 (includes `device_token`) | 400, 409 (duplicate `hardware_id`), 415 |
 | `GET` | `/api/v1/devices` | 200 (`devices`, favorites first, then newest first) | |
 | `GET` | `/api/v1/devices/:id` | 200 | 400 (malformed UUID), 404 |
@@ -1058,7 +1061,7 @@ Authentication:
   were removed with password sign-in and answer `404` like any unknown path.
 - The two telemetry endpoints require the collar's device token (see
   [Collar authentication](#collar-authentication)).
-- Every other endpoint (`/api/v1/devices*`, `/api/v1/community/pets`,
+- Every other endpoint (`/api/v1/devices*`, `/api/v1/community/*`,
   `/api/v1/push/*`, `/api/v1/webhooks*`, `/api/v1/deliveries`, `logout`,
   `me`, and both WebSockets) requires an owner session. Without one
   it returns `401 {"error": "Authentication required"}` with
@@ -1903,6 +1906,65 @@ transaction whenever a stored point is newer than it. It is private: it only
 feeds the projection above, which is recomputed in the same transaction and
 published to other owners only if it changed.
 
+### Community reports of lost and found dogs
+
+A dog without a collar can be on the community map too: any signed-in owner
+can report one they lost, or one they found, at a place they pick. It is not
+a device, and has nothing to do with the [lost reports](#lost-reports) of the
+owner's own pets.
+
+```sh
+curl -X POST http://localhost:8080/api/v1/community/reports \
+  -H 'Content-Type: application/json' \
+  -d '{"kind": "found", "description": "Small and white, no collar",
+       "contact_note": "At the vet on the corner",
+       "latitude": -34.6037, "longitude": -58.3816}'
+```
+
+| Field | Rules |
+| --- | --- |
+| `kind` | Required: `lost` or `found` |
+| `description` | Required: 1 to 500 characters |
+| `latitude`, `longitude` | Required: `-90..90` and `-180..180` |
+| `pet_name` | Optional: at most 80 characters |
+| `contact_note` | Optional: at most 160 characters |
+| `ttl_hours` | Optional: `1..336` (default `168`, 7 days) |
+
+Texts are trimmed, and a blank optional one is stored as `null`. The answer
+is the report:
+
+```json
+{"id": "b7a6...", "kind": "found", "pet_name": null,
+ "description": "Small and white, no collar",
+ "contact_note": "At the vet on the corner",
+ "latitude": -34.6037, "longitude": -58.3816,
+ "status": "open", "reporter_handle": "Ana B.", "is_mine": true,
+ "expires_at": "2026-12-30T12:00:00Z", "created_at": "2026-12-23T12:00:00Z",
+ "resolved_at": null}
+```
+
+`reporter_handle` is the reporter's optional
+[community handle](#owner-accounts), or `null`. The API says nothing else
+about who reported it: no owner id, email or display name. **The place is
+shown exactly, and the texts as they were written, to every signed-in
+owner**, so clients should say so before sending a report.
+
+`GET /api/v1/community/reports` lists the open reports that have not
+expired: the caller's own first (`is_mine: true`), then the newest.
+`truncated` says whether more match than `limit` lets through. Query
+parameters (all optional):
+
+- `kind=lost|found`: only one kind.
+- `limit`: `1..200` (default `200`).
+- A bounding box, as for `GET /api/v1/community/pets`. There is no circle.
+
+`POST /api/v1/community/reports/:id/resolve` (no body) takes a report off the
+map: the dog is home, or back with its owner. Only its reporter can: for
+anybody else it answers `404 {"error": "Report not found"}`, as for an unknown
+id. Resolving a report again returns it unchanged, and nothing reopens it.
+
+Reports send no WebSocket events: clients ask for them again.
+
 ### Alert delivery: Web Push, mobile push and webhooks
 
 Every alert (`exited_safe_zone`, `entered_safe_zone`, `low_battery`,
@@ -2216,7 +2278,8 @@ INFO Applied migration 011_raise_gnss_timeout_warm_default
 INFO Applied migration 012_mobile_oauth_handoff
 INFO Applied migration 013_device_favorites_and_ring
 INFO Applied migration 014_oauth_app_return_to
-INFO Database schema is up to date: 14 migration(s) applied now, 0 already applied
+INFO Applied migration 015_community_reports
+INFO Database schema is up to date: 15 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -2244,10 +2307,10 @@ Safety properties:
 
 ### Adding a migration
 
-1. Create the next file, for example `priv/migrations/014_add_device_notes.sql`:
+1. Create the next file, for example `priv/migrations/016_add_device_notes.sql`:
 
    ```sql
-   -- 014: free-form notes per device.
+   -- 016: free-form notes per device.
    ALTER TABLE devices ADD COLUMN IF NOT EXISTS notes TEXT;
    ```
 
@@ -2256,7 +2319,7 @@ Safety properties:
    and parse every
    bundled migration, so malformed names and duplicate numbers fail here.
 3. Rebuild and restart the API (`docker compose up --build -d`). The log
-   reports `Applied migration 014_add_device_notes`.
+   reports `Applied migration 016_add_device_notes`.
 
 Rules for migration files:
 
@@ -2406,6 +2469,15 @@ Tables:
 - **`alerts`**: boundary crossings and battery alerts. Zone alerts are kept
   when their zone is deleted (`safe_zone_id` is set to `NULL`); battery alerts
   never have a zone. `acknowledged_at` is set by the ack endpoint.
+- **`community_reports`** (migration `015`): dogs without a collar that an
+  owner (`reporter_id`, `ON DELETE CASCADE`) lost or found: `kind` (`lost` or
+  `found`), `pet_name`, `description`, `contact_note`, the raw `latitude` and
+  `longitude` plus a `GEOGRAPHY(POINT, 4326)` `location`, `status` (`open` or
+  `resolved`), `expires_at`, `created_at` and `resolved_at`. An expired report
+  keeps `status = 'open'`; the API leaves it out. Partial GiST index on
+  `location` for the open ones, and an index on `(reporter_id, created_at
+  DESC)`. Bounding boxes compare `latitude` and `longitude`, which is exact
+  but does not use the GiST index.
 - **`push_subscriptions`** (migration `006`): an owner's browser Web Push
   subscriptions: `endpoint`, `p256dh`, `auth` (canonical unpadded base64url),
   optional `user_agent`. `UNIQUE (owner_id, endpoint)`; `ON DELETE CASCADE`

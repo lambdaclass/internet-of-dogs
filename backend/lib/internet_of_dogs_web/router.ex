@@ -134,6 +134,18 @@ defmodule InternetOfDogsWeb.Router do
   match :*, "/api/v1/community/pets", ErrorController, :method_not_allowed,
     assigns: %{allow: "GET"}
 
+  # Reports of lost and found dogs that wear no collar.
+  get "/api/v1/community/reports", CommunityController, :index_reports
+  post "/api/v1/community/reports", CommunityController, :create_report
+
+  match :*, "/api/v1/community/reports", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, POST"}
+
+  post "/api/v1/community/reports/:id/resolve", CommunityController, :resolve_report
+
+  match :*, "/api/v1/community/reports/:id/resolve", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
   # Live updates (every method: the controller answers `405` itself).
   match :*, "/api/v1/ws", LiveSocketController, :account
   match :*, "/api/v1/devices/:id/ws", LiveSocketController, :device

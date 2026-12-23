@@ -18,7 +18,7 @@ configuration for the [stores](#store-release).
 | `src/domain/format.ts` | Ages, distances, speeds, battery; when a collar counts as online, low on battery or lost |
 | `src/domain/geo.ts` | Distances, map regions and the bounding boxes they cover, route statistics, and thinning a route before it is drawn |
 | `src/domain/pets.ts` | The order of the pets; the cooldown of a ring request |
-| `src/domain/alerts.ts`, `src/domain/community.ts` | Alert names and order; which community pets belong in a list |
+| `src/domain/alerts.ts`, `src/domain/community.ts` | Alert names and order; which community pets and reports belong in a list |
 | `src/domain/limits.ts` | Backend validation bounds (config intervals, radii, TTLs, query limits) |
 | `src/api/client.ts` | `fetch` wrapper: Bearer token, `ApiError`, `401` and network failure hooks, timeouts |
 | `src/api/endpoints.ts` | Typed `/health` and `/api/v1/*` methods (`api.health()`, `api.createZone()`, ...) |
@@ -34,8 +34,8 @@ configuration for the [stores](#store-release).
 | `src/state/queryClient.ts` | TanStack Query defaults (retries only for connectivity and `5xx`) |
 | `src/services.tsx` | The app's singletons (API client, stores, socket) and their React context |
 | `src/navigation/` | `RootNavigator`: the Pets (first), Map, Alerts, Community and Settings tabs, with the collar screens stacked over them; `navigationRef`, for showing a pet on the map from any screen or a tapped notification |
-| `src/screens/` | `auth/SignInScreen`, `pets/PetsScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `alerts/AlertsScreen`, `community/CommunityMapScreen`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
-| `src/components/` | Map markers and route line, pet tile and card, favorite and ring buttons, lost report and sharing controls, one-time token, `common/OfflineBanner` and `common/ErrorState` |
+| `src/screens/` | `auth/SignInScreen`, `pets/PetsScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `alerts/AlertsScreen`, `community/CommunityMapScreen`, `community/ReportDogScreen`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
+| `src/components/` | Map markers and route line, pet tile and card, favorite, ring and lost buttons, lost report and sharing controls, the card of a community report, one-time token, `common/OfflineBanner` and `common/ErrorState` |
 | `src/ui/` | Theme (light/dark), `Button`, `SegmentedControl` |
 | `App.tsx` | Providers and the session gate (splash, sign-in or `RootNavigator`) |
 | `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, network, WebSocket, AppState, browser, push notifications and token storage |
@@ -68,6 +68,10 @@ notification that launches the app opens the map instead.
   do not play a sound yet**, so the app says "Queued", never "Ringing". The
   button then counts down the server's 15 s cooldown; after a `429` it waits
   as long as `Retry-After` says.
+- **Report lost** and **Mark as found** are on each pet's card here and on the
+  selected pet's card on the map. Reporting asks first and lasts 24 hours; the
+  pet's details offer other durations. All three share `useLostPet`, so a
+  change on its way disables the button everywhere.
 - **View Map** shows how many pets are lost or, when none is, online.
 
 ### Map and history
@@ -101,6 +105,15 @@ Pressing an alert shows its pet on the live map.
   antimeridian is asked for in two requests, and their pets are merged.
 - Live events add, move and remove pets in the areas already loaded, without
   another request.
+- **Reports** (`/api/v1/community/reports`) are dogs without a collar that
+  somebody lost (orange) or found (blue), in square pins. They are asked for
+  like the pets, with the same areas. No live event says that they changed: they
+  are asked for again with a new area, after a reconnection and after one's
+  own changes. Pressing one shows its details and, on one's own, **Mark as
+  resolved**.
+- **Report dog** opens a form with a map to pick the place, at first the center
+  of the community map. Everyone who uses the community map can see the report
+  for 7 days, or until it is resolved.
 - The dashed outline of an approximate position is drawn on iOS only: Google
   Maps on Android shows the same circle with a solid one.
 

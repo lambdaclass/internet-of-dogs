@@ -7,6 +7,7 @@ import {
   distanceMeters,
   MAX_ROUTE_VERTICES,
   MIN_REGION_DELTA,
+  normalizeCoordinate,
   type Coordinate,
 } from '../src/domain/geo';
 import { fix, LUNA, walk } from '../test-utils/fixtures';
@@ -14,6 +15,16 @@ import { fix, LUNA, walk } from '../test-utils/fixtures';
 const at = (latitude: number, longitude: number): Coordinate => ({
   latitude,
   longitude,
+});
+
+it('normalizes a place for the API: 0.1 m, and longitudes within 180', () => {
+  expect(normalizeCoordinate(at(-34.603722444, -58.381592777))).toEqual(
+    at(-34.603722, -58.381593),
+  );
+  expect(normalizeCoordinate(at(-17, 181.5))).toEqual(at(-17, -178.5));
+  expect(normalizeCoordinate(at(-17, -418.41))).toEqual(at(-17, -58.41));
+  // The same meridian.
+  expect(normalizeCoordinate(at(90, 180))).toEqual(at(90, -180));
 });
 
 describe('distanceMeters', () => {

@@ -302,7 +302,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "011_raise_gnss_timeout_warm_default",
              "012_mobile_oauth_handoff",
              "013_device_favorites_and_ring",
-             "014_oauth_app_return_to"
+             "014_oauth_app_return_to",
+             "015_community_reports"
            ]
 
     for migration <- loaded do
@@ -331,7 +332,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       warm_timeout,
       mobile_oauth,
       favorites_and_ring,
-      app_return_to
+      app_return_to,
+      community_reports
     ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
@@ -811,12 +813,55 @@ defmodule InternetOfDogs.DB.MigrationsTest do
     assert List.flatten(allowed) == InternetOfDogs.OAuth.Pkce.return_to_values()
 
     assert InternetOfDogs.OAuth.MobileCode.return_to() in InternetOfDogs.OAuth.Pkce.return_to_values()
+
+    # 015 adds the reports of dogs without a collar, the index of the open
+    # ones by place, and that of a reporter's own.
+    assert [create_reports, open_location_index, reporter_index] = community_reports.statements
+
+    assert String.starts_with?(create_reports, "CREATE TABLE IF NOT EXISTS community_reports (")
+
+    for fragment <- [
+          "id           UUID PRIMARY KEY DEFAULT gen_random_uuid()",
+          "reporter_id  UUID NOT NULL REFERENCES owners (id) ON DELETE CASCADE",
+          "kind         TEXT NOT NULL CHECK (kind IN ('lost', 'found'))",
+          "pet_name     TEXT,",
+          "description  TEXT NOT NULL CHECK (char_length(trim(description)) BETWEEN 1 AND 500)",
+          "contact_note TEXT,",
+          "latitude     DOUBLE PRECISION NOT NULL CHECK (latitude BETWEEN -90 AND 90)",
+          "longitude    DOUBLE PRECISION NOT NULL CHECK (longitude BETWEEN -180 AND 180)",
+          "location     GEOGRAPHY(POINT, 4326) NOT NULL",
+          "status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved'))",
+          "expires_at   TIMESTAMPTZ NOT NULL",
+          "created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+          "resolved_at  TIMESTAMPTZ"
+        ] do
+      assert create_reports =~ fragment, fragment
+    end
+
+    # The kinds and statuses the API writes are ones the table allows.
+    for kind <- [:lost, :found] do
+      assert create_reports =~
+               "'" <> InternetOfDogs.Domain.CommunityReport.kind_to_string(kind) <> "'"
+    end
+
+    for status <- [:open, :resolved] do
+      assert create_reports =~
+               "'" <> InternetOfDogs.Domain.CommunityReport.status_to_string(status) <> "'"
+    end
+
+    assert open_location_index ==
+             "CREATE INDEX IF NOT EXISTS idx_community_reports_open_location\n" <>
+               "    ON community_reports USING GIST (location)\n    WHERE status = 'open'"
+
+    assert reporter_index ==
+             "CREATE INDEX IF NOT EXISTS idx_community_reports_reporter\n" <>
+               "    ON community_reports (reporter_id, created_at DESC)"
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
     counts = Enum.map(loaded, &length(&1.statements))
-    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3]
+    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3, 3]
   end
 
   test "load/1 of a missing directory" do

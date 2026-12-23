@@ -1,11 +1,17 @@
 /**
- * What a list of community pets contains: the areas and the filter it was
- * asked for. Shared by the query and by the live updates, which must decide
- * whether a pet that appeared or moved belongs in a list. Pure.
+ * What a list of community pets or reports contains: the areas and the filter
+ * it was asked for. Shared by the queries and by whatever changes their
+ * results (live updates, one's own reports), which must decide whether a pet
+ * or a report belongs in a list. Pure.
  */
 
 import { boxContains } from './geo';
-import type { CommunityBoundingBox, CommunityPet } from './types';
+import type {
+  CommunityBoundingBox,
+  CommunityPet,
+  CommunityReport,
+  CommunityReportKind,
+} from './types';
 
 export interface CommunityFilter {
   lost_only: boolean;
@@ -41,4 +47,41 @@ export function mergeCommunityPets(
     }
   }
   return [...byId.values()];
+}
+
+export interface CommunityReportsFilter {
+  /** `null`: both kinds. */
+  kind: CommunityReportKind | null;
+  /** As in `CommunityFilter`. */
+  areas: readonly CommunityBoundingBox[];
+}
+
+export function matchesReportsFilter(
+  report: CommunityReport,
+  filter: CommunityReportsFilter,
+): boolean {
+  return (
+    report.status === 'open' &&
+    (filter.kind === null || filter.kind === report.kind) &&
+    filter.areas.some(area => boxContains(area, report))
+  );
+}
+
+/**
+ * The reports of several replies as one list, each once: one exactly on the
+ * edge of two areas is in both.
+ */
+export function mergeCommunityReports(
+  lists: readonly (readonly CommunityReport[])[],
+): CommunityReport[] {
+  return [...new Map(lists.flat().map(report => [report.id, report])).values()];
+}
+
+const REPORT_KIND_LABELS: Record<CommunityReportKind, string> = {
+  lost: 'Lost dog',
+  found: 'Found dog',
+};
+
+export function formatReportKind(kind: CommunityReportKind): string {
+  return REPORT_KIND_LABELS[kind];
 }

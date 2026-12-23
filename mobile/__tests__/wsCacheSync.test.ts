@@ -15,6 +15,7 @@ import type {
   SafeZonesResponse,
   TelemetryPoint,
 } from '../src/domain/types';
+import { communityReport } from '../test-utils/fixtures';
 
 const A = '3f2b8f6e-1c1a-4c3e-9a7e-0c9b1f2d4e5a';
 const B = '7a1c2d3e-4f50-4617-8293-a4b5c6d7e8f9';
@@ -527,6 +528,19 @@ describe('community', () => {
     applyWsEvent(queryClient, { type: 'community_pet_removed', pet_id: 'p1' });
     expect(names(all)).toEqual([]);
     expect(names(lostOnly)).toEqual([]);
+  });
+
+  it('leaves the reports alone: they are about dogs without a collar', () => {
+    const reports = queryKeys.communityReports({ kind: null, areas: [HERE] });
+    const loaded = { reports: [communityReport('p1')], truncated: false };
+    queryClient.setQueryData(reports, loaded);
+    publish(pet('p2', 'Kira'));
+    applyWsEvent(queryClient, { type: 'community_pet_removed', pet_id: 'p1' });
+    expect(queryClient.getQueryData(reports)).toBe(loaded);
+
+    // Nothing says what was missed while disconnected.
+    applyWsEvent(queryClient, { type: 'connected' });
+    expect(queryClient.getQueryState(reports)?.isInvalidated).toBe(true);
   });
 
   it('does not create a list nobody has loaded', () => {

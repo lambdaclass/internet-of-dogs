@@ -24,6 +24,10 @@ import type {
   AuthProviders,
   CommunityPetsQuery,
   CommunityPetsResponse,
+  CommunityReport,
+  CommunityReportCreatePayload,
+  CommunityReportsQuery,
+  CommunityReportsResponse,
   DemoAccountsResponse,
   DemoLoginPayload,
   DevSessionPayload,
@@ -88,6 +92,12 @@ function communityQuery(query: CommunityPetsQuery): Query {
     max_lng: area.max_lng,
   };
 }
+
+const communityReportsQuery = ({
+  kind,
+  limit,
+  area,
+}: CommunityReportsQuery): Query => ({ kind, limit, ...area });
 
 export function createApi(client: ApiClient) {
   const { request } = client;
@@ -268,6 +278,29 @@ export function createApi(client: ApiClient) {
         {
           query: communityQuery(query),
         },
+      ),
+
+    /** `GET /api/v1/community/reports`: open reports, optionally of one kind or area. */
+    listCommunityReports: (query: CommunityReportsQuery = {}) =>
+      request<CommunityReportsResponse>(
+        'GET',
+        '/api/v1/community/reports',
+        undefined,
+        { query: communityReportsQuery(query) },
+      ),
+
+    /** `POST /api/v1/community/reports` (`201`): a dog without a collar, lost or found. */
+    createCommunityReport: (payload: CommunityReportCreatePayload) =>
+      request<CommunityReport>('POST', '/api/v1/community/reports', payload),
+
+    /**
+     * `POST /api/v1/community/reports/:id/resolve`: idempotent. `404` unless
+     * the report is the caller's own.
+     */
+    resolveCommunityReport: (reportId: Uuid) =>
+      request<CommunityReport>(
+        'POST',
+        `/api/v1/community/reports/${segment(reportId)}/resolve`,
       ),
 
     // Native push ----------------------------------------------------------

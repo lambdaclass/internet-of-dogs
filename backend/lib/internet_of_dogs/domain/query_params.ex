@@ -7,7 +7,7 @@ defmodule InternetOfDogs.Domain.QueryParams do
   key repeats, the first pair wins.
   """
 
-  alias InternetOfDogs.Domain.{Decode, Time, Validation}
+  alias InternetOfDogs.Domain.{CommunityReport, Decode, Time, Validation}
 
   @default_history_limit 500
   @max_history_limit 5000
@@ -16,6 +16,8 @@ defmodule InternetOfDogs.Domain.QueryParams do
   @default_community_limit 200
   @max_community_limit 500
   @max_community_radius_m 100_000.0
+  # Both the default and the maximum.
+  @max_community_reports_limit 200
 
   @bounding_box_keys ["min_lat", "max_lat", "min_lng", "max_lng"]
   @circle_keys ["lat", "lng", "radius_m"]
@@ -40,6 +42,16 @@ defmodule InternetOfDogs.Domain.QueryParams do
   reported lost.
   """
   @type community_query :: %{lost_only: boolean(), limit: pos_integer(), area: area()}
+
+  @typedoc """
+  Filters for `GET /api/v1/community/reports`. `kind: nil` lists both kinds;
+  `area` is never a circle.
+  """
+  @type community_reports_query :: %{
+          kind: CommunityReport.kind() | nil,
+          limit: pos_integer(),
+          area: area()
+        }
 
   @spec default_history_limit() :: pos_integer()
   def default_history_limit, do: @default_history_limit
@@ -112,15 +124,37 @@ defmodule InternetOfDogs.Domain.QueryParams do
     end
   end
 
+  @doc """
+  Parse `kind`, `limit` and an optional bounding box (`min_lat`, `max_lat`,
+  `min_lng`, `max_lng`, all required together).
+  """
+  @spec parse_community_reports(params()) ::
+          {:ok, community_reports_query()} | {:error, String.t()}
+  def parse_community_reports(params) do
+    with {:ok, kind} <- report_kind(key_find(params, "kind")),
+         {:ok, limit} <-
+           limit(params, @max_community_reports_limit, @max_community_reports_limit),
+         {:ok, area} <- reports_area(params) do
+      {:ok, %{kind: kind, limit: limit, area: area}}
+    end
+  end
+
+  defp report_kind(:error), do: {:ok, nil}
+  defp report_kind({:ok, raw}), do: CommunityReport.kind_from_string(raw)
+
+  defp reports_area(params) do
+    if has_any?(params, @bounding_box_keys), do: bounding_box(params), else: {:ok, :anywhere}
+  end
+
+  defp has_any?(params, keys), do: Enum.any?(keys, &List.keymember?(params, &1, 0))
+
   defp lost_only(:error), do: {:ok, false}
   defp lost_only({:ok, "false"}), do: {:ok, false}
   defp lost_only({:ok, "true"}), do: {:ok, true}
   defp lost_only({:ok, _}), do: {:error, "lost_only must be true or false"}
 
   defp community_area(params) do
-    has_any = fn keys -> Enum.any?(keys, &List.keymember?(params, &1, 0)) end
-
-    case {has_any.(@bounding_box_keys), has_any.(@circle_keys)} do
+    case {has_any?(params, @bounding_box_keys), has_any?(params, @circle_keys)} do
       {false, false} ->
         {:ok, :anywhere}
 

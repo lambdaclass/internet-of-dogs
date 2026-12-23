@@ -357,6 +357,127 @@ defmodule InternetOfDogs.Domain.AdminTest do
              {:error, "offset must be an integer between 0 and 1000000"}
   end
 
+  test "cells query" do
+    assert Admin.parse_cells_query([]) ==
+             {:ok, %{q: nil, rat: nil, device_id: nil, limit: 50, offset: 0}}
+
+    for rat <- ["lte_cat_m", "nb_iot", "lte", "gsm"] do
+      assert Admin.parse_cells_query([
+               {"q", "  999-901 "},
+               {"rat", rat},
+               {"device_id", String.upcase(@device_id)},
+               {"limit", "200"},
+               {"offset", "1000000"}
+             ]) ==
+               {:ok,
+                %{q: "999-901", rat: rat, device_id: @device_id, limit: 200, offset: 1_000_000}}
+    end
+
+    assert {:ok, %{q: nil}} = Admin.parse_cells_query([{"q", "  "}])
+
+    for {params, message} <- [
+          {[{"q", String.duplicate("9", 101)}], "q must be at most 100 characters long"},
+          {[{"rat", "5g"}], "rat must be one of: lte_cat_m, nb_iot, lte, gsm"},
+          {[{"rat", "LTE"}], "rat must be one of: lte_cat_m, nb_iot, lte, gsm"},
+          {[{"rat", ""}], "rat must be one of: lte_cat_m, nb_iot, lte, gsm"},
+          {[{"device_id", "nope"}], "device_id must be a valid UUID"},
+          {[{"limit", "0"}], "limit must be an integer between 1 and 200"},
+          {[{"limit", "201"}], "limit must be an integer between 1 and 200"},
+          {[{"offset", "-1"}], "offset must be an integer between 0 and 1000000"},
+          {[{"offset", "1000001"}], "offset must be an integer between 0 and 1000000"}
+        ] do
+      assert Admin.parse_cells_query(params) == {:error, message}, inspect(params)
+    end
+  end
+
+  test "cell detail query" do
+    assert Admin.parse_cell_detail_query([]) == {:ok, %{limit: 50}}
+    assert Admin.parse_cell_detail_query([{"limit", "1"}]) == {:ok, %{limit: 1}}
+    assert Admin.parse_cell_detail_query([{"limit", "200"}]) == {:ok, %{limit: 200}}
+
+    for limit <- ["0", "201", "ten", ""] do
+      assert Admin.parse_cell_detail_query([{"limit", limit}]) ==
+               {:error, "limit must be an integer between 1 and 200"},
+             limit
+    end
+  end
+
+  test "cell key" do
+    assert Admin.parse_cell_key("lte_cat_m", "999", "901", "4660", "1000001") ==
+             {:ok, %{rat: "lte_cat_m", mcc: 999, mnc: 901, tac: 4660, cell_id: 1_000_001}}
+
+    # Both ends of every bound; an MNC may be written with its leading zero.
+    assert Admin.parse_cell_key("gsm", "0", "00", "0", "0") ==
+             {:ok, %{rat: "gsm", mcc: 0, mnc: 0, tac: 0, cell_id: 0}}
+
+    assert Admin.parse_cell_key("nb_iot", "999", "999", "65535", "268435455") ==
+             {:ok, %{rat: "nb_iot", mcc: 999, mnc: 999, tac: 65_535, cell_id: 268_435_455}}
+
+    for {segments, message} <- [
+          {["5g", "999", "901", "1", "1"], "rat must be one of: lte_cat_m, nb_iot, lte, gsm"},
+          {[<<0xFF>>, "999", "901", "1", "1"], "rat must be one of: lte_cat_m, nb_iot, lte, gsm"},
+          {["lte", "1000", "901", "1", "1"], "mcc must be an integer between 0 and 999"},
+          {["lte", "-1", "901", "1", "1"], "mcc must be an integer between 0 and 999"},
+          {["lte", "999", "1000", "1", "1"], "mnc must be an integer between 0 and 999"},
+          {["lte", "999", "901", "65536", "1"], "tac must be an integer between 0 and 65535"},
+          {["lte", "999", "901", "0x1234", "1"], "tac must be an integer between 0 and 65535"},
+          {["lte", "999", "901", "1", "268435456"],
+           "cell_id must be an integer between 0 and 268435455"},
+          {["lte", "999", "901", "1", "1.5"],
+           "cell_id must be an integer between 0 and 268435455"},
+          {["lte", "999", "901", "1", <<0xFF>>],
+           "cell_id must be an integer between 0 and 268435455"}
+        ] do
+      assert apply(Admin, :parse_cell_key, segments) == {:error, message}, inspect(segments)
+    end
+  end
+
+  # Cells ----------------------------------------------------------------------
+
+  test "the band of an EARFCN" do
+    # The first and last channel of every known range.
+    for {first, last, band} <- [
+          {0, 599, "B1"},
+          {600, 1199, "B2"},
+          {1200, 1949, "B3"},
+          {1950, 2399, "B4"},
+          {2400, 2649, "B5"},
+          {2750, 3449, "B7"},
+          {3450, 3799, "B8"},
+          {5010, 5179, "B12"},
+          {5180, 5279, "B13"},
+          {5730, 5849, "B17"},
+          {6150, 6449, "B20"},
+          {8040, 8689, "B25"},
+          {8690, 9039, "B26"},
+          {9210, 9659, "B28"},
+          {66_436, 67_335, "B66"},
+          {68_586, 68_935, "B71"}
+        ] do
+      assert Admin.lte_band_for_earfcn(first) == band
+      assert Admin.lte_band_for_earfcn(last) == band
+    end
+
+    # Between two ranges, past the last one, and no channel at all.
+    for unknown <- [2650, 2749, 3800, 5009, 9040, 9209, 9660, 67_336, 262_143, -1, nil, "gsm"] do
+      assert Admin.lte_band_for_earfcn(unknown) == nil, inspect(unknown)
+    end
+  end
+
+  test "the eNodeB and sector of a cell identity" do
+    for rat <- ["lte_cat_m", "nb_iot", "lte"] do
+      assert Admin.enodeb_id(rat, 1_000_001) == 3906
+      assert Admin.sector_id(rat, 1_000_001) == 65
+      assert {Admin.enodeb_id(rat, 0), Admin.sector_id(rat, 0)} == {0, 0}
+      # All 28 bits set: 20 bits of eNodeB id, 8 of sector.
+      assert Admin.enodeb_id(rat, 268_435_455) == 1_048_575
+      assert Admin.sector_id(rat, 268_435_455) == 255
+    end
+
+    assert Admin.enodeb_id("gsm", 1_000_001) == nil
+    assert Admin.sector_id("gsm", 1_000_001) == nil
+  end
+
   # Role patch -----------------------------------------------------------------
 
   defp role_patch(body) do
@@ -489,6 +610,268 @@ defmodule InternetOfDogs.Domain.AdminTest do
       secret: "whsec_" <> String.duplicate("d", 64),
       auth: "push-auth-secret"
     }
+  end
+
+  # A cell as `InternetOfDogs.DB.Admin.list_cells/1` builds it. Synthetic: MCC
+  # 999 is reserved for private networks, and the fixes are in the open ocean.
+  defp cell_row(overrides \\ %{}) do
+    Map.merge(
+      %{
+        rat: "lte_cat_m",
+        mcc: 999,
+        mnc: 901,
+        tac: 4660,
+        cell_id: 1_000_001,
+        pcis: [101, 102],
+        earfcns: [2500, 9260],
+        primary_earfcn: 9260,
+        observations_count: 3,
+        devices_count: 2,
+        neighbors_observations: 1,
+        first_seen_at: at(0),
+        last_seen_at: at(60),
+        rsrp: %{min: -110, avg: -99.3, max: -90},
+        rsrq: %{min: -15, avg: -14.5, max: -14},
+        rssi: %{min: -70, avg: -69.0, max: -68},
+        sinr: %{min: -1, avg: 0.5, max: 2},
+        gnss_samples: 3,
+        centroid_lat: -40.000123,
+        centroid_lng: -30.000456,
+        spread_radius_m: 12.4
+      },
+      overrides
+    )
+  end
+
+  @cell_keys [
+    "rat",
+    "mcc",
+    "mnc",
+    "tac",
+    "cell_id",
+    "enodeb_id",
+    "sector_id",
+    "pcis",
+    "earfcns",
+    "band",
+    "observations_count",
+    "devices_count",
+    "neighbors_observations",
+    "first_seen_at",
+    "last_seen_at",
+    "rsrp",
+    "rsrq",
+    "rssi",
+    "sinr",
+    "gnss_samples",
+    "centroid_lat",
+    "centroid_lng",
+    "spread_radius_m"
+  ]
+
+  test "cell summary JSON" do
+    json = Admin.cell_summary_to_json(cell_row())
+    assert keys(json) == @cell_keys
+
+    assert Jason.decode!(Jason.encode!(json)) == %{
+             "rat" => "lte_cat_m",
+             "mcc" => 999,
+             "mnc" => 901,
+             "tac" => 4660,
+             "cell_id" => 1_000_001,
+             "enodeb_id" => 3906,
+             "sector_id" => 65,
+             "pcis" => [101, 102],
+             "earfcns" => [2500, 9260],
+             # Of the newest channel, not of the first listed one (B5).
+             "band" => "B28",
+             "observations_count" => 3,
+             "devices_count" => 2,
+             "neighbors_observations" => 1,
+             "first_seen_at" => "2026-01-01T00:00:00Z",
+             "last_seen_at" => "2026-01-01T00:01:00Z",
+             "rsrp" => %{"min" => -110, "avg" => -99.3, "max" => -90},
+             "rsrq" => %{"min" => -15, "avg" => -14.5, "max" => -14},
+             "rssi" => %{"min" => -70, "avg" => -69.0, "max" => -68},
+             "sinr" => %{"min" => -1, "avg" => 0.5, "max" => 2},
+             "gnss_samples" => 3,
+             "centroid_lat" => -40.000123,
+             "centroid_lng" => -30.000456,
+             "spread_radius_m" => 12.4
+           }
+  end
+
+  test "a cell without radio values, fixes or an LTE identity" do
+    none = %{min: nil, avg: nil, max: nil}
+
+    bare =
+      cell_row(%{
+        pcis: [],
+        earfcns: [],
+        primary_earfcn: nil,
+        rsrp: none,
+        rsrq: none,
+        rssi: none,
+        sinr: none,
+        gnss_samples: 0,
+        centroid_lat: nil,
+        centroid_lng: nil,
+        spread_radius_m: nil
+      })
+
+    decoded = Jason.decode!(Jason.encode!(Admin.cell_summary_to_json(bare)))
+    # Every key stays, as null.
+    assert Enum.sort(Map.keys(decoded)) == Enum.sort(@cell_keys)
+    assert decoded["band"] == nil
+    assert decoded["rsrp"] == %{"min" => nil, "avg" => nil, "max" => nil}
+    assert decoded["centroid_lat"] == nil and decoded["spread_radius_m"] == nil
+
+    # A GSM cell has no eNodeB, sector or band, whatever channel it carries.
+    gsm = Jason.decode!(Jason.encode!(Admin.cell_summary_to_json(cell_row(%{rat: "gsm"}))))
+    assert gsm["enodeb_id"] == nil and gsm["sector_id"] == nil and gsm["band"] == nil
+    assert gsm["earfcns"] == [2500, 9260]
+  end
+
+  test "cells page JSON" do
+    page = %{
+      summary: %{
+        unique_cells: 7,
+        total_observations: 40,
+        unique_devices: 3,
+        geolocated_cells: 6,
+        avg_rsrp: -97.6
+      },
+      cells: [cell_row()],
+      total: 7
+    }
+
+    {:ok, query} = Admin.parse_cells_query([{"limit", "1"}, {"offset", "2"}])
+    json = Admin.cells_page_to_json(page, query)
+    assert keys(json) == ["summary", "cells", "total", "limit", "offset"]
+
+    decoded = Jason.decode!(Jason.encode!(json))
+
+    assert decoded["summary"] == %{
+             "unique_cells" => 7,
+             "total_observations" => 40,
+             "unique_devices" => 3,
+             "geolocated_cells" => 6,
+             "avg_rsrp" => -97.6
+           }
+
+    assert [%{"cell_id" => 1_000_001}] = decoded["cells"]
+    assert {decoded["total"], decoded["limit"], decoded["offset"]} == {7, 1, 2}
+  end
+
+  test "cell detail JSON" do
+    neighbor = %{earfcn: 9260, pci: 103, rsrp: -112, rsrq: nil, rssi: nil, sinr: nil}
+
+    detail = %{
+      cell: cell_row(),
+      devices: [
+        %{
+          id: @device_id,
+          name: "Luna",
+          hardware_id: "hw-luna",
+          owner_id: @owner_id,
+          owner_name: "Ana",
+          owner_email: "ana@example.com",
+          observations_count: 2,
+          avg_rsrp: -100.0,
+          last_seen_at: at(60),
+          token_hash: String.duplicate("b", 64)
+        },
+        %{
+          id: @other_id,
+          name: "Legacy",
+          hardware_id: "hw-legacy",
+          owner_id: nil,
+          owner_name: nil,
+          owner_email: nil,
+          observations_count: 1,
+          avg_rsrp: nil,
+          last_seen_at: at(0)
+        }
+      ],
+      observations: [
+        %{
+          id: "d0000000-0000-4000-8000-00000000000d",
+          device_id: @device_id,
+          device_name: "Luna",
+          observed_at: at(60),
+          received_at: at(61),
+          pci: 101,
+          earfcn: 9260,
+          rsrp: -98,
+          rsrq: -15,
+          rssi: -68,
+          sinr: -1,
+          neighbors: [neighbor],
+          latitude: -40.0,
+          longitude: -30.0,
+          accuracy_m: 6.2
+        }
+      ]
+    }
+
+    json = Admin.cell_detail_to_json(detail)
+    assert keys(json) == ["cell", "devices", "observations"]
+    decoded = Jason.decode!(refute_secrets(json))
+    assert decoded["cell"] == Jason.decode!(Jason.encode!(Admin.cell_summary_to_json(cell_row())))
+
+    assert decoded["devices"] == [
+             %{
+               "id" => @device_id,
+               "name" => "Luna",
+               "hardware_id" => "hw-luna",
+               "owner_id" => @owner_id,
+               "owner_name" => "Ana",
+               "owner_email" => "ana@example.com",
+               "observations_count" => 2,
+               "avg_rsrp" => -100.0,
+               "last_seen_at" => "2026-01-01T00:01:00Z"
+             },
+             %{
+               "id" => @other_id,
+               "name" => "Legacy",
+               "hardware_id" => "hw-legacy",
+               "owner_id" => nil,
+               "owner_name" => nil,
+               "owner_email" => nil,
+               "observations_count" => 1,
+               "avg_rsrp" => nil,
+               "last_seen_at" => "2026-01-01T00:00:00Z"
+             }
+           ]
+
+    assert decoded["observations"] == [
+             %{
+               "id" => "d0000000-0000-4000-8000-00000000000d",
+               "device_id" => @device_id,
+               "device_name" => "Luna",
+               "observed_at" => "2026-01-01T00:01:00Z",
+               "received_at" => "2026-01-01T00:01:01Z",
+               "pci" => 101,
+               "earfcn" => 9260,
+               "rsrp" => -98,
+               "rsrq" => -15,
+               "rssi" => -68,
+               "sinr" => -1,
+               "neighbors" => [
+                 %{
+                   "earfcn" => 9260,
+                   "pci" => 103,
+                   "rsrp" => -112,
+                   "rsrq" => nil,
+                   "rssi" => nil,
+                   "sinr" => nil
+                 }
+               ],
+               "latitude" => -40.0,
+               "longitude" => -30.0,
+               "accuracy_m" => 6.2
+             }
+           ]
   end
 
   test "overview JSON" do

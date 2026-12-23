@@ -219,7 +219,9 @@ defmodule InternetOfDogs.Domain.CellObservation do
     ])
   end
 
-  defp neighbor_to_json(neighbor) do
+  @doc "A neighbor cell of an observation, with `null` for what was not reported."
+  @spec neighbor_to_json(neighbor()) :: Jason.OrderedObject.t()
+  def neighbor_to_json(neighbor) do
     Jason.OrderedObject.new([
       {"earfcn", neighbor.earfcn},
       {"pci", neighbor.pci},

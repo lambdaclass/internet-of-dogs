@@ -735,6 +735,13 @@ card with a link back to the live map. An admin sees:
   registration date per member.
 - **Pets & Collars:** search (pet name, hardware id, owner email or name),
   status, battery and lost filters; lost pets first.
+- **Cell towers:** the cells collars reported with their uploads, grouped by
+  identity: totals, a coverage map and a table, with a search (cell id, TAC,
+  MCC-MNC, PCI, EARFCN) and a radio filter that apply to all three. The map
+  draws up to 1000 cells, colored by average RSRP: strong from -95 dBm, fair
+  down to -110 dBm, weak below. A circle covers the fixes collars had while
+  on the cell (radius at least 150 m): it shows where the cell was heard, not
+  where its antenna is.
 - **Deliveries:** dead letters by default, with status and channel filters
   and a **Retry** button on each dead letter.
 - **Audit Log:** every support action, newest first, in words (for example
@@ -750,7 +757,10 @@ sessions, webhooks and push subscriptions (counts), **Promote to admin** or
 **Demote to owner**, and **Revoke all sessions**. For a collar: the owner (**Open
 member**), last position (**Show on fleet map**), latest telemetry,
 configuration, safe zones, recent alerts and deliveries (each dead letter
-with **Retry**), and **Clear lost report** while it is lost. Every action
+with **Retry**), and **Clear lost report** while it is lost. For a cell: its
+identity and radio channel, signal statistics, estimated coverage (**Copy
+coordinates**, **Show on map**), the collars seen on it (each opens on top,
+with a Back button) and its recent observations. Every action
 asks for confirmation, with an extra warning when it targets your own
 account (demoting yourself leaves the console; revoking your own sessions
 signs you out), and reports the result in a toast; refusals such as the
@@ -772,6 +782,8 @@ returns to the sign-in screen and a `403` to the access-required card.
 | `GET` | `/api/v1/admin/devices/:id` | 200: the device with `has_token`, `config`, `latest_telemetry`, `safe_zones`, and the 20 most recent alerts and deliveries | 400, 401, 403, 404 |
 | `GET` | `/api/v1/admin/devices/:id/cells?from=&to=&limit=` | 200 (`device_id`, `count`, `observations`), newest first (see [Cell observations](#cell-observations)) | 400, 401, 403, 404 |
 | `DELETE` | `/api/v1/admin/devices/:id/lost` | 200 (`device`, `changed`) | 400, 401, 403, 404 |
+| `GET` | `/api/v1/admin/cells?q=&rat=&device_id=&limit=&offset=` | 200 (`summary`, `cells`, `total`, `limit`, `offset`), most recently seen first | 400, 401, 403 |
+| `GET` | `/api/v1/admin/cells/:rat/:mcc/:mnc/:tac/:cell_id?limit=` | 200 (`cell`, `devices`, `observations`: the newest `limit`) | 400, 401, 403, 404 |
 | `GET` | `/api/v1/admin/deliveries?status=&channel=&limit=&offset=` | 200 (`deliveries`, `total`, `limit`, `offset`), newest first | 400, 401, 403 |
 | `POST` | `/api/v1/admin/deliveries/:id/retry` | 200 (`delivery`) | 400, 401, 403, 404, 409 (not `dead_letter`) |
 | `GET` | `/api/v1/admin/community-reports?status=&flagged_only=&limit=&offset=` | 200 (`reports`, `total`, `limit`, `offset`), most flagged first, then newest; `status` is `active`, `reunited`, `expired` or `removed` | 400, 401, 403 |
@@ -821,7 +833,8 @@ curl -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: applicat
   (devices) is `online`, `stale`, `offline` or `never_seen`; `battery_tier`
   is `normal`, `low` or `critical`; `lost_only` is `true` or `false`;
   delivery `status` is `pending`, `delivered` or `dead_letter`, and
-  `channel` is `web_push` or `webhook`; `action` is one of the audit actions
+  `channel` is `web_push` or `webhook`; `rat` is `lte_cat_m`, `nb_iot`, `lte`
+  or `gsm`; `action` is one of the audit actions
   below. Any other value is `400` with the reason, for example
   `{"error": "status must be one of: online, stale, offline, never_seen"}`.
 - **Owners** carry `role`, `device_count`, `active_session_count`,
@@ -832,6 +845,17 @@ curl -X PATCH -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: applicat
   `last_location`, and counts of active safe zones, unacknowledged alerts and
   dead-lettered deliveries. `is_lost` (and the `lost_only` filter, the lost
   totals and the ordering) only counts reports that have not expired.
+- **Cells** group every collar's [cell observations](#cell-observations) by
+  `(rat, mcc, mnc, tac, cell_id)`. Each carries `pcis`, `earfcns`, the LTE
+  `band` of the newest EARFCN, `enodeb_id` and `sector_id` (all three `null`
+  for GSM), `{min, avg, max}` of RSRP, RSRQ, RSSI and SINR, and how many
+  observations, devices and observations with neighbors it has. An
+  observation is located by the fix it was stored with: `gnss_samples` counts
+  them, `centroid_lat`/`centroid_lng` is their mean weighted by
+  `max(1, rsrp + 160)` (an unreported RSRP counts as -110 dBm), and
+  `spread_radius_m` the distance to the farthest; all `null` without a fix.
+  The filters select observations, so with one a cell's figures cover only
+  the matching ones. `summary` covers every match, not only the page.
 - **Deliveries** carry the owner's email and display name, the device, and
   the alert's type and message on top of the owner's own
   [delivery](#deliveries) fields.
@@ -892,7 +916,8 @@ session body is ignored), the console page (`GET` and `HEAD
 /admin` as `text/html; charset=utf-8` with its Content Security Policy and
 `/static/admin.js`, other methods `405`, and its assets), fleet reads
 against fixtures in every status (totals, filters, search, paging,
-lost-first order, no secrets), the last-admin guard (including two admins
+lost-first order, no secrets), cells grouped from made-up observations
+(band, statistics, centroid and spread recomputed), the last-admin guard (including two admins
 demoting each other at once), role changes, session revocation, clearing a
 lost report (live feed and community map), retrying a dead letter through
 the fake receiver (delivered exactly once), and the audit trail of all of
@@ -1098,7 +1123,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/webhooks/:id/rotate-secret` | 200 (includes the new `secret`, once) | 400, 401, 403, 404 |
 | `DELETE` | `/api/v1/webhooks/:id` | 204 | 400, 401, 403, 404 |
 | `GET` | `/api/v1/deliveries` | 200 (`deliveries`, newest first) | 400 (invalid filter), 401 |
-| any | `/api/v1/admin/*` | the 13 platform admin routes, see [Admin API](#admin-api) | 401, 403 (not an admin), ... |
+| any | `/api/v1/admin/*` | the 16 platform admin routes, see [Admin API](#admin-api) | 401, 403 (not an admin), ... |
 
 A known path called with the wrong method returns `405` with an `allow` header
 (for example `allow: GET, PATCH` on `/config`). Unknown paths return `404`.
@@ -1616,7 +1641,8 @@ curl "http://localhost:8080/api/v1/devices/$DEVICE_ID/cells?limit=10" \
 - **Private.** A cell identity is a coarse location. It is never in an upload
   response, a community endpoint, a WebSocket frame, a webhook or a push
   notification (`scripts/privacy_probe.py`, T8). Only the device's owner reads
-  it here and an admin at `/api/v1/admin/devices/:id/cells`, both `no-store`.
+  it here and an admin at `/api/v1/admin/devices/:id/cells` or, grouped by
+  cell, under `/api/v1/admin/cells`, all `no-store`.
 - `from`, `to` and `limit` are those of `/history`; the order is newest first.
 - Rows are kept until the device is deleted. Nothing resolves them to a
   position yet

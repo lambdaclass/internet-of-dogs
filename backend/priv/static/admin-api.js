@@ -119,6 +119,15 @@ export const adminApi = {
    */
   devices: (query = {}) => request("GET", `${ADMIN}/devices`, { query }),
   deviceDetail: (id) => request("GET", device(id)),
+  /**
+   * The cells collars reported, grouped by `(rat, mcc, mnc, tac, cell_id)`:
+   * `{summary, cells, total, limit, offset}`; `summary` covers every match,
+   * not only this page. Filters: `q`, `rat`, `device_id`, `limit`, `offset`.
+   */
+  cells: (query = {}) => request("GET", `${ADMIN}/cells`, { query }),
+  /** `{cell, devices, observations}`; `limit` bounds the observations. */
+  cellDetail: ({ rat, mcc, mnc, tac, cell_id }, query = {}) =>
+    request("GET", `${ADMIN}/cells/${encodeURIComponent(rat)}/${mcc}/${mnc}/${tac}/${cell_id}`, { query }),
   /** `{deliveries, total, limit, offset}`. Filters: `status`, `channel`, `limit`, `offset`. */
   deliveries: (query = {}) => request("GET", `${ADMIN}/deliveries`, { query }),
   /**

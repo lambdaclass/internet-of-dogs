@@ -44,7 +44,12 @@ reuses); use --receiver-host 127.0.0.1 for an API running on this machine.
    operational status of every fixture is the same in the listing (SQL),
    the detail (Elixir) and the rule recomputed here. No response carries a
    password hash, token, token digest, webhook secret or push key. Invalid
-   query parameters are 400.
+   query parameters are 400. Cell towers: two more collars report three
+   made-up cells that share a cell id; /cells groups them by (rat, mcc, mnc,
+   tac, cell_id) with the band, eNodeB, radio statistics and the
+   RSRP-weighted centroid and spread recomputed here, filters (q, rat,
+   device_id) and pages them, and /cells/:rat/:mcc/:mnc/:tac/:cell_id lists
+   the collars and the newest observations with their fixes.
 5. Support actions. Demoting the only admin is 409 "Cannot remove the last
    admin account"; bodies are validated. Bravo, once promoted, can read
    /overview, and after being demoted gets 403 again. Two admins demoting
@@ -95,6 +100,11 @@ ZONE_CENTER = (-34.6037, -58.3816)
 ZONE_RADIUS_M = 100.0
 # About 450 m north of the zone centre.
 OUTSIDE_ZONE = (-34.5997, -58.3816)
+
+# Where the collars that report cells are: the open South Atlantic. Their
+# cells are made up too (MCC 999 is reserved for private networks).
+CELLS_ORIGIN = (-40.0, -30.0)
+CELLS_MCC = 999
 
 # The operational status rule (lib/internet_of_dogs/domain/admin.ex).
 ONLINE_FACTOR, ONLINE_FLOOR_S = 2, 600
@@ -444,7 +454,8 @@ def setup_fixtures(run, alpha, bravo, receiver_endpoint):
 
 
 def admin_routes(owner_id, device_id, delivery_id):
-    """(method, path, allow, body) for the 12 admin routes."""
+    """(method, path, allow, body) for the admin routes (the community reports
+    ones are checked by verify_community_reports.py)."""
     return [
         ("GET", f"{ADMIN}/overview", "GET", None),
         ("GET", f"{ADMIN}/owners", "GET", None),
@@ -455,6 +466,8 @@ def admin_routes(owner_id, device_id, delivery_id):
         ("GET", f"{ADMIN}/devices/{device_id}", "GET", None),
         ("GET", f"{ADMIN}/devices/{device_id}/cells", "GET", None),
         ("DELETE", f"{ADMIN}/devices/{device_id}/lost", "DELETE", None),
+        ("GET", f"{ADMIN}/cells", "GET", None),
+        ("GET", f"{ADMIN}/cells/lte_cat_m/{CELLS_MCC}/901/4660/1000001", "GET", None),
         ("GET", f"{ADMIN}/deliveries", "GET", None),
         ("POST", f"{ADMIN}/deliveries/{delivery_id}/retry", "POST", None),
         ("GET", f"{ADMIN}/audit-logs", "GET", None),
@@ -821,6 +834,9 @@ def check_invalid_queries(admin):
         ("devices", {"battery_tier": "empty"}, "battery_tier must be one of: normal, low, critical"),
         ("devices", {"owner_id": "nope"}, "owner_id must be a valid UUID"),
         ("devices", {"lost_only": "yes"}, "lost_only must be true or false"),
+        ("cells", {"rat": "5g"}, "rat must be one of: lte_cat_m, nb_iot, lte, gsm"),
+        ("cells", {"device_id": "nope"}, "device_id must be a valid UUID"),
+        ("cells", {"limit": "201"}, "limit must be an integer between 1 and 200"),
         ("deliveries", {"status": "failed"}, "status must be one of: pending, delivered, dead_letter"),
         ("deliveries", {"channel": "email"}, "channel must be one of: web_push, webhook, mobile_push"),
         ("audit-logs", {"limit": "201"}, "limit must be an integer between 1 and 200"),
@@ -828,7 +844,247 @@ def check_invalid_queries(admin):
         admin.api.expect_error(400, "GET", f"{ADMIN}/{path}", message, query=query)
     status, payload = admin.api.request("GET", f"{ADMIN}/audit-logs", query={"action": "nope"})
     check(status == 400 and payload["error"].startswith("action must be one of:"), f"action=nope: {status} {payload}")
-    ok("12 invalid filters -> 400 with the reason")
+    ok("15 invalid filters -> 400 with the reason")
+
+
+# Cell towers -------------------------------------------------------------------------------
+
+
+def upload_cell(run, device, fixes, cell):
+    """Upload `fixes` ((lat, lng, epoch) triples), oldest first, with one serving
+    cell: a single upload for one fix, a batch for more."""
+    points = [
+        {"latitude": lat, "longitude": lng, "recorded_at": iso(at), "battery_pct": 80, "accuracy_m": 5.0}
+        for lat, lng, at in fixes
+    ]
+    if len(points) == 1:
+        path, body = "/api/v1/telemetry", {"device_id": device["id"], **points[0], "cell": cell}
+    else:
+        path, body = "/api/v1/telemetry/batch", {"device_id": device["id"], "points": points, "cell": cell}
+    run.anon.expect(201, "POST", path, body=body, headers={"Authorization": f"Bearer {device['token']}"})
+
+
+def cell_path(cell):
+    return f"{ADMIN}/cells/{cell['rat']}/{cell['mcc']}/{cell['mnc']}/{cell['tac']}/{cell['cell_id']}"
+
+
+def distance_m(a, b):
+    lat1, lng1, lat2, lng2 = map(math.radians, (*a, *b))
+    h = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lng2 - lng1) / 2) ** 2
+    return 2 * 6_371_008.8 * math.asin(math.sqrt(h))
+
+
+def check_cells(run, admin):
+    step("GET /admin/cells: observations grouped by cell, with band, RF statistics and coverage")
+    delta = sign_in(run, "delta", f"Delta {run.run_id}")
+    nina, otto = create_device(run, delta, "Nina"), create_device(run, delta, "Otto")
+    # Three cells with one cell id, so that q finds exactly them. "102" (a
+    # PCI searched below) must not appear in their other numbers.
+    while True:
+        identity = {
+            "mcc": CELLS_MCC,
+            "mnc": 900 + secrets.randbelow(99),
+            "tac": 10_000 + secrets.randbelow(50_000),
+            "cell_id": 200_000_000 + secrets.randbelow(60_000_000),
+        }
+        if not any("102" in str(number) for number in identity.values()):
+            break
+    ltem = {"rat": "lte_cat_m", **identity}
+    nbiot = {"rat": "nb_iot", **identity}  # the same numbers on another RAT: another cell
+    gsm = {"rat": "gsm", **identity}
+    neighbor = {"earfcn": 9260, "pci": 303, "rsrp": -120}
+
+    now = int(time.time())
+    lat, lng = CELLS_ORIGIN
+    p1, p2, p3 = (lat, lng), (lat + 0.001, lng), (lat, lng + 0.001)
+    near = {"pci": 101, "earfcn": 9260, "rsrp": -90, "rsrq": -10, "rssi": -60, "sinr": 5, "neighbors": [neighbor]}
+    far = {"pci": 102, "earfcn": 2500, "rsrp": -110, "rsrq": -15, "rssi": -71, "sinr": -2}
+    upload_cell(run, nina, [(*p1, now - 300)], {**ltem, **near})
+    upload_cell(run, nina, [(*p2, now - 240)], {**ltem, **far})
+    # A batch stores its cell with its newest point: the first one, a degree
+    # away, must not count towards the coverage.
+    upload_cell(run, otto, [(lat - 1, lng, now - 200), (*p3, now - 120)], {**ltem, "pci": 101, "earfcn": 9260})
+    upload_cell(run, nina, [(*p1, now - 60)], nbiot)
+    upload_cell(run, otto, [(*p2, now - 30)], {**gsm, "earfcn": 9260, "rsrp": -100})
+
+    def listing(**query):
+        page = admin.api.expect(200, "GET", f"{ADMIN}/cells", query={"q": identity["cell_id"], **query})
+        scan_secrets(page, "cells", run.secret_values)
+        check(page["total"] == page["summary"]["unique_cells"], f"cells {query}: total and summary differ: {page}")
+        return page
+
+    page = listing()
+    check(
+        page["summary"]
+        == {
+            "unique_cells": 3,
+            "total_observations": 5,
+            "unique_devices": 2,
+            "geolocated_cells": 3,
+            "avg_rsrp": -100.0,
+        }
+        and (page["limit"], page["offset"]) == (50, 0),
+        f"unexpected cells summary: {page}",
+    )
+    check([c["rat"] for c in page["cells"]] == ["gsm", "nb_iot", "lte_cat_m"], f"most recent first: {page['cells']}")
+    gsm_row, nbiot_row, row = page["cells"]
+
+    # RSRP-weighted: max(1, rsrp + 160), and -110 when not reported.
+    weighted = [(p1, 70.0), (p2, 50.0), (p3, 50.0)]
+    total_weight = sum(weight for _point, weight in weighted)
+    centroid = tuple(sum(point[axis] * weight for point, weight in weighted) / total_weight for axis in (0, 1))
+    spread = max(distance_m(centroid, point) for point, _weight in weighted)
+    check(
+        abs(row.pop("centroid_lat") - centroid[0]) < 2e-6 and abs(row.pop("centroid_lng") - centroid[1]) < 2e-6,
+        f"centroid: expected {centroid}, got {page['cells'][2]}",
+    )
+    got_spread = row.pop("spread_radius_m")
+    check(abs(got_spread - spread) < 0.01 * spread, f"spread radius: expected about {spread:.1f} m, got {got_spread}")
+    expected = {
+        **ltem,
+        "enodeb_id": identity["cell_id"] // 256,
+        "sector_id": identity["cell_id"] % 256,
+        "pcis": [101, 102],
+        "earfcns": [2500, 9260],
+        "band": "B28",  # of the newest observation's channel; 2500 is B5
+        "observations_count": 3,
+        "devices_count": 2,
+        "neighbors_observations": 1,
+        "first_seen_at": iso(now - 300),
+        "last_seen_at": iso(now - 120),
+        "rsrp": {"min": -110, "avg": -100.0, "max": -90},
+        "rsrq": {"min": -15, "avg": -12.5, "max": -10},
+        "rssi": {"min": -71, "avg": -65.5, "max": -60},
+        "sinr": {"min": -2, "avg": 1.5, "max": 5},
+        "gnss_samples": 3,
+    }
+    check(row == expected, f"LTE-M cell: expected {expected}, got {row}")
+    none = {"min": None, "avg": None, "max": None}
+    check(
+        nbiot_row["pcis"] == nbiot_row["earfcns"] == []
+        and nbiot_row["band"] is None
+        and nbiot_row["rsrp"] == nbiot_row["sinr"] == none
+        and nbiot_row["enodeb_id"] == identity["cell_id"] // 256
+        and (nbiot_row["centroid_lat"], nbiot_row["centroid_lng"]) == p1
+        and nbiot_row["gnss_samples"] == 1
+        and nbiot_row["spread_radius_m"] == 0.0,
+        f"NB-IoT cell, one bare observation: {nbiot_row}",
+    )
+    check(
+        gsm_row["enodeb_id"] is None and gsm_row["sector_id"] is None and gsm_row["band"] is None,
+        f"a GSM cell has no eNodeB, sector or LTE band: {gsm_row}",
+    )
+    ok(f"3 cells share a cell id; LTE-M: B28, 2 PCIs, 3 fixes, centroid and ~{got_spread} m spread as recomputed here")
+
+    step("GET /admin/cells: filters, paging and totals")
+    plmn = f"{identity['mcc']}-{identity['mnc']}"
+    for query, rats, observations in (
+        ({"rat": "nb_iot"}, ["nb_iot"], 1),
+        ({"rat": "lte"}, [], 0),
+        ({"device_id": nina["id"]}, ["nb_iot", "lte_cat_m"], 3),
+        ({"device_id": otto["id"], "rat": "lte_cat_m"}, ["lte_cat_m"], 1),
+        ({"q": plmn, "device_id": nina["id"]}, ["nb_iot", "lte_cat_m"], 3),
+        ({"q": f" {identity['tac']} ", "device_id": otto["id"]}, ["gsm", "lte_cat_m"], 2),
+        # The filters select observations: only one of Nina's had PCI 102.
+        ({"q": "102", "device_id": nina["id"]}, ["lte_cat_m"], 1),
+        ({"q": "2500", "device_id": nina["id"], "rat": "lte_cat_m"}, ["lte_cat_m"], None),
+        ({"q": "%"}, [], 0),
+        ({"q": "_"}, [], 0),
+        ({"device_id": f"{'0' * 8}-0000-4000-8000-{'0' * 12}"}, [], 0),
+    ):
+        filtered = listing(**query)
+        check([c["rat"] for c in filtered["cells"]] == rats, f"cells {query}: expected {rats}, got {filtered}")
+        if observations is not None:
+            check(filtered["summary"]["total_observations"] == observations, f"cells {query}: {filtered['summary']}")
+        if not rats:
+            check(
+                filtered["summary"]["avg_rsrp"] is None and filtered["summary"]["unique_devices"] == 0,
+                f"cells {query}: an empty summary: {filtered['summary']}",
+            )
+    paged = []
+    for offset in range(4):
+        chunk = listing(limit=1, offset=offset)
+        check(chunk["summary"] == page["summary"], f"the summary must cover every page: {chunk['summary']}")
+        check(len(chunk["cells"]) == (1 if offset < 3 else 0), f"cells page at offset {offset}: {chunk}")
+        paged.extend(c["rat"] for c in chunk["cells"])
+    check(paged == ["gsm", "nb_iot", "lte_cat_m"], f"pages must partition the listing: {paged}")
+    everything, total = list_all(admin.api, f"{ADMIN}/cells", "cells", {})
+    keys = [cell_path(c) for c in everything]
+    check(len(keys) == len(set(keys)) == total, f"{total} cells, but {len(set(keys))} distinct of {len(keys)} listed")
+    check({cell_path(c) for c in (ltem, nbiot, gsm)} <= set(keys), "the unfiltered listing misses a cell")
+    ok(f"q (cell id, TAC, MCC-MNC, PCI, EARFCN; wildcards escaped), rat, device_id, 1-row pages; {total} cells in all")
+
+    step("GET /admin/cells/:rat/:mcc/:mnc/:tac/:cell_id")
+    path = cell_path(ltem)
+    detail = admin.api.expect(200, "GET", path)
+    scan_secrets(detail, "cell detail", run.secret_values)
+    check(detail["cell"] == listing(rat="lte_cat_m")["cells"][0], f"the detail and the listing differ: {detail['cell']}")
+    owner = {"owner_id": delta.id, "owner_name": delta.display_name, "owner_email": delta.email}
+    check(
+        detail["devices"]
+        == [
+            {
+                "id": device["id"],
+                "name": device["name"],
+                "hardware_id": device["hardware_id"],
+                **owner,
+                "observations_count": observations,
+                "avg_rsrp": avg_rsrp,
+                "last_seen_at": iso(at),
+            }
+            for device, observations, avg_rsrp, at in ((otto, 1, None, now - 120), (nina, 2, -100.0, now - 240))
+        ],
+        f"collars seen on the cell: {detail['devices']}",
+    )
+    absent = {field: None for field in ("pci", "earfcn", "rsrp", "rsrq", "rssi", "sinr")}
+    signal_only = {field: None for field in ("rsrq", "rssi", "sinr")}
+    observations = [dict(o) for o in detail["observations"]]
+    for observation in observations:
+        check(observation.pop("id") and observation.pop("received_at"), f"observation without id: {detail}")
+    check(
+        observations
+        == [
+            {
+                "device_id": device["id"],
+                "device_name": device["name"],
+                "observed_at": iso(at),
+                **absent,
+                **radio,
+                "neighbors": neighbors,
+                "latitude": point[0],
+                "longitude": point[1],
+                "accuracy_m": 5.0,
+            }
+            for device, at, point, radio, neighbors in (
+                (otto, now - 120, p3, {"pci": 101, "earfcn": 9260}, []),
+                (nina, now - 240, p2, far, []),
+                (nina, now - 300, p1, {**near, "neighbors": None}, [{**signal_only, **neighbor}]),
+            )
+        ],
+        f"recent observations: {detail['observations']}",
+    )
+    newest = admin.api.expect(200, "GET", path, query={"limit": 1})
+    check(
+        newest["observations"] == detail["observations"][:1]
+        and newest["cell"] == detail["cell"]
+        and newest["devices"] == detail["devices"],
+        f"limit bounds only the observations: {newest}",
+    )
+    admin.api.expect_error(404, "GET", cell_path({**ltem, "rat": "lte"}), "Cell not found")
+    for change, message in (
+        ({"rat": "5g"}, "rat must be one of: lte_cat_m, nb_iot, lte, gsm"),
+        ({"mcc": 1000}, "mcc must be an integer between 0 and 999"),
+        ({"mnc": -1}, "mnc must be an integer between 0 and 999"),
+        ({"tac": 65_536}, "tac must be an integer between 0 and 65535"),
+        ({"cell_id": 268_435_456}, "cell_id must be an integer between 0 and 268435455"),
+        ({"cell_id": "abc"}, "cell_id must be an integer between 0 and 268435455"),
+    ):
+        admin.api.expect_error(400, "GET", cell_path({**ltem, **change}), message)
+    admin.api.expect_error(400, "GET", path, "limit must be an integer between 1 and 200", query={"limit": 0})
+    # The owner of the collars is still not an admin, and other owners' routes know nothing of this one.
+    delta.api.expect_error(403, "GET", path, "Admin access required")
+    run.anon.expect_error(401, "GET", path, "Authentication required")
+    ok("2 collars with their owner, 3 observations with their fixes and neighbors; unknown -> 404, malformed -> 400")
 
 
 def audit_entries(admin, action):
@@ -1175,6 +1431,7 @@ def run_checks(args, receiver):
     check_owner_listing(run, admin, alpha, bravo, charlie, watcher)
     rows = check_device_listing(run, admin, alpha, bravo)
     check_device_details(run, admin, rows)
+    check_cells(run, admin)
 
     check_anti_lockout(run, admin)
     check_promotion(run, admin, bravo)

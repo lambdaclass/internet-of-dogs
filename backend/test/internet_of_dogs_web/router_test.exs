@@ -599,7 +599,7 @@ defmodule InternetOfDogsWeb.RouterTest do
 
   @admin "/api/v1/admin"
 
-  # The 14 admin routes: method, path and the allow header of the path.
+  # The 16 admin routes: method, path and the allow header of the path.
   defp admin_routes do
     [
       {:get, @admin <> "/overview", "GET"},
@@ -611,6 +611,8 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:get, @admin <> "/devices/" <> @device, "GET"},
       {:get, @admin <> "/devices/" <> @device <> "/cells", "GET"},
       {:delete, @admin <> "/devices/" <> @device <> "/lost", "DELETE"},
+      {:get, @admin <> "/cells", "GET"},
+      {:get, @admin <> "/cells/lte_cat_m/999/901/4660/1000001", "GET"},
       {:get, @admin <> "/deliveries", "GET"},
       {:post, @admin <> "/deliveries/" <> @other <> "/retry", "POST"},
       {:get, @admin <> "/community-reports", "GET"},
@@ -629,6 +631,9 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:get, @admin <> "/devices/" <> @device <> "/cells?limit=0"},
       {:get, @admin <> "/owners?limit=0&role=root"},
       {:get, @admin <> "/devices?status=lost&owner_id=nope"},
+      {:get, @admin <> "/cells?rat=5g&device_id=nope"},
+      {:get, @admin <> "/cells/5g/mcc/mnc/tac/id"},
+      {:get, @admin <> "/cells/lte_cat_m/999/901/4660/1000001?limit=0"},
       {:get, @admin <> "/deliveries?channel=email"},
       {:get, @admin <> "/community-reports?status=nope"},
       {:post, @admin <> "/community-reports/not-a-uuid/remove"},
@@ -719,6 +724,9 @@ defmodule InternetOfDogsWeb.RouterTest do
           @admin <> "/nope",
           @admin <> "/owners/" <> @other <> "/nope",
           @admin <> "/devices/" <> @device <> "/config",
+          @admin <> "/cells/lte_cat_m",
+          @admin <> "/cells/lte_cat_m/999/901/4660",
+          @admin <> "/cells/lte_cat_m/999/901/4660/1000001/nope",
           @admin <> "/deliveries/" <> @other,
           @admin <> "/audit-logs/" <> @other
         ],
@@ -991,6 +999,7 @@ defmodule InternetOfDogsWeb.RouterTest do
 
     admin = get(build_conn(), "/admin").resp_body
     assert admin =~ ~s(data-tab="reports")
+    assert admin =~ ~s(data-tab="cells")
     assert admin =~ ~s(<option value="community_report_removed">)
   end
 

@@ -205,7 +205,8 @@ Each element of `neighbors`:
   is unchanged), a community endpoint, a WebSocket frame, a webhook or a push
   notification. Only the device's owner
   (`GET /api/v1/devices/:id/cells`) and an admin
-  (`GET /api/v1/admin/devices/:id/cells`) can read it.
+  (`GET /api/v1/admin/devices/:id/cells` and `GET /api/v1/admin/cells`) can
+  read it.
 - **Compatibility:** a backend that predates `cell` ignores it as an unknown
   key and stores the points.
 

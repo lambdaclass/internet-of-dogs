@@ -303,6 +303,16 @@ body.admin-page.has-drawer {
   transform: translateY(-1px);
 }
 
+/* A second, denser strip inside a panel (the Cell towers totals). */
+.kpis--compact .kpi {
+  min-height: 0;
+  padding: 10px 14px;
+}
+
+.kpis--compact .kpi__value {
+  font-size: 1.3rem;
+}
+
 .kpi__label {
   display: flex;
   align-items: center;
@@ -833,6 +843,11 @@ body.admin-page.has-drawer {
   background: #e5e7eb;
 }
 
+/* Shares its panel with a table: shorter than the fleet map. */
+.fleet-map--cells {
+  height: clamp(320px, 46dvh, 520px);
+}
+
 .fleet-legend {
   position: absolute;
   bottom: 22px;
@@ -864,19 +879,23 @@ body.admin-page.has-drawer {
   box-shadow: 0 0 0 1px rgb(15 23 42 / 0.2);
 }
 
-.dot--lost {
+.dot--lost,
+.dot--weak {
   background: var(--lost);
 }
 
-.dot--online {
+.dot--online,
+.dot--strong {
   background: #16a34a;
 }
 
-.dot--stale {
+.dot--stale,
+.dot--fair {
   background: #f59e0b;
 }
 
-.dot--offline {
+.dot--offline,
+.dot--none {
   background: #64748b;
 }
 
@@ -1011,6 +1030,29 @@ body.admin-page.has-drawer {
 .drawer-section .admin-table {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+}
+
+/* Wide drawer tables scroll on their own instead of the whole drawer. */
+.drawer-scroll {
+  overflow-x: auto;
+}
+
+.drawer-scroll .admin-table th,
+.drawer-scroll .admin-table td {
+  padding-inline: 9px;
+}
+
+.drawer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.drawer-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.45;
 }
 
 .drawer-empty {
@@ -1246,6 +1288,10 @@ body.admin-page.has-drawer {
 
   .fleet-map {
     height: 62vh;
+  }
+
+  .fleet-map--cells {
+    height: 46vh;
   }
 
   .admin-toast {

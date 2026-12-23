@@ -34,7 +34,7 @@ fn expected() -> DeviceConfig {
     }
 }
 
-/// A `201` batch answer shaped like `handlers/telemetry.gleam`: two echoed
+/// A `201` batch answer shaped like the backend's: two echoed
 /// rows, the zone status, alerts whose messages contain `"config"`, and the
 /// configuration last.
 fn created_body(config: &str) -> String {

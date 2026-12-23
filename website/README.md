@@ -46,7 +46,7 @@ The header button is not the waitlist but **Sign in** (**Ingreso usuarios**), wh
 
 ## Links into the app
 
-The "Lost or found a dog?" section of the product landing (`#lost-found`) links to the app's public Lost & Found, which needs no account. The app (`backend/priv/static/lost-found.js`) reads these parameters after `app_url`:
+The "Lost or found a dog?" box in the hero of the product landing links to the app's public Lost & Found, which needs no account. The app (`backend/priv/static/lost-found.js`) reads these parameters after `app_url`:
 
 | Link | Opens |
 | --- | --- |

@@ -45,7 +45,16 @@
         <a class="btn btn--dark" href="#demo"><span class="play-ico" aria-hidden="true"></span>{{ x.hero.watch_demo }}</a>
         <a class="btn btn--ghost" href="#collar">{{ x.nav.collar }} <span aria-hidden="true">↓</span></a>
       </div>
-      <p class="lhero__lost"><a href="#lost-found">{{ x.lost_found.hero }}</a></p>
+      {#- The public Lost & Found of the web app: no account needed, so these links
+          go straight to its forms and map (see "Links into the app" in README.md). #}
+      <div class="lhero__lost" role="group" aria-labelledby="lost-found-label">
+        <p id="lost-found-label" class="lhero__lost-label">{{ x.lost_found.hero }}</p>
+        <div class="lhero__lost-actions">
+          <a class="btn btn--dark" href="{{ config.extra.app_url }}?action=lost">{{ x.lost_found.lost }}</a>
+          <a class="btn btn--dark" href="{{ config.extra.app_url }}?action=found">{{ x.lost_found.found }}</a>
+        </div>
+        <a class="lhero__lost-map" href="{{ config.extra.app_url }}?view=community">{{ x.lost_found.map }} <span aria-hidden="true">→</span></a>
+      </div>
     </div>
     <div class="lhero__stage">
       <video class="lhero__media" width="720" height="720" muted loop playsinline preload="none"
@@ -156,22 +165,6 @@
         <p>{{ f.text }}</p>
       </details>
       {% endfor %}
-    </div>
-  </div>
-</section>
-
-{#- The public Lost & Found of the web app: no account needed, so these links
-    go straight to its forms and map (see "Links into the app" in README.md). -#}
-<section id="lost-found" class="lsec lostfound" aria-labelledby="lostfound-title">
-  <div class="container lostfound__box reveal">
-    <div>
-      <h2 id="lostfound-title">{{ x.lost_found.title }}</h2>
-      <p>{{ x.lost_found.lede }}</p>
-    </div>
-    <div class="lostfound__actions">
-      <a class="btn btn--dark" href="{{ config.extra.app_url }}?action=lost">{{ x.lost_found.lost }}</a>
-      <a class="btn btn--dark" href="{{ config.extra.app_url }}?action=found">{{ x.lost_found.found }}</a>
-      <a class="btn btn--ghost" href="{{ config.extra.app_url }}?view=community">{{ x.lost_found.map }} <span aria-hidden="true">→</span></a>
     </div>
   </div>
 </section>

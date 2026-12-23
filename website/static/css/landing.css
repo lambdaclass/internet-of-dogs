@@ -110,19 +110,68 @@ body.landing {
 .landing .dog-mark { width: 2.05em; height: auto; flex: none; }
 .landing .lang-switch { border-radius: 999px; }
 .landing .site-nav a.nav-cta {
-  padding: 0.55rem 1.1rem;
+  padding: calc(0.55rem - 1.5px) 1.1rem;
+  border: 1.5px solid var(--text);
   background: var(--text);
   color: var(--bg);
   margin-inline: 0.6rem;
 }
-@media (min-width: 721px) and (max-width: 920px) {
+/* The way to the build page: an outlined pill, second to the solid one after it. */
+.landing .site-nav a.nav-cta--outline {
+  background: transparent;
+  color: var(--text);
+  margin-inline-end: 0;
+  white-space: nowrap;
+}
+.landing .site-nav a.nav-cta--outline:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  text-decoration: none;
+}
+/* Six items, two of them buttons, need more room than the rest of the site's
+   nav: the row tightens until the container reaches its full width, and becomes
+   the menu at 960px. The Spanish row is the longer one; what is left over is
+   margin for wider system UI fonts. */
+@media (min-width: 961px) and (max-width: 1200px) {
   .landing .site-nav a { padding-inline: 0.38rem; font-size: 0.83rem; }
   .landing .site-nav a.nav-cta { padding-inline: 0.65rem; margin-inline: 0.2rem; }
+  .landing .site-nav a.nav-cta--outline { margin-inline-end: 0.2rem; }
   .landing .lang-switch .flag { display: none; }
 }
-@media (max-width: 720px) {
-  .landing .site-nav a.nav-cta { margin: 0.65rem 0; justify-content: center; }
+/* style.css collapses the nav at 720px; these rules repeat that menu up to 960px. */
+@media (max-width: 960px) {
+  .landing .site-header__inner { flex-wrap: wrap; padding-block: 0.6rem; }
+  .landing .site-nav { order: 3; flex-basis: 100%; margin-left: 0; }
+  .landing .site-nav__list { flex-wrap: wrap; }
+  .landing .lang-switch { order: 1; margin-left: auto; min-height: 44px; padding-inline: 0.8rem; }
+  .landing .nav-toggle { order: 2; }
+
+  .js .landing .nav-toggle { display: inline-block; }
+  .js .landing .site-header__inner { flex-wrap: nowrap; padding-block: 0; }
+  .js .landing .site-nav {
+    display: none;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    /* The header is fixed, so a menu taller than the screen has to scroll by itself. */
+    max-height: calc(100vh - var(--header-h));
+    max-height: calc(100dvh - var(--header-h));
+    overflow-y: auto;
+    padding: 0.5rem 1.25rem 1.25rem;
+    background: var(--bg);
+    border-bottom: 1px solid var(--rule);
+  }
+  .js .landing .site-nav.is-open { display: block; }
+  .js .landing .site-nav__list { flex-direction: column; align-items: stretch; gap: 0; }
+  .js .landing .site-nav li { border-bottom: 1px solid var(--border); }
+  .js .landing .site-nav li:last-child,
+  .js .landing .site-nav li:has(.nav-cta--outline) { border-bottom: 0; }
+  .js .landing .site-nav a { width: 100%; padding: 0.85rem 0; font-size: 1.05rem; }
+  .js .landing .site-nav a.nav-cta { margin: 0.65rem 0 0; padding: calc(0.55rem - 1.5px) 1.1rem; justify-content: center; }
+  .js .landing .site-nav a.nav-cta--outline { margin-top: 0.9rem; }
+
   html:not(.js) .landing .site-header { position: static; background: var(--sun); }
+  html:not(.js) .landing .site-nav a.nav-cta { margin-block: 0.3rem; }
   html:not(.js) .lhero__inner { padding-top: 1rem; }
 }
 

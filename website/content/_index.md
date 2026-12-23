@@ -14,6 +14,7 @@ demo = "How it works"
 collar = "The collar"
 privacy = "Privacy"
 faq = "FAQ"
+developers = "For developers"
 updates = "Updates"
 tagline = "Let them explore, play and come home."
 

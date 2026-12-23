@@ -14,6 +14,7 @@ demo = "Cómo funciona"
 collar = "El collar"
 privacy = "Privacidad"
 faq = "Preguntas"
+developers = "Para desarrolladores"
 updates = "Novedades"
 tagline = "Que explore. Que disfrute. Que vuelva a casa."
 

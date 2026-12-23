@@ -326,6 +326,37 @@ impl<F: NorFlash> ConfigStore<F> {
         }
     }
 
+    /// Writes the chunks of `pem`, reads them back and commits them with
+    /// `meta`. [`StorageError::Corrupted`], with nothing committed, if a
+    /// format on the way erased some of them.
+    async fn write_ca_cert(&mut self, meta: &CaCertMeta, pem: &[u8]) -> Result<(), StorageError> {
+        let mut record = [0_u8; CA_CHUNK_RECORD_MAX_LEN];
+        for (index, chunk) in (0..meta.chunk_count()).zip(pem.chunks(CA_CHUNK_BYTES)) {
+            let len = encode_ca_chunk(index, chunk, &mut record)?;
+            let bytes = record.get(..len).ok_or(StorageError::Internal)?;
+            self.store_record(keys::CA_CHUNK_BASE.saturating_add(index), bytes)
+                .await?;
+        }
+        self.read_ca_chunks(meta, None).await?;
+
+        let mut record = [0_u8; CA_META_RECORD_MAX_LEN];
+        let len = encode_ca_meta(meta, &mut record)?;
+        let bytes = record.get(..len).ok_or(StorageError::Internal)?;
+        // Not `store_record`: after a format it would commit metadata whose
+        // chunks are gone.
+        match self
+            .storage
+            .store_item(&mut self.buf.0, &keys::CA_META, &bytes)
+            .await
+        {
+            Err(error) if needs_format(&error) => {
+                self.reformat(keys::CA_META).await?;
+                Err(StorageError::Corrupted)
+            }
+            result => result.map_err(StorageError::from),
+        }
+    }
+
     /// Stores `record` under `key`, formatting the region (and carrying the
     /// other small records over) if it is beyond repair.
     async fn store_record(&mut self, key: u8, record: &[u8]) -> Result<(), StorageError> {
@@ -350,6 +381,13 @@ impl<F: NorFlash> ConfigStore<F> {
     async fn format(&mut self) -> Result<(), StorageError> {
         self.formats = self.formats.saturating_add(1);
         self.storage.erase_all().await.map_err(StorageError::from)
+    }
+
+    /// Erases the region and carries the small records over, except `except`.
+    async fn reformat(&mut self, except: u8) -> Result<(), StorageError> {
+        let salvage = self.salvage(except).await;
+        self.format().await?;
+        self.restore(&salvage).await
     }
 
     /// Reads back the small records that still decode, except `except`.
@@ -407,7 +445,7 @@ impl<F: MultiwriteNorFlash> ConfigStore<F> {
     /// 1. if exactly this certificate is already committed and intact,
     ///    returns without writing;
     /// 2. removes the current [`CaCertMeta`] (un-commits the old certificate);
-    /// 3. writes the chunks `0..chunk_count`;
+    /// 3. writes the chunks `0..chunk_count` and reads them back;
     /// 4. writes the new [`CaCertMeta`] (the commit);
     /// 5. removes a [`CaSyncState`] that does not match the new certificate,
     ///    so the next wake provisions the modem (belt and braces: the sync
@@ -418,9 +456,14 @@ impl<F: MultiwriteNorFlash> ConfigStore<F> {
     /// certificate (steps 2 to 4), or the new one; [`Self::load_ca_cert`]
     /// never returns a mixed one.
     ///
+    /// If a write has to format the region (see [`Self::save`]), the chunks
+    /// written before it are lost: steps 3 and 4 then run once more.
+    ///
     /// # Errors
     ///
-    /// [`StorageError::InvalidCaCert`] before anything is written, or the
+    /// [`StorageError::InvalidCaCert`] before anything is written,
+    /// [`StorageError::Corrupted`] if the chunks do not read back after the
+    /// second attempt either (no certificate is committed then), or the
     /// flash driver error.
     pub async fn save_ca_cert(
         &mut self,
@@ -434,17 +477,13 @@ impl<F: MultiwriteNorFlash> ConfigStore<F> {
         }
 
         self.remove_record(keys::CA_META).await?;
-        let mut record = [0_u8; CA_CHUNK_RECORD_MAX_LEN];
-        for (index, chunk) in (0..meta.chunk_count()).zip(pem.chunks(CA_CHUNK_BYTES)) {
-            let len = encode_ca_chunk(index, chunk, &mut record)?;
-            let bytes = record.get(..len).ok_or(StorageError::Internal)?;
-            self.store_record(keys::CA_CHUNK_BASE.saturating_add(index), bytes)
-                .await?;
+        let mut written = self.write_ca_cert(&meta, pem).await;
+        if written == Err(StorageError::Corrupted) {
+            // A format took some chunks with it. It also left a clean region,
+            // so a second pass is enough.
+            written = self.write_ca_cert(&meta, pem).await;
         }
-        let mut record = [0_u8; CA_META_RECORD_MAX_LEN];
-        let len = encode_ca_meta(&meta, &mut record)?;
-        let bytes = record.get(..len).ok_or(StorageError::Internal)?;
-        self.store_record(keys::CA_META, bytes).await?;
+        written?;
 
         if let Ok(Some(sync)) = self.load_ca_sync().await
             && !sync.matches(&meta)
@@ -505,11 +544,7 @@ impl<F: MultiwriteNorFlash> ConfigStore<F> {
     /// if the region is beyond repair.
     async fn remove_record(&mut self, key: u8) -> Result<(), StorageError> {
         match self.storage.remove_item(&mut self.buf.0, &key).await {
-            Err(error) if needs_format(&error) => {
-                let salvage = self.salvage(key).await;
-                self.format().await?;
-                self.restore(&salvage).await
-            }
+            Err(error) if needs_format(&error) => self.reformat(key).await,
             result => result.map_err(StorageError::from),
         }
     }
@@ -533,6 +568,9 @@ mod tests {
     const PARTITION: usize = 16 * SECTOR_SIZE;
     type Partition = SimNorFlash<PARTITION>;
     const PARTITION_RANGE: Range<u32> = 0..PARTITION as u32;
+
+    type FourPages = SimNorFlash<{ 4 * SECTOR_SIZE }>;
+    const FOUR_PAGES: Range<u32> = 0..(4 * SECTOR_SIZE) as u32;
 
     const TOKEN: &str = "ptk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -729,6 +767,57 @@ mod tests {
                 Some(provisioning("x"))
             );
         });
+    }
+
+    /// Four pages in which the next page turn has to format. Page 0 holds a
+    /// provisioning record, page 1 lost its start marker to bit rot, page 2 is
+    /// partly full and page 3 is free. The library repairs page 1 by erasing
+    /// it, so the provisioning record behind it can no longer be found, and
+    /// garbage collecting page 0 fails. Removing a record does not notice.
+    fn a_page_turn_from_a_format(saves_in_page_2: u32) -> ConfigStore<FourPages> {
+        let mut store = ConfigStore::new(FourPages::new(), FOUR_PAGES).unwrap();
+        block_on(store.save_provisioning(&provisioning("iot"))).unwrap();
+        let mut version = 0;
+        // The first word of a page is its start marker.
+        while store.storage.flash().image()[2 * SECTOR_SIZE] == 0xFF {
+            version += 1;
+            block_on(store.save(&config(version))).unwrap();
+        }
+        for _ in 0..saves_in_page_2 {
+            version += 1;
+            block_on(store.save(&config(version))).unwrap();
+        }
+        let mut flash = store.into_flash();
+        flash.image_mut()[SECTOR_SIZE..SECTOR_SIZE + 4].fill(0xFF);
+        ConfigStore::new(flash, FOUR_PAGES).unwrap()
+    }
+
+    #[test]
+    fn a_format_during_save_ca_cert_never_commits_a_damaged_certificate() {
+        let cert = pem(MAX_STORED_CA_PEM_BYTES, b'H');
+        let mut formats = 0;
+        // More saves move the page turn (and its format) to an earlier record
+        // of the certificate: none at first, then the metadata, then chunk 7
+        // down to chunk 1.
+        for saves_in_page_2 in 0..60 {
+            let mut store = a_page_turn_from_a_format(saves_in_page_2);
+            let before = block_on(store.load()).unwrap();
+            assert!(before.is_some());
+
+            let meta = block_on(store.save_ca_cert("ca.pem", &cert)).unwrap();
+            let mut out = [0; MAX_STORED_CA_PEM_BYTES];
+            assert_eq!(
+                block_on(store.load_ca_cert(&mut out)),
+                Ok(Some((meta, cert.len()))),
+                "{saves_in_page_2} saves in page 2, {} formats",
+                store.formats()
+            );
+            assert_eq!(out[..], cert[..]);
+            assert_eq!(block_on(store.load()), Ok(before));
+            assert!(store.formats() <= 1);
+            formats += store.formats();
+        }
+        assert!(formats >= 40, "only {formats} runs had to format");
     }
 
     #[test]

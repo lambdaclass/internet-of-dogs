@@ -1227,6 +1227,35 @@ fn a_failed_read_mid_download_fails_the_request_and_disconnects() {
 }
 
 #[test]
+fn a_power_down_mid_download_is_reported_as_such() {
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+SHREAD=1024,", SimReply::PowerDown)],
+        ..image_config(4_000, 5)
+    });
+    let mut modem = cellular(&sim);
+    let mut sink = Collect::default();
+    assert_eq!(
+        block_on(modem.http_get_with(&TLS, "/fw", 1 << 20, &mut sink)),
+        Err(ModemError::PoweredDown)
+    );
+    assert_eq!(sink.bytes.len(), 2 * SHREAD_CHUNK_BYTES);
+}
+
+#[test]
+fn a_power_down_while_reading_a_post_response_is_reported_as_such() {
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+SHREAD=", SimReply::PowerDown)],
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    let mut response = [0_u8; 64];
+    assert_eq!(
+        block_on(modem.http_post_json(&TLS, "/api/v1/telemetry", BODY, &mut response)),
+        Err(ModemError::PoweredDown)
+    );
+}
+
+#[test]
 fn a_corrupted_byte_reaches_the_sink_as_corrupted() {
     let sim = SimModem::new(SimConfig {
         get_corrupt_at: Some(700),

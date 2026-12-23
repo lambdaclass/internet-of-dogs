@@ -7,7 +7,8 @@
 //! dual-slot OTA layout ([`OtaPartitions`]: `otadata`, `app0`, `app1`) and
 //! the slot the bootloader booted. Every entry is matched on its raw type
 //! and subtype bytes: `PartitionEntry::partition_type` panics on a subtype
-//! it does not know (such as `data/undefined`).
+//! `esp-bootloader-esp-idf` does not know (such as an application-defined
+//! one, `0x40` to `0xFE`).
 //! [`PartitionFlash`] is a bounds-checked window onto one of them,
 //! implementing the async `embedded-storage` NOR traits that
 //! [`storage::ConfigStore`] and [`storage::TelemetryQueue`] are generic over.

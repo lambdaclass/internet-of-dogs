@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use embassy_futures::block_on;
-use tracker_core::cycle::{FlushStatus, GnssOutcome, QueueWrite, SkipReason};
+use tracker_core::cycle::{FlushStatus, GnssOutcome, MAX_BATCH_FIXES, QueueWrite, SkipReason};
 use tracker_core::policy::CRITICAL_SLEEP_S;
 use tracker_core::ports::{
     BatteryReader, PositionSource, QueuePushOutcome, TelemetryQueuePort, TelemetryUplink,
@@ -489,6 +489,100 @@ fn malformed_fix_is_isolated_and_dropped_without_blocking() {
     assert_eq!(rig.rtc.dropped_malformed, 1);
     assert_eq!(rig.rtc.backoff, BackoffState::IDLE, "no backoff for 400");
     assert!(rig.queued().is_empty());
+}
+
+/// Answers `400` to every batch that holds a fix for which `poisoned` is
+/// true, `201` otherwise.
+fn reject_poison(
+    poisoned: impl Fn(u32) -> bool + 'static,
+) -> impl FnMut(&[TelemetryFix]) -> Result<UplinkResponse, ()> + 'static {
+    move |batch| {
+        let rejected = batch
+            .iter()
+            .any(|fix| poisoned(fix.recorded_at().as_secs()));
+        Ok(UplinkResponse::new(if rejected {
+            UploadOutcome::MalformedRejected
+        } else {
+            UploadOutcome::Accepted
+        }))
+    }
+}
+
+#[test]
+fn a_malformed_fix_never_stalls_a_queue_with_one_batch_per_wake() {
+    const POISON: u32 = 666;
+    let mut rig = Rig::<4>::new();
+    rig.config.max_batches_per_wake = 1;
+    rig.respond(reject_poison(|at| at == POISON));
+    rig.backlog([1, POISON, 2, 3, 4]);
+    let summary = rig.wake(); // no scripted fix: GNSS fails
+
+    assert_eq!(
+        rig.uploads(),
+        vec![
+            vec![1, POISON, 2, 3], // the one batch the wake may send
+            vec![1],               // its isolation, on top of the limit
+            vec![POISON],
+            vec![2],
+            vec![3],
+        ]
+    );
+    assert_eq!(summary.flush.status, FlushStatus::BatchLimit);
+    assert_eq!(summary.flush.requests, 5);
+    assert_eq!(summary.flush.accepted, 3);
+    assert_eq!(rig.rtc.dropped_malformed, 1);
+    assert_eq!(rig.queued(), vec![4], "the limit still holds after it");
+
+    let summary = rig.wake();
+    assert_eq!(rig.uploads(), vec![vec![4]]);
+    assert_eq!(summary.flush.status, FlushStatus::Drained);
+}
+
+#[test]
+fn a_malformed_fix_never_stalls_the_queue_on_a_critical_battery() {
+    const POISON: u32 = 666;
+    let mut rig = Rig::<4>::new();
+    rig.rtc.last_battery_tier = BatteryTier::Critical;
+    rig.battery.reading = Ok(Some(snapshot(8, false)));
+    rig.respond(reject_poison(|at| at == POISON));
+    rig.backlog([1, 2, 3, POISON, 4, 5]);
+
+    let summary = rig.wake();
+    assert_eq!(summary.tier, BatteryTier::Critical);
+    assert_eq!(rig.rtc.dropped_malformed, 1);
+    assert_eq!(summary.flush.status, FlushStatus::BatchLimit);
+    assert_eq!(rig.queued(), vec![4, 5]);
+    assert_eq!(summary.next_sleep_s, CRITICAL_SLEEP_S);
+
+    // Without a rejection the tier still sends a single request.
+    let summary = rig.wake();
+    assert_eq!(rig.uploads(), vec![vec![4, 5]]);
+    assert_eq!(summary.flush.requests, 1);
+    assert_eq!(summary.flush.status, FlushStatus::Drained);
+}
+
+#[test]
+fn isolation_adds_at_most_one_full_batch_of_requests_per_wake() {
+    for max_batches in [1, 2, 8] {
+        let mut rig = Rig::<MAX_BATCH_FIXES>::new();
+        rig.config.max_batches_per_wake = max_batches;
+        rig.respond(reject_poison(|_| true)); // the worst case: every fix
+        rig.backlog(1..=100);
+        let mut wakes = 0;
+        while !rig.queue.items.is_empty() {
+            let before = rig.queue.items.len();
+            let summary = rig.wake();
+            assert!(
+                usize::from(summary.flush.requests) <= usize::from(max_batches) + MAX_BATCH_FIXES,
+                "{max_batches} batches per wake: {:?}",
+                summary.flush
+            );
+            assert!(rig.queue.items.len() < before, "every wake makes progress");
+            wakes += 1;
+        }
+        assert_eq!(rig.rtc.dropped_malformed, 100);
+        assert!(wakes <= 100_usize.div_ceil(MAX_BATCH_FIXES), "{wakes}");
+    }
 }
 
 #[test]

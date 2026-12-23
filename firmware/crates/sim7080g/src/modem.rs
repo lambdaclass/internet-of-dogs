@@ -289,7 +289,10 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     }
 
     /// A failure while the modem announced a power-down is a power-down.
-    fn classify_failure<R>(&self, result: Result<R, ModemError>) -> Result<R, ModemError> {
+    pub(crate) fn classify_failure<R>(
+        &self,
+        result: Result<R, ModemError>,
+    ) -> Result<R, ModemError> {
         match result {
             Err(_) if self.at.urcs().powered_down => Err(ModemError::PoweredDown),
             other => other,

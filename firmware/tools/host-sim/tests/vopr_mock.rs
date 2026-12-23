@@ -24,9 +24,9 @@ use host_sim::vopr::{
     DEFAULT_EPOCH_UNIX, RunConfig, RunReport, Stats, owner_api, run, run_with_api,
 };
 
-/// `trace_hash` of every curated seed x 50 wakes, recorded at `358b731`. The
-/// trace holds only logical values, so every platform gives these hashes,
-/// against the mock and against the real backend (CI job `vopr-e2e`).
+/// `trace_hash` of every curated seed x 50 wakes. The trace holds only logical
+/// values, so every platform gives these hashes, against the mock and against
+/// the real backend (CI job `vopr-e2e`).
 ///
 /// A pure refactor leaves them alone. If one changes, diff the output of
 /// `host-sim vopr --mock --seed <seed> --dump-trace` before and after, and
@@ -34,23 +34,23 @@ use host_sim::vopr::{
 const GOLDEN_TRACE_HASHES: [(u64, &str); 5] = [
     (
         0x5eed_0000,
-        "001de7994c469bcc0ba0314876627303cc60cf0fc135016ba5e8f2009000c501",
+        "34e03794f81d6e606f39af33a1147abd76b52f47b32ea3ee68f38b3764ffe7ac",
     ),
     (
         0x5eed_0001,
-        "3a6ba156881ca752e7db7fa3001b8fdfbe5146aed11efcb6615108ed385196b9",
+        "1a871d097941172ba4f79c2875b005be115edb456abb8d75440b4148c9ff577d",
     ),
     (
         0x5eed_0002,
-        "f35e146d65ea64eb35848ee54de7825b19c3bbf6f0499f8f4ded1ca014b2bf4b",
+        "7cee9234188e1760af15fbc11cd9838860783ccfc5125ae6b59b7818282f2580",
     ),
     (
         0x5eed_0003,
-        "ad3420609fc5bb106fd4db5cb556118c33b29e4e781abacf097c8052f3a96448",
+        "0a8fcc44da48c38f6ba5f56908ac3e8783e9f28c51ea4b1489489adc131381fd",
     ),
     (
         0x5eed_0004,
-        "52d33b6f50ad46aff7e4b43f4e7f2d90a6db8bc3daf9eecaff6d984f638cd362",
+        "78de7a42819fbbcd3f30222bc8c65665f9ff334a22b58b15e5b363e26fb73d90",
     ),
 ];
 

@@ -228,17 +228,17 @@ executable check exercises it; the column says whether that check runs in CI.
      hashed trace, config patches are interleaved with uploads in a fixed
      order; only a separate 10-round smoke test races them concurrently.
      Backend E2E in CI (`backend-e2e`) still uses the Python simulator.
-   - **Firmware finding from V4, not fixed in [#23] and still open at
-     `5524664`:** with
+   - **Firmware finding from V4, fixed since:** with
      `max_batches_per_wake = 1`, or in the Critical tier (one request per
-     wake), a malformed fix in the oldest batch stalls the queue for as long
-     as the setting or the tier lasts. `tracker-core::cycle::flush_queue`
+     wake), a malformed fix in the oldest batch stalled the queue for as long
+     as the setting or the tier lasted. `tracker-core::cycle::flush_queue`
      isolates a rejected batch one fix at a time only within a wake, so
-     every wake re-sends the same full batch and gets `400` again. VOPR's
-     generated patches keep `max_batches_per_wake` in 2 to 6 until this is
-     fixed. V5 ([#28]) reproduces the stall formally:
-     `formal/gaps/gap6_one_request_per_wake.cfg`, with every guard enabled
-     and one request per wake, must still violate `EventuallyStored`.
+     every wake re-sent the same full batch and got `400` again. Up to 8
+     isolation requests per wake no longer count against the limit, and
+     VOPR's generated patches cover `max_batches_per_wake` 1 to 6. The V5
+     model ([#28]) does not follow the fix yet:
+     `formal/gaps/gap6_one_request_per_wake.cfg` still describes the old
+     firmware and must violate `EventuallyStored`.
 7. **Closed by V5 ([#28]): there was no formal model of the upload
    protocol.** (The number is kept so references to later gaps stay valid.)
    - **What existed:** at-least-once delivery, `409` deduplication, config
@@ -491,8 +491,8 @@ caveat:
   recovery wake that is not waiting out an upload backoff, with a hard cap
   of 300 recovery wakes.
 
-V4 also found a firmware liveness gap (gap 6): with one upload request per
-wake, a malformed fix at the head of the queue is never isolated.
+V4 also found a firmware liveness gap (gap 6, fixed since): with one upload
+request per wake, a malformed fix at the head of the queue was never isolated.
 
 Scope: a seeded, deterministic simulator in the style of TigerBeetle's VOPR.
 It drives the real `tracker-core::run_wake_cycle` and `storage` code over
@@ -565,8 +565,9 @@ caveat:
   backend code (Elixir since the cutover), so nothing fails when the code
   drifts from it.
 
-V5 also reproduces gap 6 formally: with one request per wake and every guard
-enabled, TLC finds a behavior in which a valid fix is never stored.
+V5 also reproduces gap 6 formally, as the firmware was before the fix: with one
+request per wake and every guard enabled, TLC finds a behavior in which a valid
+fix is never stored.
 
 Acceptance criteria:
 

@@ -866,7 +866,8 @@ impl<F: NorFlash> OtaDataStore<F> {
     ///    (a `New` one becomes `PendingVerify`), or `app0` if none is
     ///    bootable.
     ///
-    /// Used by the tests and `host-sim`; the board never calls it.
+    /// Used by the tests, `host-sim` and the board's OTA self-tests, which run
+    /// on RAM flash. The real boot is the bootloader's own.
     ///
     /// # Errors
     ///

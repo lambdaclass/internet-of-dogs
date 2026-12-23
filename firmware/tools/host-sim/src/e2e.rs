@@ -967,7 +967,8 @@ impl Device {
 }
 
 /// `+CGNSINF` body of a good 3D fix `north_m` metres north of [`HOME`] at
-/// `utc` (4.5 km/h, HDOP 1.1, 9 satellites).
+/// `utc` (4.5 km/h, HDOP 1.1, HPA 15.9 m), in the 18 fields of a real
+/// SIM7080G.
 pub(crate) fn cgnsinf(north_m: i32, utc: u32) -> String {
     let stamp = format_rfc3339_utc(UnixTime::from_secs(utc));
     let digits: String = String::from_utf8_lossy(&stamp)
@@ -979,7 +980,9 @@ pub(crate) fn cgnsinf(north_m: i32, utc: u32) -> String {
             .saturating_add(north_m.saturating_mul(MICRODEG_PER_METRE)),
     );
     let longitude = MicroDegrees::new(HOME.1);
-    format!("1,1,{digits}.000,{latitude},{longitude},25.500,4.500,90.0,1,,1.1,1.6,1.2,,12,9,,,38,,")
+    format!(
+        "1,1,{digits}.000,{latitude},{longitude},25.500,4.500,90.0,0,,1.1,1.6,1.2,,12,,15.9,19.3"
+    )
 }
 
 /// A battery reader that reports a fixed snapshot.
@@ -1202,5 +1205,6 @@ mod tests {
         assert_eq!(fix.recorded_at().as_secs(), 1_797_258_600);
         assert_eq!(fix.coordinates().latitude().get(), HOME.0 + 3600);
         assert_eq!(fix.coordinates().longitude().get(), HOME.1);
+        assert_eq!(fix.accuracy_m(), Some(15.9), "HPA, not 5 m per HDOP");
     }
 }

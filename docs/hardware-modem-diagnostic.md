@@ -946,10 +946,10 @@ outdoors in a patio.
     grows by about 43 m per 2 s poll, far outside the manual's HPA range of
     `[0,9999.9]` m.
   - There is no C/N0 field.
-- **Not changed.** `SimModem` still answers with 21-field lines
-  (`SAMPLE_CGNSINF`, `NO_FIX_CGNSINF`). Switching its default reports to the
-  18-field layout belongs with the update of its other defaults to the
-  measured behaviour (see [What these runs did not verify](#what-these-runs-did-not-verify)).
+- **Changed later.** On this branch `SimModem` still answered with 21-field
+  lines (`SAMPLE_CGNSINF`, `NO_FIX_CGNSINF`). Its default reports now have the
+  18 fields captured here, with an HPA of 15.9 m. Its other defaults still
+  differ from the measured behaviour (see [What these runs did not verify](#what-these-runs-did-not-verify)).
 
 ### Run 2 AXP2101 readback
 
@@ -1080,7 +1080,7 @@ What the comparison shows:
 - **GNSS needs more than one poll.** The first fix arrived after 28 s, and
   its HPA failed the 25 m gate, so `acquire_fix` needs at least two more
   polls. `SimModem` answers `SAMPLE_CGNSINF`, a good fix, on the first
-  poll, and in the 21-field layout. The default cold-start GNSS window,
+  poll. The default cold-start GNSS window,
   `gnss_timeout_cold_s` = 90 s (`gnss=Fixed { timeout_s: 90 }` in the
   boot's wake-cycle dry run), leaves about 60 s to spare on this outdoor
   start. Run 1 shows that an indoor start may not fit at all.

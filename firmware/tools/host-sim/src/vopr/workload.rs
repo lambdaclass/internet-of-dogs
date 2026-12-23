@@ -422,9 +422,9 @@ pub struct PatchEvent {
     pub patch: ConfigPatch,
 }
 
-/// A random, always-valid configuration patch. `max_batches_per_wake`
-/// stays within `2..=6` (see the module docs of [`super`] for why `1` is
-/// excluded).
+/// A random, always-valid configuration patch. `max_batches_per_wake` goes
+/// down to `1`, where a malformed fix leaves no counted request to isolate
+/// it with.
 pub fn random_patch(rng: &mut Rng) -> ConfigPatch {
     let mut fields = Vec::new();
     let mut groups = [false; 5];
@@ -465,7 +465,7 @@ pub fn random_patch(rng: &mut Rng) -> ConfigPatch {
     if batches {
         fields.push((
             "max_batches_per_wake",
-            PatchValue::Int(rng.gen_range_u32(2..=6)),
+            PatchValue::Int(rng.gen_range_u32(1..=6)),
         ));
     }
     ConfigPatch { fields }
@@ -677,6 +677,8 @@ pub fn generate(seed: u64, profile: Profile, wakes: usize) -> Schedule {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -722,6 +724,7 @@ mod tests {
     #[test]
     fn patches_are_always_valid() {
         let mut rng = Rng::new(3);
+        let mut batch_limits = BTreeSet::new();
         for _ in 0..500 {
             let patch = random_patch(&mut rng);
             assert!(!patch.fields.is_empty());
@@ -747,9 +750,10 @@ mod tests {
                 assert!(warm <= cold && (10..=300).contains(&warm) && cold <= 300);
             }
             if let Some(batches) = get("max_batches_per_wake") {
-                assert!((2..=6).contains(&batches));
+                batch_limits.insert(batches);
             }
         }
+        assert!(batch_limits.into_iter().eq(1..=6));
     }
 
     #[test]

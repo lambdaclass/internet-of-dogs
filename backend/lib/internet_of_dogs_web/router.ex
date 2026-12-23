@@ -19,8 +19,11 @@ defmodule InternetOfDogsWeb.Router do
   unless `DEMO_MODE` is on; the demo login only signs in to existing
   `@demo.local` accounts), `/api/v1/auth/dev-session` (`404` unless
   `DEV_AUTH_ENABLED` is on, and always in production; the development
-  sign-in of local scripts), and the collar telemetry endpoints
-  (authenticated by the collar's own `ptk_` token). There is no password
+  sign-in of local scripts), the community Lost & Found
+  (`/api/v1/community/reports*` and `/api/v1/community/ws`; visitors can
+  read, post, comment and flag, and an owner session is used when there is
+  one, `InternetOfDogsWeb.CommunityReportsController`), and the collar
+  telemetry endpoints (authenticated by the collar's own `ptk_` token). There is no password
   sign-in: `/api/v1/auth/register` and `/api/v1/auth/login` are unknown
   paths (`404` for every method). Every other `/api/v1` route requires an
   owner session; the handlers check it with `InternetOfDogsWeb.Auth`. The
@@ -38,6 +41,7 @@ defmodule InternetOfDogsWeb.Router do
     AlertsController,
     AuthController,
     CommunityController,
+    CommunityReportsController,
     DeliveriesController,
     DevicesController,
     ErrorController,
@@ -134,7 +138,43 @@ defmodule InternetOfDogsWeb.Router do
   match :*, "/api/v1/community/pets", ErrorController, :method_not_allowed,
     assigns: %{allow: "GET"}
 
+  # Community Lost & Found (public).
+  get "/api/v1/community/reports", CommunityReportsController, :index
+  post "/api/v1/community/reports", CommunityReportsController, :create
+
+  match :*, "/api/v1/community/reports", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, POST"}
+
+  get "/api/v1/community/reports/:id", CommunityReportsController, :show
+  patch "/api/v1/community/reports/:id", CommunityReportsController, :update
+
+  match :*, "/api/v1/community/reports/:id", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET, PATCH"}
+
+  get "/api/v1/community/reports/:id/photos/:photo_id", CommunityReportsController, :photo
+
+  match :*,
+        "/api/v1/community/reports/:id/photos/:photo_id",
+        ErrorController,
+        :method_not_allowed, assigns: %{allow: "GET"}
+
+  post "/api/v1/community/reports/:id/resolve", CommunityReportsController, :resolve
+
+  match :*, "/api/v1/community/reports/:id/resolve", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  post "/api/v1/community/reports/:id/updates", CommunityReportsController, :add_update
+
+  match :*, "/api/v1/community/reports/:id/updates", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  post "/api/v1/community/reports/:id/flag", CommunityReportsController, :flag
+
+  match :*, "/api/v1/community/reports/:id/flag", ErrorController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
   # Live updates (every method: the controller answers `405` itself).
+  match :*, "/api/v1/community/ws", LiveSocketController, :community
   match :*, "/api/v1/ws", LiveSocketController, :account
   match :*, "/api/v1/devices/:id/ws", LiveSocketController, :device
 
@@ -312,6 +352,16 @@ defmodule InternetOfDogsWeb.Router do
   post "/api/v1/admin/deliveries/:id/retry", AdminController, :retry_delivery
 
   match :*, "/api/v1/admin/deliveries/:id/retry", AdminController, :method_not_allowed,
+    assigns: %{allow: "POST"}
+
+  get "/api/v1/admin/community-reports", AdminController, :community_reports
+
+  match :*, "/api/v1/admin/community-reports", AdminController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  post "/api/v1/admin/community-reports/:id/remove", AdminController, :remove_community_report
+
+  match :*, "/api/v1/admin/community-reports/:id/remove", AdminController, :method_not_allowed,
     assigns: %{allow: "POST"}
 
   get "/api/v1/admin/audit-logs", AdminController, :audit_logs

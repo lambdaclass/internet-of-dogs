@@ -2,10 +2,11 @@
 // map with safe zones and history playback, community pets and alerts.
 //
 // Plain browser ES modules with no build step, served by the backend at `/app`
-// and `/static/*`. The page starts with `GET /api/v1/auth/me`: without a
-// session it shows the sign-in screen and opens no WebSocket. Once signed in,
-// data comes from the REST API on every (re)connect and is then kept up to
-// date by the `/api/v1/ws` WebSocket.
+// and `/static/*`. The page starts with `GET /api/v1/auth/me`: a visitor
+// without a session gets the public Community Lost & Found (lost-found.js),
+// with a Sign in button, and nothing else of the app. Once signed in, data
+// comes from the REST API on every (re)connect and is then kept up to date
+// by the `/api/v1/ws` WebSocket.
 //
 // The API talks about devices; owners see pets. A pet is one device (its
 // collar) with everything shown about it, kept here as a `DeviceView`.
@@ -20,6 +21,7 @@ import { createCommunity, ownerHandle } from "./community.js";
 import { copyText, h, hydrateIcons, icon, randomHex } from "./dom.js";
 import * as fmt from "./format.js";
 import { createHistory } from "./history.js";
+import { consumeIntent, createLostFound } from "./lost-found.js";
 import { createNearby } from "./nearby.js";
 import { notifications } from "./notify.js";
 import {
@@ -57,7 +59,9 @@ const OSM_ATTRIBUTION =
 const SAFE_ZONES_UI_ENABLED = false;
 
 const APP_NAME = "Internet of Dogs";
-const VIEW_LABELS = { pets: "My Pets", map: "Map", alerts: "Alerts" };
+const VIEW_LABELS = { pets: "My Pets", map: "Map", community: "Lost & Found", alerts: "Alerts" };
+/** What a visitor was about to do when they chose to sign in; Google and Apple leave the page. */
+const AFTER_SIGN_IN_KEY = "internet-of-dogs:after-sign-in";
 /** Which view opens first on this browser: "pets" (default) or "map". */
 const START_SCREEN_KEY = "internet-of-dogs:start-screen";
 const START_SCREENS = ["pets", "map"];
@@ -115,6 +119,8 @@ const ui = {
   connection: $("connection"),
   connectionLabel: $("connection-label"),
   notifyToggle: $("notify-toggle"),
+  signIn: $("sign-in"),
+  authClose: $("auth-close"),
 
   accountButton: $("account-button"),
   accountButtonAvatar: $("account-button-avatar"),
@@ -228,11 +234,17 @@ const isCompact = () => mobileQuery.matches;
 
 // Map --------------------------------------------------------------------------------
 
+/** A Leaflet map with OpenStreetMap tiles, showing the world. */
+function createMap(container) {
+  const created = L.map(container, { worldCopyJump: true, zoomControl: false }).setView([20, 0], 2);
+  L.tileLayer(OSM_TILES, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(created);
+  L.control.zoom({ position: "bottomright" }).addTo(created);
+  return created;
+}
+
 // The map starts hidden (My Pets opens first), so it has no size and loads no
 // tiles until `showView("map")`. Camera moves therefore wait for `mapVisible()`.
-const map = L.map("map", { worldCopyJump: true, zoomControl: false }).setView([20, 0], 2);
-L.tileLayer(OSM_TILES, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(map);
-L.control.zoom({ position: "bottomright" }).addTo(map);
+const map = createMap("map");
 
 // Community ~150 m areas sit below the safe zones, community pins below the
 // owner's own fixes, and lost community pets above them. History, the zone
@@ -271,7 +283,7 @@ const state = {
   sessionGeneration: 0,
   /** A sign-out or demo user switch is running. */
   switching: false,
-  /** "pets" | "map" | "alerts" */
+  /** "pets" | "map" | "community" | "alerts" */
   view: "pets",
   /** device id -> DeviceView */
   views: new Map(),
@@ -472,6 +484,34 @@ const auth = createAuth({
   showToast: (text, options) => showToast(text, options),
 });
 
+/** The public Lost & Found: all a visitor sees, and a view of its own for owners. */
+const lostFound = createLostFound({
+  api,
+  createMap,
+  getOwner: () => state.owner,
+  getPets: () =>
+    state.snapshotLoaded
+      ? [...state.views.values()].map((view) => ({
+          id: view.device.id,
+          name: view.device.name,
+          isLost: isLostView(view),
+          isPrivate: view.device.map_visibility === "private",
+          position: hasLocation(view.latest)
+            ? { latitude: view.latest.latitude, longitude: view.latest.longitude }
+            : null,
+        }))
+      : null,
+  reportCollarLost: (deviceId) => reportLost(deviceId),
+  markPetFound: (deviceId) => markFound(deviceId),
+  confirmAction: (options) => confirmAction(options),
+  showToast: (text, options) => showToast(text, options),
+  onSignIn: (intent) => signInFor(intent),
+  onConnection: (key, label) => {
+    // For owners the indicator is about their own live updates.
+    if (!state.owner) setConnection(key, label);
+  },
+});
+
 // Pets ----------------------------------------------------------------------------------
 
 function createView(device) {
@@ -550,6 +590,7 @@ function renderPets() {
   ui.empty.hidden = views.length > 0 || !state.snapshotLoaded;
   renderNearbyBar();
   renderHistoryPets();
+  lostFound.onPetsChange();
 }
 
 const petsView = createPetsView({
@@ -1600,12 +1641,12 @@ function sharingHelp(view, visibility, approximate) {
       return `Only you can see ${name}. It never appears on the community map, not even when reported lost.`;
     case "lost_only":
       return lost
-        ? `${name} is reported lost, so other users see its exact location right now. It is hidden again once you mark it as found or the report expires.`
-        : `Hidden from other users unless you report ${name} lost; then its exact location is shared until it is found or the report expires.`;
+        ? `${name} is reported lost, so anyone can see its exact location right now. It is hidden again once you mark it as found or the report expires.`
+        : `Hidden from other users unless you report ${name} lost; then its exact location is public until it is found or the report expires.`;
     default:
-      if (lost) return `${name} is reported lost, so other users see its exact location right now.`;
+      if (lost) return `${name} is reported lost, so anyone can see its exact location right now.`;
       return approximate
-        ? "Blurs position to a ~150 m area for other users. Exact coordinates are shared only while the pet is reported lost."
+        ? "Blurs position to a ~150 m area for other users. Exact coordinates are public only while the pet is reported lost."
         : `Other users always see ${name}'s exact location, including at home.`;
   }
 }
@@ -1700,7 +1741,7 @@ function lostDetail(device, status) {
       ? `${formatRemaining(Date.parse(expires) - Date.now())} left (until ${formatClock(expires)}). `
       : "";
     return `${left}${
-      isPrivate ? "Sharing is Private: not shown on the community map." : "Exact location shown on the community map."
+      isPrivate ? "Sharing is Private: not shown on any public map." : "Exact location shown on the public Lost & Found map."
     }`;
   }
   if (status === "expired") {
@@ -1746,7 +1787,7 @@ function lostConfirmation(view) {
   if (device.map_visibility === "private") {
     return `${name}'s sharing is Private, so it will not appear on the community map, not even while reported lost. ${cadence} The report lasts 24 hours; you can mark ${name} as found at any time.`;
   }
-  return `For the next 24 hours, other users will see ${name}'s exact location on the community map so they can help find it. ${cadence} You can mark ${name} as found at any time.`;
+  return `For the next 24 hours, anyone will see ${name}'s exact location on the public Lost & Found map, even without an account, so they can help find it. ${cadence} You can mark ${name} as found at any time.`;
 }
 
 /** Re-render a pet whose lost report changed (or was changed by a request). */
@@ -1765,9 +1806,10 @@ function renderLostChange(deviceId) {
   }
 }
 
+/** Confirm and report a pet lost. Resolves with whether it was reported. */
 async function reportLost(deviceId) {
   const view = state.views.get(deviceId);
-  if (!view || state.pendingLost) return;
+  if (!view || state.pendingLost) return false;
   const name = view.device.name;
   const again = lostState(view.device) === "expired";
   const confirmed = await confirmAction({
@@ -1775,26 +1817,28 @@ async function reportLost(deviceId) {
     message: lostConfirmation(view),
     confirmLabel: again ? "Report Lost again" : "Report Lost",
   });
-  if (!confirmed || state.pendingLost || !state.views.has(deviceId)) return;
+  if (!confirmed || state.pendingLost || !state.views.has(deviceId)) return false;
   const generation = state.sessionGeneration;
   state.pendingLost = { deviceId, action: "report" };
   state.quietModes.add(deviceId);
   renderLostChange(deviceId);
   try {
     const updated = await api.markLost(deviceId);
-    if (generation !== state.sessionGeneration) return;
+    if (generation !== state.sessionGeneration) return false;
     onDeviceUpdated(updated);
     const device = state.views.get(deviceId)?.device ?? updated ?? {};
     const until = device.lost_expires_at ? `until ${formatClock(device.lost_expires_at)}` : "for 24 h";
     showToast(
       device.map_visibility === "private"
         ? `${name} is reported lost. Sharing is Private, so it stays off the community map.`
-        : `${name} is reported lost: other users can see its exact location on the community map ${until}.`,
+        : `${name} is reported lost: anyone can see its exact location on the public Lost & Found map ${until}.`,
       { tone: "live" },
     );
+    return true;
   } catch (error) {
-    if (generation !== state.sessionGeneration) return;
+    if (generation !== state.sessionGeneration) return false;
     showToast(`Could not report ${name} as lost: ${error.message}`, { tone: "danger" });
+    return false;
   } finally {
     if (generation === state.sessionGeneration) {
       state.pendingLost = null;
@@ -3176,7 +3220,7 @@ window.addEventListener("offline", () => {
 window.addEventListener("online", () => {
   socket.delay = RECONNECT_MIN_MS;
   if (state.owner) connect();
-  else if (!auth.isShown()) boot();
+  else boot();
 });
 
 /** Close the socket for good and cancel any pending reconnect. */
@@ -3189,7 +3233,7 @@ function closeSocket() {
   socket.lastMessageAt = 0;
 }
 
-// Views: My Pets, Map and Alerts --------------------------------------------------------------------------------
+// Views: My Pets, Map, Lost & Found and Alerts ------------------------------------------------------------------
 
 /** The view that opens first on this browser. */
 function startScreen() {
@@ -3243,6 +3287,7 @@ function showView(name, { fit = true } = {}) {
     else button.removeAttribute("aria-current");
   }
   renderTitle();
+  lostFound.setVisible(name === "community");
   if (name === "map") {
     // Now, so that camera moves right after this call use the real size, and
     // again once the browser has laid the page out.
@@ -3256,7 +3301,10 @@ function showView(name, { fit = true } = {}) {
     historyExplorer.pause();
   }
   // The button that switched views may be gone with the old one.
-  if (hidesFocus) ({ pets: ui.petsTitle, map: ui.mapBack, alerts: ui.alertsTitle })[name].focus({ preventScroll: true });
+  if (hidesFocus) {
+    const target = { pets: ui.petsTitle, map: ui.mapBack, community: lostFound.title, alerts: ui.alertsTitle }[name];
+    target.focus({ preventScroll: true });
+  }
 }
 
 /** Coming back to the live map: the first overview, or the pet being followed. */
@@ -3273,9 +3321,13 @@ for (const button of ui.navButtons) button.addEventListener("click", () => showV
 
 // Overlays: the account panel and the pet sheet --------------------------------------------------------------------
 
-/** The app behind an overlay (or the sign-in screen) cannot be reached. */
+/**
+ * The app cannot be reached behind an overlay or the sign-in screen, nor
+ * before it is known whether there is a session.
+ */
 function syncInert() {
-  ui.app.inert = !state.owner || state.accountOpen || state.sheetId !== null;
+  ui.app.inert =
+    ui.app.dataset.session === "unknown" || auth.isShown() || state.accountOpen || state.sheetId !== null;
 }
 
 function openAccountPanel() {
@@ -3308,6 +3360,7 @@ ui.accountBackdrop.addEventListener("click", () => closeAccountPanel());
 function renderAccount() {
   auth.renderAccount(state.owner, { demoMode: state.demoMode });
   ui.accountButton.hidden = !state.owner;
+  ui.signIn.hidden = Boolean(state.owner);
   ui.accountButtonAvatar.textContent = ui.accountAvatar.textContent;
   ui.accountButtonAvatar.style.background = ui.accountAvatar.style.background;
 }
@@ -3315,11 +3368,12 @@ function renderAccount() {
 // Keyboard --------------------------------------------------------------------------------------------------------
 
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || document.querySelector("dialog[open]") || auth.isShown()) return;
-  if (state.accountOpen) closeAccountPanel();
+  if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+  if (auth.isShown()) hideSignIn();
+  else if (state.accountOpen) closeAccountPanel();
   else if (state.sheetId !== null) closeSheet();
   else if (zoneEditor.isActive() && mapVisible()) zoneEditor.close();
-  else return;
+  else if (!lostFound.back()) return;
   event.preventDefault();
 });
 
@@ -3454,11 +3508,69 @@ ui.handleForm.addEventListener("submit", async (event) => {
 
 // Session ------------------------------------------------------------------------------------------------------------
 
-/** Show the sign-in screen; the app behind it is inert. */
+/** Show the sign-in screen over the public view, which is inert meanwhile. */
 function showSignIn(message = null) {
-  syncInert();
-  setConnection("disconnected", "Signed out");
   auth.show({ message });
+  syncInert();
+}
+
+/** Go on without an account. */
+function hideSignIn() {
+  auth.hide();
+  syncInert();
+  rememberIntent(null);
+  ui.signIn.focus({ preventScroll: true });
+}
+
+ui.signIn.addEventListener("click", () => showSignIn());
+ui.authClose.addEventListener("click", hideSignIn);
+
+/** Keep what a visitor was doing (`"lost"`) across a sign-in that leaves the page. */
+function rememberIntent(action) {
+  try {
+    if (action) sessionStorage.setItem(AFTER_SIGN_IN_KEY, action);
+    else sessionStorage.removeItem(AFTER_SIGN_IN_KEY);
+  } catch {
+    // They land on their start screen instead.
+  }
+}
+
+function signInFor(action) {
+  rememberIntent(action);
+  showSignIn();
+}
+
+/** What a link, or the visitor before signing in, asked the Lost & Found for. */
+let pendingIntent = null;
+
+function takeIntent() {
+  let stored = null;
+  try {
+    stored = sessionStorage.getItem(AFTER_SIGN_IN_KEY);
+  } catch {
+    // Nothing was kept.
+  }
+  rememberIntent(null);
+  const intent = pendingIntent ?? (stored === "lost" ? { action: "lost", report: null } : null);
+  pendingIntent = null;
+  return intent;
+}
+
+/** Without a session: the public Lost & Found, and nothing of the rest of the app. */
+function enterGuest() {
+  const entering = ui.app.dataset.session !== "guest";
+  ui.app.dataset.session = "guest";
+  renderAccount();
+  syncInert();
+  if (!entering) return;
+  setConnection("connecting", "Connecting...");
+  showView("community");
+  lostFound.onSessionChange();
+  if (pendingIntent) {
+    const intent = pendingIntent;
+    pendingIntent = null;
+    lostFound.run(intent);
+  }
 }
 
 /**
@@ -3472,16 +3584,20 @@ async function startSession() {
   state.sessionGeneration++;
   state.owner = me.owner;
   state.demoMode = me.demo_mode === true;
+  ui.app.dataset.session = "owner";
   auth.hide();
   syncInert();
   renderAccount();
   renderPets();
-  showView(startScreen());
+  const intent = takeIntent();
+  showView(intent ? "community" : startScreen());
+  lostFound.onSessionChange();
   ui.handleDetails.open = false;
   renderHandle({ reset: true });
   if (state.demoMode) auth.loadDemoAccounts();
   setConnection("connecting", "Connecting...");
   connect();
+  if (intent) lostFound.run(intent);
 }
 
 /**
@@ -3558,8 +3674,8 @@ async function signOut() {
     auth.setAccountBusy(false);
   }
   endSession();
-  renderAccount();
-  showSignIn();
+  enterGuest();
+  showToast("You are signed out.");
 }
 
 /** Demo mode: sign out and sign in as another `@demo.local` account. */
@@ -3576,7 +3692,7 @@ async function switchUser(email) {
     await startSession();
     showToast(`Signed in as ${state.owner.display_name}.`, { tone: "success" });
   } catch (error) {
-    renderAccount();
+    enterGuest();
     showSignIn(`Could not switch to ${name}: ${error.message}`);
   } finally {
     state.switching = false;
@@ -3588,9 +3704,9 @@ let sessionCheck = null;
 
 /**
  * Confirm with `GET /auth/me` that the current session is still valid, and
- * go back to the sign-in screen if it is not. A single stray 401 (say, a
- * request of the previous session answered after a user switch) must not
- * end the new session, hence the check.
+ * go back to the public view and the sign-in screen if it is not. A single
+ * stray 401 (say, a request of the previous session answered after a user
+ * switch) must not end the new session, hence the check.
  */
 async function verifySession() {
   if (!state.owner || state.switching || sessionCheck) return;
@@ -3603,7 +3719,7 @@ async function verifySession() {
   sessionCheck = null;
   if (!expired || generation !== state.sessionGeneration || !state.owner || state.switching) return;
   endSession();
-  renderAccount();
+  enterGuest();
   showSignIn("Your session has ended. Please sign in again.");
 }
 
@@ -3618,7 +3734,7 @@ let bootTimer = null;
  */
 let pendingAuthError = null;
 
-/** Resume the session of the current cookie, or show the sign-in screen. */
+/** Resume the session of the current cookie, or show the public Lost & Found. */
 async function boot() {
   clearTimeout(bootTimer);
   // Take `?auth_error=` out of the address bar right away, signed in or not.
@@ -3633,13 +3749,14 @@ async function boot() {
     }
   } catch (error) {
     if (state.owner) return;
-    if (error.status === 401) {
+    enterGuest();
+    if (error.status !== 401) {
+      // Nobody knows yet whether there is a session: keep asking.
+      setConnection("disconnected", "Offline", `Cannot reach the server (${error.message}). Retrying...`);
+      bootTimer = setTimeout(boot, SESSION_RETRY_MS);
+    } else if (pendingAuthError) {
       showSignIn(pendingAuthError);
       pendingAuthError = null;
-    } else {
-      const unreachable = `Cannot reach the server (${error.message}). Retrying...`;
-      showSignIn(pendingAuthError ? `${pendingAuthError} ${unreachable}` : unreachable);
-      bootTimer = setTimeout(boot, SESSION_RETRY_MS);
     }
   }
 }
@@ -3652,8 +3769,11 @@ setInterval(() => {
   community.refreshTimes();
 }, 5000);
 
+pendingIntent = consumeIntent();
+ui.app.dataset.session = "unknown";
+syncInert();
 renderStartScreen();
-showView(startScreen());
+showView(pendingIntent ? "community" : startScreen());
 renderNotifyToggle();
 renderPets();
 renderAlerts();

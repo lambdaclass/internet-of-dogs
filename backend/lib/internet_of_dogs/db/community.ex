@@ -50,26 +50,50 @@ defmodule InternetOfDogs.DB.Community do
 
     order = " ORDER BY d.community_recorded_at DESC, d.id LIMIT $3"
     params = [DB.uuid_param(caller_id), query.lost_only, query.limit]
+    {sql, params} = in_area(base, params, query.area)
+    DB.all(DB.query(sql <> order, params), &decode_pet/1)
+  end
 
-    {sql, params} =
-      case query.area do
-        :anywhere ->
-          {base <> order, params}
+  @doc """
+  Pets their owners reported lost and that are on the community map now,
+  most recently published first, for the public Lost & Found (which has no
+  caller to leave out). The filters are those of `list_visible/2`.
+  """
+  @spec list_public_lost(pos_integer(), QueryParams.area()) ::
+          {:ok, [Community.pet()]} | {:error, DB.error()}
+  def list_public_lost(limit, area) do
+    base =
+      "SELECT " <>
+        @published_columns <>
+        @published_from <>
+        " WHERE d.community_is_lost AND " <> @currently_published
 
-        {:bounding_box, min_lat, max_lat, min_lng, max_lng} ->
-          {base <>
-             " AND ST_Intersects(d.community_location::geometry, " <>
-             "ST_MakeEnvelope($4::float8, $5::float8, $6::float8, $7::float8, 4326))" <>
-             order, params ++ [min_lng, min_lat, max_lng, max_lat]}
+    {sql, params} = in_area(base, [limit], area)
+    order = " ORDER BY d.community_recorded_at DESC, d.id LIMIT $1"
+    DB.all(DB.query(sql <> order, params), &decode_pet/1)
+  end
 
-        {:circle, latitude, longitude, radius_m} ->
-          {base <>
-             " AND ST_DWithin(d.community_location, " <>
-             "ST_SetSRID(ST_MakePoint($4::float8, $5::float8), 4326)::geography, " <>
-             "$6::float8, false)" <> order, params ++ [longitude, latitude, radius_m]}
-      end
+  # Add the spatial filter to a query on the published point, with its
+  # parameters after the ones it already has.
+  defp in_area(sql, params, :anywhere), do: {sql, params}
 
-    DB.all(DB.query(sql, params), &decode_pet/1)
+  defp in_area(sql, params, {:bounding_box, min_lat, max_lat, min_lng, max_lng}) do
+    n = length(params)
+
+    {sql <>
+       " AND ST_Intersects(d.community_location::geometry, " <>
+       "ST_MakeEnvelope($#{n + 1}::float8, $#{n + 2}::float8, " <>
+       "$#{n + 3}::float8, $#{n + 4}::float8, 4326))",
+     params ++ [min_lng, min_lat, max_lng, max_lat]}
+  end
+
+  defp in_area(sql, params, {:circle, latitude, longitude, radius_m}) do
+    n = length(params)
+
+    {sql <>
+       " AND ST_DWithin(d.community_location, " <>
+       "ST_SetSRID(ST_MakePoint($#{n + 1}::float8, $#{n + 2}::float8), 4326)::geography, " <>
+       "$#{n + 3}::float8, false)", params ++ [longitude, latitude, radius_m]}
   end
 
   @doc """

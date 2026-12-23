@@ -4,7 +4,8 @@ defmodule InternetOfDogs.Application do
   promotes the `ADMIN_EMAILS` accounts to platform admins
   (`InternetOfDogs.AdminBootstrap`, only when the list is not empty) and only
   then starts PubSub, the JWK Set cache of Google and Apple sign-in
-  (`InternetOfDogs.OAuth.JwksCache`), the alert delivery worker and the HTTP
+  (`InternetOfDogs.OAuth.JwksCache`), the rate limiter of public writes
+  (`InternetOfDogs.RateLimiter`), the alert delivery worker and the HTTP
   endpoint, in that order.
 
   Invalid configuration (or a production check failing) prints
@@ -70,12 +71,17 @@ defmodule InternetOfDogs.Application do
         do: [{InternetOfDogs.DeliveryWorker, settings: DeliveryWorker.settings(config, vapid)}],
         else: []
 
-    # The JWK Set cache of Google and Apple sign-in needs no database, so it
-    # runs in every environment (unit tests start their own instances too).
+    # The JWK Set cache of Google and Apple sign-in and the rate limiter
+    # need no database, so they run in every environment (unit tests start
+    # their own instances too).
     children =
       database ++
         admin_bootstrap ++
-        [{Phoenix.PubSub, name: InternetOfDogs.PubSub}, InternetOfDogs.OAuth.JwksCache] ++
+        [
+          {Phoenix.PubSub, name: InternetOfDogs.PubSub},
+          InternetOfDogs.OAuth.JwksCache,
+          InternetOfDogs.RateLimiter
+        ] ++
         delivery_worker ++
         [InternetOfDogsWeb.Endpoint]
 

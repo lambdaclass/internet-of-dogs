@@ -87,6 +87,15 @@ text = "The dot moves along the map, block by block, on the way home."
 title = "Home"
 text = "When your dog enters the safe zone around the house, the phone lets the family know."
 
+# Links to the public Lost & Found of the web app, which needs no account.
+[extra.lost_found]
+hero = "Lost or found a dog?"
+title = "Lost or found a dog?"
+lede = "Post it on the community map with photos and a pin. Anyone can look and help, with no account and no collar."
+lost = "My dog is lost"
+found = "I found a lost dog"
+map = "Open community map"
+
 # What other owners see, for each sharing setting.
 [extra.privacy]
 title = "Location stays in the family."
@@ -112,7 +121,7 @@ text = "Neighbors see an approximate area of about 150 m, never the exact spot o
 key = "help"
 label = "When you ask for help"
 badge = ""
-text = "With a report, neighbors see the exact location so they can help your dog get home, until your dog is back or the report expires."
+text = "With a report, anyone can see the exact location on the Lost & Found map to help your dog get home, until your dog is back or the report expires."
 
 [extra.open]
 title = "A collar that’s truly yours."
@@ -131,7 +140,7 @@ a = "There is no mandatory subscription from the maker. The collar uses the mobi
 
 [[extra.faq.items]]
 q = "Who can see where my dog is?"
-a = "Only you, unless you decide otherwise. On the neighborhood pet map a dog appears at an approximate spot of about 150 m, and the exact location is shared only while you ask the neighborhood for help with a report."
+a = "Only you, unless you decide otherwise. On the neighborhood pet map a dog appears at an approximate spot of about 150 m, and the exact location is public only while you ask for help with a lost report."
 
 [[extra.faq.items]]
 q = "How long does the battery last?"

@@ -63,7 +63,13 @@ defmodule InternetOfDogs.ConfigTest do
                 apple_oidc_base_url: nil,
                 dev_auth_enabled: false,
                 expo_push_url: "https://exp.host/--/api/v2/push/send",
-                expo_access_token: nil
+                expo_access_token: nil,
+                community_rate_limits: %{
+                  create_report: 10,
+                  create_update: 60,
+                  flag_report: 30
+                },
+                trusted_proxy_count: 0
               }}
   end
 
@@ -717,6 +723,33 @@ defmodule InternetOfDogs.ConfigTest do
 
       refute message =~ raw
     end
+  end
+
+  test "the Lost & Found limits and the proxy count" do
+    {:ok, config} =
+      from([
+        {"COMMUNITY_REPORTS_PER_HOUR", "1"},
+        {"COMMUNITY_UPDATES_PER_HOUR", "2"},
+        {"COMMUNITY_FLAGS_PER_HOUR", "3"},
+        {"TRUSTED_PROXY_COUNT", "2"}
+      ])
+
+    assert config.community_rate_limits == %{create_report: 1, create_update: 2, flag_report: 3}
+    assert config.trusted_proxy_count == 2
+
+    context = InternetOfDogs.Context.new(config, @strong_secret, nil)
+    assert context.community_rate_limits == config.community_rate_limits
+    assert context.trusted_proxy_count == 2
+
+    assert {:error, "COMMUNITY_REPORTS_PER_HOUR must be" <> _} =
+             from([{"COMMUNITY_REPORTS_PER_HOUR", "0"}])
+
+    assert {:error, "TRUSTED_PROXY_COUNT must be" <> _} = from([{"TRUSTED_PROXY_COUNT", "-1"}])
+
+    # Production sits behind the proxy that terminates TLS; elsewhere the
+    # header would let a client choose its address.
+    assert production([]).trusted_proxy_count == 1
+    assert production([{"TRUSTED_PROXY_COUNT", "0"}]).trusted_proxy_count == 0
   end
 
   test "the Expo settings reach the delivery worker" do

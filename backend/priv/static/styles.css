@@ -4426,6 +4426,646 @@ h3.sheet-card__title {
   flex: 1 1 auto;
 }
 
+/* Community Lost & Found -------------------------------------------------------------------------------- */
+
+/* A visitor without a session only has this view, so there is nothing to switch to. */
+.app:not([data-session="owner"]) .top-nav,
+.app:not([data-session="owner"]) .bottom-nav,
+.app:not([data-session="owner"]) .notify-toggle {
+  display: none;
+}
+
+/* The brand, the (hidden) nav and the actions keep their places. */
+.app:not([data-session="owner"]) .topbar {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.auth-card {
+  position: relative;
+}
+
+.auth-card__close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+}
+
+.lf {
+  display: grid;
+  grid-template-columns: minmax(340px, 420px) minmax(0, 1fr);
+  height: 100%;
+}
+
+.lf__map {
+  grid-row: 1;
+  grid-column: 2;
+  /* Leaflet's panes have z-indexes of their own: keep them inside. */
+  isolation: isolate;
+  min-width: 0;
+  background: #e5e7eb;
+}
+
+.lf__panel {
+  grid-row: 1;
+  grid-column: 1;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.lf__pane {
+  height: 100%;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.lf__title {
+  margin: 0;
+  font-size: 1.3rem;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+}
+
+.lf__title:focus {
+  outline: none;
+}
+
+.lf__lead {
+  margin: 6px 0 14px;
+  color: var(--text-2);
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
+.lf__actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.lf__actions .btn {
+  justify-content: center;
+  min-height: 48px;
+  padding: 0 10px;
+  font-size: 0.88rem;
+}
+
+.lf__filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 14px 0 10px;
+}
+
+.app .lf__filters .map-chip {
+  gap: 5px;
+  min-height: 36px;
+  padding: 0 10px;
+  background: var(--surface);
+  font-size: 0.8rem;
+}
+
+.app .lf__filters .map-chip[aria-pressed="true"] {
+  background: var(--dark);
+}
+
+.lf-status {
+  margin: 14px 0;
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.45;
+}
+
+.lf-list,
+.lf-gallery,
+.lf-photos,
+.lf-choices,
+.lf-thread {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lf-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.lf-card {
+  display: flex;
+  gap: 12px;
+  width: 100%;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  text-align: left;
+}
+
+.lf-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.lf-card__media {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 76px;
+  height: 76px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--lost-bg);
+  color: var(--lost);
+}
+
+.lf-card--found .lf-card__media {
+  background: var(--inside-bg);
+  color: var(--inside);
+}
+
+.lf-card--collar .lf-card__media {
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+
+.lf-card__media img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.lf-card__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.lf-card__badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.lf-card__title,
+.lf-card__text,
+.lf-card__meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lf-card__title {
+  font-size: 0.95rem;
+}
+
+.lf-card__text {
+  color: var(--text-2);
+  font-size: 0.82rem;
+}
+
+.lf-card__meta {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.lf-badge {
+  width: fit-content;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--neutral-bg);
+  color: var(--neutral);
+  font-size: 0.7rem;
+  font-weight: 750;
+  line-height: 1.4;
+}
+
+.lf-badge--lost {
+  background: var(--lost);
+  color: #fff;
+}
+
+.lf-badge--found {
+  background: var(--inside);
+  color: #fff;
+}
+
+.lf-badge--collar {
+  background: var(--warning-bg);
+  color: #78350f;
+}
+
+.lf-badge--sighting {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+.lf-badge--done {
+  background: var(--inside-bg);
+  color: var(--inside);
+}
+
+/* Pins: each kind has its own color, icon and shape. */
+.lf-pin-icon {
+  border: none;
+  background: none;
+}
+
+.lf-pin {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  background: var(--neutral);
+  color: #fff;
+  box-shadow: 0 2px 6px rgb(15 23 42 / 0.35);
+}
+
+.lf-pin--lost {
+  background: var(--lost);
+}
+
+.lf-pin--found {
+  border-radius: 10px;
+  background: var(--inside);
+}
+
+.lf-pin--collar {
+  background: #b45309;
+  box-shadow:
+    0 0 0 4px rgb(245 158 11 / 0.4),
+    0 2px 6px rgb(15 23 42 / 0.35);
+}
+
+.lf-pin--sighting {
+  background: var(--accent);
+}
+
+.lf-pin--draft {
+  background: var(--dark);
+}
+
+.lf-pin.is-selected {
+  outline: 3px solid var(--dark);
+  outline-offset: 1px;
+}
+
+/* One report */
+
+.lf-back {
+  margin: -6px 0 10px -10px;
+}
+
+.lf-detail__title {
+  margin: 8px 0 10px;
+  font-size: 1.25rem;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+
+.lf-detail__text {
+  margin: 0 0 12px;
+  color: var(--text-2);
+  font-size: 0.9rem;
+  line-height: 1.5;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.lf-detail__meta {
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.lf-gallery {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+  overflow-x: auto;
+}
+
+.lf-gallery li {
+  flex: 1 0 45%;
+  max-width: 100%;
+}
+
+.lf-gallery li:only-child {
+  flex-basis: 100%;
+}
+
+.lf-gallery a,
+.lf-gallery img {
+  display: block;
+}
+
+.lf-gallery img {
+  width: 100%;
+  height: 210px;
+  border-radius: 12px;
+  background: var(--neutral-bg);
+  object-fit: cover;
+}
+
+.lf-contact {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.lf-contact p {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  margin: 0;
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.lf-contact a {
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.lf-detail__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 20px;
+}
+
+.lf-detail .btn {
+  min-height: 40px;
+}
+
+.lf-thread__title {
+  margin: 0 0 8px;
+  font-size: 0.95rem;
+}
+
+.lf-thread {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.lf-update {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.lf-update .lf-detail__text {
+  margin: 0;
+}
+
+.lf-update__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 4px;
+  font-size: 0.84rem;
+  overflow-wrap: anywhere;
+}
+
+.lf-update__time {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.lf-reply {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 14px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.lf-reply .input-group,
+.lf-reply .form-error,
+.lf-reply .input-hint {
+  margin: 0;
+}
+
+.lf-reply__pin p {
+  margin: 0 0 8px;
+  color: var(--text-2);
+  font-size: 0.84rem;
+}
+
+.lf-reply__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lf-reply textarea,
+.lf-reply select,
+.lf-form textarea,
+.lf-form select {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 0.88rem;
+}
+
+.lf-reply textarea,
+.lf-form textarea {
+  resize: vertical;
+  line-height: 1.45;
+}
+
+/* The lost or found form */
+
+#report-dialog-title:focus {
+  outline: none;
+}
+
+.lf-form .leaflet-control-attribution {
+  font-size: 0.68rem;
+}
+
+/* This map is not under the bottom sheet that the small-screen rule makes room for. */
+.lf-form .leaflet-bottom {
+  bottom: 0;
+}
+
+.lf-form__sign-in {
+  margin: -8px 0 12px;
+  color: var(--text-2);
+  font-size: 0.86rem;
+}
+
+.lf-form__sign-in .link-btn {
+  min-height: 32px;
+  font-size: inherit;
+}
+
+.lf-form__group {
+  min-width: 0;
+  margin: 0 0 16px;
+  padding: 0;
+  border: none;
+}
+
+.lf-form__group legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-size: 0.98rem;
+  font-weight: 750;
+}
+
+.lf-form__map {
+  height: 230px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  isolation: isolate;
+}
+
+.lf-form__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.lf-form__cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 12px;
+}
+
+.lf-form input,
+.lf-form .btn {
+  min-height: 40px;
+}
+
+.lf-form .dialog__footer {
+  position: sticky;
+  bottom: 0;
+  margin: 0 -22px -20px;
+  padding: 12px 22px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.lf-photos {
+  display: flex;
+  gap: 8px;
+}
+
+.lf-photo {
+  position: relative;
+}
+
+.lf-photo img {
+  display: block;
+  width: 88px;
+  height: 88px;
+  border-radius: 10px;
+  object-fit: cover;
+}
+
+.lf-photo__remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgb(15 23 42 / 0.75);
+  color: #fff;
+}
+
+.lf-choices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.lf-choice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 52px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  text-align: left;
+}
+
+.lf-choice:hover {
+  border-color: var(--accent);
+}
+
+.lf-choice strong {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lf-choice span {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+@media (max-width: 860px) {
+  .lf {
+    grid-template-rows: 38% minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .lf__map {
+    grid-column: 1;
+  }
+
+  .lf__panel {
+    grid-row: 2;
+    border-top: 1px solid var(--border);
+    border-right: none;
+  }
+
+  .lf__pane {
+    padding: 14px 16px 20px;
+  }
+
+  .app .lf .leaflet-control-zoom {
+    display: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .lf-form__cols {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Small screens: bottom navigation and full-height sheets --------------------------------------------- */
 
 @media (max-width: 860px) {
@@ -4454,7 +5094,7 @@ h3.sheet-card__title {
   .bottom-nav {
     display: grid;
     flex-shrink: 0;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     padding-bottom: env(safe-area-inset-bottom, 0px);
     border-top: 1px solid var(--border);
     background: var(--surface);

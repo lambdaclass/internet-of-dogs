@@ -97,6 +97,8 @@ jobs:
           DELIVERY_MAX_ATTEMPTS: 3
           EXPO_PUSH_URL: http://host.docker.internal:19099/--/api/v2/push/send
           EXPO_ACCESS_TOKEN: ci-expo-access-token
+          # verify_community_reports.py gives each visitor an address of its own.
+          TRUSTED_PROXY_COUNT: 1
         run: docker compose up --build -d --wait
 
       - name: Verify migrations and schema
@@ -121,7 +123,8 @@ jobs:
             007_community_privacy_hardening 008_admin_roles_and_audit \
             009_oauth_identities 010_mobile_push_tokens \
             011_raise_gnss_timeout_warm_default 012_mobile_oauth_handoff \
-            013_device_favorites_and_ring 014_oauth_app_return_to; do
+            013_device_favorites_and_ring 014_oauth_app_return_to \
+            015_community_reports_and_photos; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -252,6 +255,18 @@ jobs:
             "$(q "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'oauth_transactions'::regclass AND conname = 'oauth_transactions_return_to_check'")" \
             "CHECK ((return_to = ANY (ARRAY['/app'::text, '/admin'::text, 'mobile'::text])))"
 
+          # 015: public lost and found reports, their photos and updates.
+          expect "the community report tables exist" \
+            "$(q "SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables WHERE schemaname = 'public' AND tablename LIKE 'community_report%'")" \
+            "community_report_photos,community_report_updates,community_reports"
+          expect "deleting an owner or a device keeps its community reports" \
+            "$(q "SELECT string_agg(confrelid::regclass::text || '=' || confdeltype::text, ',' ORDER BY confrelid::regclass::text) FROM pg_constraint WHERE conrelid = 'community_reports'::regclass AND contype = 'f'")" \
+            "devices=n,owners=n"
+          expect "active community reports have a GiST index on their location" \
+            "$(q "SELECT count(*) FROM pg_indexes WHERE indexname = 'idx_community_reports_active_location_gist' AND indexdef LIKE '%gist%WHERE (status = ''active''::text)'")" 1
+          expect "admin_audit_logs allows removing a community report" \
+            "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'admin_audit_logs'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%community_report%'")" 2
+
       - name: Dashboard endpoints require an owner session
         run: |
           for path in /api/v1/devices /api/v1/community/pets /api/v1/auth/me /api/v1/admin/overview; do
@@ -325,6 +340,15 @@ jobs:
         run: |
           python3 scripts/verify_admin.py --base-url http://localhost:8080 \
             --admin-email ci-admin@example.com --receiver-host host.docker.internal
+
+      # The public Lost & Found: reading without a session, photos stripped of
+      # EXIF and GPS, management tokens, a lost collar's public position and
+      # its owner's privacy, comments, sightings and links with their events,
+      # flags, the audited admin removal, and 429 with retry-after.
+      - name: Verify the community Lost & Found
+        run: |
+          python3 scripts/verify_community_reports.py --base-url http://localhost:8080 \
+            --admin-email ci-admin@example.com
 
       - name: Restart the API and verify migrations are idempotent
         env:

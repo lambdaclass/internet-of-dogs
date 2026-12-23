@@ -193,6 +193,17 @@ python3 scripts/simulate_community.py --with-admin</pre>
             Deliveries <span id="tab-deliveries-count" class="count count--alert"></span>
           </button>
           <button
+            id="tab-reports"
+            class="admin-tab"
+            role="tab"
+            type="button"
+            aria-controls="panel-reports"
+            data-tab="reports"
+            data-icon="siren"
+          >
+            Community reports
+          </button>
+          <button
             id="tab-audit"
             class="admin-tab"
             role="tab"
@@ -326,6 +337,32 @@ python3 scripts/simulate_community.py --with-admin</pre>
           <nav id="deliveries-pager" class="admin-pager" aria-label="Deliveries pages"></nav>
         </section>
 
+        <!-- Community reports -->
+        <section id="panel-reports" class="admin-panel" role="tabpanel" aria-labelledby="tab-reports" hidden>
+          <form id="reports-filters" class="admin-toolbar" novalidate>
+            <label class="admin-select">
+              <span>Status</span>
+              <select id="reports-status">
+                <option value="active">Active</option>
+                <option value="">All</option>
+                <option value="reunited">Reunited</option>
+                <option value="expired">Expired</option>
+                <option value="removed">Removed</option>
+              </select>
+            </label>
+            <label class="switch admin-switch">
+              <input id="reports-flagged" type="checkbox" />
+              <span class="switch__track" aria-hidden="true"></span>
+              <span>Flagged only</span>
+            </label>
+            <p class="admin-note admin-toolbar__end">
+              Public lost and found reports, the most flagged first. Removing one hides it and its photos from everyone.
+            </p>
+          </form>
+          <div id="reports-table" class="admin-table-wrap"></div>
+          <nav id="reports-pager" class="admin-pager" aria-label="Community reports pages"></nav>
+        </section>
+
         <!-- Audit log -->
         <section id="panel-audit" class="admin-panel" role="tabpanel" aria-labelledby="tab-audit" hidden>
           <form id="audit-filters" class="admin-toolbar" novalidate>
@@ -337,6 +374,7 @@ python3 scripts/simulate_community.py --with-admin</pre>
                 <option value="owner_sessions_revoked">Sessions revoked</option>
                 <option value="device_lost_cleared">Lost report cleared</option>
                 <option value="delivery_retried">Delivery retried</option>
+                <option value="community_report_removed">Community report removed</option>
               </select>
             </label>
             <p class="admin-note admin-toolbar__end">

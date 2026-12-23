@@ -19,8 +19,9 @@ defmodule InternetOfDogsWeb.AdminController do
 
   alias InternetOfDogs.{Context, DeliveryWorker, Events}
   alias InternetOfDogs.DB.Admin, as: AdminDB
-  alias InternetOfDogs.Domain.{Admin, Device, Owner, Time}
-  alias InternetOfDogsWeb.{Auth, Guards, JsonBody, Responses}
+  alias InternetOfDogs.DB.CommunityReports
+  alias InternetOfDogs.Domain.{Admin, CommunityReport, Device, Owner, Time}
+  alias InternetOfDogsWeb.{Auth, Guards, JsonBody, LinkedReports, Responses}
 
   @doc "`GET /api/v1/admin/overview`"
   def overview(conn, _params) do
@@ -190,7 +191,8 @@ defmodule InternetOfDogsWeb.AdminController do
   @doc """
   `DELETE /api/v1/admin/devices/:id/lost`: clears a lost report on the
   owner's behalf, with the rules (and live updates) of the owner's own
-  `DELETE /api/v1/devices/:id/lost`. `changed` is `false` when the pet was
+  `DELETE /api/v1/devices/:id/lost`, linked Lost & Found reports
+  included. `changed` is `false` when the pet was
   not lost (nothing changed, nothing audited).
   """
   def clear_device_lost(conn, %{"id" => raw_id}) do
@@ -201,6 +203,7 @@ defmodule InternetOfDogsWeb.AdminController do
       case AdminDB.clear_device_lost(admin, id, Time.now(), Context.get().secret_key_base) do
         {:ok, cleared} ->
           publish_cleared(cleared)
+          LinkedReports.resolve(cleared.after.id)
 
           Responses.json(
             conn,
@@ -286,6 +289,68 @@ defmodule InternetOfDogsWeb.AdminController do
 
         {:error, :not_found} ->
           Responses.not_found(conn, "Delivery not found")
+
+        {:error, error} ->
+          Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc """
+  `GET /api/v1/admin/community-reports?status=&flagged_only=&limit=&offset=`,
+  the most flagged first.
+  """
+  def community_reports(conn, _params) do
+    conn = Responses.no_store(conn)
+
+    with {:ok, _admin} <- Auth.require_admin(conn),
+         {:ok, query} <-
+           Guards.valid(conn, Admin.parse_community_reports_query(Guards.query_params(conn))) do
+      case CommunityReports.admin_list(query) do
+        {:ok, %{reports: reports, total: total}} ->
+          items = Enum.map(reports, &CommunityReport.admin_to_json/1)
+
+          Responses.json(
+            conn,
+            200,
+            Admin.page_to_json("reports", items, total, query.limit, query.offset)
+          )
+
+        {:error, error} ->
+          Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc """
+  `POST /api/v1/admin/community-reports/:id/remove`: takes a Lost & Found
+  report and its photos off the public site. `changed` is `false` when it
+  was already removed (nothing changed, nothing audited).
+  """
+  def remove_community_report(conn, %{"id" => raw_id}) do
+    conn = Responses.no_store(conn)
+
+    with {:ok, admin} <- Auth.require_admin(conn),
+         {:ok, id} <- Guards.uuid(conn, raw_id, "Report id") do
+      case CommunityReports.admin_remove(admin, id) do
+        {:ok, %{report: report, changed: changed}} ->
+          if changed, do: Events.publish({:community_report_resolved, report.id, :removed})
+
+          Responses.json(
+            conn,
+            200,
+            Jason.OrderedObject.new([
+              {"report", CommunityReport.admin_to_json(report)},
+              {"changed", changed}
+            ])
+          )
+
+        {:error, :not_found} ->
+          Responses.not_found(conn, "Report not found")
 
         {:error, error} ->
           Responses.database_error(conn, error)

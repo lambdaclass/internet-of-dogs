@@ -87,6 +87,15 @@ text = "El puntito se mueve por el mapa, cuadra por cuadra, camino a casa."
 title = "En casa"
 text = "Cuando tu perro entra a la zona segura que rodea la casa, el teléfono le avisa a la familia."
 
+# Enlaces al mapa público de perros perdidos y encontrados de la aplicación, que no pide cuenta.
+[extra.lost_found]
+hero = "¿Perdiste o encontraste un perro?"
+title = "¿Perdiste o encontraste un perro?"
+lede = "Publicalo en el mapa comunitario, con fotos y el lugar. Cualquiera puede mirar y ayudar, sin cuenta y sin collar."
+lost = "Se perdió mi perro"
+found = "Encontré un perro perdido"
+map = "Ver mapa comunitario"
+
 # Lo que ven los demás dueños, según cada opción para compartir.
 [extra.privacy]
 title = "Su ubicación es cosa de familia."
@@ -112,7 +121,7 @@ text = "Los vecinos ven una zona aproximada de unos 150 m, nunca el punto exacto
 key = "help"
 label = "Al pedir ayuda"
 badge = ""
-text = "Con un reporte, los vecinos ven la ubicación exacta para ayudar a que tu perro vuelva a casa, hasta que aparece o el reporte vence."
+text = "Con un reporte, cualquiera puede ver la ubicación exacta en el mapa comunitario para ayudar a que tu perro vuelva a casa, hasta que aparece o el reporte vence."
 
 [extra.open]
 title = "Un collar que realmente es tuyo."
@@ -131,7 +140,7 @@ a = "No hay suscripción obligatoria del fabricante. El collar usa la red celula
 
 [[extra.faq.items]]
 q = "¿Quién puede ver dónde está mi perro?"
-a = "Solo su dueño, salvo decisión contraria. En el mapa de mascotas del barrio, un perro aparece en un punto aproximado de unos 150 m, y la ubicación exacta se comparte solo mientras se pide ayuda al barrio con un reporte."
+a = "Solo su dueño, salvo decisión contraria. En el mapa de mascotas del barrio, un perro aparece en un punto aproximado de unos 150 m, y la ubicación exacta es pública solo mientras se pide ayuda con un reporte de perro perdido."
 
 [[extra.faq.items]]
 q = "¿Cuánto dura la batería?"

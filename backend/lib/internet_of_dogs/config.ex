@@ -25,7 +25,14 @@ defmodule InternetOfDogs.Config do
     `InternetOfDogs.Domain.Webhook.validate_url_field/3`, so it must be
     `https://` unless `ALLOW_INSECURE_DELIVERY_URLS` is on;
   - `EXPO_ACCESS_TOKEN` (optional): sent as `Authorization: Bearer <token>`
-    to the Expo Push API, for projects with enhanced push security on.
+    to the Expo Push API, for projects with enhanced push security on;
+  - `COMMUNITY_REPORTS_PER_HOUR` (default 10), `COMMUNITY_UPDATES_PER_HOUR`
+    (60) and `COMMUNITY_FLAGS_PER_HOUR` (30): how much one visitor or owner
+    can post to the public Lost & Found;
+  - `TRUSTED_PROXY_COUNT`: how many reverse proxies append to
+    `X-Forwarded-For` in front of the API
+    (`InternetOfDogsWeb.ClientIp`). `1` by default in production, which
+    needs a proxy for TLS, and `0` (ignore the header) elsewhere.
 
   Google and Apple are the only way to sign in, so production also
   requires at least one of them (see `check_production/1`).
@@ -67,7 +74,9 @@ defmodule InternetOfDogs.Config do
     :apple_oidc_base_url,
     :dev_auth_enabled,
     :expo_push_url,
-    :expo_access_token
+    :expo_access_token,
+    :community_rate_limits,
+    :trusted_proxy_count
   ]
   defstruct @enforce_keys
 
@@ -121,6 +130,13 @@ defmodule InternetOfDogs.Config do
           issuer: String.t()
         }
 
+  @typedoc "How often one client may write to the public Lost & Found, per hour."
+  @type community_rate_limits :: %{
+          create_report: pos_integer(),
+          create_update: pos_integer(),
+          flag_report: pos_integer()
+        }
+
   @type t :: %__MODULE__{
           port: 1..65_535,
           db_host: String.t(),
@@ -147,7 +163,9 @@ defmodule InternetOfDogs.Config do
           apple_oidc_base_url: String.t() | nil,
           dev_auth_enabled: boolean(),
           expo_push_url: String.t(),
-          expo_access_token: String.t() | nil
+          expo_access_token: String.t() | nil,
+          community_rate_limits: community_rate_limits(),
+          trusted_proxy_count: 0..10
         }
 
   @type lookup :: (String.t() -> {:ok, String.t()} | :error)
@@ -221,7 +239,14 @@ defmodule InternetOfDogs.Config do
          {:ok, dev_auth_enabled} <- bool_var(lookup, "DEV_AUTH_ENABLED", false),
          {:ok, expo_push_url} <-
            expo_push_url(lookup.("EXPO_PUSH_URL"), allow_insecure_delivery_urls),
-         {:ok, expo_access_token} <- expo_access_token(lookup) do
+         {:ok, expo_access_token} <- expo_access_token(lookup),
+         {:ok, reports_per_hour} <-
+           int_var(lookup, "COMMUNITY_REPORTS_PER_HOUR", 10, 1, 1_000_000),
+         {:ok, updates_per_hour} <-
+           int_var(lookup, "COMMUNITY_UPDATES_PER_HOUR", 60, 1, 1_000_000),
+         {:ok, flags_per_hour} <- int_var(lookup, "COMMUNITY_FLAGS_PER_HOUR", 30, 1, 1_000_000),
+         {:ok, trusted_proxy_count} <-
+           int_var(lookup, "TRUSTED_PROXY_COUNT", if(production, do: 1, else: 0), 0, 10) do
       {:ok,
        %__MODULE__{
          port: port,
@@ -249,7 +274,13 @@ defmodule InternetOfDogs.Config do
          apple_oidc_base_url: apple_oidc_base_url,
          dev_auth_enabled: dev_auth_enabled,
          expo_push_url: expo_push_url,
-         expo_access_token: expo_access_token
+         expo_access_token: expo_access_token,
+         community_rate_limits: %{
+           create_report: reports_per_hour,
+           create_update: updates_per_hour,
+           flag_report: flags_per_hour
+         },
+         trusted_proxy_count: trusted_proxy_count
        }}
     end
   end

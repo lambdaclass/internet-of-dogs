@@ -222,11 +222,6 @@ defmodule InternetOfDogs.Domain.Admin do
 
   # Query parameters -------------------------------------------------------
 
-  def default_limit, do: @default_limit
-  def max_limit, do: @max_limit
-  def max_offset, do: @max_offset
-  def max_search_length, do: @max_search_length
-
   @doc """
   Parse `q` (case-insensitive substring of the email, display name or
   community handle), `role`, `limit` and `offset`.

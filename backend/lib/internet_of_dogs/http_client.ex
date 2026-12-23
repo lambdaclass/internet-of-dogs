@@ -12,6 +12,10 @@ defmodule InternetOfDogs.HttpClient do
   - Redirects are never followed (`autoredirect: false`): a receiver must
     not be able to bounce a signed request to another host, such as an
     internal address the URL validation would have refused.
+  - A request is sent once (`autoretry: 0`). By default `httpc` waits and
+    resends a `503` that has a short `Retry-After` by itself, and reports
+    one with a longer `Retry-After` as a timeout; the delivery worker must
+    see every response, because it counts attempts and schedules the retry.
   - HTTPS peers are verified against the operating system's CA store
     (`:public_key.cacerts_get/0`, through
     `:httpc.ssl_verify_host_options/1`), with hostname checking. If no CA
@@ -79,7 +83,8 @@ defmodule InternetOfDogs.HttpClient do
     http_options = [
       timeout: timeout_ms,
       connect_timeout: min(timeout_ms, 5000),
-      autoredirect: false
+      autoredirect: false,
+      autoretry: 0
     ]
 
     http_options = http_options ++ ssl_options(request.url)
@@ -106,19 +111,6 @@ defmodule InternetOfDogs.HttpClient do
     case List.keyfind(response.headers, name, 0) do
       {_, value} -> {:ok, value}
       nil -> :error
-    end
-  end
-
-  @doc "A short, printable excerpt of a response body for error messages."
-  @spec body_excerpt(response()) :: String.t()
-  def body_excerpt(response) do
-    if String.valid?(response.body) do
-      case response.body |> InternetOfDogs.Domain.Validation.trim() |> :string.slice(0, 200) do
-        binary when is_binary(binary) -> binary
-        chardata -> :unicode.characters_to_binary(chardata)
-      end
-    else
-      ""
     end
   end
 

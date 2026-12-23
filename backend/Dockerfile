@@ -40,13 +40,17 @@ RUN mix compile --warnings-as-errors \
 # Test stage (opt-in): docker build -f backend/Dockerfile --target test .
 # The protocol vectors are only needed here, so the runtime image does not
 # depend on them. Unit tests need no database (config/test.exs).
+# Besides formatting, warnings and the tests, it refuses a lock entry that
+# no dependency needs and a dependency cycle between source files.
 FROM builder AS test
 ENV MIX_ENV=test
 RUN mix deps.compile
 COPY backend/test ./test
 COPY protocol/vectors /repo/protocol/vectors
 RUN mix format --check-formatted \
+ && mix deps.unlock --check-unused \
  && mix compile --warnings-as-errors \
+ && mix xref graph --format cycles --fail-above 0 \
  && mix test --warnings-as-errors
 
 # Runtime stage (default) ------------------------------------------------------

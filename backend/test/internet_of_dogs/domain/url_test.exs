@@ -28,6 +28,13 @@ defmodule InternetOfDogs.Domain.UrlTest do
     assert Url.parse("https://h:abc/") == :error
   end
 
+  test "input that is not UTF-8 is an error, not a crash" do
+    # An `Origin` header can carry any bytes, and `uri_string` raises on them.
+    assert Url.parse(<<0xFF>>) == :error
+    assert Url.parse("https://h" <> <<0xE2>> <> "/") == :error
+    assert Url.parse(<<"https://h/", 0xCC, 0x81, 0xFF>>) == :error
+  end
+
   test "ports of any length parse, as on OTP 28.4" do
     # OTP 28.5 made uri_string reject ports of more than five digits.
     assert {:ok, %{host: "h.example.com", port: 99_999_999_999_999_999_999, path: "/"}} =

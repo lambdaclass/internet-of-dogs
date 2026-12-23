@@ -346,7 +346,11 @@ defmodule InternetOfDogsWeb.RouterTest do
           "pts_",
           "pts_" <> String.duplicate("a", 63),
           "pts_" <> String.duplicate("Z", 64),
-          "pts_" <> String.duplicate("a", 65)
+          "pts_" <> String.duplicate("a", 65),
+          # Bytes that are not UTF-8: a `401` like any other bad token.
+          <<0xFF>>,
+          "pts_" <> String.duplicate("a", 63) <> <<0xFF>>,
+          "pts_e" <> <<0xCC, 0x81, 0xFF>> <> String.duplicate("a", 60)
         ],
         headers <- [
           [{"authorization", "Bearer " <> token}],
@@ -933,7 +937,7 @@ defmodule InternetOfDogsWeb.RouterTest do
           {"/static/admin.js", "text/javascript; charset=utf-8"},
           {"/static/admin-api.js", "text/javascript; charset=utf-8"},
           {"/static/admin.css", "text/css; charset=utf-8"},
-          {"/static/manifest.webmanifest", "application/octet-stream"}
+          {"/static/manifest.webmanifest", "application/manifest+json"}
         ] do
       conn = get(build_conn(), path)
       assert conn.status == 200, path
@@ -1046,6 +1050,31 @@ defmodule InternetOfDogsWeb.RouterTest do
        "Invalid field points.0: expected object, got integer"},
       {"/api/v1/telemetry/batch", ~s({"device_id":"x","points":[{"latitude":1}]}),
        "Missing required field: points.0.longitude"}
+    ]
+
+    for {path, body, message} <- cases do
+      conn = send_json(:post, path, body)
+      assert conn.status == 400, body
+      assert error_message(conn) == message, body
+    end
+  end
+
+  test "telemetry answers 400 to numbers too large for a float, before any collar token check" do
+    # These bodies are decoded before the collar's token is looked up, so
+    # anyone can send them: they must not crash the request.
+    huge = String.duplicate("9", 400)
+
+    cases = [
+      {"/api/v1/telemetry", ~s({"device_id":"#{@device}","latitude":#{huge},"longitude":2}),
+       "Invalid field latitude: expected number, got a number out of range"},
+      {"/api/v1/telemetry", ~s({"device_id":"#{@device}","latitude":1,"longitude":-#{huge}}),
+       "Invalid field longitude: expected number, got a number out of range"},
+      {"/api/v1/telemetry/batch",
+       ~s({"device_id":"#{@device}","points":[{"latitude":#{huge},"longitude":2}]}),
+       "Invalid field points.0.latitude: expected number, got a number out of range"},
+      # A decimal that overflows is not JSON this server can read at all.
+      {"/api/v1/telemetry", ~s({"device_id":"#{@device}","latitude":1.0e999,"longitude":2}),
+       "Request body must be valid JSON"}
     ]
 
     for {path, body, message} <- cases do

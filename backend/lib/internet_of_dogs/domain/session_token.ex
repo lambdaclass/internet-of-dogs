@@ -13,13 +13,10 @@ defmodule InternetOfDogs.Domain.SessionToken do
   well-formed `pts_` tokens are ever looked up, so a collar token can never
   authenticate an owner.
 
-  String handling goes through the same Erlang `string` functions as
-  `gleam/string` (grapheme-aware `string:split/2,3`, `string:find/2`,
-  `string:slice/3`, `string:trim/2`), so headers are split, trimmed and
-  matched exactly as in the original Gleam backend.
+  Header values arrive as raw bytes and anyone can send them, so everything
+  here works on bytes and never raises: a header with bytes that are not
+  UTF-8 is one that carries no session token.
   """
-
-  alias InternetOfDogs.Domain.Validation
 
   @prefix "pts_"
   @cookie_name "pt_session"
@@ -38,13 +35,6 @@ defmodule InternetOfDogs.Domain.SessionToken do
   @typedoc "A session token and where the request carried it."
   @type credential :: {String.t(), source()}
 
-  @spec prefix() :: String.t()
-  def prefix, do: @prefix
-
-  @doc "Name of the session cookie."
-  @spec cookie_name() :: String.t()
-  def cookie_name, do: @cookie_name
-
   @doc "Session lifetime: 7 days."
   @spec ttl_seconds() :: pos_integer()
   def ttl_seconds, do: @ttl_seconds
@@ -58,33 +48,15 @@ defmodule InternetOfDogs.Domain.SessionToken do
   @spec hash(String.t()) :: String.t()
   def hash(token), do: Base.encode16(:crypto.hash(:sha256, token), case: :lower)
 
-  @doc """
-  Whether `token` is `pts_` followed by exactly 64 lowercase hex digits.
-
-  As in Gleam, the 64 bytes after the prefix are split into graphemes with
-  `string:next_grapheme/1` (Gleam's `string.to_graphemes`), which stops at
-  the first invalid UTF-8 sequence, so anything from such a sequence on is
-  not checked (right after a multi-code-point grapheme it raises instead,
-  also as in Gleam). Only tokens with invalid UTF-8 are affected.
-  """
-  @spec well_formed?(String.t()) :: boolean()
-  def well_formed?(@prefix <> digits) when byte_size(digits) == 64,
-    do: digits |> graphemes() |> Enum.all?(&hex_digit?/1)
-
+  @doc "Whether `token` is `pts_` followed by exactly 64 lowercase hex digits."
+  @spec well_formed?(term()) :: boolean()
+  def well_formed?(@prefix <> digits) when byte_size(digits) == 64, do: lower_hex?(digits)
   def well_formed?(_token), do: false
 
-  # `gleam_stdlib:string_pop_grapheme/1`, including its conversion of a
-  # non-binary rest (which fails on invalid UTF-8 just as it does in Gleam).
-  defp graphemes(string) do
-    case :string.next_grapheme(string) do
-      [grapheme | rest] when is_binary(rest) -> [grapheme | graphemes(rest)]
-      [grapheme | rest] -> [grapheme | graphemes(:unicode.characters_to_binary(rest))]
-      _ -> []
-    end
-  end
+  defp lower_hex?(<<digit, rest::binary>>) when digit in ?0..?9 or digit in ?a..?f,
+    do: lower_hex?(rest)
 
-  defp hex_digit?(char) when char in ?0..?9 or char in ?a..?f, do: true
-  defp hex_digit?(_grapheme), do: false
+  defp lower_hex?(rest), do: rest == <<>>
 
   @doc """
   Extract a well-formed session token from request headers (lowercase
@@ -117,24 +89,16 @@ defmodule InternetOfDogs.Domain.SessionToken do
     end
   end
 
-  # The first 7 graphemes, lowercased, must be "bearer "; the rest, trimmed,
-  # must be well formed (Gleam's `string.slice` and `string.drop_start`).
+  # `Bearer <token>`: the scheme in any case, the token trimmed and well
+  # formed.
   defp bearer_token(value) do
-    value = :string.trim(value, :leading)
-
-    scheme =
-      case :string.slice(value, 0, 7) do
-        slice when is_binary(slice) -> slice
-        chardata -> :unicode.characters_to_binary(chardata)
-      end
-
-    if :string.lowercase(scheme) == "bearer " do
-      token =
-        value
-        |> binary_part(byte_size(scheme), byte_size(value) - byte_size(scheme))
-        |> Validation.trim()
-
-      if well_formed?(token), do: token
+    with <<scheme::binary-size(7), rest::binary>> <- String.trim_leading(value),
+         "bearer " <- String.downcase(scheme, :ascii),
+         token = String.trim(rest),
+         true <- well_formed?(token) do
+      token
+    else
+      _ -> nil
     end
   end
 
@@ -151,40 +115,30 @@ defmodule InternetOfDogs.Domain.SessionToken do
   end
 
   @doc """
-  Parse a `Cookie` header value into `{name, value}` pairs, exactly like
-  `gleam/http/cookie.parse` (gleam_http 4.5.0): split on `;` and then on
-  `,`, split each trimmed pair at its first `=`, trim the name and value,
-  and drop pairs with no `=`, an empty name, or a name or value that
+  Parse a `Cookie` header value into `{name, value}` pairs: split on `;`
+  and `,`, split each trimmed pair at its first `=`, trim the name and
+  value, and drop pairs with no `=`, an empty name, or a name or value that
   contains a space, tab, carriage return, line feed or form feed. Pairs keep
   their order and names may repeat.
   """
-  @spec parse_cookies(String.t()) :: [{String.t(), String.t()}]
+  @spec parse_cookies(binary()) :: [{binary(), binary()}]
   def parse_cookies(cookie_string) do
     cookie_string
-    |> :string.split(";", :all)
-    |> Enum.flat_map(&:string.split(&1, ",", :all))
+    |> :binary.split([";", ","], [:global])
     |> Enum.flat_map(fn pair ->
-      case :string.split(Validation.trim(pair), "=") do
+      case :binary.split(String.trim(pair), "=") do
         ["", _value] -> []
-        [key, value] -> cookie_pair(Validation.trim(key), value)
-        _no_equals -> []
+        [name, value] -> cookie_pair(String.trim(name), String.trim(value))
+        [_no_equals] -> []
       end
     end)
   end
 
-  defp cookie_pair(key, value) do
-    with true <- cookie_token?(key),
-         value = Validation.trim(value),
-         true <- cookie_token?(value) do
-      [{key, value}]
-    else
-      false -> []
-    end
+  defp cookie_pair(name, value) do
+    if cookie_token?(name) and cookie_token?(value), do: [{name, value}], else: []
   end
 
-  # `string.contains` is `string:find/2`, which matches whole graphemes.
-  defp cookie_token?(token),
-    do: Enum.all?([" ", "\t", "\r", "\n", "\f"], &(:string.find(token, &1) == :nomatch))
+  defp cookie_token?(token), do: not String.contains?(token, [" ", "\t", "\r", "\n", "\f"])
 
   @doc """
   The `Set-Cookie` value that stores a session token in the browser.

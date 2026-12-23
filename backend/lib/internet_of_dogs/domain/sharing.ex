@@ -30,10 +30,6 @@ defmodule InternetOfDogs.Domain.Sharing do
 
   @editable_fields ["map_visibility", "approximate_location"]
 
-  @doc "The fields `PATCH /api/v1/devices/:id/sharing` may change."
-  @spec editable_fields() :: [String.t()]
-  def editable_fields, do: @editable_fields
-
   @doc "The value stored in `devices.map_visibility` and sent over the API."
   @spec visibility_to_string(visibility()) :: String.t()
   def visibility_to_string(:community), do: "community"

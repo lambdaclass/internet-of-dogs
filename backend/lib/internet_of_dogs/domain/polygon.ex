@@ -20,9 +20,13 @@ defmodule InternetOfDogs.Domain.Polygon do
 
   alias InternetOfDogs.Domain.{Decode, Validation}
 
+  # At least 3 distinct vertices plus the closing vertex.
   @min_vertices 4
   @max_vertices 256
+  # Smallest accepted shoelace area, in square degrees.
   @min_area 1.0e-12
+  # Maximum longitude span (exclusive), in degrees. A wider ring is ambiguous
+  # on a sphere: it could mean either hemisphere.
   @max_longitude_span 180.0
 
   @enforce_keys [:vertices, :points, :min_x, :max_x]
@@ -46,37 +50,23 @@ defmodule InternetOfDogs.Domain.Polygon do
             max_x: float()
           }
 
-  @doc "At least 3 distinct vertices plus the closing vertex."
-  @spec min_vertices() :: pos_integer()
-  def min_vertices, do: @min_vertices
-
   @doc "Upper bound on the number of entries, closing vertex included."
   @spec max_vertices() :: pos_integer()
   def max_vertices, do: @max_vertices
 
-  @doc "Smallest accepted shoelace area, in square degrees."
-  @spec min_area() :: float()
-  def min_area, do: @min_area
-
-  @doc """
-  Maximum longitude span (exclusive), in degrees. A wider ring is ambiguous
-  on a sphere: it could mean either hemisphere.
-  """
-  @spec max_longitude_span() :: float()
-  def max_longitude_span, do: @max_longitude_span
-
   @doc """
   Validate a ring:
 
-  - between `min_vertices/0` and `max_vertices/0` entries, each with a
+  - between #{@min_vertices} and `max_vertices/0` entries, each with a
     latitude in [-90, 90] and a longitude in [-180, 180];
   - closed: the last vertex repeats the first one;
-  - less than `max_longitude_span/0` degrees of longitude wide;
+  - less than #{round(@max_longitude_span)} degrees of longitude wide;
   - no vertex repeated, apart from the closing one (no zero-length edges, no
     figure-8 pinched at a shared vertex);
   - simple: no two edges cross, touch, or overlap, except that consecutive
     edges share their common vertex;
-  - a shoelace area above `min_area/0` (no collinear rings or slivers).
+  - a shoelace area above #{@min_area} square degrees (no collinear rings
+    or slivers).
 
   Crossings are checked before the area so that a symmetric bowtie, whose
   signed lobes cancel out, is reported as self-intersecting.

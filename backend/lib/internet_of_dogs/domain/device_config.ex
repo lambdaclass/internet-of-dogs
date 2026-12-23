@@ -78,14 +78,6 @@ defmodule InternetOfDogs.Domain.DeviceConfig do
   @spec bounds(atom()) :: {integer(), integer()}
   def bounds(field), do: Keyword.fetch!(@bounds, field)
 
-  @doc "The fields `PATCH /api/v1/devices/:id/config` may change."
-  @spec editable_fields() :: [String.t()]
-  def editable_fields, do: @editable_fields
-
-  @doc "Fields a patch may echo back but never changes."
-  @spec read_only_fields() :: [String.t()]
-  def read_only_fields, do: @read_only_fields
-
   @doc """
   Factory defaults, matching `DeviceConfig::DEFAULT` in tracker-core and the
   column defaults of migration 003 (`gnss_timeout_warm_s` since migration

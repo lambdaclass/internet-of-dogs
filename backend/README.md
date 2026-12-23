@@ -192,8 +192,13 @@ their prefixes, so existing collars, sign-ins, and webhooks keep working.
 ## Unit tests
 
 The `test` stage of the Dockerfile runs `mix format --check-formatted`,
-`mix compile --warnings-as-errors`, and `mix test --warnings-as-errors`
-(ExUnit). The build fails if any step fails. The tests include the shared
+`mix deps.unlock --check-unused` (no lock entry that nothing needs),
+`mix compile --warnings-as-errors`,
+`mix xref graph --format cycles --fail-above 0` (no dependency cycle
+between source files), and `mix test --warnings-as-errors` (ExUnit). The build
+fails if any step fails. CI also runs `mix hex.audit` as a step of its own:
+it fails when Hex has retired a locked dependency or lists a security
+advisory for it. The tests include the shared
 protocol vectors in `../protocol/vectors/`
 ([`test/internet_of_dogs/protocol_vectors_test.exs`](test/internet_of_dogs/protocol_vectors_test.exs)),
 so the build context is the **repository root**
@@ -1916,7 +1921,8 @@ mobile push tokens and active webhooks:
   statement (`FOR UPDATE SKIP LOCKED`, moving `next_attempt_at` 60 s ahead so
   no other worker or API instance claims them meanwhile) and sends them
   concurrently with OTP's `httpc` (10 s timeout, redirects never followed,
-  HTTPS peers verified against the system CA store).
+  no automatic resend of a `503` with `Retry-After`, HTTPS peers verified
+  against the system CA store).
 - **At least once, keyed by the alert id.** Every attempt of every channel
   carries `X-Internet-Of-Dogs-Delivery-Id: <alert id>` (also `Idempotency-Key` for
   webhooks, the Web Push `Topic`, and `data.alert_id` of a mobile push
@@ -2139,7 +2145,7 @@ with one Expo push token, for the sixth):
    the alert id). A `MessageRateExceeded` ticket is retried after the
    backoff, then `delivered`; a `DeviceNotRegistered` ticket is
    `dead_letter` after 1 attempt and deletes the token; a token deleted
-   while its delivery waits for a retry (`429`, `Retry-After: 2`) is dead
+   while its delivery waits for a retry (`503`, `Retry-After: 2`) is dead
    lettered without another message.
 7. The mobile token API: `400` for each kind of invalid registration,
    `201` on registration and re-registration (same id), trimming, listing,
@@ -2489,7 +2495,11 @@ cutover. The behaviour that keeps it a drop-in replacement:
 - **URLs and strings.** Webhook URLs, push endpoints, the VAPID `aud`, and
   the same-origin check use OTP's `uri_string` and grapheme-aware `string`
   functions, as the Gleam standard library did, so edge cases are judged the
-  same way. One OTP difference is undone in
+  same way. Request headers are the exception: `Authorization`, `Cookie`,
+  `X-Device-Token`, `Origin`, and `Host` can carry bytes that are not UTF-8,
+  on which those functions raise, so tokens, cookies, and the two sides of
+  the same-origin check are handled as bytes and such a header is simply a
+  bad credential (`401`) or another origin (`403`). One OTP difference is undone in
   [`lib/internet_of_dogs/domain/url.ex`](lib/internet_of_dogs/domain/url.ex): OTP 28.5
   rejects ports of more than five digits, which OTP 28.4 (the Gleam image)
   parsed (`https://h:000443/` is port 443).

@@ -8,7 +8,7 @@ defmodule InternetOfDogs.Domain.QueryParams do
   key repeats, the first pair wins (`list.key_find`).
   """
 
-  alias InternetOfDogs.Domain.{Time, Validation}
+  alias InternetOfDogs.Domain.{Decode, Time, Validation}
 
   @default_history_limit 500
   @max_history_limit 5000
@@ -45,23 +45,11 @@ defmodule InternetOfDogs.Domain.QueryParams do
   @spec default_history_limit() :: pos_integer()
   def default_history_limit, do: @default_history_limit
 
-  @spec max_history_limit() :: pos_integer()
-  def max_history_limit, do: @max_history_limit
-
   @spec default_alerts_limit() :: pos_integer()
   def default_alerts_limit, do: @default_alerts_limit
 
-  @spec max_alerts_limit() :: pos_integer()
-  def max_alerts_limit, do: @max_alerts_limit
-
   @spec default_community_limit() :: pos_integer()
   def default_community_limit, do: @default_community_limit
-
-  @spec max_community_limit() :: pos_integer()
-  def max_community_limit, do: @max_community_limit
-
-  @spec max_community_radius_m() :: float()
-  def max_community_radius_m, do: @max_community_radius_m
 
   @doc """
   The parameters of a raw (still percent-encoded) query string, as
@@ -70,9 +58,9 @@ defmodule InternetOfDogs.Domain.QueryParams do
   value. `+` decodes to a space. A malformed query string yields no
   parameters at all.
   """
-  @spec from_query_string(String.t()) :: params()
+  @spec from_query_string(binary()) :: params()
   def from_query_string(query_string) do
-    case :uri_string.dissect_query(query_string) do
+    case dissect_query(query_string) do
       {:error, _reason, _term} ->
         []
 
@@ -82,6 +70,15 @@ defmodule InternetOfDogs.Domain.QueryParams do
           pair -> pair
         end)
     end
+  end
+
+  # `uri_string` raises on a few inputs it should refuse (`&#`, for one), and
+  # a query string is whatever the client sent.
+  defp dissect_query(query_string) do
+    :uri_string.dissect_query(query_string)
+  rescue
+    _error in [FunctionClauseError, ArgumentError] ->
+      {:error, :invalid_query, query_string}
   end
 
   # History and alerts -----------------------------------------------------
@@ -173,7 +170,8 @@ defmodule InternetOfDogs.Domain.QueryParams do
 
   # A numeric parameter that is required because another member of `group`
   # is present. Integers and decimals are both accepted: `float.parse` first
-  # (which needs a decimal point), then `int.parse`.
+  # (which needs a decimal point), then `int.parse`. An integer beyond the
+  # float range is not a number here, like `1.0e999`.
   defp required_number(params, key, group) do
     case key_find(params, key) do
       :error ->
@@ -185,9 +183,11 @@ defmodule InternetOfDogs.Domain.QueryParams do
             {:ok, value}
 
           :error ->
-            case Validation.parse_int(raw) do
-              {:ok, value} -> {:ok, :erlang.float(value)}
-              :error -> {:error, key <> " must be a number"}
+            with {:ok, integer} <- Validation.parse_int(raw),
+                 {:ok, value} <- Decode.number(integer) do
+              {:ok, value}
+            else
+              _ -> {:error, key <> " must be a number"}
             end
         end
     end

@@ -48,8 +48,6 @@ defmodule InternetOfDogs.Domain.PushSubscription do
           user_agent: String.t() | nil
         }
 
-  def max_user_agent_length, do: @max_user_agent_length
-
   @doc """
   Decode `PushSubscription.toJSON()` plus an optional `user_agent`.
   `expirationTime` and any other field are ignored.

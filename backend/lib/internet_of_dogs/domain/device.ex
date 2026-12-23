@@ -11,6 +11,8 @@ defmodule InternetOfDogs.Domain.Device do
 
   alias InternetOfDogs.Domain.{Battery, Decode, DeviceConfig, Sharing, Time, Uuid, Validation}
 
+  # How long a lost report lasts unless the request says otherwise, and the
+  # longest a request may ask for, in hours.
   @default_lost_ttl_hours 24
   @max_lost_ttl_hours 168
   @lost_request_fields ["ttl_hours"]
@@ -181,18 +183,6 @@ defmodule InternetOfDogs.Domain.Device do
 
   # Lost reports -----------------------------------------------------------
 
-  @doc "How long a lost report lasts unless the request says otherwise."
-  @spec default_lost_ttl_hours() :: pos_integer()
-  def default_lost_ttl_hours, do: @default_lost_ttl_hours
-
-  @doc "The longest lost report a request may ask for, in hours."
-  @spec max_lost_ttl_hours() :: pos_integer()
-  def max_lost_ttl_hours, do: @max_lost_ttl_hours
-
-  @doc "The fields `POST /api/v1/devices/:id/lost` accepts."
-  @spec lost_request_fields() :: [String.t()]
-  def lost_request_fields, do: @lost_request_fields
-
   @doc "An empty body means \"use the defaults\"."
   @spec empty_lost_request() :: lost_request()
   def empty_lost_request, do: %{fields: [], ttl_hours: nil}
@@ -210,8 +200,8 @@ defmodule InternetOfDogs.Domain.Device do
   end
 
   @doc """
-  The validated report duration in hours: `default_lost_ttl_hours/0` unless
-  the request sets 1 to `max_lost_ttl_hours/0`. Unknown keys are rejected.
+  The validated report duration in hours: #{@default_lost_ttl_hours} unless
+  the request sets 1 to #{@max_lost_ttl_hours}. Unknown keys are rejected.
   """
   @spec validate_lost_request(lost_request()) :: {:ok, pos_integer()} | {:error, String.t()}
   def validate_lost_request(%{fields: fields, ttl_hours: ttl_hours}) do

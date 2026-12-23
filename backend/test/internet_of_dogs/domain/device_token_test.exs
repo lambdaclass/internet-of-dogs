@@ -90,4 +90,15 @@ defmodule InternetOfDogs.Domain.DeviceTokenTest do
     assert DeviceToken.from_headers([{"authorization", "Bearer"}]) == nil
     assert DeviceToken.from_headers([{"authorization", "Token ptk_abc"}]) == nil
   end
+
+  test "from_headers never raises on bytes that are not UTF-8" do
+    # Header values are raw bytes that anyone can send. Such a token is a
+    # token like any other: it just never matches a stored digest.
+    for junk <- [<<0xFF>>, <<0xE2>>, <<0xCC, 0x81, 0xFF>>, <<0xF0, 0x9F>>] do
+      assert DeviceToken.from_headers([{"authorization", junk}]) == nil
+      assert DeviceToken.from_headers([{"authorization", "Bearer " <> junk}]) == junk
+      assert DeviceToken.from_headers([{"x-device-token", " " <> junk <> " "}]) == junk
+      assert DeviceToken.authorize(DeviceToken.hash("ptk_abc"), junk) == :invalid_token
+    end
+  end
 end

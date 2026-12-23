@@ -38,6 +38,9 @@ defmodule InternetOfDogs.Domain.UuidTest do
     assert Uuid.parse(" 0f8fad5b-d9cb-469f-a165-70867728950e") == :error
     # Braced / URN forms are not accepted.
     assert Uuid.parse("{0f8fad5b-d9cb-469f-a165-70867728950e}") == :error
+    # Bytes that are not UTF-8, as a path segment can carry them.
+    assert Uuid.parse(<<0xFF>>) == :error
+    assert Uuid.parse("0f8fad5b-d9cb-469f-a165-70867728950" <> <<0xE2>>) == :error
   end
 
   test "json round trip" do

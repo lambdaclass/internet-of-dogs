@@ -121,7 +121,8 @@ defmodule InternetOfDogsWeb.Auth do
 
   def same_origin?(origin, host) do
     case origin_authority(origin) do
-      {:ok, authority} -> :string.lowercase(authority) == :string.lowercase(host)
+      # Host names compare without ASCII case; both headers are raw bytes.
+      {:ok, authority} -> String.downcase(authority, :ascii) == String.downcase(host, :ascii)
       :error -> false
     end
   end

@@ -308,6 +308,20 @@ defmodule InternetOfDogs.OAuth.ClientTest do
     refute_receive {:request, _}, 200
   end
 
+  test "a 503 with Retry-After from a provider is returned, never resent" do
+    base =
+      serve([
+        response("503 Service Unavailable", [{"Retry-After", "0"}], "busy"),
+        response("200 OK", [], ~s({"keys":[]}))
+      ])
+
+    assert {:ok, response} = Http.get(base <> "/jwks", "application/json")
+    assert response.status == 503
+    assert Http.header(response, "retry-after") == "0"
+    assert_receive {:request, %{line: "GET /jwks HTTP/1.1"}}
+    refute_receive {:request, _}, 300
+  end
+
   test "JWK Sets are fetched with their Cache-Control max-age" do
     keys = ~s({"keys":[{"kid":"a","kty":"RSA"},"junk"]})
 

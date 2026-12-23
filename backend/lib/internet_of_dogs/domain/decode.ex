@@ -6,10 +6,14 @@ defmodule InternetOfDogs.Domain.Decode do
 
   An error is `{expected, found, path}`: `expected` and `found` are Gleam type
   names (`"Float"`, `"Int"`, `"String"`, `"Bool"`, `"Nil"`, `"List"`,
-  `"Dict"`), `found` is `"Nothing"` for a missing field, and `path` lists the
-  object keys and array indexes leading to the value (`["points", "0",
-  "latitude"]`).
+  `"Dict"`), `found` is `"Nothing"` for a missing field and `"OutOfRange"`
+  for an integer too large to be a float, and `path` lists the object keys
+  and array indexes leading to the value (`["points", "0", "latitude"]`).
   """
+
+  # The largest magnitude `:erlang.float/1` is given: it raises on an integer
+  # beyond the float range, and JSON integers have no size limit.
+  @max_float_integer trunc(1.7976931348623157e308)
 
   @type error :: {String.t(), String.t(), [String.t()]}
   @type result(value) :: {:ok, value} | {:error, error()}
@@ -118,11 +122,16 @@ defmodule InternetOfDogs.Domain.Decode do
   @doc """
   A JSON number as a float, accepting integer (`150`) and decimal (`150.0`)
   notation (`validation.number_decoder` in Gleam). JSON cannot express NaN or
-  infinities, so the result is always finite.
+  infinities, and an integer beyond the float range is an error
+  (`"OutOfRange"`), so the result is always finite.
   """
   @spec number(term()) :: result(float())
   def number(value) when is_float(value), do: {:ok, value}
-  def number(value) when is_integer(value), do: {:ok, :erlang.float(value)}
+
+  def number(value) when is_integer(value) and abs(value) <= @max_float_integer,
+    do: {:ok, :erlang.float(value)}
+
+  def number(value) when is_integer(value), do: {:error, {"Float", "OutOfRange", []}}
   def number(value), do: {:error, {"Float", classify(value), []}}
 
   @doc "The sorted keys of a JSON object."
@@ -140,7 +149,8 @@ defmodule InternetOfDogs.Domain.Decode do
 
   - `Request body must be a JSON object` when the body itself has the wrong type;
   - `Missing required field: points.0.latitude`;
-  - `Invalid field latitude: expected number, got string`.
+  - `Invalid field latitude: expected number, got string`;
+  - `Invalid field latitude: expected number, got a number out of range`.
   """
   @spec describe(error()) :: String.t()
   def describe({_expected, _found, []}), do: "Request body must be a JSON object"
@@ -161,5 +171,6 @@ defmodule InternetOfDogs.Domain.Decode do
   defp describe_type("Nil"), do: "null"
   defp describe_type("List"), do: "array"
   defp describe_type("Dict"), do: "object"
+  defp describe_type("OutOfRange"), do: "a number out of range"
   defp describe_type(other), do: other
 end

@@ -101,9 +101,8 @@ defmodule InternetOfDogsWeb.JsonBody do
   @spec max_body_bytes() :: pos_integer()
   def max_body_bytes, do: @max_body_bytes
 
-  @doc false
   @spec content_type_ok?(String.t()) :: boolean()
-  def content_type_ok?(content_type) do
+  defp content_type_ok?(content_type) do
     case String.split(content_type, ";", parts: 2) do
       [@expected_content_type, _params] -> true
       [@expected_content_type] -> true

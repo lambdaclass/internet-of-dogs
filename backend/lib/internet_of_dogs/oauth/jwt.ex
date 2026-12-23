@@ -272,14 +272,12 @@ defmodule InternetOfDogs.OAuth.Jwt do
 
   def normalize_email(_email), do: nil
 
-  @doc """
-  Whether an id_token asserts a verified email: JSON `true`, or the string
-  `"true"` (Apple sends the claim as a string). Anything else is `false`.
-  """
+  # Whether an id_token asserts a verified email: JSON `true`, or the string
+  # `"true"` (Apple sends the claim as a string). Anything else is `false`.
   @spec email_verified?(term()) :: boolean()
-  def email_verified?(true), do: true
-  def email_verified?("true"), do: true
-  def email_verified?(_value), do: false
+  defp email_verified?(true), do: true
+  defp email_verified?("true"), do: true
+  defp email_verified?(_value), do: false
 
   defp normalize_name(name) when is_binary(name) do
     case Validation.trim(name) do

@@ -1,7 +1,6 @@
 defmodule InternetOfDogs.DB.Geofence do
   @moduledoc """
-  Safe zone evaluation and per-zone state. SQL identical to the original
-  Gleam backend's.
+  Safe zone evaluation and per-zone state.
   """
 
   alias InternetOfDogs.DB

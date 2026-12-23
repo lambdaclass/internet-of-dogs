@@ -1,11 +1,10 @@
 defmodule InternetOfDogs.Domain.QueryParams do
   @moduledoc """
-  Parsing and validation of URL query parameters for read endpoints, ported
-  from the original Gleam backend, plus `from_query_string/1`, which decodes
-  a raw query string the way `wisp.get_query` does.
+  Parsing and validation of URL query parameters for read endpoints, plus
+  `from_query_string/1`, which decodes a raw query string.
 
   Parameters are a list of `{key, value}` pairs in query string order; when a
-  key repeats, the first pair wins (`list.key_find`).
+  key repeats, the first pair wins.
   """
 
   alias InternetOfDogs.Domain.{Decode, Time, Validation}
@@ -25,7 +24,7 @@ defmodule InternetOfDogs.Domain.QueryParams do
 
   @typedoc """
   A spatial filter for `GET /api/v1/community/pets`, applied to the published
-  positions (Gleam `community.Area`).
+  positions.
   """
   @type area ::
           :anywhere
@@ -52,8 +51,7 @@ defmodule InternetOfDogs.Domain.QueryParams do
   def default_community_limit, do: @default_community_limit
 
   @doc """
-  The parameters of a raw (still percent-encoded) query string, as
-  `wisp.get_query` returns them: gleam_stdlib's `uri.parse_query`, which is
+  The parameters of a raw (still percent-encoded) query string:
   `uri_string:dissect_query/1` with a key without `=` mapped to an empty
   value. `+` decodes to a space. A malformed query string yields no
   parameters at all.
@@ -169,9 +167,9 @@ defmodule InternetOfDogs.Domain.QueryParams do
   end
 
   # A numeric parameter that is required because another member of `group`
-  # is present. Integers and decimals are both accepted: `float.parse` first
-  # (which needs a decimal point), then `int.parse`. An integer beyond the
-  # float range is not a number here, like `1.0e999`.
+  # is present. Integers and decimals are both accepted: `parse_float/1`
+  # first (which needs a decimal point), then `Validation.parse_int/1`. An
+  # integer beyond the float range is not a number here, like `1.0e999`.
   defp required_number(params, key, group) do
     case key_find(params, key) do
       :error ->
@@ -193,7 +191,7 @@ defmodule InternetOfDogs.Domain.QueryParams do
     end
   end
 
-  # `gleam/float.parse`: `binary_to_float/1`.
+  # Parse a float with `binary_to_float/1`.
   defp parse_float(raw) do
     {:ok, :erlang.binary_to_float(raw)}
   rescue
@@ -229,7 +227,7 @@ defmodule InternetOfDogs.Domain.QueryParams do
     end
   end
 
-  # `list.key_find`: the value of the first pair with `key`.
+  # The value of the first pair with `key`.
   defp key_find(params, key) do
     case List.keyfind(params, key, 0) do
       {_key, value} -> {:ok, value}

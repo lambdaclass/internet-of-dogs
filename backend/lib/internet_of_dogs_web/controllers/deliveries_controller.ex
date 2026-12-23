@@ -1,7 +1,7 @@
 defmodule InternetOfDogsWeb.DeliveriesController do
   @moduledoc """
   The caller's alert deliveries (Web Push and webhooks), for checking what
-  reached where. Ported from the original Gleam backend.
+  reached where.
   """
 
   use Phoenix.Controller, formats: [:json]

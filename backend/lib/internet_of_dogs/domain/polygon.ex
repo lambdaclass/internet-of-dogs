@@ -1,7 +1,7 @@
 defmodule InternetOfDogs.Domain.Polygon do
   @moduledoc """
   Polygon safe zone rings: validation, antimeridian handling, WKT, and a
-  planar point-in-polygon test. Ported from the original Gleam backend.
+  planar point-in-polygon test.
 
   A ring is a list of vertices whose last entry repeats the first one. It is
   validated in planar longitude/latitude coordinates. A ring crosses the
@@ -12,10 +12,10 @@ defmodule InternetOfDogs.Domain.Polygon do
   `ST_ShiftLongitude` applies).
 
   Floats are only ever compared with `<`, `>`, `<=` and `>=`, never with
-  `==`/`===`: like Gleam's `==` on OTP 27+, `===` distinguishes `0.0` from
-  `-0.0`, and an orientation test can yield either. `float.min`/`float.max`
-  are reproduced exactly (`fmin/2`, `fmax/2`) rather than with
-  `Kernel.min/2`/`max/2`, which return the other zero on a tie.
+  `==`/`===`: on OTP 27+ `===` distinguishes `0.0` from `-0.0`, and an
+  orientation test can yield either. The smaller and the larger of two
+  floats (`fmin/2`, `fmax/2`) are the second argument on a tie, where
+  `Kernel.min/2`/`max/2` return the first, which can be the other zero.
   """
 
   alias InternetOfDogs.Domain.{Decode, Validation}
@@ -175,7 +175,7 @@ defmodule InternetOfDogs.Domain.Polygon do
   def normalize_longitude(lng) when lng < -180.0, do: lng + 360.0
   def normalize_longitude(lng), do: lng
 
-  @doc "Decode a `{\"lat\", \"lng\"}` object (`vertex_decoder` in Gleam)."
+  @doc "Decode a `{\"lat\", \"lng\"}` object."
   @spec decode_vertex(term()) :: Decode.result(vertex())
   def decode_vertex(json) do
     with {:ok, lat} <- Decode.field(json, "lat", &Decode.number/1),
@@ -406,19 +406,19 @@ defmodule InternetOfDogs.Domain.Polygon do
       else: false
   end
 
-  # `a <=. b && a >=. b`: `0.0` and `-0.0` are the same.
+  # Equality without `===`: `0.0` and `-0.0` are the same.
   defp same?(a, b), do: a <= b and a >= b
 
   defp same_point?({ax, ay}, {bx, by}), do: same?(ax, bx) and same?(ay, by)
 
-  # Gleam's `float.min`/`float.max`: the second argument on a tie.
+  # The smaller and the larger of two floats: the second argument on a tie.
   defp fmin(a, b), do: if(a < b, do: a, else: b)
   defp fmax(a, b), do: if(a > b, do: a, else: b)
 
-  # Gleam's `list.window_by_2`: every pair of consecutive elements.
+  # Every pair of consecutive elements.
   defp window_by_2(list), do: Enum.zip(list, Enum.drop(list, 1))
 
-  # Gleam's `list.try_each`: the first error, or `:ok`.
+  # Calls `fun` on each item until one fails: the first error, or `:ok`.
   defp try_each(list, fun) do
     Enum.reduce_while(list, :ok, fn item, :ok ->
       case fun.(item) do

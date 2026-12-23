@@ -1,8 +1,7 @@
 defmodule InternetOfDogs.DB.Deliveries do
   @moduledoc """
-  The `alert_deliveries` outbox (see `InternetOfDogs.Domain.Delivery`). SQL
-  identical to the original Gleam backend's, plus the `mobile_push` channel
-  (`mobile_push_tokens` targets).
+  The `alert_deliveries` outbox (see `InternetOfDogs.Domain.Delivery`). The
+  targets of the `mobile_push` channel are `mobile_push_tokens` rows.
 
   `enqueue_for_alert/3` runs inside the telemetry transaction that stores
   the alert. The delivery worker then repeatedly `claim_due/2`s a batch and

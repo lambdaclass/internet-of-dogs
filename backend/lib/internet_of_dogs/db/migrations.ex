@@ -1,9 +1,9 @@
 defmodule InternetOfDogs.DB.Migrations do
   @moduledoc """
   Versioned SQL migrations from `priv/migrations/`, applied automatically at
-  startup. Ported from the original Gleam backend with identical semantics
-  (table, lock key, ordering, checksums and log lines), so databases it
-  migrated start up unchanged.
+  startup. The tracking table, the lock key, the ordering and the checksums
+  must not change: existing databases record their applied migrations this
+  way, and have to start up unchanged.
 
   Migrations are plain SQL files named `NNN_description.sql`: a unique
   three-digit number, an underscore and a description made of lowercase ASCII
@@ -29,7 +29,7 @@ defmodule InternetOfDogs.DB.Migrations do
   alias InternetOfDogs.Domain.Validation
 
   # Key of the advisory lock that serialises migration runs. Its bytes spell
-  # `pet_migr` in ASCII, the key the original Gleam backend used.
+  # `pet_migr` in ASCII.
   @lock_key 0x7065745F6D696772
 
   @transaction_control ["ABORT", "BEGIN", "COMMIT", "END", "ROLLBACK", "START"]
@@ -109,8 +109,7 @@ defmodule InternetOfDogs.DB.Migrations do
   end
 
   # Waits for the migration lock; PostgreSQL releases it when the transaction
-  # ends. pg_advisory_xact_lock returns `void`, so it is called in FROM, as in
-  # the original Gleam backend.
+  # ends. pg_advisory_xact_lock returns `void`, so it is called in FROM.
   defp lock(repo) do
     with {:ok, _} <- query(repo, "SELECT 1 FROM pg_advisory_xact_lock($1)", [@lock_key]),
          do: :ok

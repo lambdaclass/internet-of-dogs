@@ -3,7 +3,7 @@ defmodule InternetOfDogsWeb.WebhooksController do
   Webhook endpoints, scoped to the caller: another owner's webhook answers
   `404`, exactly like one that does not exist. The signing secret appears
   only in the responses that create a webhook or rotate its secret, which
-  are `cache-control: no-store`. Ported from the original Gleam backend.
+  are `cache-control: no-store`.
   """
 
   use Phoenix.Controller, formats: [:json]

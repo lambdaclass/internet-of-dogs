@@ -3,7 +3,6 @@ defmodule InternetOfDogsWeb.TelemetryController do
   Collar uploads, `POST /api/v1/telemetry` and `POST /api/v1/telemetry/batch`
   (sections 3.1 and 3.2 of `protocol/README.md`), and the owner's reads of
   them, `GET /api/v1/devices/:id/latest` and `GET /api/v1/devices/:id/history`.
-  Ported from the original Gleam backend.
   """
 
   use Phoenix.Controller, formats: [:json]

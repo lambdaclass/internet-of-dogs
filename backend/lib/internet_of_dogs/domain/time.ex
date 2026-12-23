@@ -2,14 +2,10 @@ defmodule InternetOfDogs.Domain.Time do
   @moduledoc """
   Timestamps, RFC 3339 parsing and UTC formatting.
 
-  A timestamp is an integer number of nanoseconds since the Unix epoch, the
-  resolution of `gleam/time/timestamp` in the original Gleam backend. Values
-  read from PostgreSQL (`timestamptz`, microsecond resolution) are converted at the
-  database boundary with `from_datetime/1` and `to_datetime/1`.
-
-  `parse_rfc3339/1` accepts exactly what `timestamp.parse_rfc3339` (gleam_time
-  1.12) accepts, and `to_rfc3339/1` renders exactly what
-  `timestamp.to_rfc3339(_, calendar.utc_offset)` renders.
+  A timestamp is an integer number of nanoseconds since the Unix epoch.
+  Values read from PostgreSQL (`timestamptz`, microsecond resolution) are
+  converted at the database boundary with `from_datetime/1` and
+  `to_datetime/1`.
   """
 
   @type t :: integer()
@@ -19,8 +15,8 @@ defmodule InternetOfDogs.Domain.Time do
   @unix_epoch_gregorian_seconds 62_167_219_200
 
   @doc """
-  The current system time: Erlang system time (`erlang:system_time/1`), the
-  clock `timestamp.system_time()` reads, rather than the raw OS clock.
+  The current system time: Erlang system time (`erlang:system_time/1`)
+  rather than the raw OS clock.
   """
   @spec now() :: t()
   def now, do: System.system_time(:nanosecond)
@@ -40,8 +36,8 @@ defmodule InternetOfDogs.Domain.Time do
   def truncate_to_microseconds(timestamp), do: Integer.floor_div(timestamp, 1000) * 1000
 
   @doc """
-  The `DateTime` sent to PostgreSQL for a timestamp, truncated to microseconds
-  like the Gleam driver (`pog.timestamp`).
+  The `DateTime` sent to PostgreSQL for a timestamp, truncated to
+  microseconds (the resolution of `timestamptz`).
   """
   @spec to_datetime(t()) :: DateTime.t()
   def to_datetime(timestamp),

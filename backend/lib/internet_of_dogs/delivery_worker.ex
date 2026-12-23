@@ -1,8 +1,7 @@
 defmodule InternetOfDogs.DeliveryWorker do
   @moduledoc """
   The supervised process that sends alert deliveries (Web Push, webhooks and
-  native mobile push through Expo) from the `alert_deliveries` outbox, ported
-  from the original Gleam backend's delivery actor.
+  native mobile push through Expo) from the `alert_deliveries` outbox.
 
   It runs a batch right after it starts (deliveries left pending by a
   restart go out without waiting for a new alert), whenever a telemetry
@@ -511,7 +510,7 @@ defmodule InternetOfDogs.DeliveryWorker do
     end
   end
 
-  # `string.slice(message, 0, length)`: grapheme clusters, via `string:slice/3`.
+  # The first `length` grapheme clusters, with `string:slice/3`.
   defp slice(string, length) do
     case :string.slice(string, 0, length) do
       binary when is_binary(binary) -> binary

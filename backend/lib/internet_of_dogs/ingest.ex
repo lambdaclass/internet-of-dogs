@@ -1,7 +1,6 @@
 defmodule InternetOfDogs.Ingest do
   @moduledoc """
-  Telemetry ingestion pipeline, shared by single and batch uploads (ported
-  from the original Gleam backend).
+  Telemetry ingestion pipeline, shared by single and batch uploads.
 
   Everything an upload does happens in one transaction: lock the device row,
   check the collar token, then for each point (in the given order) store it,

@@ -1,9 +1,10 @@
 defmodule InternetOfDogs.Repo do
   @moduledoc """
   The PostgreSQL connection pool (Ecto + Postgrex). There are no Ecto schemas
-  or Ecto migrations: queries are explicit, parameterised SQL shared with the
-  Gleam backend, and the schema is managed by `InternetOfDogs.DB.Migrations`.
-  Connection settings come from `InternetOfDogs.Config` at startup.
+  or Ecto migrations: queries are explicit, parameterised SQL (the
+  `InternetOfDogs.DB.*` modules), and the schema is managed by
+  `InternetOfDogs.DB.Migrations`. Connection settings come from
+  `InternetOfDogs.Config` at startup.
   """
 
   use Ecto.Repo, otp_app: :internet_of_dogs, adapter: Ecto.Adapters.Postgres

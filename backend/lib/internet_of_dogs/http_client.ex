@@ -2,8 +2,7 @@ defmodule InternetOfDogs.HttpClient do
   @moduledoc """
   Outgoing HTTP POST requests through OTP's built-in `:httpc` (inets) and
   `:ssl`, used by the alert delivery worker to send webhooks and Web Push
-  messages. No third-party HTTP client or NIF is involved. Ported from the
-  original Gleam backend's HTTP client and its Erlang FFI.
+  messages. No third-party HTTP client or NIF is involved.
 
   - Requests use their own `httpc` profile, `:internet_of_dogs_delivery`, so its
     connection pool and options belong to this application alone, with
@@ -27,7 +26,7 @@ defmodule InternetOfDogs.HttpClient do
   receiver without sockets.
   """
 
-  # `send/2` is this module's own function (the Gleam `http_client.send`).
+  # `send/2` is this module's own function, not `Kernel.send/2`.
   import Kernel, except: [send: 2]
 
   @profile :internet_of_dogs_delivery
@@ -145,8 +144,8 @@ defmodule InternetOfDogs.HttpClient do
     end
   end
 
-  # Header names and values go to httpc as byte lists, like the Gleam FFI's
-  # `binary_to_list/1`.
+  # Header names and values go to httpc as byte lists (`binary_to_list/1`),
+  # not as lists of code points.
   defp to_charlist_bytes(binary), do: :erlang.binary_to_list(binary)
 
   defp normalise_header({name, value}) do

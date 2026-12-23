@@ -1,6 +1,6 @@
 defmodule InternetOfDogs.Domain.SessionToken do
   @moduledoc """
-  Owner session tokens, ported from the original Gleam backend.
+  Owner session tokens.
 
   Every sign-in (Google and Apple, the `DEMO_MODE` demo login and the
   `DEV_AUTH_ENABLED` development session) generates a random token, returns

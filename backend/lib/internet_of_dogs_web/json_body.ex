@@ -1,12 +1,11 @@
 defmodule InternetOfDogsWeb.JsonBody do
   @moduledoc """
-  Reads and decodes a JSON request body exactly like the original Gleam
-  backend's `web.require_json`:
+  Reads and decodes a JSON request body, checking in this order:
 
   1. `Content-Type` must be `application/json`, optionally followed by
-     `;` and parameters (compared exactly, as wisp does), else `415` with
+     `;` and parameters (compared exactly), else `415` with
      `accept: application/json`;
-  2. the body must fit in 8,000,000 bytes (wisp's default), else `413`;
+  2. the body must fit in 8,000,000 bytes, else `413`;
   3. it must be valid JSON, else `400` `Request body must be valid JSON`;
   4. it must decode with the given decoder, else `400` with the decoder's
      first problem (`InternetOfDogs.Domain.Decode.describe/1`).
@@ -25,8 +24,7 @@ defmodule InternetOfDogsWeb.JsonBody do
   `{:ok, conn, value}` with the decoded body, or `{:halt, conn}` with the
   error response already sent.
 
-  `:max_body_bytes` overrides the 8,000,000-byte limit (tests only, like
-  `wisp.set_max_body_size`).
+  `:max_body_bytes` overrides the 8,000,000-byte limit (tests only).
   """
   @spec read(Plug.Conn.t(), (term() -> Decode.result(value)), keyword()) ::
           {:ok, Plug.Conn.t(), value} | {:halt, Plug.Conn.t()}
@@ -71,10 +69,10 @@ defmodule InternetOfDogsWeb.JsonBody do
     do: Responses.bad_request(conn, Decode.describe(decode_error))
 
   @doc """
-  Like `read/3`, for endpoints whose body is optional (`web.optional_json`):
-  the body is read first (`413` when too large); an empty body, with any or
-  no content type, continues with `empty`; a non-empty body must then pass
-  the `Content-Type` (`415`), JSON (`400`) and decoder (`400`) checks.
+  Like `read/3`, for endpoints whose body is optional: the body is read
+  first (`413` when too large); an empty body, with any or no content type,
+  continues with `empty`; a non-empty body must then pass the `Content-Type`
+  (`415`), JSON (`400`) and decoder (`400`) checks.
   """
   @spec read_optional(Plug.Conn.t(), (term() -> Decode.result(value)), value, keyword()) ::
           {:ok, Plug.Conn.t(), value} | {:halt, Plug.Conn.t()}
@@ -97,7 +95,7 @@ defmodule InternetOfDogsWeb.JsonBody do
     end
   end
 
-  @doc "Largest request body accepted, in bytes (wisp's default)."
+  @doc "Largest request body accepted, in bytes."
   @spec max_body_bytes() :: pos_integer()
   def max_body_bytes, do: @max_body_bytes
 
@@ -126,7 +124,7 @@ defmodule InternetOfDogsWeb.JsonBody do
     case read_body(conn, length: max_body_bytes, read_length: read_length) do
       {:ok, body, conn} -> {:ok, body, conn}
       {:more, _partial, conn} -> {:too_large, conn}
-      # wisp reports a failed read like an oversized body.
+      # A failed read is reported like an oversized body.
       {:error, _reason} -> {:too_large, conn}
     end
   end

@@ -1,8 +1,7 @@
 defmodule InternetOfDogs.Domain.Delivery do
   @moduledoc """
   Alert deliveries: the transactional outbox behind Web Push, webhooks and
-  native mobile push (Expo). Ported from the original Gleam backend; mobile
-  push is new.
+  native mobile push (Expo).
 
   When telemetry ingestion stores an alert, the same transaction inserts one
   `pending` delivery per push subscription, per active webhook and per mobile

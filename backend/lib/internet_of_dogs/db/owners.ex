@@ -1,7 +1,6 @@
 defmodule InternetOfDogs.DB.Owners do
   @moduledoc """
-  Owner accounts and their sessions. SQL identical to the original Gleam
-  backend's.
+  Owner accounts and their sessions.
 
   Sessions are stored by the SHA-256 digest of their token
   (`owner_sessions.token_hash`), never by the token itself.

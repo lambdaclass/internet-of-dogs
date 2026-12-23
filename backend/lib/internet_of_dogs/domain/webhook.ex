@@ -1,7 +1,7 @@
 defmodule InternetOfDogs.Domain.Webhook do
   @moduledoc """
   Owner webhooks: HTTPS endpoints that receive every alert as a signed JSON
-  POST. Ported from the original Gleam backend.
+  POST.
 
   Each webhook has its own secret (`whsec_` + 64 hex digits), returned only
   when the webhook is created and when it is rotated. Every delivery carries
@@ -15,9 +15,8 @@ defmodule InternetOfDogs.Domain.Webhook do
   reject stale timestamps, and use the delivery id to process each alert
   once: deliveries are retried, so the same alert may arrive more than once.
 
-  String length, slicing, lowercasing and searching use the same Erlang
-  `string` functions as the Gleam standard library (grapheme clusters), so
-  every URL is accepted or rejected with the same message.
+  String length, slicing, lowercasing and searching use Erlang's `string`
+  functions, which work on grapheme clusters.
   """
 
   alias InternetOfDogs.Domain.{Alert, Decode, Time, Url, Uuid, Validation}
@@ -236,7 +235,7 @@ defmodule InternetOfDogs.Domain.Webhook do
   defp signature_bytes(secret, timestamp_s, body),
     do: :crypto.mac(:hmac, :sha256, secret, Integer.to_string(timestamp_s) <> "." <> body)
 
-  # `bit_array.base16_decode`: `binary:decode_hex/1`, either case.
+  # Decode hex with `binary:decode_hex/1`, either case.
   defp decode_hex(hex) do
     {:ok, :binary.decode_hex(hex)}
   rescue
@@ -298,11 +297,11 @@ defmodule InternetOfDogs.Domain.Webhook do
     ]
   end
 
-  # Erlang string helpers, as gleam_stdlib calls them ------------------------------
+  # Erlang string helpers --------------------------------------------------------
 
   defp to_hex(bytes), do: Base.encode16(bytes, case: :lower)
 
-  # `string.slice`: grapheme clusters, via `string:slice/3`.
+  # A slice counted in grapheme clusters, with `string:slice/3`.
   defp slice(string, start, length) do
     case :string.slice(string, start, length) do
       binary when is_binary(binary) -> binary
@@ -310,10 +309,10 @@ defmodule InternetOfDogs.Domain.Webhook do
     end
   end
 
-  # `string.contains`: `string:find/2`.
+  # Whether `pattern` occurs in `string`, with `string:find/2`.
   defp contains?(string, pattern), do: :string.find(string, pattern) != :nomatch
 
-  # `string.to_graphemes`: `string:next_grapheme/1` until the string is empty.
+  # The grapheme clusters: `string:next_grapheme/1` until the string is empty.
   defp graphemes(string) do
     case :string.next_grapheme(string) do
       [grapheme | rest] ->

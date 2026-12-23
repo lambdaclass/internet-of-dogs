@@ -305,7 +305,7 @@ defmodule InternetOfDogsWeb.OAuthController do
     end
   end
 
-  # The first value of each parameter (as `wisp.get_query` reads them).
+  # The first value of each parameter.
   defp first_values(pairs) do
     Enum.reduce(Enum.reverse(pairs), %{}, fn {key, value}, acc -> Map.put(acc, key, value) end)
   end

@@ -1,7 +1,6 @@
 defmodule InternetOfDogs.DB.SafeZones do
   @moduledoc """
-  Safe zone rows: circles and polygons. SQL identical to the original Gleam
-  backend's.
+  Safe zone rows: circles and polygons.
 
   PostGIS points are built as `ST_MakePoint(longitude, latitude)`. A
   polygon's vertices are read back as two `float8[]` (latitudes, then

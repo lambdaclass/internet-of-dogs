@@ -11,8 +11,6 @@ defmodule InternetOfDogs.Domain.Vapid do
   `Authorization: vapid t=<jwt>, k=<public key>`. The browser received the
   same public key (`applicationServerKey`) when it subscribed, so the push
   service only accepts messages from this server for that subscription.
-
-  Ported from the original Gleam backend.
   """
 
   alias InternetOfDogs.Domain.{P256, Url, Validation}
@@ -259,7 +257,7 @@ defmodule InternetOfDogs.Domain.Vapid do
 
   defp segment(value), do: value |> Jason.encode!() |> base64url_encode()
 
-  # base64url, then UTF-8 text (`bit_array.to_string`).
+  # base64url, then UTF-8 text.
   defp decode_segment(raw, name) do
     case base64url_decode(raw) do
       {:ok, text} ->

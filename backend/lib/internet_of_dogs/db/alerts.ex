@@ -1,6 +1,6 @@
 defmodule InternetOfDogs.DB.Alerts do
   @moduledoc """
-  Alert rows. SQL identical to the original Gleam backend's.
+  Alert rows: storing, listing and acknowledging them.
   """
 
   alias InternetOfDogs.DB

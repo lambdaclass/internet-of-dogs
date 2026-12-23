@@ -3,10 +3,10 @@ defmodule InternetOfDogs.Domain.SafeZone do
   Geofences ("safe zones") attached to a device: circles (a center and a
   radius) and polygons (a closed ring of vertices, see
   `InternetOfDogs.Domain.Polygon`). The shape of a zone is fixed when it is
-  created. Ported from the original Gleam backend.
+  created.
 
-  `Option` fields are `nil` when absent. Geometries are compared with
-  `===`/`!==` (Gleam's `==`), so `0.0` and `-0.0` differ.
+  Optional fields are `nil` when absent. Geometries are compared with
+  `===`/`!==`, so `0.0` and `-0.0` differ.
   """
 
   alias InternetOfDogs.Domain.{Decode, Polygon, Time, Validation}
@@ -103,7 +103,7 @@ defmodule InternetOfDogs.Domain.SafeZone do
   def shape({:circle, _center_lat, _center_lng, _radius_m}), do: :circle
   def shape({:polygon, _vertices}), do: :polygon
 
-  @doc "Decode a creation request body (`request_decoder` in Gleam)."
+  @doc "Decode a creation request body."
   @spec decode_request(term()) :: Decode.result(request())
   def decode_request(json) do
     with {:ok, name} <- Decode.field(json, "name", &Decode.string/1),
@@ -192,7 +192,7 @@ defmodule InternetOfDogs.Domain.SafeZone do
 
   # Partial updates --------------------------------------------------------
 
-  @doc "Decode a `PATCH` body (`patch_decoder` in Gleam)."
+  @doc "Decode a `PATCH` body."
   @spec decode_patch(term()) :: Decode.result(patch_request())
   def decode_patch(json) do
     with {:ok, fields} <- Decode.object_keys(json),
@@ -319,7 +319,7 @@ defmodule InternetOfDogs.Domain.SafeZone do
   defp patch_geometry({:polygon, _vertices}, _patch),
     do: {:error, "center_lat, center_lng and radius_m can only be changed on a circle safe zone"}
 
-  # `option.unwrap`: only `nil` falls back, so a patch can set `false`.
+  # Only `nil` falls back to the default, so a patch can set `false`.
   defp unwrap(nil, default), do: default
   defp unwrap(value, _default), do: value
 

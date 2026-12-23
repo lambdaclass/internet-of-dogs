@@ -2,8 +2,7 @@ defmodule InternetOfDogs.Domain.Sharing do
   @moduledoc """
   Community map sharing settings of a device (`devices.map_visibility` and
   `devices.approximate_location`), edited with
-  `PATCH /api/v1/devices/:id/sharing`. Ported from the original Gleam
-  backend.
+  `PATCH /api/v1/devices/:id/sharing`.
   """
 
   alias InternetOfDogs.Domain.{Decode, Validation}

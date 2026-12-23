@@ -1,7 +1,7 @@
 defmodule InternetOfDogs.Domain.WebPush do
   @moduledoc """
   Web Push message encryption (RFC 8291) with the `aes128gcm` content coding
-  (RFC 8188), ported from the original Gleam backend.
+  (RFC 8188).
 
   Every message gets a fresh application server key pair and a random
   16-byte salt. The shared secret is the ECDH of that key with the

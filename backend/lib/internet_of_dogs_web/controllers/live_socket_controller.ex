@@ -8,8 +8,8 @@ defmodule InternetOfDogsWeb.LiveSocketController do
   - `GET /api/v1/devices/:id/ws`: only events about that device of the
     owner.
 
-  The router sends every method here; the checks run in the order of the
-  original Gleam backend, each answering with the API's JSON error:
+  The router sends every method here; the checks run in this order, each
+  answering with the API's JSON error:
 
   1. the method must be `GET` (`405`, `allow: GET`; HEAD included, it is
      checked before `Plug.Head` rewrote it);
@@ -21,7 +21,7 @@ defmodule InternetOfDogsWeb.LiveSocketController do
      (`404`, also for another owner's device);
   5. it must be a WebSocket upgrade (`426`, `upgrade: websocket`) rather
      than a plain HTTP request. A malformed handshake (no key, wrong
-     version) then gets a bare `400`, as mist sent.
+     version) then gets a bare `400`.
 
   On success the connection is handed to `InternetOfDogsWeb.LiveSocket`. Bandit
   writes `101 Switching Protocols` itself after the plug pipeline returns,
@@ -119,7 +119,7 @@ defmodule InternetOfDogsWeb.LiveSocketController do
   defp upgrade(conn, filter) do
     case WebSockAdapter.UpgradeValidation.validate_upgrade(conn) do
       :ok ->
-        # No idle timeout, like mist: browsers keep the socket alive with
+        # No idle timeout: browsers keep the socket alive with
         # application-level pings, and quiet scripted clients stay connected.
         conn =
           WebSockAdapter.upgrade(conn, LiveSocket, filter,

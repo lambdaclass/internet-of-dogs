@@ -1,7 +1,6 @@
 defmodule InternetOfDogsWeb.CommunityController do
   @moduledoc """
-  The community pet map: other owners' pets, sanitized. Ported from the
-  original Gleam backend.
+  The community pet map: other owners' pets, sanitized.
   """
 
   use Phoenix.Controller, formats: [:json]

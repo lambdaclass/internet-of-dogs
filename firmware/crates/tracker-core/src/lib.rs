@@ -20,7 +20,9 @@
 //! - [`cycle`]: tracking modes and the wake-cycle controller
 //!   ([`run_wake_cycle`]).
 //! - [`ports`]: traits through which the core reaches hardware.
-//! - [`wire`]: bounds-checked little-endian cursors for binary layouts.
+//! - [`wire`]: bounds-checked little-endian cursors and the CRC-32 of the
+//!   binary layouts.
+//! - `sim` (feature `sim`): in-memory ports for tests and simulators.
 
 #![no_std]
 
@@ -32,6 +34,8 @@ pub mod cycle;
 pub mod policy;
 pub mod ports;
 pub mod rtc_state;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 pub mod telemetry;
 pub mod wire;
 

@@ -86,6 +86,7 @@ use core::convert::Infallible;
 use core::fmt::{self, Write as _};
 use core::ops::Range;
 
+use arrayvec::ArrayString;
 use axp2101::register::DC1_VOLTAGE_ADDR;
 use axp2101::sim::SimPmu;
 use axp2101::{Axp2101, ControllableRail, IrqMask, RailError};
@@ -107,16 +108,16 @@ use storage::{
     CaSyncState, CaSyncStatus, ConfigStore, MAX_STORED_CA_PEM_BYTES, ProvisioningData,
     StorageError, TelemetryQueue,
 };
-use tracker_core::ports::{
-    BatteryReader, PositionSource, TelemetryUplink, UplinkResponse, WakeClock,
-};
+use tracker_core::ports::{BatteryReader, PositionSource, TelemetryUplink, UplinkResponse};
 use tracker_core::rtc_state::{BOOT_LOOP_SLEEP_S, BOOT_LOOP_WINDOW_S};
+use tracker_core::sim::{ScriptedGnss, ScriptedUplink};
 use tracker_core::{
-    BackoffState, BatteryPercent, BatteryTier, Coordinates, DeviceConfig, FixError, MicroDegrees,
-    ResetCause, RtcState, SleepMeta, TelemetryFix, TrackingMode, UnixTime, UploadOutcome,
-    WakePorts, WakeSummary, panic_code, panic_location_code, run_wake_cycle,
+    BackoffState, BatteryPercent, BatteryTier, Coordinates, DeviceConfig, FixError, ResetCause,
+    RtcState, SleepMeta, TelemetryFix, TrackingMode, UnixTime, UploadOutcome, WakePorts,
+    WakeSummary, panic_code, panic_location_code, run_wake_cycle,
 };
 
+use crate::UptimeClock;
 use crate::ca_sync::{CaSync, sync_ca_cert_to_modem};
 use crate::ota::{OtaInstalled, OtaTarget, apply_ota_from_modem};
 use crate::provisioning::{ProvisioningSource, RuntimeCredentials};
@@ -130,10 +131,7 @@ const CONFIG_REGION: Range<u32> = (2 * SECTOR_SIZE) as u32..(4 * SECTOR_SIZE) as
 
 /// The canned fix: a position, a date, and every optional field set.
 fn sample_fix() -> Result<TelemetryFix, FixError> {
-    let coordinates = Coordinates::new(
-        MicroDegrees::new(-34_603_700),
-        MicroDegrees::new(-58_381_600),
-    )?;
+    let coordinates = Coordinates::from_microdegrees(-34_603_700, -58_381_600)?;
     TelemetryFix::new(coordinates, UnixTime::from_secs(1_765_000_000))
         .with_altitude_m(25.0)?
         .with_accuracy_m(4.5)?
@@ -235,8 +233,11 @@ pub async fn dry_run_wake<B: BatteryReader>(battery: &mut B) -> Result<DryRun, S
         &mut rtc,
         &config,
         WakePorts {
-            gnss: &mut CannedGnss,
-            uplink: &mut LoopbackUplink,
+            gnss: &mut ScriptedGnss::new(|_timeout_s| sample_fix()),
+            // Acknowledges every batch without transmitting.
+            uplink: &mut ScriptedUplink::new(|_batch| {
+                Ok::<_, Infallible>(UplinkResponse::new(UploadOutcome::Accepted))
+            }),
             queue: &mut queue,
             battery,
             clock: &mut UptimeClock(Instant::now()),
@@ -249,37 +250,6 @@ pub async fn dry_run_wake<B: BatteryReader>(battery: &mut B) -> Result<DryRun, S
         queued_after,
         config,
     })
-}
-
-/// GNSS stand-in: reports [`sample_fix`] at once.
-struct CannedGnss;
-
-impl PositionSource for CannedGnss {
-    type Error = FixError;
-
-    async fn acquire_fix(&mut self, _timeout_s: u32) -> Result<TelemetryFix, FixError> {
-        sample_fix()
-    }
-}
-
-/// Uplink stand-in: acknowledges every batch without transmitting.
-struct LoopbackUplink;
-
-impl TelemetryUplink for LoopbackUplink {
-    type Error = Infallible;
-
-    async fn upload(&mut self, _batch: &[TelemetryFix]) -> Result<UplinkResponse, Infallible> {
-        Ok(UplinkResponse::new(UploadOutcome::Accepted))
-    }
-}
-
-/// Wake clock on the Embassy time driver.
-struct UptimeClock(Instant);
-
-impl WakeClock for UptimeClock {
-    fn elapsed_s(&mut self) -> u32 {
-        u32::try_from(self.0.elapsed().as_secs()).unwrap_or(u32::MAX)
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -828,56 +798,28 @@ dAIhAHNlbGYtdGVzdHNlbGYtdGVzdHNlbGYtdGVzdHNlbGYt
 -----END CERTIFICATE-----
 ";
 
-/// A fixed-capacity text sink: what the console or a `Display` produced.
-struct TextBuf<const N: usize> {
-    buf: [u8; N],
-    len: usize,
+/// `true` if `text` holds the token, or any 16-character piece of it (so a
+/// truncated or partly redacted token counts too).
+fn leaks_token(text: &str) -> bool {
+    SELF_TEST_TOKEN
+        .as_bytes()
+        .windows(16)
+        .filter_map(|piece| core::str::from_utf8(piece).ok())
+        .any(|piece| text.contains(piece))
+}
+
+/// The console's replies. The console ignores write errors, so an overflow
+/// has to be remembered here.
+struct Replies {
+    text: ArrayString<4096>,
     overflowed: bool,
 }
 
-impl<const N: usize> TextBuf<N> {
-    const fn new() -> Self {
-        Self {
-            buf: [0; N],
-            len: 0,
-            overflowed: false,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        self.buf
-            .get(..self.len)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or_default()
-    }
-
-    /// `true` if the text holds the token, or any 16-character piece of it
-    /// (so a truncated or partly redacted token counts too).
-    fn leaks_token(&self) -> bool {
-        let text = self.as_str();
-        let token = SELF_TEST_TOKEN.as_bytes();
-        text.contains(SELF_TEST_TOKEN)
-            || token
-                .windows(16)
-                .filter_map(|piece| core::str::from_utf8(piece).ok())
-                .any(|piece| text.contains(piece))
-    }
-}
-
-impl<const N: usize> fmt::Write for TextBuf<N> {
+impl fmt::Write for Replies {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        let end = self.len.saturating_add(text.len());
-        match self.buf.get_mut(self.len..end) {
-            Some(dst) => {
-                dst.copy_from_slice(text.as_bytes());
-                self.len = end;
-                Ok(())
-            }
-            None => {
-                self.overflowed = true;
-                Err(fmt::Error)
-            }
-        }
+        let written = self.text.write_str(text);
+        self.overflowed |= written.is_err();
+        written
     }
 }
 
@@ -949,7 +891,7 @@ pub async fn provisioning_store() -> Result<ProvisioningRun, &'static str> {
 
     let credentials = RuntimeCredentials::new(data, ProvisioningSource::Flash)
         .map_err(|_| "the modem driver refuses the provisioning")?;
-    let mut text = TextBuf::<1024>::new();
+    let mut text = ArrayString::<1024>::new();
     write!(
         text,
         "{data}|{data:?}|{credentials}|{:?}|{:?}",
@@ -957,7 +899,7 @@ pub async fn provisioning_store() -> Result<ProvisioningRun, &'static str> {
         data.redacted_token()
     )
     .map_err(|_| "rendering overflowed")?;
-    if text.leaks_token() || !text.as_str().contains("<redacted, 68 chars>") {
+    if leaks_token(&text) || !text.contains("<redacted, 68 chars>") {
         return Err("token not redacted");
     }
     Ok(ProvisioningRun {
@@ -977,7 +919,10 @@ pub async fn console_flow() -> Result<usize, &'static str> {
         .map_err(|_| "store construction failed")?;
     let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
     let mut console = ProvisioningConsole::new(&mut pem);
-    let mut out = TextBuf::<4096>::new();
+    let mut out = Replies {
+        text: ArrayString::new(),
+        overflowed: false,
+    };
     let token = SELF_TEST_TOKEN.as_bytes();
     let session: [&[u8]; 22] = [
         b"help\r\n",
@@ -1036,11 +981,11 @@ pub async fn console_flow() -> Result<usize, &'static str> {
         _ => return Err("pasted certificate not stored intact"),
     }
 
-    let text = out.as_str();
+    let text = out.text.as_str();
     if out.overflowed {
         return Err("reply buffer overflowed");
     }
-    if out.leaks_token() {
+    if leaks_token(text) {
         return Err("a reply contains the token");
     }
     if !text.contains("OK: provisioning saved") || !text.contains("OK: rebooting") {

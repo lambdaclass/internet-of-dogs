@@ -18,7 +18,7 @@ use storage::{TelemetryQueue, decode_config, decode_fix, encode_config, encode_f
 use tracker_core::config::bounds;
 use tracker_core::ports::QueuePushOutcome;
 use tracker_core::{
-    BatteryPercent, Coordinates, DeviceConfig, MicroDegrees, TelemetryFix, TrackingMode, UnixTime,
+    BatteryPercent, Coordinates, DeviceConfig, TelemetryFix, TrackingMode, UnixTime,
 };
 
 fn finite_f32() -> impl Strategy<Value = f32> {
@@ -41,7 +41,7 @@ prop_compose! {
         rssi in prop::option::of(any::<i16>()),
     ) -> TelemetryFix {
         let coordinates =
-            Coordinates::new(MicroDegrees::new(latitude), MicroDegrees::new(longitude)).unwrap();
+            Coordinates::from_microdegrees(latitude, longitude).unwrap();
         let mut fix = TelemetryFix::new(coordinates, UnixTime::from_secs(recorded_at));
         if let Some(value) = altitude {
             fix = fix.with_altitude_m(value).unwrap();

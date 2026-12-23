@@ -37,6 +37,13 @@ storage = { path = "crates/storage" }
 sequential-storage = { version = "8.0.2", default-features = false }
 embedded-storage-async = "0.4.2"
 
+# SHA-256, behind the `storage::sha256` facade. No default features: no
+# alloc, no OID tables.
+sha2 = { version = "0.11", default-features = false }
+
+# Fixed-capacity text (`ArrayString`). No default features: no std.
+arrayvec = { version = "0.7", default-features = false }
+
 # Modem UART transport. Must stay on the same major version that esp-hal
 # implements for `Uart<'_, Async>`: esp-hal 1.2.3 (board `Cargo.lock`) ships
 # impls for both embedded-io-async 0.6 and 0.7 (`src/uart/compat.rs`) and

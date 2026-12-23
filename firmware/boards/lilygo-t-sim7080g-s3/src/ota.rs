@@ -47,6 +47,7 @@
 use core::fmt;
 use core::ops::Range;
 
+use arrayvec::ArrayString;
 use embassy_time::{Duration, Timer};
 use embedded_storage_async::nor_flash::NorFlash;
 use esp_hal::rtc_cntl::Rwdt;
@@ -205,19 +206,14 @@ async fn reset(watchdogs: &Watchdogs, ceiling: &mut Rwdt) -> ! {
     esp_hal::system::software_reset()
 }
 
-/// A short, fixed-capacity text line (truncated if longer).
-pub struct FirmwareInfo {
-    buf: [u8; FIRMWARE_INFO_LEN],
-    len: usize,
-}
+/// A short, fixed-capacity text line, truncated if longer (an
+/// [`ArrayString`] alone would drop the whole piece that does not fit).
+pub struct FirmwareInfo(ArrayString<FIRMWARE_INFO_LEN>);
 
 impl FirmwareInfo {
     /// An empty line.
     pub const fn new() -> Self {
-        Self {
-            buf: [0; FIRMWARE_INFO_LEN],
-            len: 0,
-        }
+        Self(ArrayString::new_const())
     }
 
     /// The line without OTA information (no usable OTA partitions).
@@ -233,24 +229,21 @@ impl FirmwareInfo {
         info
     }
 
-    /// The text (ASCII: every writer is).
+    /// The text.
     pub fn as_str(&self) -> &str {
-        self.buf
-            .get(..self.len)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or("")
+        &self.0
     }
 }
 
 impl fmt::Write for FirmwareInfo {
+    /// Keeps what fits and drops the rest; never fails.
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for &byte in text.as_bytes() {
-            let Some(slot) = self.buf.get_mut(self.len) else {
+        for byte in text.bytes() {
+            // One ASCII character per byte, so the cut is at a byte count.
+            let char = if byte.is_ascii() { byte.into() } else { '?' };
+            if self.0.try_push(char).is_err() {
                 break;
-            };
-            // Keep it ASCII so a truncation never splits a character.
-            *slot = if byte.is_ascii() { byte } else { b'?' };
-            self.len += 1;
+            }
         }
         Ok(())
     }

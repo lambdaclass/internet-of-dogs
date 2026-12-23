@@ -265,10 +265,9 @@ fn stretched_interval(normal_s: u32, streak: u16, max_s: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::cycle::{FlushReport, FlushStatus, QueueWrite, SkipReason};
-    use crate::telemetry::MicroDegrees;
 
     fn at(lat: i32, lon: i32) -> Coordinates {
-        Coordinates::new(MicroDegrees::new(lat), MicroDegrees::new(lon)).unwrap()
+        Coordinates::from_microdegrees(lat, lon).unwrap()
     }
 
     #[test]
@@ -381,7 +380,7 @@ mod tests {
     #[test]
     fn critical_sleeps_long_and_respects_backoff() {
         let config = DeviceConfig::DEFAULT;
-        for mode in [TrackingMode::Normal, TrackingMode::Live, TrackingMode::Eco] {
+        for mode in TrackingMode::ALL {
             assert_eq!(
                 compute_sleep_seconds(mode, &config, 0, BatteryTier::Critical, 0),
                 CRITICAL_SLEEP_S

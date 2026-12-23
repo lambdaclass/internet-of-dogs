@@ -50,7 +50,7 @@ use std::fmt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tracker_core::cycle::{FlushStatus, QueueWrite};
-use tracker_core::{BatteryPercent, DeviceConfig, TrackingMode, parse_uuid};
+use tracker_core::{BatteryPercent, DeviceConfig, parse_uuid};
 
 use crate::backend_api::{AlertRecord, BackendApi, HistoryPoint};
 use collar::{Collar, CollarError, WakeResult, gnss_fix, probe_capacity};
@@ -987,11 +987,7 @@ pub fn check_config_matches(
     backend: &serde_json::Value,
 ) -> Result<(), Violation> {
     let int = |name: &str| backend.get(name).and_then(serde_json::Value::as_u64);
-    let mode = match stored.tracking_mode {
-        TrackingMode::Normal => "normal",
-        TrackingMode::Live => "live",
-        TrackingMode::Eco => "eco",
-    };
+    let mode = stored.tracking_mode.as_str();
     let fields = [
         ("config_version", u64::from(stored.config_version)),
         ("normal_interval_s", u64::from(stored.normal_interval_s)),

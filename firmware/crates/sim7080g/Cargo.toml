@@ -19,6 +19,7 @@ tracker-core.workspace = true
 embedded-io-async.workspace = true
 
 [dev-dependencies]
+tracker-core = { workspace = true, features = ["sim"] }
 embassy-futures.workspace = true
 proptest.workspace = true
 serde_json.workspace = true

@@ -29,7 +29,10 @@
 
 use core::fmt;
 
-use crate::codec::{Cursor, begin_record, end_record, open_record};
+use arrayvec::ArrayString;
+use tracker_core::wire::ByteReader;
+
+use crate::codec::{begin_record, end_record, open_record, put_text};
 use crate::provisioning::{MAX_CA_CERT_NAME_LEN, validate_ca_cert_name};
 use crate::sha256::{DIGEST_LEN, sha256};
 use crate::{RecordKind, StorageError, StoredRecordHeader};
@@ -169,32 +172,12 @@ impl fmt::Debug for Hex<'_> {
     }
 }
 
-/// A validated file name in a fixed buffer.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct CertName {
-    bytes: [u8; MAX_CA_CERT_NAME_LEN],
-    len: u8,
-}
+/// A validated file name; built by [`cert_name`].
+type CertName = ArrayString<MAX_CA_CERT_NAME_LEN>;
 
-impl CertName {
-    fn new(name: &str) -> Result<Self, CaCertError> {
-        validate_ca_cert_name(name).map_err(|_| CaCertError::InvalidName)?;
-        let mut bytes = [0_u8; MAX_CA_CERT_NAME_LEN];
-        if let Some(slot) = bytes.get_mut(..name.len()) {
-            slot.copy_from_slice(name.as_bytes());
-        }
-        Ok(Self {
-            bytes,
-            len: u8::try_from(name.len()).map_err(|_| CaCertError::InvalidName)?,
-        })
-    }
-
-    fn as_str(&self) -> &str {
-        self.bytes
-            .get(..usize::from(self.len))
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or_default()
-    }
+fn cert_name(name: &str) -> Result<CertName, CaCertError> {
+    validate_ca_cert_name(name).map_err(|_| CaCertError::InvalidName)?;
+    ArrayString::from(name).map_err(|_| CaCertError::InvalidName)
 }
 
 /// What [`crate::ConfigStore::save_ca_cert`] committed: the certificate's
@@ -215,7 +198,7 @@ impl CaCertMeta {
     /// [`CaCertError`] for a bad name ([`validate_ca_cert_name`]) or
     /// certificate ([`validate_pem`]).
     pub fn for_pem(name: &str, pem: &[u8]) -> Result<Self, CaCertError> {
-        let name = CertName::new(name)?;
+        let name = cert_name(name)?;
         validate_pem(pem)?;
         let total_len = u16::try_from(pem.len()).map_err(|_| CaCertError::TooLarge {
             len: pem.len(),
@@ -358,14 +341,12 @@ impl fmt::Display for CaSyncState {
 ///
 /// [`StorageError::BufferTooSmall`].
 pub fn encode_ca_meta(meta: &CaCertMeta, out: &mut [u8]) -> Result<usize, StorageError> {
-    let name = meta.name().as_bytes();
     let (mut writer, total) = begin_record(
         RecordKind::CaCertMeta,
-        1 + name.len() + 2 + 1 + DIGEST_LEN,
+        1 + meta.name.len() + 2 + 1 + DIGEST_LEN,
         out,
     )?;
-    writer.put_u8(meta.name.len);
-    writer.put(name);
+    put_text(&mut writer, &meta.name);
     writer.put_u16(meta.total_len);
     writer.put_u8(meta.chunk_count);
     writer.put(&meta.sha256);
@@ -385,12 +366,12 @@ pub fn decode_ca_meta(bytes: &[u8]) -> Result<CaCertMeta, StorageError> {
         expected: META_PAYLOAD_MAX_LEN,
         found: payload.len(),
     };
-    let mut cursor = Cursor::new(payload);
-    let name = read_name(&mut cursor, short)?;
-    let total_len = cursor.u16().ok_or(short)?;
-    let chunk_count = cursor.u8().ok_or(short)?;
-    let sha256 = cursor.array::<DIGEST_LEN>().ok_or(short)?;
-    if !cursor.is_empty() {
+    let mut reader = ByteReader::new(payload);
+    let name = read_name(&mut reader, short)?;
+    let total_len = reader.u16().ok_or(short)?;
+    let chunk_count = reader.u8().ok_or(short)?;
+    let sha256 = reader.take::<DIGEST_LEN>().ok_or(short)?;
+    if !reader.is_empty() {
         return Err(short);
     }
     if total_len == 0 || usize::from(total_len) > MAX_STORED_CA_PEM_BYTES {
@@ -413,10 +394,9 @@ pub fn decode_ca_meta(bytes: &[u8]) -> Result<CaCertMeta, StorageError> {
 ///
 /// [`StorageError::BufferTooSmall`].
 pub fn encode_ca_sync(sync: &CaSyncState, out: &mut [u8]) -> Result<usize, StorageError> {
-    let name = sync.name().as_bytes();
-    let (mut writer, total) = begin_record(RecordKind::CaSync, 1 + name.len() + DIGEST_LEN, out)?;
-    writer.put_u8(sync.name.len);
-    writer.put(name);
+    let (mut writer, total) =
+        begin_record(RecordKind::CaSync, 1 + sync.name.len() + DIGEST_LEN, out)?;
+    put_text(&mut writer, &sync.name);
     writer.put(&sync.sha256);
     end_record(writer, total)
 }
@@ -433,21 +413,21 @@ pub fn decode_ca_sync(bytes: &[u8]) -> Result<CaSyncState, StorageError> {
         expected: SYNC_PAYLOAD_MAX_LEN,
         found: payload.len(),
     };
-    let mut cursor = Cursor::new(payload);
-    let name = read_name(&mut cursor, short)?;
-    let sha256 = cursor.array::<DIGEST_LEN>().ok_or(short)?;
-    if !cursor.is_empty() {
+    let mut reader = ByteReader::new(payload);
+    let name = read_name(&mut reader, short)?;
+    let sha256 = reader.take::<DIGEST_LEN>().ok_or(short)?;
+    if !reader.is_empty() {
         return Err(short);
     }
     Ok(CaSyncState { name, sha256 })
 }
 
-fn read_name(cursor: &mut Cursor<'_>, short: StorageError) -> Result<CertName, StorageError> {
-    let len = cursor.u8().ok_or(short)?;
-    let raw = cursor.bytes(usize::from(len)).ok_or(short)?;
+fn read_name(reader: &mut ByteReader<'_>, short: StorageError) -> Result<CertName, StorageError> {
+    let len = reader.u8().ok_or(short)?;
+    let raw = reader.bytes(usize::from(len)).ok_or(short)?;
     let text =
         core::str::from_utf8(raw).map_err(|_| StorageError::InvalidEncoding("non-ASCII text"))?;
-    CertName::new(text).map_err(StorageError::InvalidCaCert)
+    cert_name(text).map_err(StorageError::InvalidCaCert)
 }
 
 /// Encodes chunk `index` (`data`: 1 to [`CA_CHUNK_BYTES`] bytes) into

@@ -67,6 +67,7 @@
 
 use core::fmt::{self, Write as _};
 
+use arrayvec::ArrayString;
 use axp2101::{BringupReadback, ControllableRail};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use log::{error, info, warn};
@@ -510,7 +511,7 @@ async fn pdp_round_trip(link: &mut Link<'_, '_, '_>, apn: &DiagApn<'_>) {
         error!("bench-modem-test: the APN cannot be quoted in an AT command: PDP test skipped");
         return;
     }
-    let mut command = CommandBuf::new();
+    let mut command = ArrayString::<COMMAND_LEN>::new();
     if write!(command, "AT+CNCFG=0,1,\"{}\"", apn.apn).is_err() {
         error!("bench-modem-test: AT+CNCFG does not fit its buffer: PDP test skipped");
         return;
@@ -693,7 +694,7 @@ async fn gnss_engine_setup(link: &mut Link<'_, '_, '_>) -> bool {
             current.count()
         );
     } else {
-        let mut command = CommandBuf::new();
+        let mut command = ArrayString::<COMMAND_LEN>::new();
         if write!(command, "AT+CGNSMOD={wanted}").is_ok()
             && link.exec(command.as_str(), COMMAND_TIMEOUT).await == Status::Ok
         {
@@ -1336,38 +1337,6 @@ impl<'u, 'w, 'a> Link<'u, 'w, 'a> {
     fn clear_line(&mut self) {
         self.line_len = 0;
         self.truncated = false;
-    }
-}
-
-/// A fixed-size AT command line.
-struct CommandBuf {
-    bytes: [u8; COMMAND_LEN],
-    len: usize,
-}
-
-impl CommandBuf {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; COMMAND_LEN],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        self.bytes
-            .get(..self.len)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or("")
-    }
-}
-
-impl fmt::Write for CommandBuf {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let end = self.len.checked_add(s.len()).ok_or(fmt::Error)?;
-        let slot = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
-        slot.copy_from_slice(s.as_bytes());
-        self.len = end;
-        Ok(())
     }
 }
 

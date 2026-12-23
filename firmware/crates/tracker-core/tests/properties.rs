@@ -47,9 +47,8 @@ fn arb_mode() -> impl Strategy<Value = TrackingMode> {
 }
 
 fn arb_coordinates() -> impl Strategy<Value = Coordinates> {
-    (-90_000_000..=90_000_000_i32, -180_000_000..=180_000_000_i32).prop_map(|(lat, lon)| {
-        Coordinates::new(MicroDegrees::new(lat), MicroDegrees::new(lon)).unwrap()
-    })
+    (-90_000_000..=90_000_000_i32, -180_000_000..=180_000_000_i32)
+        .prop_map(|(lat, lon)| Coordinates::from_microdegrees(lat, lon).unwrap())
 }
 
 fn arb_rtc_state() -> impl Strategy<Value = RtcState> {

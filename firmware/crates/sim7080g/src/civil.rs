@@ -5,6 +5,8 @@
 //! (<https://howardhinnant.github.io/date_algorithms.html>), exact for every
 //! date this firmware can represent (`UnixTime` is a `u32`: 1970..=2106).
 
+use core::fmt;
+
 use tracker_core::UnixTime;
 
 /// Earliest UTC time accepted from the GNSS engine:
@@ -85,6 +87,18 @@ impl CivilDateTime {
             minute: (rem % 3600 / 60) as u8,
             second: (rem % 60) as u8,
         }
+    }
+}
+
+impl fmt::Display for CivilDateTime {
+    /// RFC 3339 in UTC: `YYYY-MM-DDTHH:MM:SSZ`, the timestamp format of the
+    /// backend protocol.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
     }
 }
 

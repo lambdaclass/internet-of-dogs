@@ -24,7 +24,6 @@
 //! records the controller's clock next to the RTC timer; both start at zero
 //! on power-on, so the reconciliation is correct exactly when they agree.
 
-use std::cell::Cell;
 use std::convert::Infallible;
 use std::fmt;
 use std::mem;
@@ -34,13 +33,12 @@ use embassy_futures::block_on;
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash};
 use storage::{StorageError, TelemetryQueue};
 use tracker_core::cycle::FlushStatus;
-use tracker_core::ports::{
-    BatteryReader, PositionSource, TelemetryUplink, UplinkResponse, WakeClock,
-};
+use tracker_core::ports::UplinkResponse;
+use tracker_core::sim::{FixedBattery, ScriptedGnss, ScriptedUplink, SimClock};
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, BootEffects, Coordinates, DeviceConfig, FixError,
-    MicroDegrees, ResetCause, RtcState, RtcStateError, SleepMeta, TelemetryFix, UnixTime,
-    UploadOutcome, WakePorts, WakeSummary, panic_location_code, run_wake_cycle,
+    BatteryPercent, BootEffects, Coordinates, DeviceConfig, ResetCause, RtcState, RtcStateError,
+    SleepMeta, TelemetryFix, UnixTime, UploadOutcome, WakePorts, WakeSummary, panic_location_code,
+    run_wake_cycle,
 };
 
 /// The board's shortest armed sleep (`sleep::MIN_SLEEP_S`).
@@ -307,100 +305,45 @@ impl Collar {
     /// A storage error from the simulated flash (a harness bug).
     pub fn wake(&mut self, boot: &Boot, backend: Backend) -> Result<WakeRun, StorageError> {
         let mut state = boot.state;
-        let spent = Cell::new(0_u32);
+        let clock = SimClock::new();
+        let utc_at_start = START_UTC.saturating_add(self.chip.rtc_timer_s);
+        let mut requests = 0_u32;
         let mut queue = TelemetryQueue::new(mem::take(&mut self.queue_flash), QUEUE_REGION)?;
-        let mut uplink = SimUplink {
-            spent: &spent,
-            backend,
-            requests: 0,
-        };
         let summary = block_on(run_wake_cycle(
             &mut state,
             &DeviceConfig::DEFAULT,
             WakePorts {
-                gnss: &mut CannedGnss {
-                    spent: &spent,
-                    utc_at_start: START_UTC.saturating_add(self.chip.rtc_timer_s),
-                },
-                uplink: &mut uplink,
+                // A fix after `GNSS_S` seconds, always at one spot.
+                gnss: &mut ScriptedGnss::new(|_| {
+                    clock.spend(GNSS_S);
+                    let at = UnixTime::from_secs(utc_at_start.saturating_add(clock.now_s()));
+                    Coordinates::from_microdegrees(-34_603_700, -58_381_600)
+                        .map(|coordinates| TelemetryFix::new(coordinates, at))
+                }),
+                uplink: &mut ScriptedUplink::new(|_| {
+                    clock.spend(REQUEST_S);
+                    requests = requests.saturating_add(1);
+                    let status = match backend {
+                        Backend::Up => 201,
+                        Backend::Down => 503,
+                    };
+                    let outcome = UploadOutcome::from_http_status(status);
+                    Ok::<_, Infallible>(UplinkResponse::new(outcome))
+                }),
                 queue: &mut queue,
-                battery: &mut FixedBattery,
-                clock: &mut SpentClock(&spent),
+                battery: &mut FixedBattery::new(BatteryPercent::saturating(80), false),
+                clock: &mut &clock,
             },
         ));
         self.queue_flash = queue.into_flash();
-        let elapsed_s = spent.get();
+        let elapsed_s = clock.now_s();
         self.chip.run_for(elapsed_s);
         Ok(WakeRun {
             summary,
-            requests: uplink.requests,
+            requests,
             elapsed_s,
             state,
         })
-    }
-}
-
-/// GNSS stand-in: a fix after [`GNSS_S`] seconds, always at one spot.
-struct CannedGnss<'a> {
-    spent: &'a Cell<u32>,
-    utc_at_start: u32,
-}
-
-impl PositionSource for CannedGnss<'_> {
-    type Error = FixError;
-
-    async fn acquire_fix(&mut self, _timeout_s: u32) -> Result<TelemetryFix, FixError> {
-        self.spent.set(self.spent.get().saturating_add(GNSS_S));
-        let coordinates = Coordinates::new(
-            MicroDegrees::new(-34_603_700),
-            MicroDegrees::new(-58_381_600),
-        )?;
-        let at = UnixTime::from_secs(self.utc_at_start.saturating_add(self.spent.get()));
-        Ok(TelemetryFix::new(coordinates, at))
-    }
-}
-
-/// Uplink stand-in: answers per [`Backend`] after [`REQUEST_S`] seconds.
-struct SimUplink<'a> {
-    spent: &'a Cell<u32>,
-    backend: Backend,
-    requests: u32,
-}
-
-impl TelemetryUplink for SimUplink<'_> {
-    type Error = Infallible;
-
-    async fn upload(&mut self, _batch: &[TelemetryFix]) -> Result<UplinkResponse, Infallible> {
-        self.spent.set(self.spent.get().saturating_add(REQUEST_S));
-        self.requests = self.requests.saturating_add(1);
-        let status = match self.backend {
-            Backend::Up => 201,
-            Backend::Down => 503,
-        };
-        Ok(UplinkResponse::new(UploadOutcome::from_http_status(status)))
-    }
-}
-
-/// Battery stand-in: 80 %, not charging.
-struct FixedBattery;
-
-impl BatteryReader for FixedBattery {
-    type Error = Infallible;
-
-    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, Infallible> {
-        Ok(Some(BatterySnapshot {
-            level: BatteryPercent::saturating(80),
-            charging: false,
-        }))
-    }
-}
-
-/// Wake clock: the seconds the stand-ins spent.
-struct SpentClock<'a>(&'a Cell<u32>);
-
-impl WakeClock for SpentClock<'_> {
-    fn elapsed_s(&mut self) -> u32 {
-        self.0.get()
     }
 }
 

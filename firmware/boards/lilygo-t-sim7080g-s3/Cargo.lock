@@ -27,6 +27,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c583acf993cf4245c4acb0a2cc2ab1f9cc097de73411bb6d3647ff6af2b1013d"
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "as-slice"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1129,6 +1135,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 name = "lilygo-t-sim7080g-s3"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
  "axp2101",
  "embassy-executor",
  "embassy-sync 0.8.0",
@@ -1568,8 +1575,10 @@ dependencies = [
 name = "storage"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
  "embedded-storage-async",
  "sequential-storage",
+ "sha2",
  "tracker-core",
 ]
 

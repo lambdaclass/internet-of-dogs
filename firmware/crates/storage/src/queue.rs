@@ -318,7 +318,7 @@ impl<F: MultiwriteNorFlash> TelemetryQueuePort for TelemetryQueue<F> {
 #[cfg(test)]
 mod tests {
     use embassy_futures::block_on;
-    use tracker_core::{Coordinates, MicroDegrees, UnixTime};
+    use tracker_core::{Coordinates, UnixTime};
 
     use super::*;
     use crate::sim_flash::{SECTOR_SIZE, SimNorFlash};
@@ -331,7 +331,7 @@ mod tests {
     fn fix(secs: u32) -> TelemetryFix {
         let lat = i32::try_from(secs % 1_000_000).unwrap();
         TelemetryFix::new(
-            Coordinates::new(MicroDegrees::new(lat), MicroDegrees::new(-lat)).unwrap(),
+            Coordinates::from_microdegrees(lat, -lat).unwrap(),
             UnixTime::from_secs(secs),
         )
         .with_accuracy_m(3.5)

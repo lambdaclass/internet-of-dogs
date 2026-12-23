@@ -6,7 +6,7 @@ use std::string::{String, ToString};
 
 use proptest::prelude::*;
 use serde_json::{Map, Value};
-use tracker_core::{BatteryPercent, Coordinates, MicroDegrees, TelemetryFix, UnixTime};
+use tracker_core::{BatteryPercent, Coordinates, TelemetryFix, UnixTime};
 
 use super::*;
 
@@ -38,11 +38,7 @@ enum Kind {
 
 fn full_fix() -> TelemetryFix {
     TelemetryFix::new(
-        Coordinates::new(
-            MicroDegrees::new(-34_603_700),
-            MicroDegrees::new(-58_381_600),
-        )
-        .unwrap(),
+        Coordinates::from_microdegrees(-34_603_700, -58_381_600).unwrap(),
         UnixTime::from_secs(1_797_258_600),
     )
     .with_altitude_m(25.5)
@@ -304,11 +300,7 @@ fn envelope_length_matches_its_constant() {
 )]
 fn widest_fix() -> TelemetryFix {
     TelemetryFix::new(
-        Coordinates::new(
-            MicroDegrees::new(-90_000_000),
-            MicroDegrees::new(-180_000_000),
-        )
-        .unwrap(),
+        Coordinates::from_microdegrees(-90_000_000, -180_000_000).unwrap(),
         UnixTime::from_secs(u32::MAX),
     )
     // 1048575.875 is exact in f32 and rounds to 1048575.88.
@@ -382,7 +374,7 @@ fn fix_strategy() -> impl Strategy<Value = TelemetryFix> {
         .prop_map(
             |(lat, lon, secs, altitude, accuracy, speed, battery, rssi)| {
                 let mut fix = TelemetryFix::new(
-                    Coordinates::new(MicroDegrees::new(lat), MicroDegrees::new(lon)).unwrap(),
+                    Coordinates::from_microdegrees(lat, lon).unwrap(),
                     UnixTime::from_secs(secs),
                 );
                 if let Some(altitude) = altitude {

@@ -21,8 +21,8 @@
 //! field, so corrupted or foreign bytes can never produce an invalid fix or
 //! configuration.
 //!
-//! [`sim_flash::SimNorFlash`] is an in-memory NOR flash with ESP32-S3
-//! geometry and power-cut injection, used by the power-loss tests, the host
+//! `sim_flash::SimNorFlash` (feature `sim`) is an in-memory NOR flash with
+//! ESP32-S3 geometry and power-cut injection, used by the power-loss tests, the host
 //! simulator, and the board's on-target storage self-test.
 //!
 //! [`console::ProvisioningConsole`] is the line-oriented provisioning console
@@ -50,6 +50,7 @@ pub mod ota;
 pub mod provisioning;
 mod queue;
 pub mod sha256;
+#[cfg(any(test, feature = "sim"))]
 pub mod sim_flash;
 
 use core::fmt;

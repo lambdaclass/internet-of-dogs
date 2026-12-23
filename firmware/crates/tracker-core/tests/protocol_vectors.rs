@@ -66,12 +66,7 @@ fn uint<T: TryFrom<u64>>(value: &Value, key: &str) -> T {
 }
 
 fn tracking_mode(name: &str) -> TrackingMode {
-    match name {
-        "normal" => TrackingMode::Normal,
-        "live" => TrackingMode::Live,
-        "eco" => TrackingMode::Eco,
-        other => panic!("unknown tracking_mode {other:?}"),
-    }
+    TrackingMode::from_name(name).unwrap_or_else(|| panic!("unknown tracking_mode {name:?}"))
 }
 
 /// A vector `config` object (all 11 wire fields) as a `DeviceConfig`.
@@ -280,14 +275,9 @@ fn device_config_tracking_modes_are_the_firmware_modes() {
         .map(|mode| mode.as_str().unwrap())
         .collect();
     assert_eq!(valid, ["normal", "live", "eco"]);
+    assert_eq!(valid, TrackingMode::ALL.map(TrackingMode::as_str));
     for mode in valid {
-        // Round trip through the firmware enum.
-        let name = match tracking_mode(mode) {
-            TrackingMode::Normal => "normal",
-            TrackingMode::Live => "live",
-            TrackingMode::Eco => "eco",
-        };
-        assert_eq!(name, mode);
+        assert_eq!(tracking_mode(mode).as_str(), mode, "round trip");
     }
     // The vector field list matches what `device_config` reads.
     let fields: Vec<&str> = array(&vectors, "fields")

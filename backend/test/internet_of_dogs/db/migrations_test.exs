@@ -302,7 +302,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "011_raise_gnss_timeout_warm_default",
              "012_mobile_oauth_handoff",
              "013_device_favorites_and_ring",
-             "014_oauth_app_return_to"
+             "014_oauth_app_return_to",
+             "015_community_reports_and_photos"
            ]
 
     for migration <- loaded do
@@ -331,7 +332,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       warm_timeout,
       mobile_oauth,
       favorites_and_ring,
-      app_return_to
+      app_return_to,
+      community_reports
     ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
@@ -625,8 +627,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       assert create_audit =~ fragment, fragment
     end
 
-    # The audit actions the API writes are exactly the ones the table allows.
-    for action <- InternetOfDogs.Domain.Admin.audit_actions() do
+    # The audit actions the API writes; 015 (below) adds removed reports.
+    for action <- InternetOfDogs.Domain.Admin.audit_actions() -- [:community_report_removed] do
       assert create_audit =~ "'" <> InternetOfDogs.Domain.Admin.action_to_string(action) <> "'"
     end
 
@@ -811,12 +813,54 @@ defmodule InternetOfDogs.DB.MigrationsTest do
     assert List.flatten(allowed) == InternetOfDogs.OAuth.Pkce.return_to_values()
 
     assert InternetOfDogs.OAuth.MobileCode.return_to() in InternetOfDogs.OAuth.Pkce.return_to_values()
+
+    # 015 adds the Lost & Found tables and their indexes, and lets the audit
+    # log record removed reports.
+    assert [
+             create_reports,
+             reports_location,
+             _reports_created,
+             _reports_device,
+             create_photos,
+             create_updates,
+             _updates_report,
+             _updates_linked,
+             _drop_action,
+             add_action,
+             _drop_target,
+             add_target
+           ] = community_reports.statements
+
+    assert create_reports =~
+             "owner_id              UUID REFERENCES owners (id) ON DELETE SET NULL"
+
+    assert create_photos =~ "byte_size > 0 AND byte_size <= 2097152"
+    assert create_updates =~ "REFERENCES community_reports (id) ON DELETE CASCADE"
+
+    assert reports_location ==
+             "CREATE INDEX IF NOT EXISTS idx_community_reports_active_location_gist\n" <>
+               "    ON community_reports USING GIST (location) WHERE status = 'active'"
+
+    # Deleting an account or a device sets these columns to NULL: a check on
+    # them could then fail, and block the deletion.
+    for check <- Regex.scan(~r/CONSTRAINT \w+\s+CHECK.*/, create_reports),
+        column <- ["owner_id", "linked_device_id"],
+        do: refute(hd(check) =~ column)
+
+    # The audit log takes exactly the actions and targets the API writes.
+    quoted = fn sql ->
+      ~r/'([^']*)'/ |> Regex.scan(sql, capture: :all_but_first) |> List.flatten()
+    end
+
+    alias InternetOfDogs.Domain.Admin
+    assert quoted.(add_action) == Enum.map(Admin.audit_actions(), &Admin.action_to_string/1)
+    assert quoted.(add_target) == ["owner", "device", "delivery", "community_report"]
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
     counts = Enum.map(loaded, &length(&1.statements))
-    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3]
+    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3, 12]
   end
 
   test "load/1 of a missing directory" do

@@ -16,7 +16,7 @@
     />
     <!-- Explicit, not the browser default: origin-only Referer cross-origin, which OSM's tile policy requires (same as admin.html). -->
     <meta name="referrer" content="strict-origin-when-cross-origin" />
-    <meta name="description" content="Live GPS tracking, safe zones and alerts for your pets." />
+    <meta name="description" content="Community map of lost and found dogs, and live GPS tracking, safe zones and alerts for your pets." />
     <meta name="theme-color" content="#2563eb" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -42,6 +42,7 @@
         <nav class="top-nav" aria-label="Main">
           <button type="button" data-nav="pets" aria-current="page" data-icon="paw">My Pets</button>
           <button type="button" data-nav="map" data-icon="map">Map</button>
+          <button type="button" data-nav="community" data-icon="search">Lost &amp; Found</button>
           <button type="button" data-nav="alerts" data-icon="bell">
             Alerts <span class="nav-badge" data-unread hidden></span>
           </button>
@@ -70,6 +71,7 @@
           >
             <span id="account-button-avatar" class="account-bar__avatar" aria-hidden="true"></span>
           </button>
+          <button id="sign-in" class="btn btn--primary btn--lg" type="button" hidden>Sign in</button>
         </div>
       </header>
 
@@ -357,6 +359,40 @@
           </div>
         </section>
 
+        <!-- Community Lost & Found: public, with a map of its own ------------ -->
+        <section id="lostfound-view" class="lf" data-view-panel="community" aria-labelledby="lostfound-title" hidden>
+          <div id="lostfound-map" class="lf__map" role="region" aria-label="Lost and found map"></div>
+          <div class="lf__panel">
+            <div id="lostfound-list-pane" class="lf__pane">
+              <h2 id="lostfound-title" class="lf__title" tabindex="-1">Community Lost &amp; Found</h2>
+              <p class="lf__lead">Dogs that neighbors lost or found. Anyone can look, post and help: no account needed.</p>
+              <div class="lf__actions">
+                <button id="report-found" class="btn btn--found btn--lg" type="button" data-icon="paw" data-icon-size="18">
+                  I found a lost dog
+                </button>
+                <button id="report-lost" class="btn btn--danger btn--lg" type="button" data-icon="siren" data-icon-size="18">
+                  My dog is lost
+                </button>
+              </div>
+              <div class="lf__filters" role="group" aria-label="Show">
+                <button class="map-chip" type="button" data-lf-filter="all" aria-pressed="true">All</button>
+                <button class="map-chip" type="button" data-lf-filter="lost" aria-pressed="false">
+                  Lost <span class="map-chip__count" data-lf-count="lost">0</span>
+                </button>
+                <button class="map-chip" type="button" data-lf-filter="found" aria-pressed="false">
+                  Found <span class="map-chip__count" data-lf-count="found">0</span>
+                </button>
+                <button class="map-chip" type="button" data-lf-filter="collar" aria-pressed="false">
+                  Live collar <span class="map-chip__count" data-lf-count="collar">0</span>
+                </button>
+              </div>
+              <p id="lostfound-status" class="lf-status" role="status"></p>
+              <ul id="lostfound-list" class="lf-list"></ul>
+            </div>
+            <div id="lostfound-detail-pane" class="lf__pane lf-detail" role="region" aria-label="Report details" hidden></div>
+          </div>
+        </section>
+
         <!-- Alerts ---------------------------------------------------------- -->
         <section id="alerts-view" class="page" data-view-panel="alerts" aria-labelledby="alerts-title" hidden>
           <div class="page__inner">
@@ -383,6 +419,7 @@
       <nav id="bottom-nav" class="bottom-nav" aria-label="Main">
         <button type="button" data-nav="pets" aria-current="page" data-icon="paw" data-icon-size="22">My Pets</button>
         <button type="button" data-nav="map" data-icon="map" data-icon-size="22">Map</button>
+        <button type="button" data-nav="community" data-icon="search" data-icon-size="22">Lost &amp; Found</button>
         <button type="button" data-nav="alerts" data-icon="bell" data-icon-size="22">
           Alerts <span class="nav-badge" data-unread hidden></span>
         </button>
@@ -528,7 +565,8 @@
             <h3 id="lost-label" class="sheet-card__title" data-icon="siren">Lost Mode (Live Tracking)</h3>
             <p class="sheet-card__lead">
               Turn on Lost Mode if your pet goes missing. This switches the collar to high-frequency Live tracking
-              and shares its exact location with nearby community members (unless sharing is Private).
+              and shows its exact location on the public Lost &amp; Found map, where anyone can see it (unless
+              sharing is Private).
             </p>
             <div id="lost-control" class="lost-control" data-state="idle" role="group" aria-labelledby="lost-label">
               <div class="lost-control__status">
@@ -644,6 +682,7 @@
     <!-- Sign in with Google or Apple ----------------------------------- -->
     <div id="auth-screen" class="auth-screen" hidden>
       <div class="auth-card" role="dialog" aria-modal="true" aria-labelledby="auth-title" aria-describedby="auth-lead">
+        <button id="auth-close" class="icon-btn auth-card__close" type="button" aria-label="Continue without signing in" data-icon="x" data-icon-size="18"></button>
         <header class="auth-card__header">
           <h1 id="auth-title" class="brand"><span class="brand__mark" aria-hidden="true"></span>Internet of Dogs</h1>
           <p id="auth-lead" class="auth-card__lead">
@@ -748,6 +787,167 @@
         <p id="token-command-note" class="dialog__note" hidden></p>
         <footer class="dialog__footer">
           <button class="btn btn--primary" type="button" data-close>I have saved the token</button>
+        </footer>
+      </div>
+    </dialog>
+
+    <!-- Lost or found dog ------------------------------------------------- -->
+    <dialog id="report-dialog" class="dialog dialog--wide lf-form" aria-labelledby="report-dialog-title">
+      <form id="report-form" class="dialog__body" novalidate>
+        <header class="dialog__header">
+          <h2 id="report-dialog-title" tabindex="-1"></h2>
+          <button class="icon-btn" type="button" data-close aria-label="Close" data-icon="x"></button>
+        </header>
+        <p id="report-dialog-lead" class="dialog__lead"></p>
+        <p id="report-sign-in" class="lf-form__sign-in" hidden>
+          Does it wear an Internet of Dogs collar?
+          <button type="button" class="link-btn" data-lf-sign-in>Sign in to track it live</button>
+        </p>
+        <div class="notice notice--warning" role="note">
+          <span data-icon="info" aria-hidden="true"></span>
+          <p>
+            <strong>Everything here is public</strong>, including the pin and your contact details. If this is near
+            your home, drop the pin on a nearby corner instead of your door.
+          </p>
+        </div>
+
+        <fieldset class="lf-form__group">
+          <legend id="report-where-label"></legend>
+          <div id="report-map" class="lf-form__map" role="region" aria-label="Choose the location"></div>
+          <p id="report-position" class="input-hint" role="status"></p>
+          <div class="lf-form__row">
+            <button id="report-locate" class="btn" type="button" data-icon="locate">Use current location</button>
+            <button id="report-center" class="btn" type="button">Use map center</button>
+          </div>
+          <label class="input-group">
+            <span>Landmark (optional)</span>
+            <input id="report-location-note" type="text" maxlength="200" autocomplete="off" placeholder="By the kiosk on the corner" />
+          </label>
+          <label class="input-group">
+            <span id="report-when-label"></span>
+            <input id="report-when" type="datetime-local" required />
+          </label>
+        </fieldset>
+
+        <fieldset class="lf-form__group">
+          <legend>The dog</legend>
+          <label id="report-name-field" class="input-group">
+            <span id="report-name-label"></span>
+            <input id="report-pet-name" type="text" maxlength="80" autocomplete="off" />
+          </label>
+          <div class="lf-form__cols">
+            <label class="input-group">
+              <span>Size</span>
+              <select id="report-size" required>
+                <option value="">Choose...</option>
+                <option value="small">Small (under 10 kg)</option>
+                <option value="medium">Medium (10 to 25 kg)</option>
+                <option value="large">Large (over 25 kg)</option>
+                <option value="unknown">Not sure</option>
+              </select>
+            </label>
+            <label class="input-group">
+              <span>Collar</span>
+              <select id="report-collar">
+                <option value="unknown">Not sure</option>
+                <option value="yes">Wearing a collar</option>
+                <option value="no">No collar</option>
+              </select>
+            </label>
+            <label class="input-group">
+              <span>Colors</span>
+              <input id="report-colors" type="text" maxlength="120" autocomplete="off" placeholder="Black with white paws" required />
+            </label>
+            <label class="input-group">
+              <span>Breed (optional)</span>
+              <input id="report-breed" type="text" maxlength="80" autocomplete="off" />
+            </label>
+          </div>
+          <label id="report-custody-field" class="input-group">
+            <span>Where is it now?</span>
+            <select id="report-custody">
+              <option value="">Prefer not to say</option>
+              <option value="with_finder">Safe with me</option>
+              <option value="roaming">Still loose in the area</option>
+            </select>
+          </label>
+          <label class="input-group">
+            <span>Description</span>
+            <textarea id="report-description" rows="3" maxlength="1000" required></textarea>
+          </label>
+          <div class="input-group">
+            <span>Photos (up to 3)</span>
+            <ul id="report-photos" class="lf-photos" hidden></ul>
+            <button id="report-photo-add" class="btn" type="button" data-icon="plus">Add photos</button>
+            <input
+              id="report-photo-input"
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              multiple
+              hidden
+              aria-label="Photos"
+            />
+            <p class="input-hint">The location and camera details in your photos are removed before posting.</p>
+          </div>
+        </fieldset>
+
+        <fieldset class="lf-form__group">
+          <legend>How can people reach you?</legend>
+          <div class="lf-form__cols">
+            <label class="input-group">
+              <span>Your name (optional)</span>
+              <input id="report-contact-name" type="text" maxlength="80" autocomplete="name" />
+            </label>
+            <label class="input-group">
+              <span id="report-contact-label"></span>
+              <input id="report-contact" type="text" maxlength="160" autocomplete="tel" />
+            </label>
+          </div>
+          <p class="input-hint">Shown on the report to everyone until it is closed or expires, after 30 days.</p>
+        </fieldset>
+
+        <p id="report-error" class="form-error" role="alert" hidden></p>
+        <footer class="dialog__footer">
+          <button class="btn" type="button" data-close>Cancel</button>
+          <button id="report-submit" class="btn btn--primary" type="submit"></button>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- Which dog is lost (owners) ------------------------------------------ -->
+    <dialog id="lost-chooser" class="dialog dialog--compact" aria-labelledby="lost-chooser-title">
+      <div class="dialog__body">
+        <header class="dialog__header">
+          <h2 id="lost-chooser-title">Which dog is lost?</h2>
+          <button class="icon-btn" type="button" data-close aria-label="Close" data-icon="x"></button>
+        </header>
+        <p class="dialog__lead">
+          A pet with a collar switches to live tracking, and you can add photos and a description.
+        </p>
+        <ul id="lost-chooser-list" class="lf-choices"></ul>
+        <button id="lost-chooser-other" class="btn btn--lg" type="button">Another dog, without a collar</button>
+      </div>
+    </dialog>
+
+    <!-- One-time manage link ------------------------------------------------- -->
+    <dialog id="manage-dialog" class="dialog" aria-labelledby="manage-dialog-title">
+      <div class="dialog__body">
+        <header class="dialog__header">
+          <h2 id="manage-dialog-title">Your report is on the map</h2>
+        </header>
+        <p class="dialog__lead">Use this private link to mark the dog as reunited and close the report.</p>
+        <div class="notice notice--warning" role="note">
+          <span data-icon="key" aria-hidden="true"></span>
+          <p><strong>This link is shown only once.</strong> Anyone who has it can manage your report, so do not share it.</p>
+        </div>
+        <label class="field__label" for="manage-link">Manage / Mark Reunited link</label>
+        <div class="copy-row">
+          <input id="manage-link" class="mono" type="text" readonly spellcheck="false" autocomplete="off" />
+          <button id="manage-copy" class="btn btn--primary" type="button">Copy link</button>
+        </div>
+        <p id="manage-note" class="dialog__note"></p>
+        <footer class="dialog__footer">
+          <button class="btn btn--primary" type="button" data-close>See my report</button>
         </footer>
       </div>
     </dialog>

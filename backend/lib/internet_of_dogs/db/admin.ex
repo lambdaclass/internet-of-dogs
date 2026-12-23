@@ -833,7 +833,13 @@ defmodule InternetOfDogs.DB.Admin do
 
   # Shared -------------------------------------------------------------------
 
-  defp audit(actor, action, target_type, target_id, metadata) do
+  @doc """
+  Write the audit entry of a support action by `actor`. Call it in the
+  transaction of the action.
+  """
+  @spec audit(Owner.t(), Admin.audit_action(), Admin.target_type(), String.t(), map()) ::
+          :ok | {:error, DB.error()}
+  def audit(actor, action, target_type, target_id, metadata) do
     sql =
       "INSERT INTO admin_audit_logs " <>
         "(actor_owner_id, actor_email, action, target_type, target_id, metadata) " <>
@@ -858,15 +864,20 @@ defmodule InternetOfDogs.DB.Admin do
   defp like_pattern(text),
     do: "%" <> String.replace(text, ["\\", "%", "_"], &("\\" <> &1)) <> "%"
 
-  # A listing statement's rows: the filtered total, then a page row per
-  # item. The total comes from a one-row subquery left-joined to the page,
-  # so an empty page still yields one row, whose page columns are NULL.
-  defp paged({:ok, %{rows: [[total, nil | _]]}}, _decode), do: {:ok, {[], total}}
+  @doc """
+  A listing statement's rows: the filtered total, then a page row per
+  item. The total comes from a one-row subquery left-joined to the page,
+  so an empty page still yields one row, whose page columns are `NULL`.
+  """
+  @spec paged({:ok, Postgrex.Result.t()} | {:error, DB.error()}, (list() -> item)) ::
+          {:ok, {[item], non_neg_integer()}} | {:error, DB.error()}
+        when item: var
+  def paged({:ok, %{rows: [[total, nil | _]]}}, _decode), do: {:ok, {[], total}}
 
-  defp paged({:ok, %{rows: rows}}, decode) do
+  def paged({:ok, %{rows: rows}}, decode) do
     [[total | _] | _] = rows
     {:ok, {Enum.map(rows, fn [_total | row] -> decode.(row) end), total}}
   end
 
-  defp paged({:error, _} = error, _decode), do: error
+  def paged({:error, _} = error, _decode), do: error
 end

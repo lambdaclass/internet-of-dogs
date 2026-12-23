@@ -12,7 +12,7 @@ defmodule InternetOfDogsWeb.DevicesController do
   alias InternetOfDogs.{Context, Events}
   alias InternetOfDogs.DB.Devices
   alias InternetOfDogs.Domain.{Device, DeviceConfig, DeviceToken, Sharing, Time}
-  alias InternetOfDogsWeb.{Auth, Guards, JsonBody, Responses}
+  alias InternetOfDogsWeb.{Auth, Guards, JsonBody, LinkedReports, Responses}
 
   @doc """
   `POST /api/v1/devices`
@@ -221,15 +221,16 @@ defmodule InternetOfDogsWeb.DevicesController do
   @doc """
   `DELETE /api/v1/devices/:id/lost`: the pet was found. Clears the lost
   report, takes the exact position off the community map, and puts a pet
-  that was reported lost back into `normal` cadence. Succeeds (and changes
-  nothing) for a pet that is not lost.
+  that was reported lost back into `normal` cadence. The Lost & Found
+  reports linked to the device are marked as reunited. Succeeds (and
+  changes nothing) for a pet that is not lost.
   """
   def clear_lost(conn, %{"id" => raw_id}) do
     with {:ok, owner} <- Auth.require_owner(conn),
          {:ok, id} <- Guards.uuid(conn, raw_id, "Device id") do
-      id
-      |> Devices.clear_lost(owner.id, Time.now(), Context.get().secret_key_base)
-      |> respond_updated(conn, owner, false)
+      cleared = Devices.clear_lost(id, owner.id, Time.now(), Context.get().secret_key_base)
+      with {:ok, _cleared} <- cleared, do: LinkedReports.resolve(id)
+      respond_updated(cleared, conn, owner, false)
     else
       {:halt, conn} -> conn
     end

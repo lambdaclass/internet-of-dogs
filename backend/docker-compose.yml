@@ -100,6 +100,15 @@ services:
       ALLOW_INSECURE_DELIVERY_URLS: ${ALLOW_INSECURE_DELIVERY_URLS:-}
       EXPO_PUSH_URL: ${EXPO_PUSH_URL:-}
       EXPO_ACCESS_TOKEN: ${EXPO_ACCESS_TOKEN:-}
+      # Public Lost & Found: what one visitor (by address) or owner can post
+      # per hour. Empty means "use the API default": 10 reports, 60 comments
+      # or sightings, 30 flags. TRUSTED_PROXY_COUNT is the number of reverse
+      # proxies that append to X-Forwarded-For (default: 1 with
+      # APP_ENV=production, else 0, which ignores the header).
+      COMMUNITY_REPORTS_PER_HOUR: ${COMMUNITY_REPORTS_PER_HOUR:-}
+      COMMUNITY_UPDATES_PER_HOUR: ${COMMUNITY_UPDATES_PER_HOUR:-}
+      COMMUNITY_FLAGS_PER_HOUR: ${COMMUNITY_FLAGS_PER_HOUR:-}
+      TRUSTED_PROXY_COUNT: ${TRUSTED_PROXY_COUNT:-}
     # Lets the API reach receivers on the Docker host (for example
     # scripts/verify_deliveries.py's fake receiver) as host.docker.internal,
     # on Linux as well as Docker Desktop.

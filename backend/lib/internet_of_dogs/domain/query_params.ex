@@ -23,8 +23,8 @@ defmodule InternetOfDogs.Domain.QueryParams do
   @type params :: [{String.t(), String.t()}]
 
   @typedoc """
-  A spatial filter for `GET /api/v1/community/pets`, applied to the published
-  positions.
+  A spatial filter for `GET /api/v1/community/pets` (applied to the published
+  positions) and `GET /api/v1/community/reports`.
   """
   @type area ::
           :anywhere
@@ -86,7 +86,7 @@ defmodule InternetOfDogs.Domain.QueryParams do
   def parse_history(params) do
     with {:ok, from} <- optional_timestamp(params, "from"),
          {:ok, to} <- optional_timestamp(params, "to"),
-         {:ok, limit} <- limit(params, @default_history_limit, @max_history_limit) do
+         {:ok, limit} <- parse_limit(params, @default_history_limit, @max_history_limit) do
       if from != nil and to != nil and from > to,
         do: {:error, "from must be earlier than or equal to to"},
         else: {:ok, %{from: from, to: to, limit: limit}}
@@ -94,20 +94,17 @@ defmodule InternetOfDogs.Domain.QueryParams do
   end
 
   @spec parse_alerts_limit(params()) :: {:ok, pos_integer()} | {:error, String.t()}
-  def parse_alerts_limit(params), do: limit(params, @default_alerts_limit, @max_alerts_limit)
+  def parse_alerts_limit(params),
+    do: parse_limit(params, @default_alerts_limit, @max_alerts_limit)
 
   # Community map ----------------------------------------------------------
 
-  @doc """
-  Parse `lost_only`, `limit`, and at most one spatial filter: a bounding box
-  (`min_lat`, `max_lat`, `min_lng`, `max_lng`, all required together) or a
-  circle (`lat`, `lng`, `radius_m`, all required together).
-  """
+  @doc "Parse `lost_only`, `limit`, and at most one spatial filter (`parse_area/1`)."
   @spec parse_community(params()) :: {:ok, community_query()} | {:error, String.t()}
   def parse_community(params) do
     with {:ok, lost_only} <- lost_only(key_find(params, "lost_only")),
-         {:ok, limit} <- limit(params, @default_community_limit, @max_community_limit),
-         {:ok, area} <- community_area(params) do
+         {:ok, limit} <- parse_limit(params, @default_community_limit, @max_community_limit),
+         {:ok, area} <- parse_area(params) do
       {:ok, %{lost_only: lost_only, limit: limit, area: area}}
     end
   end
@@ -117,7 +114,13 @@ defmodule InternetOfDogs.Domain.QueryParams do
   defp lost_only({:ok, "true"}), do: {:ok, true}
   defp lost_only({:ok, _}), do: {:error, "lost_only must be true or false"}
 
-  defp community_area(params) do
+  @doc """
+  Parse at most one spatial filter: a bounding box (`min_lat`, `max_lat`,
+  `min_lng`, `max_lng`, all required together) or a circle (`lat`, `lng`,
+  `radius_m`, all required together).
+  """
+  @spec parse_area(params()) :: {:ok, area()} | {:error, String.t()}
+  def parse_area(params) do
     has_any = fn keys -> Enum.any?(keys, &List.keymember?(params, &1, 0)) end
 
     case {has_any.(@bounding_box_keys), has_any.(@circle_keys)} do
@@ -207,7 +210,10 @@ defmodule InternetOfDogs.Domain.QueryParams do
 
   # Shared -----------------------------------------------------------------
 
-  defp limit(params, default, max) do
+  @doc "Parse `limit`: an integer from 1 to `max`, or `default` without one."
+  @spec parse_limit(params(), pos_integer(), pos_integer()) ::
+          {:ok, pos_integer()} | {:error, String.t()}
+  def parse_limit(params, default, max) do
     case key_find(params, "limit") do
       :error ->
         {:ok, default}

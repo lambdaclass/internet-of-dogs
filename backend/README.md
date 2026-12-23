@@ -15,7 +15,9 @@ devices. Owners can also opt their pets in to a community
 map, where other owners see them at an approximate position (about 150 m). A
 pet the owner explicitly reports lost is shown at its exact position until it
 is found or the report expires; new pets appear only then (`lost_only` is the
-default). Changes are pushed live over WebSockets, and a built-in
+default). A public [Community Lost & Found](#community-lost--found) needs no
+account: anyone can see those lost pets and post lost and found dogs of their
+own, with photos. Changes are pushed live over WebSockets, and a built-in
 OpenStreetMap web map shows the collars in real time. Every alert is also
 delivered outside the dashboard, at least once and keyed by the alert id:
 to the owner's browsers through Web Push (VAPID, RFC 8291 encryption), to the
@@ -120,12 +122,15 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `ALLOW_INSECURE_DELIVERY_URLS` | `true` unless `APP_ENV=production` | `true`/`1` or `false`/`0`. Whether webhook URLs, push endpoints and `EXPO_PUSH_URL` may use `http://`; when `false` they must use `https://` |
 | `EXPO_PUSH_URL` | `https://exp.host/--/api/v2/push/send` | Where mobile push messages are posted: the Expo Push API, or a test receiver. Follows the webhook URL rules (absolute, host, no credentials or fragment, at most 2048 characters); must be `https://` unless `ALLOW_INSECURE_DELIVERY_URLS` is on, so a URL the worker would refuse stops startup instead |
 | `EXPO_ACCESS_TOKEN` | unset | Sent as `Authorization: Bearer <token>` to `EXPO_PUSH_URL`. Needed only when the Expo project has enhanced push security on. Visible ASCII without spaces; never logged or echoed in errors |
+| `COMMUNITY_REPORTS_PER_HOUR` / `COMMUNITY_UPDATES_PER_HOUR` / `COMMUNITY_FLAGS_PER_HOUR` | `10` / `60` / `30` | How many lost and found reports, updates (comments, sightings, links) and flags one owner, or one address without a session, may post per hour before `429` (see [Community Lost & Found](#community-lost--found)) |
+| `TRUSTED_PROXY_COUNT` | `1` when `APP_ENV=production`, else `0` | How many reverse proxies in front of the API append to `X-Forwarded-For`: the address the limits above count by is that many entries from its end. With `0` the header is ignored. Too high a value lets clients choose their address; too low a value makes all visitors share one limit |
 | `ADMIN_EMAILS` | unset (no admins) | Comma-separated emails of the platform admins. Entries are trimmed and lowercased, blank ones skipped, and each must be a valid account email. Listed accounts become admins when they are created (first Google or Apple sign-in, or a development session), or at the next start if they already exist; removing an email never demotes anyone (see [Admin accounts](#admin-accounts-admin_emails)) |
 
 The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
 `DB_PASSWORD`, `DB_POOL_SIZE`, `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`,
-`DEV_AUTH_ENABLED`, `COOKIE_SECURE`, `ADMIN_EMAILS`, the sign-in variables,
-and the delivery variables above. Empty values count as unset. An invalid
+`DEV_AUTH_ENABLED`, `COOKIE_SECURE`, `ADMIN_EMAILS`, `TRUSTED_PROXY_COUNT`,
+the `COMMUNITY_*_PER_HOUR` limits, the sign-in variables, and the delivery
+variables above. Empty values count as unset. An invalid
 value (for example `DEMO_MODE=yes`, a VAPID key of the wrong size, only one of
 the two VAPID keys, only some of the `APPLE_*` variables, or
 `ADMIN_EMAILS=ops@example`) or a failed production check stops
@@ -238,7 +243,9 @@ Push API on the runner (with
 `EXPO_PUSH_URL` pointing at the fake Expo Push API, see
 [Delivery end-to-end check](#delivery-end-to-end-check)), runs
 `scripts/verify_admin.py` with `ADMIN_EMAILS=ci-admin@example.com` (see
-[Admin end-to-end check](#admin-end-to-end-check)), and restarts the API. After
+[Admin end-to-end check](#admin-end-to-end-check)) and
+`scripts/verify_community_reports.py` (see
+[Lost & Found end-to-end check](#lost--found-end-to-end-check)), and restarts the API. After
 the restart it confirms that migrations are idempotent and unauthenticated
 requests still get `401`, then signs in as that owner again (a development
 session) and reads back the devices the simulator registered. It then
@@ -419,10 +426,11 @@ responses: `device_updated`, every `safe_zone_created` / `safe_zone_updated`
 
 ## Live map
 
-Open <http://localhost:8080/app>. Without a session the page shows a sign-in
-screen with **Continue with Google** and **Continue with Apple** (the
-providers configured on the server; the first sign-in creates the account),
-plus one-click demo accounts with `DEMO_MODE=true`, and opens no WebSocket.
+Open <http://localhost:8080/app>. Without a session the page shows the public
+[Community Lost & Found](#community-lost--found) and a **Sign in** button.
+That opens the sign-in screen, with **Continue with Google** and **Continue
+with Apple** (the providers configured on the server; the first sign-in
+creates the account), plus one-click demo accounts with `DEMO_MODE=true`.
 Either way the server sets the HttpOnly `pt_session` cookie; the page never
 sees the session token. A failed Google or Apple sign-in comes back as
 `?auth_error=<code>`, shown as a fixed message and removed from the address
@@ -440,7 +448,7 @@ python3 scripts/simulate_collar.py --interval 1 --owner-email me@example.com
 
 The page is served by the Phoenix application itself from `priv/static/`
 (`index.html`, `styles.css`, and the ES modules `app.js`, `auth.js`,
-`community.js`, `api.js`, ...; the admin console's `admin.html`, `admin.css`,
+`community.js`, `lost-found.js`, `report-form.js`, `api.js`, ...; the admin console's `admin.html`, `admin.css`,
 `admin.js` and `admin-api.js` live there too). It loads Leaflet 1.9.4 from unpkg (pinned with
 SRI hashes) and standard OpenStreetMap raster tiles, so the browser needs
 internet access.
@@ -452,6 +460,22 @@ internet access.
   **Switch user** picker listing the `@demo.local` accounts. A platform
   admin also gets an **Admin** link to the admin console (`/admin`, see
   [Platform admin](#platform-admin)); it is hidden for every other owner.
+- **Lost & Found:** the public view, also for signed-in owners. It has a map of
+  its own, so nothing private is ever drawn on it. The list and the map show
+  lost dogs, found dogs and pets reported lost with a collar, each with its own
+  pin and filter chip. Opening one shows its photos, details, contact, comments,
+  sightings (pins on the map) and links between a found and a lost report, with
+  forms to add each, **Flag**, **Copy link** and, for whoever posted it, **Mark
+  Reunited**. **I found a lost dog** and **My dog is lost** open the report
+  form: a pin (click the map, **Use current location** or **Use map center**),
+  what the dog looks like, up to three photos (redrawn and shrunk in the
+  browser) and contact details, under a notice that all of it is public. An
+  owner who clicks **My dog is lost** first picks a pet, which is reported lost
+  like **Report Lost** does and can then get photos and a description, or
+  another dog. A visitor gets a one-time **Manage / Mark Reunited** link, also
+  kept in that browser's `localStorage`. Links into it: `/app?view=community`,
+  `/app?action=found`, `/app?action=lost`, `/app?report=<id>` and
+  `/app?report=<id>&token=<token>` (the token leaves the address bar at once).
 - **Connection indicator:** shows `Live`, `Reconnecting...` (exponential
   backoff from 0.5 s up to 10 s), `Offline` (browser offline) or `Signed out`.
 - **Devices panel:** a card per device with a status badge (`Inside`,
@@ -467,8 +491,8 @@ internet access.
   (~150 m)**, which only applies to `Community`; saved with
   `PATCH /api/v1/devices/:id/sharing`), safe zones (`150 m radius` or
   `Polygon · 5 vertices`), token rotation, and deletion. **Report Lost** asks
-  for confirmation (explaining that other users will see the exact location
-  for 24 hours, or that a `Private` pet stays hidden, and that the collar
+  for confirmation (explaining that anyone will see the exact location on the
+  public Lost & Found map for 24 hours, or that a `Private` pet stays hidden, and that the collar
   switches to Live) and then calls `POST /api/v1/devices/:id/lost`; while the
   report is active the control shows its expiry and **Mark as Found**
   (`DELETE .../lost`), and after it expires it offers **Report Lost again**.
@@ -517,8 +541,8 @@ Signing out (or switching demo user) closes the WebSocket, cancels any
 reconnect, and clears every device, trail, zone, alert, inspector and history
 state and community pet before the next owner's data loads. A `401` from any
 request, or a WebSocket that cannot open while `/auth/me` answers `401`, means
-the session ended: the page returns to the sign-in screen instead of
-reconnecting forever.
+the session ended: the page returns to the public Lost & Found, with the
+sign-in screen over it, instead of reconnecting forever.
 
 On every (re)connect the page loads a full snapshot over REST: devices, safe
 zones, the last 6 hours of history (at most 5000 points), recent alerts, and
@@ -649,7 +673,7 @@ watch the attack against another build). `--base-url` selects another stack.
 
 Platform admins are owner accounts with `role: "admin"`. They sign in like
 every owner and keep their own pets and live map. They also get fleet-wide
-observability and four audited support actions: the console at `/admin`
+observability and five audited support actions: the console at `/admin`
 and the JSON API under `/api/v1/admin/*` that it calls. Being an admin adds
 no visibility on the owner routes: `/api/v1/devices`, the community map and
 `/api/v1/ws` behave exactly as for any other owner.
@@ -715,6 +739,9 @@ card with a link back to the live map. An admin sees:
 - **Audit Log:** every support action, newest first, in words (for example
   `ana@example.com: owner → admin`), filterable by action; owner and collar
   targets open their details.
+- **Community reports:** the public lost and found reports with their photos,
+  contact details and poster, the most flagged first, with status and **Flagged
+  only** filters, **View** (the public page) and **Remove report**.
 
 Clicking a row opens a side panel (closed with Esc, the backdrop, or its
 close button) with the details and actions. For a member: their pets, their
@@ -745,6 +772,8 @@ returns to the sign-in screen and a `403` to the access-required card.
 | `DELETE` | `/api/v1/admin/devices/:id/lost` | 200 (`device`, `changed`) | 400, 401, 403, 404 |
 | `GET` | `/api/v1/admin/deliveries?status=&channel=&limit=&offset=` | 200 (`deliveries`, `total`, `limit`, `offset`), newest first | 400, 401, 403 |
 | `POST` | `/api/v1/admin/deliveries/:id/retry` | 200 (`delivery`) | 400, 401, 403, 404, 409 (not `dead_letter`) |
+| `GET` | `/api/v1/admin/community-reports?status=&flagged_only=&limit=&offset=` | 200 (`reports`, `total`, `limit`, `offset`), most flagged first, then newest; `status` is `active`, `reunited`, `expired` or `removed` | 400, 401, 403 |
+| `POST` | `/api/v1/admin/community-reports/:id/remove` | 200 (`report`, `changed`: `false` when it was already removed) | 400, 401, 403, 404 |
 | `GET` | `/api/v1/admin/audit-logs?action=&limit=&offset=` | 200 (`audit_logs`, `total`, `limit`, `offset`), newest first | 400, 401, 403 |
 
 ```sh
@@ -845,6 +874,7 @@ them newest first, with `metadata` keys sorted.
 | `owner_sessions_revoked` | `owner` | `revoked_sessions`, `target_email` |
 | `device_lost_cleared` | `device` | `device_name`, `owner_id`, `was_lost`, `was_effectively_lost`, `lost_expires_at`, `tracking_mode_reverted` |
 | `delivery_retried` | `delivery` | `alert_id`, `channel`, `owner_id`, `previous_attempts` |
+| `community_report_removed` | `community_report` | `kind`, `previous_status`, `pet_name`, `flag_count`, `owner_id` |
 
 Reads are not audited, and neither are actions that change nothing
 (setting the current role, clearing a pet that is not lost).
@@ -884,8 +914,9 @@ It exits 0 when every check passes and 1 on the first failure.
 | --- | --- |
 | `ws://localhost:8080/api/v1/ws` | Every event about the owner's devices, plus community events about other owners' pets |
 | `ws://localhost:8080/api/v1/devices/:id/ws` | Only events about device `:id`, which must belong to the owner |
+| `ws://localhost:8080/api/v1/community/ws` | Public [Lost & Found](#community-lost--found) reports; no session |
 
-Both endpoints require an owner session, checked before the upgrade, exactly
+The first two require an owner session, checked before the upgrade, exactly
 like the REST endpoints: `Authorization: Bearer pts_...` or the `pt_session`
 cookie (browsers send it automatically). See
 [Owner accounts](#owner-accounts).
@@ -944,6 +975,18 @@ Sending the text frame `ping` returns `{"type": "pong"}`, an application-level
 heartbeat for clients (like browsers) that cannot send protocol pings.
 Protocol-level ping frames are answered as usual. Other client frames are
 ignored.
+
+The public endpoint carries only these events, and no event about a collar,
+an owner or a contact:
+
+| `type` | Payload |
+| --- | --- |
+| `community_report_created`, `community_report_updated` | `report`, as in the list of reports |
+| `community_report_resolved` | `report_id`, `status` (`reunited` or `removed`) |
+| `community_report_update_added` | `report_id`, `update` |
+
+A public socket is closed after 120 s without a frame from the client, so
+clients should send `ping` more often than that.
 
 Handshake errors are returned as JSON before the upgrade:
 
@@ -1006,6 +1049,15 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/api/v1/auth/demo-accounts` | 200 (`demo_mode`, `accounts`), only with `DEMO_MODE=true` | 404 (demo mode off) |
 | `POST` | `/api/v1/auth/demo-login` | 200 (`owner`, `session_token`, cookie), body `{"email": "...@demo.local"}`, only with `DEMO_MODE=true` | 400, 403 (not a `@demo.local` email, or a cross-origin `Origin`), 404 (demo mode off, or no such account), 415 |
 | `GET` | `/api/v1/community/pets` | 200 | 400 (invalid filter), 401 |
+| `GET` | `/api/v1/community/reports?kind=&status=&limit=` and an area | 200 (`reports`, `lost_pets`), public | 400 (invalid filter) |
+| `POST` | `/api/v1/community/reports` | 201 (`report`, and `management_token` without a session), public | 400, 401 (invalid bearer token), 403 (cross-origin), 404 (`linked_device_id` not yours), 409 (that pet has an active report), 413, 415, 429 |
+| `GET` | `/api/v1/community/reports/:id` | 200 (`report`), public | 400, 401 (invalid bearer token), 404 |
+| `PATCH` | `/api/v1/community/reports/:id` | 200 (`report`) | 400, 401, 403 (not its author, or cross-origin), 404, 409 (no longer active), 413, 415 |
+| `GET` | `/api/v1/community/reports/:id/photos/:photo_id` | 200 (the image), public | 400, 404 |
+| `POST` | `/api/v1/community/reports/:id/resolve` | 200 (`report`) | 400, 401, 403 (not its author, or cross-origin), 404, 415 |
+| `POST` | `/api/v1/community/reports/:id/updates` | 201 (`update`), public | 400, 401, 403 (cross-origin), 404, 409 (no longer active), 413, 415, 429 |
+| `POST` | `/api/v1/community/reports/:id/flag` | 200 (`flagged`), public | 400, 401, 403 (cross-origin), 404, 429 |
+| `GET` | `/api/v1/community/ws` | 101 (WebSocket), public | 403, 405, 426 |
 | `POST` | `/api/v1/devices` | 201 (includes `device_token`) | 400, 409 (duplicate `hardware_id`), 415 |
 | `GET` | `/api/v1/devices` | 200 (`devices`, favorites first, then newest first) | |
 | `GET` | `/api/v1/devices/:id` | 200 | 400 (malformed UUID), 404 |
@@ -1043,7 +1095,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/webhooks/:id/rotate-secret` | 200 (includes the new `secret`, once) | 400, 401, 403, 404 |
 | `DELETE` | `/api/v1/webhooks/:id` | 204 | 400, 401, 403, 404 |
 | `GET` | `/api/v1/deliveries` | 200 (`deliveries`, newest first) | 400 (invalid filter), 401 |
-| any | `/api/v1/admin/*` | the 11 platform admin routes, see [Admin API](#admin-api) | 401, 403 (not an admin), ... |
+| any | `/api/v1/admin/*` | the 13 platform admin routes, see [Admin API](#admin-api) | 401, 403 (not an admin), ... |
 
 A known path called with the wrong method returns `405` with an `allow` header
 (for example `allow: GET, PATCH` on `/config`). Unknown paths return `404`.
@@ -1056,11 +1108,15 @@ Authentication:
   `demo-accounts`, `demo-login` and `dev-session` are public (the `/app` and
   `/admin` pages hold no data). `/api/v1/auth/register` and `/api/v1/auth/login`
   were removed with password sign-in and answer `404` like any unknown path.
+- `/api/v1/community/reports*` and `/api/v1/community/ws` are public too. A
+  session is used when there is one (an expired cookie counts as none, an
+  invalid bearer token is `401`), and every write from another origin is `403`,
+  with or without a cookie.
 - The two telemetry endpoints require the collar's device token (see
   [Collar authentication](#collar-authentication)).
 - Every other endpoint (`/api/v1/devices*`, `/api/v1/community/pets`,
   `/api/v1/push/*`, `/api/v1/webhooks*`, `/api/v1/deliveries`, `logout`,
-  `me`, and both WebSockets) requires an owner session. Without one
+  `me`, and the other two WebSockets) requires an owner session. Without one
   it returns `401 {"error": "Authentication required"}` with
   `WWW-Authenticate: Bearer`. These endpoints never accept a `ptk_` collar
   token.
@@ -1671,7 +1727,8 @@ lasts (default `24`); other values, other types, and unknown fields return
 `400`. In one transaction it sets `is_lost = true`, `lost_since`, and
 `lost_expires_at = now + ttl_hours`, switches `tracking_mode` to `live`
 (bumping `config_version`) if it is not `live` already, and publishes the
-pet's exact last position (once it has a fix) to other owners unless its
+pet's exact last position (once it has a fix) to other owners, and to anyone
+on the public [Lost & Found](#community-lost--found), unless its
 `map_visibility` is `private`. Reporting a pet that is still lost renews the report: `lost_since`
 is kept and only `lost_expires_at` moves, and other owners receive nothing
 new.
@@ -1681,7 +1738,8 @@ fields and recomputes what other owners see (a `community` pet returns to its
 approximate anchor, a `lost_only` pet leaves the map). If the pet was
 reported lost and is still in `live`, it goes back to `normal` (bumping
 `config_version`); any other mode is kept. On a pet that is not reported
-lost it succeeds and changes nothing.
+lost it succeeds and changes nothing. A [Lost & Found](#community-lost--found)
+report linked to the pet is marked reunited too.
 
 Both answer `200` with the device and publish `device_updated` (when the
 device changed) and `config_updated` (when `tracking_mode` changed) to the
@@ -1902,6 +1960,89 @@ The pet's real last position (`devices.last_lat`, `last_lng`,
 transaction whenever a stored point is newer than it. It is private: it only
 feeds the projection above, which is recomputed in the same transaction and
 published to other owners only if it changed.
+
+### Community Lost & Found
+
+Lost and found dogs that anyone can see and post, with or without an account
+or a collar:
+
+```sh
+curl 'http://localhost:8080/api/v1/community/reports?kind=lost&lat=-34.6&lng=-58.4&radius_m=5000'
+# 200 {"reports": [{"id": "...", "kind": "lost", "status": "active", "pet_name": "Pancho",
+#      "size": "small", "colors": "Brown", "breed": null, "has_collar": "yes", "custody_state": null,
+#      "description": "...", "latitude": ..., "longitude": ..., "location_note": null,
+#      "observed_at": "...", "created_at": "...", "updated_at": "...", "expires_at": "...",
+#      "linked_pet_id": null, "photos": [{"id": "...", "content_type": "image/jpeg", "url": "/api/..."}],
+#      "update_count": 2}],
+#      "lost_pets": [{"pet_id": "...", "name": "Coco", "latitude": ..., "longitude": ...,
+#      "is_approximate": false, "approximate_radius_m": null, "recorded_at": "..."}]}
+
+curl -X POST http://localhost:8080/api/v1/community/reports -H 'Content-Type: application/json' \
+  -d '{"kind": "found", "size": "medium", "colors": "Black", "has_collar": "no",
+       "custody_state": "with_finder", "description": "Friendly", "latitude": -34.6, "longitude": -58.4,
+       "observed_at": "2026-12-23T12:00:00Z", "contact_info": "+54 11 5555 0100",
+       "photos": [{"content_type": "image/jpeg", "data_base64": "..."}]}'
+# 201 {"report": {...}, "management_token": "crt_..."}
+
+curl -X POST http://localhost:8080/api/v1/community/reports/$REPORT_ID/resolve \
+  -H "X-Management-Token: $TOKEN"                                      # back home
+```
+
+- **Reports** are a pin the reporter dropped plus a description, never a collar
+  position: nothing in `community_reports` comes from `devices`. `pet_name` is
+  required for a lost dog and `contact_info` without an account. `observed_at`
+  is within the last year. The list takes `kind`, `status` (`active`, the
+  default, or `reunited`), `limit` (at most 500) and the bounding box or circle
+  of `GET /api/v1/community/pets`.
+- **`lost_pets`** are the pets their owners reported lost with a collar, read
+  from the same [public projection](#materialized-public-projection) as the
+  community map and only while the report lasts. A pet that is not lost, or is
+  `private`, is never listed, and neither is its owner's handle.
+- **Who manages a report.** The owner whose session posted it, or whoever has
+  its `crt_` token: a visitor gets it once, in the `201`, and the database keeps
+  only its SHA-256. The token goes in `X-Management-Token` or in the body's
+  `management_token`. The manager can `PATCH` the report and mark it reunited.
+- **Contact details** are only in `GET .../reports/:id`, never in the list or in
+  an event, and are hidden from everyone but the manager once the report is
+  reunited or expired.
+- **Photos** (at most 3 of 2 MiB: JPEG, PNG or WebP) are checked by their bytes
+  and rebuilt from an allowlist of segments before they are stored, so EXIF, GPS,
+  XMP, IPTC, comments, thumbnails and anything appended to the file are gone
+  ([`lib/internet_of_dogs/domain/photo.ex`](lib/internet_of_dogs/domain/photo.ex)).
+  The pixels are not recompressed. ICC profiles go too, and a photo that relies
+  on the EXIF orientation shows unrotated; the web app avoids both by redrawing
+  photos first. Animations are refused.
+- **`linked_device_id`** links a lost report to one of the owner's collars, once
+  per pet at a time. `linked_pet_id` is only public while the pet itself is.
+  Marking the pet found marks its report reunited.
+- **Updates** are a `comment`, a `sighting` with its own pin, or a `match_link`
+  with the `linked_report_id` of a report of the other kind, which both reports
+  then show. An owner who gives no `author_name` appears by their community
+  handle, or as "Member".
+- **Lifetime.** A report leaves the map after 30 days; any edit renews it. Rows
+  are kept.
+- **Abuse.** Limits per hour (`COMMUNITY_*_PER_HOUR`) count by owner, or by
+  address without a session (IPv6 by /64), in memory of each API node, and
+  answer `429` with `Retry-After`. A flag counts once per client and day. Nothing
+  is hidden automatically: a platform admin removes a report, which makes it
+  `404` for everyone (browsers may keep a photo they already loaded for a day).
+
+#### Lost & Found end-to-end check
+
+`scripts/verify_community_reports.py` (standard library only) checks all of the
+above against a running stack: reading without a session, a found report whose
+photos are full of metadata, a lost report managed with its token, a collar's
+lost report and its privacy, updates and cross-links with their events, flags,
+the admin removal and its audit entry, and the rate limit:
+
+```sh
+DEV_AUTH_ENABLED=true ADMIN_EMAILS=ci-admin@example.com TRUSTED_PROXY_COUNT=1 \
+  docker compose up --build -d --wait
+python3 scripts/verify_community_reports.py --admin-email ci-admin@example.com
+```
+
+With `TRUSTED_PROXY_COUNT=1` each of its personas has an address of its own, so
+it can run any number of times; without it, once per hour and API start.
 
 ### Alert delivery: Web Push, mobile push and webhooks
 
@@ -2216,7 +2357,8 @@ INFO Applied migration 011_raise_gnss_timeout_warm_default
 INFO Applied migration 012_mobile_oauth_handoff
 INFO Applied migration 013_device_favorites_and_ring
 INFO Applied migration 014_oauth_app_return_to
-INFO Database schema is up to date: 14 migration(s) applied now, 0 already applied
+INFO Applied migration 015_community_reports_and_photos
+INFO Database schema is up to date: 15 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -2430,12 +2572,26 @@ Tables:
   makes enqueueing idempotent; `ON DELETE CASCADE` from `owners` and
   `alerts`. A partial index on `(next_attempt_at, created_at) WHERE status =
   'pending'` serves the worker, and `(owner_id, created_at DESC)` the listing.
-- **`admin_audit_logs`** (migration `008`): one row per admin support
+- **`community_reports`** (migration `015`): public lost and found reports:
+  `kind`, `status` (`active` past `expires_at` reads as `expired`), the pin
+  (`lat`, `lng` and `location`), the description and contact
+  fields, `flag_count`, and who manages it: `owner_id` or
+  `management_token_hash` (SHA-256). `linked_device_id` is the collar it is
+  about. Both references are `ON DELETE SET NULL`, so no `CHECK` depends on
+  them. A partial GiST index on `location` serves active reports.
+- **`community_report_photos`** (migration `015`): up to three sanitized photos
+  per report, as `BYTEA` of at most 2 MiB. `UNIQUE (report_id, position)`; `ON
+  DELETE CASCADE` from `community_reports`.
+- **`community_report_updates`** (migration `015`): comments, sightings (the
+  only ones with a pin) and links to another report (`linked_report_id`). `ON
+  DELETE CASCADE` from `community_reports`.
+- **`admin_audit_logs`** (migration `008`; the community report values added by
+  `015`): one row per admin support
   action, written in the same transaction as the change: `actor_owner_id`
   (references `owners`, `ON DELETE SET NULL`), `actor_email` (copied),
-  `action` and `target_type` (`CHECK`ed against the four actions and
-  `owner`, `device`, `delivery`), `target_id` (no foreign key, since it
-  points at one of three tables), `metadata` (`JSONB`, never a secret) and
+  `action` and `target_type` (`CHECK`ed against the five actions and
+  `owner`, `device`, `delivery`, `community_report`), `target_id` (no foreign
+  key, since it points at one of four tables), `metadata` (`JSONB`, never a secret) and
   `created_at`. Indexes on `(created_at DESC, id)` for the listing and
   `(target_type, target_id, created_at DESC)`.
 - **`schema_migrations`**: applied migrations (see
@@ -2484,7 +2640,7 @@ databases depend on:
 - **Owner auth.** A session is a `pts_` token, of which only the SHA-256
   digest is stored (`owner_sessions.token_hash`). Owners sign in with
   Google or Apple; there are no passwords.
-- **Live updates.** 11 event types, each one JSON frame. Filtering is
+- **Live updates.** 15 event types, each one JSON frame. Filtering is
   done per subscriber by a `Phoenix.PubSub.Sender`
   (see [WebSockets](#websockets)), so an owner never receives another
   owner's private events or community frames about their own pets.
@@ -2522,12 +2678,14 @@ backend/
 │                              # decoupling, default visibility, duplicate frames (--verify)
 ├── scripts/verify_deliveries.py # fake receiver: Web Push and webhook delivery end to end
 ├── scripts/verify_admin.py    # platform admin API and /admin console end to end
+├── scripts/verify_community_reports.py # public Lost & Found end to end: photos, tokens, limits, removal
 ├── scripts/verify_oauth.py    # Sign in with Google and Apple end to end, with a fake OpenID provider
 │                              # (scripts sign in through POST /api/v1/auth/dev-session)
 ├── priv/
 │   ├── migrations/            # versioned SQL migrations (NNN_description.sql), applied at startup
 │   └── static/                # live map: index.html, styles.css, app.js, auth.js (sign-in),
-│                              # community.js (community layer), api.js, ... (Leaflet + OSM);
+│                              # community.js (community layer), lost-found.js and report-form.js
+│                              # (public Lost & Found), api.js, ... (Leaflet + OSM);
 │                              # admin console: admin.html, admin.css, admin.js, admin-api.js
 ├── lib/
 │   ├── internet_of_dogs/
@@ -2549,6 +2707,7 @@ backend/
 │   │   ├── ingest.ex          # transactional telemetry pipeline: auth, geofences, battery tier,
 │   │   │                      # alert delivery outbox
 │   │   ├── delivery_worker.ex # supervised GenServer: sends Web Push and webhook deliveries, retries
+│   │   ├── rate_limiter.ex    # fixed-window counters in ETS for the public Lost & Found writes
 │   │   ├── http_client.ex     # outgoing requests over :httpc (the worker takes an injectable sender)
 │   │   └── events.ex          # live events over Phoenix.PubSub: topics, per-subscriber filters
 │   └── internet_of_dogs_web/
@@ -2557,6 +2716,7 @@ backend/
 │       ├── plugs/             # raw path normalisation, request log
 │       ├── auth.ex            # owner sessions (Bearer or cookie), the admin check, and the
 │       │                      # same-origin check
+│       ├── client_ip.ex       # the address of a visitor, behind TRUSTED_PROXY_COUNT proxies
 │       ├── json_body.ex, guards.ex, responses.ex  # request body, checks, JSON responses
 │       ├── static_files.ex    # the live map, the admin console page and /static/*
 │       ├── live_socket.ex     # WebSocket connection (WebSock)

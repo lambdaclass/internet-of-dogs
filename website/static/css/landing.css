@@ -379,6 +379,9 @@ body.landing {
 .lhero__actions .btn--ghost { background: transparent; border-color: currentColor; }
 .lhero__actions .btn--ghost:hover { background: var(--bg); }
 
+.lhero__lost { margin: 1.1rem 0 0; font-size: 0.95rem; font-weight: 600; }
+.lhero__lost a { color: inherit; text-decoration: underline; text-underline-offset: 0.25em; }
+
 .lhero__stage {
   position: relative;
   align-self: end;
@@ -531,6 +534,29 @@ body.landing {
 .lsec__header {
   max-width: 44rem;
   margin-bottom: clamp(2rem, 4vw, 3.25rem);
+}
+
+/* ---------- Lost and found ---------- */
+.lostfound { padding-block-end: 0; }
+
+.lostfound__box {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1.5rem 3rem;
+  padding: clamp(1.5rem, 3.5vw, 2.75rem);
+  border-radius: var(--radius-lg);
+  background: var(--sun);
+  color: #19191d;
+}
+
+.lostfound__box h2 { margin: 0 0 0.5rem; color: inherit; }
+.lostfound__box p { max-width: 34rem; margin: 0; color: inherit; }
+.lostfound__actions { display: flex; flex-direction: column; gap: 0.6rem; }
+.lostfound__actions .btn { justify-content: center; }
+
+@media (max-width: 820px) {
+  .lostfound__box { grid-template-columns: minmax(0, 1fr); }
 }
 
 .product h2,

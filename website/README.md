@@ -44,6 +44,18 @@ The product landing has a waitlist form (`#waitlist`). Its target is `waitlist_u
 
 The header button is not the waitlist but **Sign in** (**Ingreso usuarios**), which goes to the user web app at `app_url`, under `[extra]` in `config.toml`.
 
+## Links into the app
+
+The "Lost or found a dog?" section of the product landing (`#lost-found`) links to the app's public Lost & Found, which needs no account. The app (`backend/priv/static/lost-found.js`) reads these parameters after `app_url`:
+
+| Link | Opens |
+| --- | --- |
+| `?action=lost` | The lost dog form (signed-in owners first choose which pet) |
+| `?action=found` | The found dog form |
+| `?view=community` | The community map and list |
+
+`zola check` only follows links in Markdown content, not the ones templates build, so check these by hand when `app_url` or the parameters change.
+
 ## Writing a post
 
 Write each post in both languages. Add `content/blog/<slug>.md`:

@@ -40,8 +40,8 @@ export function onUnauthorized(handler) {
   unauthorizedHandler = typeof handler === "function" ? handler : null;
 }
 
-async function request(method, path, body) {
-  const init = { method, credentials: "same-origin", headers: { Accept: "application/json" } };
+async function request(method, path, body, headers = {}) {
+  const init = { method, credentials: "same-origin", headers: { Accept: "application/json", ...headers } };
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
@@ -82,6 +82,9 @@ async function request(method, path, body) {
   return data;
 }
 
+const report = (id) => `/api/v1/community/reports/${encodeURIComponent(id)}`;
+/** The header that proves who posted a report without an account. */
+const manageHeaders = (token) => (token ? { "X-Management-Token": token } : {});
 const device = (id) => `/api/v1/devices/${encodeURIComponent(id)}`;
 const zone = (id, zoneId) => `${device(id)}/safe-zones/${encodeURIComponent(zoneId)}`;
 
@@ -104,6 +107,18 @@ export const api = {
    * a password. Resolves with `{owner, session_token}`; the server sets the cookie.
    */
   demoLogin: (email) => request("POST", "/api/v1/auth/demo-login", { email }),
+
+  // Community Lost & Found: public, with or without a session
+  /** `{reports, lost_pets}`: active reports, and pets reported lost with a collar. */
+  listReports: (limit) => request("GET", `/api/v1/community/reports?limit=${limit}`),
+  /** `{report}` with its contact details, updates and `can_manage`. */
+  getReport: (id, token = null) => request("GET", report(id), undefined, manageHeaders(token)),
+  /** Resolves with `{report, management_token}`; the token is only there without a session. */
+  createReport: (body) => request("POST", "/api/v1/community/reports", body),
+  resolveReport: (id, token = null) => request("POST", `${report(id)}/resolve`, undefined, manageHeaders(token)),
+  /** `body.kind` is `comment`, `sighting` or `match_link`. */
+  addReportUpdate: (id, body) => request("POST", `${report(id)}/updates`, body),
+  flagReport: (id) => request("POST", `${report(id)}/flag`),
 
   // Devices
   listDevices: () => request("GET", "/api/v1/devices"),

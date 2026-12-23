@@ -166,7 +166,8 @@ defmodule InternetOfDogs.Domain.AdminTest do
              :owner_role_changed,
              :owner_sessions_revoked,
              :device_lost_cleared,
-             :delivery_retried
+             :delivery_retried,
+             :community_report_removed
            ]
 
     for action <- Admin.audit_actions() do
@@ -175,7 +176,7 @@ defmodule InternetOfDogs.Domain.AdminTest do
 
     assert {:error, "action must be one of: " <> _} = Admin.action_from_string("deleted")
 
-    for target <- [:owner, :device, :delivery] do
+    for target <- [:owner, :device, :delivery, :community_report] do
       assert Admin.target_type_from_string(Admin.target_type_to_string(target)) == {:ok, target}
     end
 
@@ -324,6 +325,21 @@ defmodule InternetOfDogs.Domain.AdminTest do
 
     assert Admin.parse_deliveries_query([{"limit", "500"}]) ==
              {:error, "limit must be an integer between 1 and 200"}
+  end
+
+  test "community reports query" do
+    parse = &Admin.parse_community_reports_query/1
+    assert parse.([]) == {:ok, %{status: nil, flagged_only: false, limit: 50, offset: 0}}
+
+    for status <- [:active, :reunited, :expired, :removed] do
+      params = [{"status", Atom.to_string(status)}, {"flagged_only", "true"}, {"limit", "5"}]
+      assert parse.(params) == {:ok, %{status: status, flagged_only: true, limit: 5, offset: 0}}
+    end
+
+    assert parse.([{"status", "flagged"}]) ==
+             {:error, "status must be one of: active, reunited, expired, removed"}
+
+    assert parse.([{"flagged_only", "1"}]) == {:error, "flagged_only must be true or false"}
   end
 
   test "audit query" do

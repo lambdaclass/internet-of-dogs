@@ -15,13 +15,17 @@ defmodule InternetOfDogs.Events do
   except community map updates) carry the device's owner and only reach that
   owner's subscriptions; community events (`:community_pet_updated`,
   `:community_pet_removed`) carry the sanitized community pet and only reach
-  *other* owners' account-wide feeds. Topics:
+  *other* owners' account-wide feeds. Lost & Found events
+  (`:community_report_*`) are public: they carry what anyone can read
+  without an account and only reach the public feed, which receives nothing
+  else. Topics:
 
   | Topic | Carries |
   | --- | --- |
   | `"owner:<owner id>"` | every private event about the owner's devices |
   | `"owner:<owner id>:device:<device id>"` | the private events about one device |
   | `"community"` | every community event, of every owner |
+  | `"community:public"` | every Lost & Found report event |
 
   Topics only narrow the broadcast. Every subscription registers its filter
   with this module as its `Phoenix.PubSub.Sender`, which checks `matches?/2`
@@ -37,16 +41,18 @@ defmodule InternetOfDogs.Events do
 
   require Logger
 
-  alias InternetOfDogs.Domain.{Alert, Community, Device, DeviceConfig, SafeZone}
+  alias InternetOfDogs.Domain.{Alert, Community, CommunityReport, Device, DeviceConfig, SafeZone}
   alias InternetOfDogs.Ingest
 
   @pubsub InternetOfDogs.PubSub
   @community_topic "community"
+  @public_topic "community:public"
   @subscription_key {__MODULE__, :subscription}
 
   @typedoc """
-  Something that changed in the API's data. The second element is always
-  the owner of the device the event is about.
+  Something that changed in the API's data. The second element is the owner
+  of the device the event is about, except in the public
+  `:community_report_*` events, which have no owner.
 
   - `:device_updated`: a device's sharing settings or lost report changed,
     the owner set or cleared it as a favorite, or asked its collar to ring;
@@ -57,7 +63,13 @@ defmodule InternetOfDogs.Events do
   - `:community_pet_updated`: a pet appeared on, or changed on, the
     community map (only when what other owners see changed);
   - `:community_pet_removed`: a pet left the community map (hidden, found,
-    or deleted).
+    or deleted);
+  - `:community_report_created` / `:community_report_updated`: a Lost &
+    Found report was posted or edited;
+  - `:community_report_resolved`: a report left the map, `:reunited` or
+    `:removed` by an admin;
+  - `:community_report_update_added`: somebody posted a comment, a sighting
+    or a link on the report with this id.
   """
   @type event ::
           {:device_created, String.t(), Device.t()}
@@ -71,21 +83,28 @@ defmodule InternetOfDogs.Events do
           | {:alert_acknowledged, String.t(), Alert.t()}
           | {:community_pet_updated, String.t(), Community.pet()}
           | {:community_pet_removed, String.t(), String.t()}
+          | {:community_report_created, CommunityReport.t()}
+          | {:community_report_updated, CommunityReport.t()}
+          | {:community_report_resolved, String.t(), :reunited | :removed}
+          | {:community_report_update_added, String.t(), CommunityReport.update()}
 
   @typedoc """
   Which events a subscriber receives: every private event about the
   owner's devices plus, with `include_community`, community events about
-  other owners' pets (`:owner_feed`); or only the private events about one
-  device of the owner (`:owner_device_only`).
+  other owners' pets (`:owner_feed`); only the private events about one
+  device of the owner (`:owner_device_only`); or only the public events
+  about Lost & Found reports (`:public_reports`).
   """
   @type filter ::
           {:owner_feed, owner_id :: String.t(), include_community :: boolean()}
           | {:owner_device_only, owner_id :: String.t(), device_id :: String.t()}
+          | :public_reports
 
-  @typedoc "Who an event is for: the device's owner only, or every other owner."
+  @typedoc "Who an event is for: the device's owner only, every other owner, or anyone."
   @type audience ::
           {:private, owner_id :: String.t(), device_id :: String.t()}
           | {:other_owners, owner_id :: String.t()}
+          | :public
 
   # Subscribing ---------------------------------------------------------------
 
@@ -133,6 +152,8 @@ defmodule InternetOfDogs.Events do
   def topics({:owner_device_only, owner_id, device_id}),
     do: [device_topic(owner_id, device_id)]
 
+  def topics(:public_reports), do: [@public_topic]
+
   defp owner_topic(owner_id), do: "owner:" <> owner_id
   defp device_topic(owner_id, device_id), do: "owner:" <> owner_id <> ":device:" <> device_id
 
@@ -171,6 +192,9 @@ defmodule InternetOfDogs.Events do
 
         {:other_owners, _owner_id} ->
           Phoenix.PubSub.broadcast(server, @community_topic, message)
+
+        :public ->
+          Phoenix.PubSub.broadcast(server, @public_topic, message)
       end
 
       :ok
@@ -220,11 +244,17 @@ defmodule InternetOfDogs.Events do
     do: include_community and subscriber != owner_id
 
   def matches?({:owner_device_only, _, _}, {:other_owners, _}), do: false
+  def matches?(:public_reports, audience), do: audience == :public
+  def matches?(_owner_filter, :public), do: false
 
   @doc "Who receives an event."
   @spec audience(event()) :: audience()
   def audience({:community_pet_updated, owner_id, _pet}), do: {:other_owners, owner_id}
   def audience({:community_pet_removed, owner_id, _pet_id}), do: {:other_owners, owner_id}
+  def audience({:community_report_created, _report}), do: :public
+  def audience({:community_report_updated, _report}), do: :public
+  def audience({:community_report_resolved, _report_id, _status}), do: :public
+  def audience({:community_report_update_added, _report_id, _update}), do: :public
   def audience(event), do: {:private, event_owner_id(event), event_device_id(event)}
 
   @doc "The owner of the device an event is about."
@@ -289,6 +319,26 @@ defmodule InternetOfDogs.Events do
 
   def to_json({:community_pet_removed, _, pet_id}),
     do: object("community_pet_removed", [{"pet_id", pet_id}])
+
+  def to_json({:community_report_created, report}),
+    do: object("community_report_created", [{"report", CommunityReport.summary_to_json(report)}])
+
+  def to_json({:community_report_updated, report}),
+    do: object("community_report_updated", [{"report", CommunityReport.summary_to_json(report)}])
+
+  def to_json({:community_report_resolved, report_id, status}),
+    do:
+      object("community_report_resolved", [
+        {"report_id", report_id},
+        {"status", CommunityReport.status_to_string(status)}
+      ])
+
+  def to_json({:community_report_update_added, report_id, update}),
+    do:
+      object("community_report_update_added", [
+        {"report_id", report_id},
+        {"update", CommunityReport.update_to_json(update)}
+      ])
 
   @doc "A frame that carries only a `type`, such as `connected` or `pong`."
   @spec frame(String.t()) :: Jason.OrderedObject.t()

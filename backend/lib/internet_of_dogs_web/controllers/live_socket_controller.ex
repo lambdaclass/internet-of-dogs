@@ -6,7 +6,9 @@ defmodule InternetOfDogsWeb.LiveSocketController do
   - `GET /api/v1/ws`: every event about the owner's devices, plus community
     map events about other owners' pets;
   - `GET /api/v1/devices/:id/ws`: only events about that device of the
-    owner.
+    owner;
+  - `GET /api/v1/community/ws`: only events about Lost & Found reports, for
+    anyone (no session is looked at).
 
   The router sends every method here; the checks run in this order, each
   answering with the API's JSON error:
@@ -15,8 +17,9 @@ defmodule InternetOfDogsWeb.LiveSocketController do
      checked before `Plug.Head` rewrote it);
   2. a browser handshake must be same-origin (`403 Cross-origin WebSocket
      connections are not allowed`), against cross-site WebSocket hijacking;
-  3. an owner session is required (the `pt_session` cookie, which browsers
-     send with the handshake, or `Authorization: Bearer pts_...`; `401`);
+  3. except on the public socket, an owner session is required (the
+     `pt_session` cookie, which browsers send with the handshake, or
+     `Authorization: Bearer pts_...`; `401`);
   4. for a device socket, a valid id (`400`) of a device the owner has
      (`404`, also for another owner's device);
   5. it must be a WebSocket upgrade (`426`, `upgrade: websocket`) rather
@@ -44,6 +47,21 @@ defmodule InternetOfDogsWeb.LiveSocketController do
          {:ok, owner} <- require_owner(conn),
          :ok <- require_upgrade(conn) do
       upgrade(conn, {:owner_feed, owner.id, true})
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  # Anyone can open a public socket, so a silent one does not stay open. The
+  # web app pings more often than this.
+  @public_idle_timeout_ms 120_000
+
+  @doc "`GET /api/v1/community/ws`"
+  def community(conn, _params) do
+    with :ok <- require_get(conn),
+         :ok <- require_same_origin(conn),
+         :ok <- require_upgrade(conn) do
+      upgrade(conn, :public_reports, @public_idle_timeout_ms)
     else
       {:halt, conn} -> conn
     end
@@ -116,15 +134,15 @@ defmodule InternetOfDogsWeb.LiveSocketController do
          |> Responses.error(426, "Expected a WebSocket upgrade request")}
   end
 
-  defp upgrade(conn, filter) do
+  # No idle timeout for owners by default: browsers keep the socket alive
+  # with application-level pings, and quiet scripted clients stay connected.
+  defp upgrade(conn, filter, timeout \\ :infinity) do
     case WebSockAdapter.UpgradeValidation.validate_upgrade(conn) do
       :ok ->
-        # No idle timeout: browsers keep the socket alive with
-        # application-level pings, and quiet scripted clients stay connected.
         conn =
           WebSockAdapter.upgrade(conn, LiveSocket, filter,
             early_validate_upgrade: false,
-            timeout: :infinity
+            timeout: timeout
           )
 
         Logger.info("101 GET " <> conn.request_path)

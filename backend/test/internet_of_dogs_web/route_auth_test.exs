@@ -10,7 +10,8 @@ defmodule InternetOfDogsWeb.RouteAuthTest do
   reason.
 
   Unit tests start no database, so a request that got past authentication
-  would crash with a 500 instead of the answers asserted here.
+  would crash with a 500 instead of the answers asserted here. (The public
+  routes that read the database do; that they are public is what matters.)
   """
 
   use ExUnit.Case, async: true
@@ -40,6 +41,15 @@ defmodule InternetOfDogsWeb.RouteAuthTest do
     {:get, "/api/v1/auth/demo-accounts"} => "sign-in, in demo mode only",
     {:post, "/api/v1/auth/demo-login"} => "sign-in, in demo mode only",
     {:post, "/api/v1/auth/dev-session"} => "sign-in, with DEV_AUTH_ENABLED only",
+    {:get, "/api/v1/community/reports"} => "Lost & Found: anyone can look",
+    {:post, "/api/v1/community/reports"} => "Lost & Found: anyone can report a dog",
+    {:get, "/api/v1/community/reports/:id"} => "Lost & Found: anyone can look",
+    {:patch, "/api/v1/community/reports/:id"} => "by the report's owner or its token",
+    {:get, "/api/v1/community/reports/:id/photos/:photo_id"} => "Lost & Found: anyone can look",
+    {:post, "/api/v1/community/reports/:id/resolve"} => "by the report's owner or its token",
+    {:post, "/api/v1/community/reports/:id/updates"} => "Lost & Found: anyone can comment",
+    {:post, "/api/v1/community/reports/:id/flag"} => "Lost & Found: anyone can flag",
+    {:get, "/api/v1/community/ws"} => "live Lost & Found, reports only",
     {:post, "/api/v1/telemetry"} => "collar upload, authenticated by the device token",
     {:post, "/api/v1/telemetry/batch"} => "collar upload, authenticated by the device token"
   }
@@ -62,6 +72,12 @@ defmodule InternetOfDogsWeb.RouteAuthTest do
       {if(route.verb == :*, do: :get, else: route.verb), route.path}
     end
   end
+
+  # Public writes take a session when there is one, so they need the
+  # cross-origin check of the protected ones.
+  @optional_session_writes for {{verb, "/api/v1/community/" <> _} = route, _} <- @public,
+                               verb != :get,
+                               do: route
 
   defp protected_routes, do: Enum.reject(handled_routes(), &Map.has_key?(@public, &1))
 
@@ -115,7 +131,9 @@ defmodule InternetOfDogsWeb.RouteAuthTest do
 
   test "every state-changing route refuses a cookie session from another origin" do
     # Checked before the session is looked up, so no database is needed.
-    for {verb, path} <- protected_routes(), verb != :get do
+    assert length(@optional_session_writes) == 5
+
+    for {verb, path} <- protected_routes() ++ @optional_session_writes, verb != :get do
       label = "#{verb} #{path}"
       conn = request(verb, path, [@session_cookie, {"origin", "https://evil.example"}])
       assert conn.status == 403, label
@@ -130,11 +148,25 @@ defmodule InternetOfDogsWeb.RouteAuthTest do
       assert route in routes, "#{verb} #{path} (#{reason}) is listed as public but is not a route"
 
       # A public route that started to ask for a session belongs off the list.
-      conn = request(verb, path)
+      case answer(verb, path) do
+        :reached_the_database ->
+          :ok
 
-      refute conn.status == 401 and error_message(conn) == "Authentication required",
-             inspect(route)
+        {status, body} ->
+          refute status == 401 and body =~ "Authentication required", inspect(route)
+      end
     end
+  end
+
+  # Without a database a query raises (the endpoint re-raises after sending
+  # its 500).
+  defp answer(verb, path) do
+    conn = request(verb, path)
+    {conn.status, conn.resp_body}
+  rescue
+    error in RuntimeError ->
+      assert Exception.message(error) =~ "could not lookup Ecto repo"
+      :reached_the_database
   end
 
   test "fallback actions answer 404 or 405 and nothing else" do

@@ -24,10 +24,12 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       # The Dockerfile `test` stage runs `mix format --check-formatted`,
-      # `mix compile --warnings-as-errors` and `mix test --warnings-as-errors`
-      # (which checks every protocol vector in protocol/vectors/); any failure
-      # fails the build. The context is the repository root, trimmed to the
-      # backend project and the vectors by backend/Dockerfile.dockerignore.
+      # `mix deps.unlock --check-unused`, `mix compile --warnings-as-errors`,
+      # `mix xref graph --format cycles --fail-above 0` and
+      # `mix test --warnings-as-errors` (which checks every protocol vector
+      # in protocol/vectors/); any failure fails the build. The context is
+      # the repository root, trimmed to the backend project and the vectors
+      # by backend/Dockerfile.dockerignore.
       # The cache scope keeps the Elixir layers apart from the old Gleam ones.
       - name: Build the test stage
         uses: docker/build-push-action@v6
@@ -39,6 +41,19 @@ jobs:
           load: false
           cache-from: type=gha,scope=backend-unit-elixir
           cache-to: type=gha,mode=max,scope=backend-unit-elixir
+
+      # A locked dependency that Hex has retired or that has a published
+      # security advisory. This is a step of its own and not a layer of the
+      # test stage: the answer changes without the source changing, and a
+      # cached layer would never ask again. It runs in the builder image the
+      # Dockerfile names; the checkout is mounted read-only.
+      - name: Audit the locked dependencies
+        run: |
+          image="$(sed -n 's/^FROM \(hexpm\/elixir:[^ ]*\) AS builder$/\1/p' backend/Dockerfile)"
+          test -n "$image"
+          docker run --rm -v "$PWD/backend:/backend:ro" -w /backend \
+            -e MIX_DEPS_PATH=/tmp/deps -e MIX_BUILD_ROOT=/tmp/build "$image" \
+            sh -c 'mix local.hex --force >/dev/null && mix deps.get --check-locked >/dev/null && mix hex.audit'
 
       # The web map renders every API string with textContent or as DOM nodes.
       # Keep HTML string sinks out of the static frontend entirely.

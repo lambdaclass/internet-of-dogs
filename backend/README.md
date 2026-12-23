@@ -192,8 +192,13 @@ their prefixes, so existing collars, sign-ins, and webhooks keep working.
 ## Unit tests
 
 The `test` stage of the Dockerfile runs `mix format --check-formatted`,
-`mix compile --warnings-as-errors`, and `mix test --warnings-as-errors`
-(ExUnit). The build fails if any step fails. The tests include the shared
+`mix deps.unlock --check-unused` (no lock entry that nothing needs),
+`mix compile --warnings-as-errors`,
+`mix xref graph --format cycles --fail-above 0` (no dependency cycle
+between source files), and `mix test --warnings-as-errors` (ExUnit). The build
+fails if any step fails. CI also runs `mix hex.audit` as a step of its own:
+it fails when Hex has retired a locked dependency or lists a security
+advisory for it. The tests include the shared
 protocol vectors in `../protocol/vectors/`
 ([`test/internet_of_dogs/protocol_vectors_test.exs`](test/internet_of_dogs/protocol_vectors_test.exs)),
 so the build context is the **repository root**

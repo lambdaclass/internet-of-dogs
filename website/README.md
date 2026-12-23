@@ -18,7 +18,7 @@ zola check           # builds without rendering and checks internal and external
 
 | Path | Contents |
 | --- | --- |
-| `config.toml` | Site settings: `base_url`, Atom and RSS feeds, the `tags` taxonomy, syntax highlighting (`github-light` / `github-dark`), the Spanish language (`[languages.es]`), and the UI strings of both languages (`[translations]` and `[languages.es.translations]`). |
+| `config.toml` | Site settings: `base_url` (the production root, `https://internet-of-dogs.lambdaclass.com`), `app_url` (the user web app, which the backend serves at `/app` on the same host), Atom and RSS feeds, the `tags` taxonomy, syntax highlighting (`github-light` / `github-dark`), the Spanish language (`[languages.es]`), and the UI strings of both languages (`[translations]` and `[languages.es.translations]`). |
 | `content/_index.md`, `content/_index.es.md` | Product landing copy in English and Spanish, all in the `[extra]` front matter. Keep it short and in plain language; technical detail belongs on the build page. |
 | `content/build/_index.md`, `content/build/_index.es.md` | "Build in the open" landing copy. Every section's text is in the `[extra]` front matter, except the "Build and run your own" steps, which are the Markdown body. The flow figure's `*_parts` strings are split on ` · ` and set one per line. |
 | `content/blog/` | Blog posts, each as `<slug>.md` (English) and `<slug>.es.md` (Spanish). `_index.md` and `_index.es.md` sort them by date, newest first. |
@@ -33,7 +33,7 @@ The site is in English (the default, at `/`) and Spanish (at `/es/`). A Spanish 
 - **UI strings** (navigation, buttons, labels, the date format) are in `config.toml`, read in templates with `trans(key="...", lang=lang)`. Add every new key to both `[translations]` and `[languages.es.translations]`: a key missing from either one fails the build.
 - **Links in templates** pass `lang=lang` to `get_url`, `get_section`, and `get_taxonomy_url`, so a Spanish page links only to Spanish pages. In Markdown, link a Spanish post to another Spanish post with `@/blog/<slug>.es.md`.
 - **The flag switcher** at the right of the navbar goes to the exact translation of the current page when there is one (otherwise to the other language's blog index, tag index, or home page) and stores the choice in `localStorage` as `iod_lang`.
-- **Language detection:** a small script in `<head>` runs on a visitor's arrival from outside the site. If no choice is stored and the browser's first supported language (`navigator.languages`) is not the page's language, it replaces the page with its translation. It never redirects a page without an exact translation (tag pages, the 404 page), a crawler, or a visitor whose browser blocks `localStorage`. It works out the base path from the URL, so it works both under `zola serve` and on GitHub Pages.
+- **Language detection:** a small script in `<head>` runs on a visitor's arrival from outside the site. If no choice is stored and the browser's first supported language (`navigator.languages`) is not the page's language, it replaces the page with its translation. It never redirects a page without an exact translation (tag pages, the 404 page), a crawler, or a visitor whose browser blocks `localStorage`. It works out the base path from the URL, so it works under `zola serve`, in production, and under a subpath.
 
 ## Waitlist
 
@@ -42,7 +42,7 @@ The product landing has a waitlist form (`#waitlist`). Its target is `waitlist_u
 - **Empty:** nothing is saved or sent. Submitting shows a notice that the form is not connected, with a link to the repository; without JavaScript the notice is always visible.
 - **Set:** the form is a plain HTML `POST` to that URL, with the address in the field named by `waitlist_email_field` (`email` by default; a Google Form needs its question's `entry.<number>`).
 
-The hero button always goes to `#waitlist`, because a form endpoint is not a page a visitor can open.
+The header button is not the waitlist but **Sign in** (**Ingreso usuarios**), which goes to the user web app at `app_url`, under `[extra]` in `config.toml`.
 
 ## Writing a post
 

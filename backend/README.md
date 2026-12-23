@@ -88,7 +88,7 @@ curl http://localhost:8080/health
 # {"status":"ok","database":"connected"}
 ```
 
-Then open the live map at <http://localhost:8080/>.
+Then open the live map at <http://localhost:8080/app> (`/` redirects there).
 
 Stop the stack with `docker compose down`, or `docker compose down -v` to also
 delete the database volume.
@@ -419,7 +419,7 @@ responses: `device_updated`, every `safe_zone_created` / `safe_zone_updated`
 
 ## Live map
 
-Open <http://localhost:8080/>. Without a session the page shows a sign-in
+Open <http://localhost:8080/app>. Without a session the page shows a sign-in
 screen with **Continue with Google** and **Continue with Apple** (the
 providers configured on the server; the first sign-in creates the account),
 plus one-click demo accounts with `DEMO_MODE=true`, and opens no WebSocket.
@@ -553,7 +553,7 @@ Every pet is created with an explicit `map_visibility` (the API default is
 `lost_only`). Other owners see the pets of owners without a handle by pet
 name only.
 
-Demo accounts have no password. Open <http://localhost:8080/>: with
+Demo accounts have no password. Open <http://localhost:8080/app>: with
 `DEMO_MODE=true` the sign-in screen lists the demo accounts (one click is a
 passwordless `POST /api/v1/auth/demo-login`) and the account bar can switch
 between them. Without `DEMO_MODE` the web pages only offer Google and Apple
@@ -983,18 +983,19 @@ that window are dropped with a warning.
 
 ## API reference
 
-All API responses are JSON (only `/`, `/admin` and `/static/*` serve other content).
+All API responses are JSON (only `/`, `/app`, `/admin` and `/static/*` serve other content).
 Errors always use the shape `{"error": "message"}`.
 Timestamps are RFC 3339 strings and are returned in UTC.
 
 | Method | Path | Success | Errors |
 | --- | --- | --- | --- |
-| `GET` | `/` | 200 (live map HTML) | |
+| `GET` | `/` | 302 to `/app` (in production the reverse proxy serves the website at `/` instead) | |
+| `GET` | `/app` | 200 (web app HTML: My Pets, the live map and alerts; its data needs an owner session) | |
 | `GET` | `/admin` | 200 (admin console HTML; its data needs an admin session) | |
 | `GET` | `/static/*` | 200 | 404 |
 | `GET` | `/health` | 200 | 503 if the database is unreachable |
 | `GET` | `/api/v1/auth/providers` | 200 (`providers`, `demo_mode`, `dev_auth_enabled`) | |
-| `GET` | `/api/v1/auth/oauth/:provider/start?return_to=/\|/admin\|mobile` | 302 to Google or Apple (`provider` is `google` or `apple`) | 400 (other `return_to`), 404 (provider not configured) |
+| `GET` | `/api/v1/auth/oauth/:provider/start?return_to=/app\|/admin\|mobile` | 302 to Google or Apple (`provider` is `google` or `apple`) | 400 (other `return_to`), 404 (provider not configured) |
 | `GET` | `/api/v1/auth/oauth/google/callback` | 302 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>`; for `return_to=mobile`, 302 to `internetofdogs://auth/callback?code=<code>` (no cookie) or `?auth_error=<code>` | 404 (Google not configured) |
 | `POST` | `/api/v1/auth/oauth/apple/callback` | 303 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>` (Apple's `form_post`); for `return_to=mobile`, 303 to the app as for Google | 404 (Apple not configured), 413 |
 | `POST` | `/api/v1/auth/oauth/mobile-exchange` | 200 (`owner`, `session_token`; no cookie), body `{"code": "ptm_..."}` | 400, 401 (unknown, expired or used code), 413, 415 |
@@ -1051,9 +1052,9 @@ Request bodies must be sent with `Content-Type: application/json`
 
 Authentication:
 
-- `/`, `/admin`, `/static/*`, `/health`, `providers`, `oauth/*`,
-  `demo-accounts`, `demo-login` and `dev-session` are public (the `/admin`
-  page holds no data). `/api/v1/auth/register` and `/api/v1/auth/login`
+- `/`, `/app`, `/admin`, `/static/*`, `/health`, `providers`, `oauth/*`,
+  `demo-accounts`, `demo-login` and `dev-session` are public (the `/app` and
+  `/admin` pages hold no data). `/api/v1/auth/register` and `/api/v1/auth/login`
   were removed with password sign-in and answer `404` like any unknown path.
 - The two telemetry endpoints require the collar's device token (see
   [Collar authentication](#collar-authentication)).
@@ -1141,10 +1142,10 @@ the cookie (`Max-Age=0`).
 
 #### Sign in with Google and Apple
 
-The sign-in pages (`/` and `/admin`) ask `GET /api/v1/auth/providers` which
+The sign-in pages (`/app` and `/admin`) ask `GET /api/v1/auth/providers` which
 providers are configured and offer **Continue with Google** and **Continue
 with Apple**. Each is the OpenID Connect authorization code flow with PKCE:
-`GET /api/v1/auth/oauth/:provider/start?return_to=/` (or `/admin`) stores a
+`GET /api/v1/auth/oauth/:provider/start?return_to=/app` (or `/admin`) stores a
 single-use, 10-minute transaction and redirects to the provider; the provider
 returns to `GET /api/v1/auth/oauth/google/callback` or, with Apple's
 `form_post`, `POST /api/v1/auth/oauth/apple/callback`; the API exchanges the
@@ -2214,7 +2215,8 @@ INFO Applied migration 010_mobile_push_tokens
 INFO Applied migration 011_raise_gnss_timeout_warm_default
 INFO Applied migration 012_mobile_oauth_handoff
 INFO Applied migration 013_device_favorites_and_ring
-INFO Database schema is up to date: 13 migration(s) applied now, 0 already applied
+INFO Applied migration 014_oauth_app_return_to
+INFO Database schema is up to date: 14 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -2378,8 +2380,9 @@ Tables:
   `email_verified` the provider last asserted.
 - **`oauth_transactions`** (migration `009`): the single-use state of each
   sign-in in progress (the SHA-256 of `state`, the nonce, the PKCE verifier,
-  and `return_to`, which a `CHECK` limits to `/` and `/admin`, and since
-  migration `012` also `mobile`), deleted by its callback or once expired.
+  and `return_to`, which a `CHECK` limits to `/app`, `/admin` and `mobile`:
+  migration `012` added `mobile`, and `014` replaced `/` with `/app`),
+  deleted by its callback or once expired.
 - **`oauth_mobile_codes`** (migration `012`): the single-use codes that hand
   a mobile sign-in from the browser to the app: the SHA-256 of the code
   (primary key, 64 lowercase hex digits by `CHECK`), its owner (`ON DELETE

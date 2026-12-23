@@ -121,7 +121,7 @@ jobs:
             007_community_privacy_hardening 008_admin_roles_and_audit \
             009_oauth_identities 010_mobile_push_tokens \
             011_raise_gnss_timeout_warm_default 012_mobile_oauth_handoff \
-            013_device_favorites_and_ring; do
+            013_device_favorites_and_ring 014_oauth_app_return_to; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -203,7 +203,7 @@ jobs:
           expect "owner_identities and oauth_transactions indexes exist" \
             "$(q "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE indexname IN ('idx_owner_identities_owner_id', 'idx_oauth_transactions_expires_at')")" \
             "idx_oauth_transactions_expires_at,idx_owner_identities_owner_id"
-          expect "oauth_transactions only accepts / and /admin as return_to" \
+          expect "oauth_transactions has exactly one return_to check (its values: 014)" \
             "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'oauth_transactions'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%return_to%'")" 1
 
           # 010: native mobile push tokens (Expo), and the mobile_push
@@ -245,6 +245,12 @@ jobs:
             "YES"
           expect "idx_devices_owner_favorite_created exists" \
             "$(q "SELECT count(*) FROM pg_indexes WHERE tablename = 'devices' AND indexname = 'idx_devices_owner_favorite_created'")" 1
+
+          # 014: web sign-ins return to /app (the dashboard moved there from
+          # /, which 009 and 012 allowed), /admin or the mobile app.
+          expect "oauth_transactions_return_to_check allows exactly /app, /admin and mobile" \
+            "$(q "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'oauth_transactions'::regclass AND conname = 'oauth_transactions_return_to_check'")" \
+            "CHECK ((return_to = ANY (ARRAY['/app'::text, '/admin'::text, 'mobile'::text])))"
 
       - name: Dashboard endpoints require an owner session
         run: |

@@ -1,7 +1,11 @@
 defmodule InternetOfDogsWeb.StaticController do
   @moduledoc """
-  The web frontend: the live map (`GET /`, `index.html`), the platform admin
-  console (`GET /admin`, `admin.html`) and `GET /static/*`.
+  The web frontend: the user web app (`GET /app`, `index.html`), the platform
+  admin console (`GET /admin`, `admin.html`) and `GET /static/*`.
+
+  `GET /` redirects to `/app`. In production the reverse proxy serves the
+  website at `/`, so the redirect only answers when nothing is in front of
+  the API, as in local development.
 
   Both pages are public HTML: the admin console only renders what
   `/api/v1/admin/*` returns, and those routes check for an admin session
@@ -13,7 +17,14 @@ defmodule InternetOfDogsWeb.StaticController do
   alias InternetOfDogs.Context
   alias InternetOfDogsWeb.{Responses, StaticFiles}
 
-  @doc "`GET /`: `priv/static/index.html`, with the same headers as any static file."
+  @doc "`GET /`: `302` to the web app at `/app`, with an empty body."
+  def root_redirect(conn, _params) do
+    conn
+    |> Plug.Conn.put_resp_header("location", "/app")
+    |> Plug.Conn.send_resp(302, "")
+  end
+
+  @doc "`GET /app`: `priv/static/index.html`, with the same headers as any static file."
   def index(conn, _params), do: serve(conn, "/static/index.html")
 
   @doc "`GET /admin`: `priv/static/admin.html`, with the same headers as any static file."

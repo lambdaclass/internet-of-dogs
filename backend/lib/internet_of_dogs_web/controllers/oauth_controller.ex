@@ -4,15 +4,15 @@ defmodule InternetOfDogsWeb.OAuthController do
 
   - `GET /api/v1/auth/providers`: which providers are configured, and
     whether demo mode and development sign-in are on.
-  - `GET /api/v1/auth/oauth/:provider/start?return_to=/|/admin|mobile`:
+  - `GET /api/v1/auth/oauth/:provider/start?return_to=/app|/admin|mobile`:
     `302` to the provider's authorization page.
   - `GET /api/v1/auth/oauth/google/callback` (Google redirects back with
     a `GET`) and `POST /api/v1/auth/oauth/apple/callback` (Apple's
     `form_post`): finish the sign-in, set the `pt_session` cookie and
     redirect to `return_to` (`302` for Google; `303 See Other` for Apple,
     which turns the `POST` into a `GET`). A failed sign-in redirects to
-    `return_to` (or, when the sign-in is unknown, `/`, or the app for a
-    state marked as a mobile sign-in's) with
+    `return_to` (or, when the sign-in is unknown, `/app`, or the mobile app
+    for a state marked as a mobile sign-in's) with
     `?auth_error=<code>`, one of `cancelled`, `invalid_state`,
     `unverified_email`, `provider_error` and `account_conflict`; the
     reason is only logged.
@@ -79,8 +79,9 @@ defmodule InternetOfDogsWeb.OAuthController do
 
   @doc """
   `GET /api/v1/auth/oauth/:provider/start`: `404` for an unknown or
-  unconfigured provider, `400` for a `return_to` other than `/`, `/admin`
-  and `mobile`, else a new sign-in and `302` to the provider.
+  unconfigured provider, `400` for a `return_to` other than `/app`,
+  `/admin` and `mobile` (`InternetOfDogs.OAuth.Pkce.validate_return_to/1`),
+  else a new sign-in and `302` to the provider.
   """
   def start(conn, %{"provider" => raw_provider}) do
     conn = Responses.no_store(conn)
@@ -216,7 +217,7 @@ defmodule InternetOfDogsWeb.OAuthController do
   # Where a callback without its transaction reports the failure: the app
   # when the state is marked as a mobile sign-in's, else the dashboard.
   defp unknown_return_to(params) do
-    if MobileCode.marked_state?(params["state"]), do: MobileCode.return_to(), else: "/"
+    if MobileCode.marked_state?(params["state"]), do: MobileCode.return_to(), else: "/app"
   end
 
   defp finish(conn, provider, config, context, tx, params, status) do
@@ -301,7 +302,7 @@ defmodule InternetOfDogsWeb.OAuthController do
 
     case Pkce.validate_return_to(raw) do
       {:ok, return_to} -> {:ok, return_to}
-      :error -> {:halt, Responses.bad_request(conn, "return_to must be /, /admin or mobile")}
+      :error -> {:halt, Responses.bad_request(conn, "return_to must be /app, /admin or mobile")}
     end
   end
 

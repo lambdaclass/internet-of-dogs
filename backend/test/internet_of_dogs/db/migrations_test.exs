@@ -301,7 +301,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "010_mobile_push_tokens",
              "011_raise_gnss_timeout_warm_default",
              "012_mobile_oauth_handoff",
-             "013_device_favorites_and_ring"
+             "013_device_favorites_and_ring",
+             "014_oauth_app_return_to"
            ]
 
     for migration <- loaded do
@@ -329,7 +330,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       mobile_push,
       warm_timeout,
       mobile_oauth,
-      favorites_and_ring
+      favorites_and_ring,
+      app_return_to
     ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
@@ -676,7 +678,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       assert create_tx =~ fragment, fragment
     end
 
-    # 009 allowed the web pages only; 012 (below) adds the mobile handoff.
+    # 009 allowed the web pages only; 012 (below) adds the mobile handoff, and
+    # 014 moves the dashboard from / to /app.
     assert create_tx =~ "CHECK (return_to IN ('/', '/admin'))"
 
     assert tx_index ==
@@ -761,12 +764,6 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "ALTER TABLE oauth_transactions ADD CONSTRAINT oauth_transactions_return_to_check\n" <>
                "    CHECK (return_to IN ('/', '/admin', 'mobile'))"
 
-    # The return_to values the API accepts are exactly the ones the table allows.
-    allowed = Regex.scan(~r/'([^']*)'/, add_return_to, capture: :all_but_first)
-    assert List.flatten(allowed) == InternetOfDogs.OAuth.Pkce.return_to_values()
-
-    assert InternetOfDogs.OAuth.MobileCode.return_to() in InternetOfDogs.OAuth.Pkce.return_to_values()
-
     assert String.starts_with?(create_codes, "CREATE TABLE IF NOT EXISTS oauth_mobile_codes (")
 
     for fragment <- [
@@ -794,11 +791,32 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "CREATE INDEX IF NOT EXISTS idx_devices_owner_favorite_created\n" <>
                "    ON devices (owner_id, is_favorite DESC, created_at DESC, id)"
            ]
+
+    # 014 moves the dashboard from / to /app. The order matters: the check of
+    # 012 refuses '/app' and the new one refuses '/', so the sign-ins under
+    # way are updated between dropping the one and adding the other.
+    assert [drop_old_return_to, move_to_app, add_app_return_to] = app_return_to.statements
+
+    assert drop_old_return_to == drop_return_to
+
+    assert move_to_app ==
+             "UPDATE oauth_transactions SET return_to = '/app' WHERE return_to = '/'"
+
+    assert add_app_return_to ==
+             "ALTER TABLE oauth_transactions ADD CONSTRAINT oauth_transactions_return_to_check\n" <>
+               "    CHECK (return_to IN ('/app', '/admin', 'mobile'))"
+
+    # The return_to values the API accepts are exactly the ones the table allows.
+    allowed = Regex.scan(~r/'([^']*)'/, add_app_return_to, capture: :all_but_first)
+    assert List.flatten(allowed) == InternetOfDogs.OAuth.Pkce.return_to_values()
+
+    assert InternetOfDogs.OAuth.MobileCode.return_to() in InternetOfDogs.OAuth.Pkce.return_to_values()
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
-    assert Enum.map(loaded, &length(&1.statements)) == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2]
+    counts = Enum.map(loaded, &length(&1.statements))
+    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3]
   end
 
   test "load/1 of a missing directory" do

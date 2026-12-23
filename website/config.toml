@@ -7,7 +7,7 @@
 # before `.md` (for example `content/blog/post.es.md`), and Zola links the two
 # as translations of each other.
 
-base_url = "https://lambdaclass.github.io/internet-of-dogs"
+base_url = "https://internet-of-dogs.lambdaclass.com"
 title = "Internet of Dogs"
 description = "Open-source hardware and app for real-time GPS pet tracking: a Rust collar firmware, an Elixir backend on TimescaleDB + PostGIS, and an OpenStreetMap web app, with no mandatory subscription and no lock-in."
 default_language = "en"
@@ -46,6 +46,8 @@ external_level = "error"
 repo_url = "https://github.com/lambdaclass/internet-of-dogs"
 issues_url = "https://github.com/lambdaclass/internet-of-dogs/issues"
 license_url = "https://github.com/lambdaclass/internet-of-dogs#license"
+# The user web app, served by the backend: the "Sign in" button of the landing.
+app_url = "https://internet-of-dogs.lambdaclass.com/app"
 og_image = "images/concept-render.jpg"
 
 # Where the waitlist form on the product landing submits, as an HTTP POST.

@@ -20,7 +20,7 @@
   <li><a href="#community">{{ links.privacy }}</a></li>
   <li><a href="#faq">{{ links.faq }}</a></li>
   <li><a href="{{ build_url }}" class="nav-cta nav-cta--outline">{{ links.developers }}</a></li>
-  <li><a href="#waitlist" class="nav-cta">{% if config.extra.waitlist_url %}{{ section.extra.hero.join }}{% else %}{{ links.updates }}{% endif %}</a></li>
+  <li><a href="{{ config.extra.app_url }}" class="nav-cta">{{ links.sign_in }}</a></li>
 {% endblock navigation %}
 
 {% block content %}

@@ -27,7 +27,8 @@ defmodule InternetOfDogsWeb.RouteAuthTest do
 
   # The routes that need no owner session, and why.
   @public %{
-    {:get, "/"} => "the live map page",
+    {:get, "/"} => "redirects to /app",
+    {:get, "/app"} => "the web app page (its data needs an owner session)",
     {:get, "/admin"} => "the admin console page (its API is admin only)",
     {:get, "/static/*path"} => "the files of the web app",
     {:get, "/health"} => "health check",

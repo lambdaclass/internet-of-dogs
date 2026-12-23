@@ -1,6 +1,6 @@
 defmodule InternetOfDogsWeb.Router do
   @moduledoc """
-  Path and method dispatch for the API, the live map and the two WebSocket
+  Path and method dispatch for the API, the web app and the two WebSocket
   routes.
 
   Every path answers its own methods; any other method gets `405` with an
@@ -9,10 +9,12 @@ defmodule InternetOfDogsWeb.Router do
   `{"error": "Not found"}`. HEAD is answered as GET (`Plug.Head` in the
   endpoint).
 
-  Public routes: `/`, `/admin` (the admin console page; its data comes
-  from the admin routes), `/static/*`, `/health`, Sign in with Google and
-  Apple (`/api/v1/auth/providers` and `/api/v1/auth/oauth/*`, every
-  response `cache-control: no-store`, `InternetOfDogsWeb.OAuthController`),
+  Public routes: `/` (redirects to `/app`), `/app` (the web app page; its
+  data comes from the owner routes), `/admin` (the admin console page; its
+  data comes from the admin routes), `/static/*`, `/health`, Sign in with
+  Google and Apple (`/api/v1/auth/providers` and `/api/v1/auth/oauth/*`,
+  every response `cache-control: no-store`,
+  `InternetOfDogsWeb.OAuthController`),
   `/api/v1/auth/demo-accounts` and `/api/v1/auth/demo-login` (both `404`
   unless `DEMO_MODE` is on; the demo login only signs in to existing
   `@demo.local` accounts), `/api/v1/auth/dev-session` (`404` unless
@@ -52,10 +54,16 @@ defmodule InternetOfDogsWeb.Router do
   # After each path's own routes, `match :*` answers every other method with
   # `405` and the sorted `allow` list.
 
-  # Live map frontend. (`as:` because Phoenix reserves the `static` helper
-  # name that `StaticController` would otherwise generate.)
-  get "/", StaticController, :index, as: :live_map
+  # The website owns `/` in production (the reverse proxy serves it); without
+  # a proxy in front, `/` leads to the web app. (`as:` because Phoenix
+  # reserves the `static` helper name that `StaticController` would otherwise
+  # generate.)
+  get "/", StaticController, :root_redirect, as: :root_redirect
   match :*, "/", ErrorController, :method_not_allowed, assigns: %{allow: "GET"}
+
+  # User web app: My Pets, the live map and alerts.
+  get "/app", StaticController, :index, as: :live_map
+  match :*, "/app", ErrorController, :method_not_allowed, assigns: %{allow: "GET"}
 
   # Platform admin console (the page is public; its API is admin only).
   get "/admin", StaticController, :admin, as: :admin_console

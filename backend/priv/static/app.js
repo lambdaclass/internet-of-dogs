@@ -1,7 +1,7 @@
 // internet-of-dogs web app: sign-in, My Pets, the pet detail sheet, the live
 // map with safe zones and history playback, community pets and alerts.
 //
-// Plain browser ES modules with no build step, served by the backend at `/`
+// Plain browser ES modules with no build step, served by the backend at `/app`
 // and `/static/*`. The page starts with `GET /api/v1/auth/me`: without a
 // session it shows the sign-in screen and opens no WebSocket. Once signed in,
 // data comes from the REST API on every (re)connect and is then kept up to

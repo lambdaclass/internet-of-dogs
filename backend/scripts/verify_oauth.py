@@ -40,8 +40,9 @@ pass it as --public-base-url.
 
 1. Routes. GET /api/v1/auth/providers lists ["google", "apple"]; other
    methods are 405 with the right allow header; an unknown provider is 404;
-   a return_to other than / and /admin (https://evil.example,
-   //evil.example, /other) is 400. Every response is no-store.
+   a return_to other than /app, /admin and mobile (https://evil.example,
+   //evil.example, /other, /app/evil) is 400. Every response is no-store.
+   GET / redirects (302) to the web app at /app.
 2. Google. /start redirects (302) to the provider with response_type=code,
    the client id, the exact redirect_uri, scope "openid email profile",
    256-bit state and nonce, an S256 PKCE challenge and
@@ -49,9 +50,11 @@ pass it as --public-base-url.
    scoped to the callback path, 10 minutes) to SHA-256(state). The token
    endpoint gets the client secret and a code_verifier matching the
    challenge. The callback sets an HttpOnly pt_session cookie, clears
-   pt_oauth_tx and redirects (302) to /; GET /api/v1/auth/me shows the new
-   owner (role owner, the Google profile name). Signing in again reaches
-   the same owner.
+   pt_oauth_tx and redirects (302) to /app, the default return_to; GET
+   /api/v1/auth/me shows the new owner (role owner, the Google profile
+   name). Signing in again reaches the same owner, and return_to=/, which
+   pages loaded before the dashboard moved to /app still send, ends at /app
+   too.
 3. No password sign-in. POST (and GET) /api/v1/auth/register and
    /api/v1/auth/login are 404 {"error": "Not found"} for that Google-only
    account and for a fresh email: no session is set and no account is
@@ -117,13 +120,13 @@ pass it as --public-base-url.
    seeded demo account if any (scripts/simulate_community.py) sign in with
    200, a session token and an HttpOnly pt_session cookie that
    /api/v1/auth/me accepts, the email being normalised first.
-13. Sign-in UI contract, from the live server: / and /admin carry the
+13. Sign-in UI contract, from the live server: /app and /admin carry the
    strict Content-Security-Policy, the Google / Apple button containers
    and no password field, login or registration form, inline script or
    inline event handler; the frontend modules use no HTML sink
    (innerHTML, outerHTML, insertAdjacentHTML, document.write) and never
    reference the demo password or the password login and registration
-   routes; the sign-in links the UI builds (return_to / and /admin) are
+   routes; the sign-in links the UI builds (return_to /app and /admin) are
    accepted by /start.
 14. Mobile handoff (return_to=mobile). The Google callback (302) and the
    Apple callback (303) redirect to internetofdogs://auth/callback?code=
@@ -759,7 +762,7 @@ class Run:
         self.first_sign_in.setdefault(provider, time.monotonic())
         return response, started, returned
 
-    def expect_signed_in(self, label, response, provider, return_to="/"):
+    def expect_signed_in(self, label, response, provider, return_to="/app"):
         status = 302 if provider == "google" else 303
         check(
             response.status == status and response.header("Location") == return_to,
@@ -774,7 +777,7 @@ class Run:
             check(attribute in cookie.split("; "), f"{label}: pt_session cookie lacks {attribute}: {cookie}")
         return token
 
-    def expect_auth_error(self, label, response, provider, code, return_to="/"):
+    def expect_auth_error(self, label, response, provider, code, return_to="/app"):
         status = 302 if provider == "google" else 303
         expected = f"{return_to}?auth_error={code}"
         check(
@@ -845,7 +848,11 @@ def check_routes(run):
     for return_to in [
         "https://evil.example",
         "//evil.example",
+        "//app",
         "/other",
+        "/app/",
+        "/app/evil",
+        "/app?x=1",
         "/admin/../x",
         "MOBILE",
         "internetofdogs://auth/callback",
@@ -853,11 +860,18 @@ def check_routes(run):
         path = "/api/v1/auth/oauth/google/start?return_to=" + urllib.parse.quote(return_to, safe="")
         response = run.api("GET", path)
         check(
-            response.status == 400 and response.json() == {"error": "return_to must be /, /admin or mobile"},
+            response.status == 400 and response.json() == {"error": "return_to must be /app, /admin or mobile"},
             f"return_to={return_to}: expected 400, got {response.status} {response.body!r}",
         )
         check(response.header("Location") is None and not response.all("Set-Cookie"), f"return_to={return_to}")
-    ok("return_to=https://evil.example, //evil.example, /other ... -> 400, no redirect")
+    ok("return_to=https://evil.example, //evil.example, /other, /app/evil ... -> 400, no redirect")
+
+    response = run.api("GET", "/")
+    check(
+        response.status == 302 and response.header("Location") == "/app" and not response.body,
+        f"GET /: expected 302 to /app, got {response.status} to {response.header('Location')}",
+    )
+    ok("GET / -> 302 to /app")
 
 
 def check_google(run):
@@ -914,6 +928,12 @@ def check_google(run):
     again = run.me(run.expect_signed_in("Google sign-in again", response, "google"))
     check(again["id"] == run.google_owner_id, f"a second sign-in must reach the same owner: {again}")
     ok("signing in again reaches the same owner")
+
+    # What a page loaded before the dashboard moved to /app still asks for.
+    response, _, _ = run.sign_in("google", Identity(run.google_sub, run.google_email, True), "/")
+    legacy = run.me(run.expect_signed_in("Google sign-in with return_to=/", response, "google", "/app"))
+    check(legacy["id"] == run.google_owner_id, f"return_to=/ must reach the same owner: {legacy}")
+    ok("return_to=/ is taken as /app: signs in and lands on the dashboard")
 
 
 def check_no_password(run):
@@ -1449,7 +1469,7 @@ def check_static_ui(run):
     step("13. Sign-in UI: Google, Apple and demo only; no password forms, no HTML sinks, strict CSP")
     for path, present, absent in [
         (
-            "/",
+            "/app",
             ["auth-providers", "auth-providers-empty", "auth-error", "auth-demo"],
             ["auth-login", "auth-register", "auth-tab-login", "auth-tab-register", "login-password", "register-password"],
         ),
@@ -1474,7 +1494,7 @@ def check_static_ui(run):
             check(password not in page, f"GET {path}: mentions the demo password {password}")
         check(not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", page, re.IGNORECASE), f"GET {path}: an inline script")
         check(not re.search(r"\son[a-z]+\s*=", page, re.IGNORECASE), f"GET {path}: an inline event handler")
-    ok("/ and /admin: strict CSP, provider containers, no password field, no inline script or handler")
+    ok("/app and /admin: strict CSP, provider containers, no password field, no inline script or handler")
 
     for name in STATIC_MODULES:
         path = "/static/" + name
@@ -1494,11 +1514,11 @@ def check_static_ui(run):
 
     # The links auth.js builds: encodeURIComponent(return_to).
     for provider in ("google", "apple"):
-        for return_to in ("/", "/admin"):
+        for return_to in ("/app", "/admin"):
             path = f"/api/v1/auth/oauth/{provider}/start?return_to=" + urllib.parse.quote(return_to, safe="")
             response = run.api("GET", path)
             check(response.status == 302, f"GET {path} (as the UI links it): {response.status} {response.body[:200]!r}")
-    ok("the UI's sign-in links (google/apple, return_to / and /admin) -> 302 to the provider")
+    ok("the UI's sign-in links (google/apple, return_to /app and /admin) -> 302 to the provider")
 
 
 def exchange_mobile_code(run, code, content_type="application/json"):

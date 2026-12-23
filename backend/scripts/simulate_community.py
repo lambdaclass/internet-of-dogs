@@ -629,7 +629,7 @@ def sharing_label(spec):
 def print_banner(base_url, verify, with_admin=False):
     log("internet-of-dogs community demo")
     log("=" * 74)
-    log(f"Open {base_url.rstrip('/')}/ and pick any demo owner (one-click demo login, DEMO_MODE=true).")
+    log(f"Open {base_url.rstrip('/')}/app and pick any demo owner (one-click demo login, DEMO_MODE=true).")
     log("Demo accounts have no password; the simulator seeds them through POST /api/v1/auth/dev-session.")
     log("")
     log(f"  {'Email':<22} {'Name':<10} {'Handle':<7} Pets")

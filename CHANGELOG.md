@@ -18,7 +18,7 @@ which.
 
 Everything on `main` from `08fe8f9` to `5524664` (2026-12-11 to 2026-12-18),
 plus the backend's reimplementation in Elixir ([#47], [#49], [#51], and the
-cutover that removed the Gleam sources), the platform admin portal ([#53]
+cutover that removed the sources it replaced), the platform admin portal ([#53]
 and its `/admin` console follow-up), and Sign in with Google and Apple
 ([#55] and its sign-in UI and password-removal follow-ups), which have no
 rows in the [verification and size history](#verification-and-size-history)
@@ -53,7 +53,7 @@ table yet.
   protocol for H1 and H3. Linked from `hardware-research.md` ([#10]).
 - [research/backend-and-database.md](research/backend-and-database.md): the
   workload profile; TimescaleDB + PostGIS compared with ClickHouse, QuestDB,
-  InfluxDB v3, and VictoriaMetrics; the Gleam/BEAM runtime evaluation; how the
+  InfluxDB v3, and VictoriaMetrics; the BEAM runtime evaluation; how the
   `backend/` prototype validates the choice; open scaling and protocol
   questions ([#11]).
 - [research/firmware-architecture.md](research/firmware-architecture.md):
@@ -176,11 +176,11 @@ table yet.
 
 **Backend prototype** ([#2]; details in [backend/README.md](backend/README.md))
 
-- A Gleam service on the BEAM (`mist`, `wisp`, `pog`, an OTP supervision tree)
+- A service on the BEAM (an OTP supervision tree)
   with PostgreSQL 17, TimescaleDB, and PostGIS
   (`timescale/timescaledb-ha:pg17-all`; [#2] reports `timescaledb 2.32.3` and
   `postgis 3.7.0`). A multi-stage Docker build with a non-root runtime; no
-  local Gleam or Erlang needed.
+  local toolchain needed.
 - REST API for devices, circular safe zones (create, list, delete), telemetry
   ingestion, and latest position, history, and alerts.
 - Telemetry ingestion in a single transaction: the device row is locked with
@@ -203,7 +203,7 @@ table yet.
 
 - [.github/workflows/ci.yml](.github/workflows/ci.yml) with three jobs that run
   on every PR to `main` and every push to it: `backend-unit` (the Dockerfile
-  `test` stage: `gleam format --check`, `--warnings-as-errors`, `gleam test`),
+  `test` stage: the format check, warnings as errors, and the unit tests),
   `backend-e2e` (Compose stack, migration checksum and schema checks,
   `simulate_collar.py --interval 0 --verify-ws`, and an API restart to confirm
   migrations are idempotent), and `firmware-host` (`check-host.sh`).
@@ -276,7 +276,7 @@ table yet.
   `POST /api/v1/devices/:id/alerts/:alert_id/ack`, broadcast as
   `safe_zone_updated` and `alert_acknowledged`.
 - A 45,360-config test grid checks the backend `DeviceConfig` validator
-  against a hand-written Gleam port of `tracker-core`'s
+  against a hand-written backend copy of `tracker-core`'s
   `DeviceConfig::validate`, so it cannot detect a change on the Rust side
   (ROADMAP gap 2).
 
@@ -419,7 +419,7 @@ table yet.
   firmware-encoded request vector to the exact expected bytes, reads every
   response and config vector, and checks its bounds, defaults, battery tiers,
   and status table; `serde_json` became a `tracker-core` dev-dependency.
-- Backend: `protocol_vectors_test.gleam` (21 tests; now
+- Backend: the protocol vector tests (21 at the time; now
   `test/internet_of_dogs/protocol_vectors_test.exs`). The
   backend decodes and validates the firmware's bytes to the same values,
   agrees on every response's `config`, and checks its bounds, defaults,
@@ -502,9 +502,9 @@ table yet.
 - Owner accounts: `POST /api/v1/auth/register`, `login`, and `logout`, and
   `GET /api/v1/auth/me`. Passwords are stored as PBKDF2-HMAC-SHA256 with
   600,000 iterations and a 16-byte salt, in PHC format, through OTP
-  `crypto:pbkdf2_hmac/5` (the Gleam backend's Erlang crypto FFI, no
-  third-party NIFs). A login with an unknown email still costs a full
-  derivation, so timing does not reveal which emails have accounts.
+  `crypto:pbkdf2_hmac/5` (no third-party NIFs). A login with an unknown
+  email still costs a full derivation, so timing does not reveal which
+  emails have accounts.
 - Sessions: a `pts_` token (32 random bytes; only its SHA-256 is stored;
   7-day expiry), returned in the body and as an HttpOnly, `SameSite=Lax`
   `pt_session` cookie (`Secure` with `COOKIE_SECURE`). Requests send
@@ -520,7 +520,7 @@ table yet.
 - Tenant isolation: every dashboard REST route and both WebSocket routes
   require an owner session (`401` otherwise; collar `ptk_` tokens are not
   accepted). Another owner's device answers like a missing one (`404`),
-  `GET /api/v1/devices` lists only the caller's devices, and `pubsub.gleam`
+  `GET /api/v1/devices` lists only the caller's devices, and the pub/sub module
   filters WebSocket subscribers by owner.
 - `GET /api/v1/community/pets`: other owners' visible pets, with ten public
   fields only. A pet that is not lost and has `approximate_location` is
@@ -837,7 +837,7 @@ table yet.
 - Polygon safe zones ([#29]): `POST` and `PATCH` on
   `/api/v1/devices/:id/safe-zones` accept `"shape": "polygon"` with a
   closed ring of `{lat, lng}` vertices; circle payloads are unchanged.
-  `domain/polygon.gleam` validates the ring (closed, 4 to 256 entries,
+  `domain/polygon` validates the ring (closed, 4 to 256 entries,
   coordinates in range, no repeated vertex, no crossing, touching or
   folding edges, non-zero area, less than 180 degrees of longitude, a ring
   across the antimeridian unwrapped first), then PostGIS checks
@@ -858,12 +858,12 @@ table yet.
   31 fixtures against `polygon.js` and 14 headless browser checks (Brave
   over CDP), run locally and reported in [#29]; neither is checked in or in
   CI (ROADMAP F2).
-- Tests ([#29]): the new `polygon_test.gleam`, more cases in
-  `safe_zone_test.gleam`, and a 240-trial seeded property test in
-  `geofence_test.gleam`: random point sequences, with out-of-order and
+- Tests ([#29]): the new `polygon_test`, more cases in
+  `safe_zone_test`, and a 240-trial seeded property test in
+  `geofence_test`: random point sequences, with out-of-order and
   duplicate timestamps, over concave L and U rings near Buenos Aires and
   across the antimeridian near Fiji, each in both orientations, must raise
-  exactly the alerts of a reference model. It runs over the pure Gleam
+  exactly the alerts of a reference model. It runs over the pure
   `polygon.contains`, not PostGIS.
 - Migration `006_alert_deliveries_push_and_webhooks.sql` ([#32]):
   `push_subscriptions` (unique per owner and endpoint), `webhooks` (name,
@@ -876,7 +876,7 @@ table yet.
   alert also inserts a `pending` delivery for each of the owner's push
   subscriptions and active webhooks; the telemetry handler wakes the
   delivery worker after the commit. All four alert types are delivered.
-- `delivery_worker.gleam` ([#32]), a supervised OTP actor: it leases up to
+- The delivery worker ([#32]), a supervised OTP actor: it leases up to
   16 due deliveries at a time (`FOR UPDATE SKIP LOCKED`, a 60 s lease) and
   sends them with OTP `httpc` (10 s timeout, redirects never followed,
   peers verified against the system CA store). A `2xx` is `delivered`;
@@ -889,7 +889,7 @@ table yet.
   signature, `aud` the endpoint's origin, 12 h expiry) and RFC 8291
   `aes128gcm` encryption with a fresh P-256 key and salt per message,
   checked against the RFC 8291 Appendix A vector, all through OTP `crypto`
-  (the Gleam backend's Erlang crypto FFI, no third-party NIF). `Topic` is
+  (no third-party NIF). `Topic` is
   the alert id without dashes. Without VAPID keys, the API generates a pair
   at every start outside production and disables Web Push with
   `APP_ENV=production`.
@@ -923,7 +923,7 @@ table yet.
 - Tests ([#32]): the new `vapid_test`, `web_push_test`, `webhook_test`,
   `push_subscription_test`, and `delivery_test`, which drives retries, a
   lost response, dead letters, and `410` removal against the in-memory
-  `fake_receiver.gleam`; more `config_test` cases; and the 10 new routes in
+  `fake_receiver`; more `config_test` cases; and the 10 new routes in
   `router_test`.
 
 **Backend and web app, location privacy phase P0** ([#34]; details in [backend/README.md](backend/README.md#sharing-and-the-community-map) and [research/location-privacy.md](research/location-privacy.md))
@@ -1041,26 +1041,26 @@ table yet.
   It ships as a `mix release` in a 38.8 MB `alpine:3.25.1` runtime image
   (measured on the cutover tree; [#47] quotes 38.2 MB).
 - Same wire protocol, JSON bytes, status codes, error messages, SQL,
-  migrations, and environment variables as the Gleam backend, so existing
-  databases and accounts keep working: the migration runner keeps the
-  `schema_migrations` table, advisory lock key, checksums, and log lines.
-  Each step was diffed against a running Gleam stack: [#49] quotes 179 HTTP
-  requests and 46 WebSocket frames with 0 differences, and [#51] 217 API
-  responses, 15 `alert_deliveries` rows, and 19 delivery requests with 0
-  differences.
+  migrations, and environment variables as the implementation it replaced,
+  so existing databases and accounts keep working: the migration runner
+  keeps the `schema_migrations` table, advisory lock key, checksums, and
+  log lines. Each step was diffed against a running stack of that
+  implementation: [#49] quotes 179 HTTP requests and 46 WebSocket frames
+  with 0 differences, and [#51] 217 API responses, 15 `alert_deliveries`
+  rows, and 19 delivery requests with 0 differences.
 - In steps: [#47] the Mix project, Docker and Compose, configuration,
   migrations, domain modules, `GET /health`, the live map, and telemetry
   ingestion (259 tests, quoted); [#49] owner auth and sessions, the
   dashboard API, the community map, and WebSockets (423 tests, quoted);
   [#51] Web Push subscriptions, webhooks, the delivery log, and the
-  `DeliveryWorker` (516 tests, quoted). Until the cutover the port lived in
+  `DeliveryWorker` (516 tests, quoted). Until the cutover the project lived in
   `backend_elixir/`, with its own `elixir-unit` and `elixir-e2e` CI jobs.
 - Cutover: `backend/` is the Elixir project (`mix.exs`, `config/`, `lib/`,
   ExUnit `test/`), with `priv/migrations/`, `priv/static/`, `scripts/`, and
   `docker-compose.yml` unchanged. 516 backend unit tests (measured: `docker
   build -f backend/Dockerfile --target test .`, 0 failures, 0 warnings),
-  against the Gleam suite's 409. On the cutover tree, every `backend-e2e`
-  check (schema, `401`/`404`, `simulate_collar.py --verify-ws`,
+  against the 409 of the suite it replaced. On the cutover tree, every
+  `backend-e2e` check (schema, `401`/`404`, `simulate_collar.py --verify-ws`,
   `simulate_community.py --verify`, `privacy_probe.py --verify`,
   `verify_deliveries.py`, restart idempotency) and `vopr-e2e` (5 seeds x 50
   wakes, determinism and concurrency checks; 383 telemetry rows, 383
@@ -1228,7 +1228,7 @@ table yet.
   `context: .` with `file: backend/Dockerfile`. A `.dockerignore` allowlist
   keeps the context to the backend sources and the vectors (655.73 kB
   transferred in the V2 verification build) ([#16]).
-- `handlers/telemetry.gleam`: the mapping from ingestion errors to
+- The telemetry handler: the mapping from ingestion errors to
   `401`/`403`/`404`/`500` moved into the public `ingest_error_response`, so
   the protocol tests check the real responses. No behavior change ([#16]).
 - [#7]'s 45,360-config grid stays as an auxiliary check; the shared vectors
@@ -1394,8 +1394,8 @@ table yet.
   local demo password. Existing `owners.password_hash` values are left in
   place, unused; those accounts sign in with Google or Apple through their
   verified email (the password-removal follow-up of [#55]).
-- The Gleam backend (`backend/gleam.toml`, `backend/manifest.toml`,
-  `backend/src/`, and its gleeunit `backend/test/`), and `backend_elixir/`,
+- The backend's first implementation (`backend/src/`, its build manifests,
+  and its `backend/test/`), and `backend_elixir/`,
   whose project moved into `backend/` (the Elixir cutover).
 - `backend/db/init/001_schema.sql` and its `docker-compose.yml` mount,
   superseded by `backend/priv/migrations/001_initial_schema.sql` ([#5]).
@@ -1600,9 +1600,9 @@ are kept as they were run):
   identical to `5524664`: 409 passed, no failures. The `backend/` and
   `protocol/` trees of `e1baadb` are identical to those of `5524664`, so it
   has the same 409. This matches [#34]'s "409 tests passed, 0 failed":
-  405 + 4 = 409. The tree has 409 `gleeunit` test functions at both
+  405 + 4 = 409. The tree has 409 unit test functions at both
   commits and 405 at `7627491`; [#34] adds 15 and removes 11, mostly in
-  `community_test.gleam`, whose fuzzing tests gave way to anchor tests.
+  `community_test`, whose fuzzing tests gave way to anchor tests.
   Quoted from [#34], not reproduced for this changelog: 23/23 migration and
   schema checks and every simulator passing in a local run of the
   `backend-e2e` sequence, and the 5 deliberately broken server builds each
@@ -1887,7 +1887,7 @@ are kept as they were run):
   the 569 above (measured). Neither [#39] nor [#41] touches `storage`, so
   all three figures are unchanged at `a575dc1` and `e4d228c`; the three
   power-loss tests pass in the 580 and 592 above (measured).
-- **Backend tests:** the number of `gleeunit` test functions in the tree at
+- **Backend tests:** the number of unit test functions in the tree at
   each commit, matching the passing counts reported in [#2] (87), [#5]
   (130), and [#7] (208). Not re-run for this changelog. Neither [#8] nor
   [#13] touches `backend/`, so `dc4e893` and `9379c1d` have the same 208.
@@ -1903,9 +1903,9 @@ are kept as they were run):
   so `a575dc1` and `e4d228c` have the 409 of `e1baadb` (measured at
   `5524664`, above).
 - **Backend tests at `9379c1d`, `b18b977` ([#16]), `47cf946` ([#20]), `9dcf0b4`
-  ([#21]), and `4aaaf5d` ([#25]):** at `9379c1d`, `gleam test` in the pinned
-  Gleam image (source bind-mounted) reported 208 passed, no failures
-  (measured). On the V2 branch,
+  ([#21]), and `4aaaf5d` ([#25]):** at `9379c1d`, the backend unit suite in
+  the pinned toolchain image (source bind-mounted) reported 208 passed, no
+  failures (measured). On the V2 branch,
   `docker build -f backend/Dockerfile --target test .` reported 229 passed, no
   failures (measured; the merge into `b18b977` changed no backend file). At
   `47cf946`, 298 is the number of test functions in the tree, matching the "298
@@ -1916,9 +1916,9 @@ are kept as they were run):
   `git archive` of that commit, reported 303 passed, no failures (measured),
   which matches [#25]'s "303 passed". The 2 new tests are
   `production_refuses_demo_mode_test` and
-  `other_environments_allow_demo_mode_test` in `config_test.gleam`.
+  `other_environments_allow_demo_mode_test` in `config_test`.
 - **Production startup guard ([#20], [#25]):** at `9dcf0b4`, this sync read
-  `config.check_production` and ran one throwaway `gleeunit` test against
+  `config.check_production` and ran one throwaway unit test against
   it in a scratch copy of the tree (not committed). With
   `APP_ENV=production`, a 32-character `SECRET_KEY_BASE`, and
   `DEMO_MODE=true`, the check returned `Ok(Nil)`, so the API started,
@@ -1931,8 +1931,8 @@ are kept as they were run):
   Changing the maximum `stationary_radius_m` from 500 to 400 only in
   `tracker-core` failed 3 tests, all in the new `protocol_vectors.rs` suites
   (no older firmware test noticed). The same change only in
-  `device_config.gleam` failed 3 backend tests: 2 in
-  `protocol_vectors_test.gleam` and the older hand-written
+  the backend's `device_config` module failed 3 backend tests: 2 in
+  `protocol_vectors_test` and the older hand-written
   `bounds_match_firmware_test`. Not in CI until V3.
 - **Live host-to-backend E2E:** quoted from [#13], not reproduced for this
   changelog. [#13] ran `host-sim e2e --backend-url http://localhost:8080`

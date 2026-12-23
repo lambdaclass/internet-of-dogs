@@ -2,7 +2,7 @@
 
 An audit of how the `internet-of-dogs` community pet map exposes owners' home locations, and a proposed defense-in-depth design that protects homes without emptying the map of the local community it exists to build.
 
-> **Status:** working research document. §2 audits the community map as implemented in [`backend/`](../backend/README.md) on `main` (`6edd88a`), before any of the defense below: the community code landed in [#20] (API) and [#21] (UI and simulator), and §2's `[Code]` line references are to that tree. The backend has since been reimplemented in Elixir ([backend-and-database.md](backend-and-database.md)), so links to its Gleam sources point at that commit, where they still sit under the project's former name (`backend/src/pet_tracker/`). §3 to §7 propose a defense-in-depth architecture against other users and scrapers, rolled out in three phases (§5.1).
+> **Status:** working research document. §2 audits the community map as implemented in [`backend/`](../backend/README.md) on `main` (`6edd88a`), before any of the defense below: the community code landed in [#20] (API) and [#21] (UI and simulator), and the module names and line numbers cited as `[Code]`, such as `domain/community` (lines 132–142), are those of [that tree](https://github.com/lambdaclass/internet-of-dogs/tree/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker) (`backend/src/pet_tracker/`, the project's former name). A file name ending in `.ex` is today's file under `backend/lib/`. §3 to §7 propose a defense-in-depth architecture against other users and scrapers, rolled out in three phases (§5.1).
 >
 > - **P0 landed in [#34]:** migration [`007_community_privacy_hardening.sql`](../backend/priv/migrations/007_community_privacy_hardening.sql), checked by [`backend/scripts/privacy_probe.py`](../backend/scripts/privacy_probe.py) `--verify` in CI `backend-e2e`. It closes V1 and V5, and the V4 and V6 items listed for P0 in §5.1.
 > - **P1 and P2 are not built.** They are planned, with their product decisions confirmed in §7, and paused while work focuses on the physical device. No migration, module, test, or UI element proposed for P1 or P2 exists on the current tree unless a link to it is given.
@@ -16,14 +16,14 @@ An audit of how the `internet-of-dogs` community pet map exposes owners' home lo
 >
 > **Related documents:**
 >
-> - [backend-and-database.md](backend-and-database.md): why the stack is Gleam, PostGIS, and TimescaleDB.
+> - [backend-and-database.md](backend-and-database.md): why the stack is Elixir, PostGIS, and TimescaleDB.
 > - [power-budget.md](power-budget.md#25-home-offload-rev-1): the home-offload radio scans that §6 reuses.
 > - [ROADMAP.md](../ROADMAP.md): B5 (this rollout), B2 (rate limiting, still open), B4 (retention), V3 (fail-closed mutants), and the "Enforced by construction" column of the trust model.
 > - [backend/README.md](../backend/README.md): `SECRET_KEY_BASE` and the community map demo.
 
 ## Executive summary
 
-**Verdict.** The current community map has sound foundations. Every map position goes through one sanitizing projection: a `CommunityPet` is built only from a `Snapshot`, so no hardware id, battery, configuration, safe zone, or history can leak through it. Approximate positions are deterministic per cell, so re-fetching reveals nothing new. Community events are tenant-scoped and never reach the pet's own owner's private feed. The code is honest about what it claims (see [community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/community.gleam), lines 1–32).
+**Verdict.** The current community map has sound foundations. Every map position goes through one sanitizing projection: a `CommunityPet` is built only from a `Snapshot`, so no hardware id, battery, configuration, safe zone, or history can leak through it. Approximate positions are deterministic per cell, so re-fetching reveals nothing new. Community events are tenant-scoped and never reach the pet's own owner's private feed. The code is honest about what it claims (see `domain/community`, lines 1–32).
 
 However, the community code has **six attack vectors** that let an authenticated adversary recover an owner's home to street-block precision, and in two cases to the exact stored GNSS fix:
 
@@ -40,7 +40,7 @@ However, the community code has **six attack vectors** that let an authenticated
 
 1. **Owner-scoped asymmetric Home Privacy Zone.** The zone is 400 m in cities and up to 1,500 m in rural areas. Its centre is offset from the home by a secret random vector drawn uniformly over a disc of radius 0.55 R, which keeps at least 0.45 R of clearance from the boundary. A hysteresis band of R_in to R_out keeps GNSS drift from toggling visibility. At home, a pet leaves the street map but stays on a coarse **neighborhood roster**, so belonging survives.
 2. **Decoupled Lost mode with a Home Guard.** `is_lost` becomes an explicit, confirmed, expiring state, separate from the collar's `tracking_mode`. Exact coordinates are never broadcast from inside the home zone without an explicit override.
-3. **Outside-home obfuscation.** The grid is an owner-keyed secret-origin hexagonal grid of about 300 m, written in pure Gleam. Each cell has one static, owner-keyed anchor point, never re-jittered. Timestamps are coarsened to 15 minutes, publication is delayed 15 minutes, and a frame is published only when something visible changed.
+3. **Outside-home obfuscation.** The grid is an owner-keyed secret-origin hexagonal grid of about 300 m, written in pure Elixir. Each cell has one static, owner-keyed anchor point, never re-jittered. Timestamps are coarsened to 15 minutes, publication is delayed 15 minutes, and a frame is published only when something visible changed.
 4. **Materialized community projection and anti-scraping hardening.** The community read path queries only precomputed public columns, which **removes V1 by construction**. Visibility becomes opt-in (`lost_only` by default), WebSockets are scoped to the viewport, and rate limits close the open B2 gap.
 
 The first phase (P0, §5) closes the two critical leaks, V1 and V5, without any new product surface. It materializes the projection, decouples Lost from Live, flips the default, and removes the jitter rotation and duplicate frames. P0 landed in [#34]; P1 and P2 are planned.
@@ -69,7 +69,7 @@ The design goal is **not** to empty the map. It is to move every home-revealing 
 | **Curious neighbor or other registered user** | Opens the map, reads pins, and watches them over days | The UI only, plus local knowledge (which houses have dogs) |
 | **Passive scraper** | Keeps `GET /api/v1/ws` open and periodically calls `GET /api/v1/community/pets` from any number of sessions | Unlimited storage, and days to weeks of continuous collection |
 | **Active prober** | Crafts arbitrary query parameters (`limit`, bounding box, circle), uploads telemetry for its own collars, and toggles its own settings | Script-driven requests. No rate limit exists today ([ROADMAP.md](../ROADMAP.md) B2). |
-| **Sybil operator** | Registers any number of accounts through `POST /api/v1/auth/register` (no email verification and no rate limit, [auth.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/auth.gleam) lines 15–35), creates devices, and uploads fixes with past timestamps | Free accounts and free fake collars. A collar is only an HTTP client with a token. |
+| **Sybil operator** | Registers any number of accounts through `POST /api/v1/auth/register` (no email verification and no rate limit, `handlers/auth` lines 15–35), creates devices, and uploads fixes with past timestamps | Free accounts and free fake collars. A collar is only an HTTP client with a token. |
 | **Stalker, or pet or home thief** | Combines all of the above with intent toward one target | Public auxiliary data: OpenStreetMap street graphs, building footprints, cadastral parcels, residential zoning, social media, and time-of-day routines |
 
 ### 1.3 Privacy objectives
@@ -95,7 +95,7 @@ This design does not protect against a compromised backend, database, or backups
 ```text
 collar ──POST /api/v1/telemetry[/batch]──▶ ingest.ingest (one transaction)
            │  devices.last_lat/last_lng/last_location/last_recorded_at advanced
-           │  (db/devices.gleam:281, only if recorded_at is newer or equal)
+           │  (db/devices:281, only if recorded_at is newer or equal)
            ▼
    handlers/telemetry.publish ──▶ community.from_device_snapshot ──▶ CommunityPetUpdated
                                           (fuzz or exact)            │ pubsub: OtherOwners
@@ -106,17 +106,17 @@ owner ──GET /api/v1/community/pets──▶ db/community.list_visible (real 
                                        ▶ from_device_snapshot ▶ is_in_area(projected) ▶ JSON
 ```
 
-- **Visibility:** `devices.map_visibility` is one of `community`, `private`, or `lost_only`. It defaults to `'community'` in [004_owners_sessions_and_community_map.sql](../backend/priv/migrations/004_owners_sessions_and_community_map.sql) (line 44), and `device.validate` uses the same default ([device.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/device.gleam), line 94). The rule `is_visible_on_community_map` is in [community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/community.gleam) (lines 132–142).
+- **Visibility:** `devices.map_visibility` is one of `community`, `private`, or `lost_only`. It defaults to `'community'` in [004_owners_sessions_and_community_map.sql](../backend/priv/migrations/004_owners_sessions_and_community_map.sql) (line 44), and `device.validate` uses the same default (`domain/device`, line 94). The rule `is_visible_on_community_map` is in `domain/community` (lines 132–142).
 - **Projection:** `project_coordinates` (lines 200–228) returns the exact fix when `tracking_mode` is `Live` or `approximate_location` is false. Otherwise it returns `fuzz()` (lines 230–278). `fuzz()` snaps the fix to a 150 m × 150 m cell of a global grid anchored at (0°, 0°) (`cell_size_m = 150.0`, lines 239–245). It reports the cell centre plus a jitter of at most 40 m (`jitter_radius_m = 40.0`). The jitter is drawn from `HMAC-SHA256(SECRET_KEY_BASE, "<device id>:<recorded_at / 900>:<cell_y>:<cell_x>")` (lines 248–273, `fuzz_bucket_seconds = 900`).
-- **Read path:** `db/community.list_visible` ([db/community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/db/community.gleam), lines 48–104) selects real coordinates. It prefilters spatially on `d.last_location`, widened by `radius_prefilter_margin_m = 200.0` for circles or `bounding_box_margin` for boxes (`dy = 0.002°`, `dx` ≥ 200 m). It then orders by `last_recorded_at DESC` with `LIMIT $3` (line 60). The handler ([handlers/community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/community.gleam), lines 19–44) projects each row and drops those whose **projected** point is outside the requested area.
-- **Push path:** `handlers/telemetry.publish` ([telemetry.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/telemetry.gleam), lines 118–148) publishes `CommunityPetUpdated` after every upload that advanced `last_location`. `pubsub.matches` delivers `OtherOwners` events to every `OwnerFeed` with `include_community` ([pubsub.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/pubsub.gleam), lines 187–188), and `GET /api/v1/ws` always sets it ([ws.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/ws.gleam), line 68).
+- **Read path:** `db/community.list_visible` (`db/community`, lines 48–104) selects real coordinates. It prefilters spatially on `d.last_location`, widened by `radius_prefilter_margin_m = 200.0` for circles or `bounding_box_margin` for boxes (`dy = 0.002°`, `dx` ≥ 200 m). It then orders by `last_recorded_at DESC` with `LIMIT $3` (line 60). The handler (`handlers/community`, lines 19–44) projects each row and drops those whose **projected** point is outside the requested area.
+- **Push path:** `handlers/telemetry.publish` (`handlers/telemetry`, lines 118–148) publishes `CommunityPetUpdated` after every upload that advanced `last_location`. `pubsub.matches` delivers `OtherOwners` events to every `OwnerFeed` with `include_community` (`pubsub`, lines 187–188), and `GET /api/v1/ws` always sets it (`ws`, line 68).
 - **UI:** [community.js](../backend/priv/static/community.js) draws a dashed halo of `approximate_radius_m`, which defaults to `DEFAULT_RADIUS_M = 150` (lines 21 and 207). Lost pets get a pulsing exact pin. The tooltip and popup show `owner_display_name` (lines 130 and 144) and "Updated … ago" from `recorded_at` (line 166).
 
 ### 2.2 What it gets right
 
 These properties should survive any redesign:
 
-- **Private data cannot leak through the projection, by construction.** `CommunityPet` has exactly ten public fields. `to_json_has_only_public_fields_test` in [community_test.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/test/pet_tracker/domain/community_test.gleam) pins the JSON, and `pubsub.event_to_json` never emits an owner id or a token.
+- **Private data cannot leak through the projection, by construction.** `CommunityPet` has exactly ten public fields. `to_json_has_only_public_fields_test` in `test/domain/community_test` pins the JSON, and `pubsub.event_to_json` never emits an owner id or a token.
 - **Determinism.** `fuzzing_is_deterministic_within_a_bucket_and_cell_test` checks that the same fix, and any fix in the same cell and bucket, reports the same point, so re-fetching gives an observer nothing new.
 - **The position depends on the cell, not on where the pet is inside it.** The same test checks a fix about 1 m away. This is the right idea: it defeats naive averaging *toward the real fix*.
 - **The visibility rule is explicit and tested** (`visibility_rule_test`, `from_device_snapshot_hides_invisible_pets_test`, `lost_pets_are_exact_test`, `community_pets_are_approximate_test`, `owners_can_opt_out_of_approximation_test`, `live_mode_bypasses_fuzzing_test`).
@@ -128,17 +128,17 @@ The vulnerabilities below come from **what the projection is allowed to depend o
 
 ### 2.3 V1: SQL prefilter and `LIMIT` side-channel oracle (Critical) `[Code]`
 
-**Root cause.** The handler documents the invariant "which pets are returned never depends on more than the map shows" ([handlers/community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/community.gleam), lines 15–18). That holds only if the SQL returns every candidate. But `list_visible` applies `ORDER BY d.last_recorded_at DESC, d.id LIMIT $3` **before** the handler filters projected positions ([db/community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/db/community.gleam), line 60). The set of rows that survives `LIMIT` is therefore a function of which devices' **real** `last_location` fall inside the widened prefilter:
+**Root cause.** The handler documents the invariant "which pets are returned never depends on more than the map shows" (`handlers/community`, lines 15–18). That holds only if the SQL returns every candidate. But `list_visible` applies `ORDER BY d.last_recorded_at DESC, d.id LIMIT $3` **before** the handler filters projected positions (`db/community`, line 60). The set of rows that survives `LIMIT` is therefore a function of which devices' **real** `last_location` fall inside the widened prefilter:
 
 - **Circle:** `ST_DWithin(d.last_location, center, radius_m + 200.0, false)` (lines 86–97).
 - **Bounding box:** `ST_Intersects(d.last_location::geometry, ST_Expand(envelope, dx, dy))` (lines 68–85).
 
-`limit` is any integer from 1 to `max_community_limit = 500` ([query_params.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/query_params.gleam), lines 24 and 173). `radius_m` is any value in (0, 100,000] m (line 128).
+`limit` is any integer from 1 to `max_community_limit = 500` (`domain/query_params`, lines 24 and 173). `radius_m` is any value in (0, 100,000] m (line 128).
 
 **Attack (circle variant).** Victim pet V is visible as `community`. The attacker sees its published `recorded_at` and its jittered point Q.
 
 1. Register a second account B (`POST /api/v1/auth/register`). The query excludes only the caller's own devices (`d.owner_id <> $1`, line 55), so the dummy must belong to a different account.
-2. As B, create device D (`POST /api/v1/devices`, which defaults to `community`) and upload a single fix at a chosen point C. Set its `recorded_at` to just before V's published `recorded_at`. Only future timestamps are rejected (`max_clock_skew_minutes = 5`, [telemetry.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/telemetry.gleam), lines 16 and 158–172), so any past time is accepted. D is now **older than V** and newer than nearly every other device.
+2. As B, create device D (`POST /api/v1/devices`, which defaults to `community`) and upload a single fix at a chosen point C. Set its `recorded_at` to just before V's published `recorded_at`. Only future timestamps are rejected (`max_clock_skew_minutes = 5`, `domain/telemetry`, lines 16 and 158–172), so any past time is accepted. D is now **older than V** and newer than nearly every other device.
 3. As account A, query `GET /api/v1/community/pets?lat=C.lat&lng=C.lng&radius_m=r&limit=1` with r ≥ 150 m. D's projected point is within 146 m of C, so it always passes the handler's filter. The SQL returns the single most recent device whose **real** fix is within r + 200 m of C:
    - If V's real fix is within r + 200 m, V is returned by SQL, because it is newer than D. The handler then drops it unless V's projected point is in the circle. **D is absent.**
    - Otherwise D is returned. **D is present.**
@@ -151,7 +151,7 @@ The vulnerabilities below come from **what the projection is allowed to depend o
 | Circle (trilateration from 3 non-collinear centres; the third resolves the mirror ambiguity) | 3 distances | ⌈log₂(212/1)⌉ = 8 | ⌈log₂(212/0.1)⌉ = 12 | **24–36** |
 | Bounding box (vary `max_lat`, then `max_lng`; `dy = 0.002°` is fixed, and `dx` is a public function of the latitude bounds) | 2 coordinates | ⌈log₂(150/1)⌉ = 8 | ⌈log₂(150/0.1)⌉ = 11 | **16–22** |
 
-The bounding-box variant needs no trilateration. Because `ST_Intersects` with `ST_Expand` tests an axis-aligned box in degrees, "D absent" holds exactly when `lat_V ≤ max_lat + 0.002`. A one-dimensional binary search on `max_lat` returns V's stored latitude, and the same search on `max_lng` with the known `dx` from `bounding_box_margin` ([community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/community.gleam), lines 333–347) returns its longitude. The circle variant uses the same sphere as `ST_DWithin(..., false)`, which `community.distance_m` reproduces exactly (lines 298–310). The attacker can therefore trilaterate with the project's own code.
+The bounding-box variant needs no trilateration. Because `ST_Intersects` with `ST_Expand` tests an axis-aligned box in degrees, "D absent" holds exactly when `lat_V ≤ max_lat + 0.002`. A one-dimensional binary search on `max_lat` returns V's stored latitude, and the same search on `max_lng` with the known `dx` from `bounding_box_margin` (`domain/community`, lines 333–347) returns its longitude. The circle variant uses the same sphere as `ST_DWithin(..., false)`, which `community.distance_m` reproduces exactly (lines 298–310). The attacker can therefore trilaterate with the project's own code.
 
 **What is recovered:** V's stored fix as written by `advance_last_location`, to the resolution of the binary search. That is the collar's GNSS fix, so its accuracy is the receiver's (meters). Extracting it repeatedly over a night lets the attacker also average out GNSS noise. `fuzz()`, the HMAC, and `SECRET_KEY_BASE` play no part.
 
@@ -159,7 +159,7 @@ The bounding-box variant needs no trilateration. Because `ST_Intersects` with `S
 
 - **Choose D's timestamp.** With D just older than V, only devices that uploaded since V's last fix can interfere.
 - **Keep probe regions small.** r + 200 m is roughly 350 to 600 m.
-- **Run within seconds.** The default collar cadences are `normal_interval_s = 300` and `stationary_max_interval_s = 1800` ([device_config.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/device_config.gleam), lines 97 and 100), so V does not move between probes.
+- **Run within seconds.** The default collar cadences are `normal_interval_s = 300` and `stationary_max_interval_s = 1800` (`domain/device_config`, lines 97 and 100), so V does not move between probes.
 - **Count instead of test.** A binary search on `limit` (at most 9 queries for 1 to 500) returns how many newer devices lie in the region, and that count steps by exactly one when V's real fix crosses the probe boundary.
 
 The Sybil account is only a convenience. Any third-party pet older than V whose reported point stays inside the probe area can serve as D.
@@ -247,11 +247,11 @@ This is the same lesson Dhondt et al. report for "noisy" and "shifted" distances
 
 ### 2.7 V5: accidental exact-home disclosure through Live-mode coupling (High) `[Code]`
 
-`from_device_snapshot` defines `is_lost = snapshot.tracking_mode == Live` ([community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/community.gleam), line 174). `project_coordinates` returns the exact fix for `Live, _ | _, False` (line 210). `PATCH /api/v1/devices/:id/config` calls `publish_community_change` whenever `tracking_mode` changes ([devices.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/devices.gleam), lines 149–152 and 186–216). That function rebuilds the snapshot from the **last stored fix** and publishes `CommunityPetUpdated` with exact coordinates to every other owner's feed **at the moment of the toggle**, before the collar has even woken.
+`from_device_snapshot` defines `is_lost = snapshot.tracking_mode == Live` (`domain/community`, line 174). `project_coordinates` returns the exact fix for `Live, _ | _, False` (line 210). `PATCH /api/v1/devices/:id/config` calls `publish_community_change` whenever `tracking_mode` changes (`handlers/devices`, lines 149–152 and 186–216). That function rebuilds the snapshot from the **last stored fix** and publishes `CommunityPetUpdated` with exact coordinates to every other owner's feed **at the moment of the toggle**, before the collar has even woken.
 
 Three situations leak the exact home:
 
-1. **Testing Live at home.** "Live (Lost Pet)" is a one-click segmented button with no confirmation ([app.js](../backend/priv/static/app.js), lines 68 and 1059–1078). It is also the only high-frequency cadence (`live_interval_s = 30` by default, [device_config.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/device_config.gleam), line 98), so owners will use it for reasons other than a lost pet.
+1. **Testing Live at home.** "Live (Lost Pet)" is a one-click segmented button with no confirmation ([app.js](../backend/priv/static/app.js), lines 68 and 1059–1078). It is also the only high-frequency cadence (`live_interval_s = 30` by default, `domain/device_config`, line 98), so owners will use it for reasons other than a lost pet.
 2. **The pet comes home while still in Live.** A found pet brought home with Live still on broadcasts its exact position every 30 s.
 3. **A `lost_only` pet toggled at home.** It appears on the map for the first time at its exact home coordinates.
 
@@ -265,9 +265,9 @@ Three situations leak the exact home:
 
 Six weaknesses compound:
 
-1. **Opt-out default.** `map_visibility DEFAULT 'community'` (migration `004`, line 44) and `option.unwrap(map_visibility, sharing.Community)` ([device.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/device.gleam), line 94). A new collar is usually set up at home, so its first fixes are published from home before the owner has seen a sharing setting.
-2. **Global, unscoped fan-out.** `OtherOwners` events reach **every** `OwnerFeed(include_community: True)` subscriber ([pubsub.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/pubsub.gleam), lines 187–188). One WebSocket from one account receives every community update worldwide, as it happens. The socket ignores client messages other than `"ping"` ([ws.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/ws.gleam), lines 261–262), so there is no subscription scope to narrow it. REST adds `Anywhere` queries of up to 500 pets ([query_params.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/query_params.gleam), line 24). Nothing is rate-limited (B2).
-3. **One frame per upload, even when nothing visible changed.** `publish` emits `CommunityPetUpdated` whenever ingestion *advanced* `last_location` ([telemetry.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/telemetry.gleam), lines 133–145). The condition is "this fix is newer", not "it moved" ([devices.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/db/devices.gleam), line 295). The frame cadence therefore mirrors the collar's wake cadence: about 300 s when moving, backing off to 1,800 s when stationary. That classifies the pet as **resting or moving** even while the published cell is unchanged.
+1. **Opt-out default.** `map_visibility DEFAULT 'community'` (migration `004`, line 44) and `option.unwrap(map_visibility, sharing.Community)` (`domain/device`, line 94). A new collar is usually set up at home, so its first fixes are published from home before the owner has seen a sharing setting.
+2. **Global, unscoped fan-out.** `OtherOwners` events reach **every** `OwnerFeed(include_community: True)` subscriber (`pubsub`, lines 187–188). One WebSocket from one account receives every community update worldwide, as it happens. The socket ignores client messages other than `"ping"` (`ws`, lines 261–262), so there is no subscription scope to narrow it. REST adds `Anywhere` queries of up to 500 pets (`domain/query_params`, line 24). Nothing is rate-limited (B2).
+3. **One frame per upload, even when nothing visible changed.** `publish` emits `CommunityPetUpdated` whenever ingestion *advanced* `last_location` (`handlers/telemetry`, lines 133–145). The condition is "this fix is newer", not "it moved" (`db/devices`, line 295). The frame cadence therefore mirrors the collar's wake cadence: about 300 s when moving, backing off to 1,800 s when stationary. That classifies the pet as **resting or moving** even while the published cell is unchanged.
 4. **Exact `recorded_at`.** Every frame carries the fix's exact timestamp (`CommunityPet.recorded_at`, which the UI renders as "Updated 14 s ago").
 5. **Absence inference.** Points 2 to 4 together give a real-time signal: the pet left its night cell at 19:02 and is moving. For a dog that is walked by its owner, that means **the household is probably out for the next 30 to 60 minutes**. Leaving does not prove the house is empty, but it is the signal a burglar wants, and it arrives within seconds.
 6. **Multi-pet correlation and identity.** `owner_display_name` (free text, 1 to 60 characters, often a real full name) appears on every pin and frame. Two pets with the same owner name in the same cell every night are one household:
@@ -283,12 +283,12 @@ Six weaknesses compound:
 
 | ID | Vector | Code location | Attacker effort | Precision leaked | Impact | Severity |
 | --- | --- | --- | --- | --- | --- | --- |
-| V1 | Real-location prefilter + `LIMIT` membership oracle (circle and bounding box) | `db/community.gleam` `list_visible` (lines 48–104; `LIMIT` at line 60); `handlers/community.gleam` `list` (lines 19–44); `community.radius_prefilter_margin_m`, `bounding_box_margin`; `query_params` `limit` 1–500 | 2 accounts, 1 fake collar, 16–36 requests, seconds | Exact stored GNSS fix | Home address, and the location at any time of day | **Critical** |
-| V2 | Public 150 m square grid; the cell is recoverable from one report; edge and corner drift | `community.gleam` `fuzz` (lines 230–278), `cell_size_m = 150.0`, `approximate_radius_m = 150` | Passive, 1 report (cell); about 1–7 nights (strip or corner) | 22,500 m² cell; about 3,600 m² strip (36 % of homes within 15 m of an edge); about 576 m² corner (4 %) | Street block; in rural or edge cases, the house | High |
+| V1 | Real-location prefilter + `LIMIT` membership oracle (circle and bounding box) | `db/community` `list_visible` (lines 48–104; `LIMIT` at line 60); `handlers/community` `list` (lines 19–44); `community.radius_prefilter_margin_m`, `bounding_box_margin`; `query_params` `limit` 1–500 | 2 accounts, 1 fake collar, 16–36 requests, seconds | Exact stored GNSS fix | Home address, and the location at any time of day | **Critical** |
+| V2 | Public 150 m square grid; the cell is recoverable from one report; edge and corner drift | `community` `fuzz` (lines 230–278), `cell_size_m = 150.0`, `approximate_radius_m = 150` | Passive, 1 report (cell); about 1–7 nights (strip or corner) | 22,500 m² cell; about 3,600 m² strip (36 % of homes within 15 m of an edge); about 576 m² corner (4 %) | Street block; in rural or edge cases, the house | High |
 | V3 | Exit-edge and street-graph regression over walks | Same grid + exact `recorded_at` in `CommunityPet` | Passive, weeks of walks, OSM | Narrows within the home cell (not quantified here) | Doorway refinement; the main residual after a zone exists | Medium |
 | V4 | Per-15-minute re-jitter around a fixed centre | `fuzz` (lines 248–273), `fuzz_bucket_seconds = 900`, `jitter_radius_m = 40.0` | Passive, 1 night | Cell centre to 5.0 m (N = 32) | Nothing beyond V2 today; defeats any future secret origin | Low now / High as trap |
-| V5 | `is_lost` ≡ `tracking_mode == Live` → exact, broadcast on toggle | `community.gleam` (lines 174, 210); `handlers/devices.gleam` `update_config` (lines 149–152), `publish_community_change` (lines 186–216); `app.js` `setTrackingMode` | Passive (wait for a toggle) | Exact stored fix | Permanent exact home disclosure to all connected owners | High |
-| V6 | `'community'` default; global `OtherOwners` fan-out; frame per upload; exact timestamps; `owner_display_name`; no freshness cutoff | Migration `004` line 44; `device.gleam` line 94; `pubsub.gleam` lines 187–188; `ws.gleam` line 68; `handlers/telemetry.gleam` lines 133–145 | 1 account, 1 socket | Real-time movement state, household linkage, identity | Live absence signal; worldwide scraping; doxxing | High (amplifier) |
+| V5 | `is_lost` ≡ `tracking_mode == Live` → exact, broadcast on toggle | `community` (lines 174, 210); `handlers/devices` `update_config` (lines 149–152), `publish_community_change` (lines 186–216); `app.js` `setTrackingMode` | Passive (wait for a toggle) | Exact stored fix | Permanent exact home disclosure to all connected owners | High |
+| V6 | `'community'` default; global `OtherOwners` fan-out; frame per upload; exact timestamps; `owner_display_name`; no freshness cutoff | Migration `004` line 44; `device` line 94; `pubsub` lines 187–188; `ws` line 68; `handlers/telemetry` lines 133–145 | 1 account, 1 socket | Real-time movement state, household linkage, identity | Live absence signal; worldwide scraping; doxxing | High (amplifier) |
 
 ## 3. Geospatial privacy literature and design space
 
@@ -350,15 +350,15 @@ The heavy tail puts 1 pin in 20 more than 684 m away, which may land across a ri
 
   **Reconciliation:** keep persistent names, and make what is linkable safe to link. The home is suppressed (Layer 1), walk positions are coarse static anchors (Layer 3), and times are coarse and delayed (Layer 3). Routines then degrade to "walks somewhere in this 0.2 km² hexagon most mornings", which is about what a neighbor would know anyway. Aliases remain an optional per-walk "incognito walk" switch.
 
-**M5: k-anonymous activity heatmaps.** Publish counts of *distinct owners* per hexagon (H3 res 8 or res 9, or the pure-Gleam equivalent with a public origin) per day. Suppress any cell with fewer than **k ≥ 5** distinct owners, and publish after the window closes. Heatmaps convey "this is a doggy neighborhood" and where to meet people, with no individual trajectory. Two caveats: differencing across overlapping windows must be blocked (fixed windows only, no ad-hoc queries), and home zones must be excluded from the input, or a dense residential cell becomes a home marker.
+**M5: k-anonymous activity heatmaps.** Publish counts of *distinct owners* per hexagon (H3 res 8 or res 9, or the pure-Elixir equivalent with a public origin) per day. Suppress any cell with fewer than **k ≥ 5** distinct owners, and publish after the window closes. Heatmaps convey "this is a doggy neighborhood" and where to meet people, with no individual trajectory. Two caveats: differencing across overlapping windows must be blocked (fixed windows only, no ad-hoc queries), and home zones must be excluded from the input, or a dense residential cell becomes a home marker.
 
 ### 3.3 Comparison matrix
 
-| Mechanism | (a) Home-address resistance | (b) Boundary and averaging resistance | (c) Community and belonging UX | (d) Lost-mode compatibility | (e) Gleam + PostGIS complexity |
+| Mechanism | (a) Home-address resistance | (b) Boundary and averaging resistance | (c) Community and belonging UX | (d) Lost-mode compatibility | (e) Elixir + PostGIS complexity |
 | --- | --- | --- | --- | --- | --- |
 | *Baseline: current 150 m public grid + 15-minute jitter* | Weak (cell from 1 report) | Weak (edges, corners, V1) | Good (pins near homes) | Couples Lost to Live (V5) | Exists |
 | **M1** Asymmetric home privacy zone + hysteresis + night detection | **Strong** (about 15 ha residual at 400 m) | Strong with hysteresis; residual is zone reconstruction from entries and exits | Neutral alone (homes vanish); good with M4 | Needs a Home Guard (Layer 2) | Low: one table, distance checks already in PostGIS and `community.distance_m` |
-| **M2** Owner-keyed secret hex grid + static anchors | Medium alone (cell-level); strong for walks | **Strong** (no averaging gain, secret edges, 3-way vertices) | Good (pets visibly out in the neighborhood) | Bypassed when lost | Low to medium: about 100 lines of pure Gleam, no NIF |
+| **M2** Owner-keyed secret hex grid + static anchors | Medium alone (cell-level); strong for walks | **Strong** (no averaging gain, secret edges, 3-way vertices) | Good (pets visibly out in the neighborhood) | Bypassed when lost | Low to medium: about 100 lines of pure Elixir, no NIF |
 | **M3** Planar Laplace, sticky | Weak for a home observed indefinitely (composition) | Strong on edges; weak against repeated stays | Poor in the tail (pins across rivers) | Bypassed when lost | Medium: sampling is easy, the ε budget per owner is not |
 | **M4** Neighborhood roster + POI snapping (+ optional aliases) | **Strong** (roster is static and macro-area; snapping is public places) | Strong (static, no timing) | **Best** (recognition, parks, "who lives around here") | Independent | Medium: needs neighborhood and POI data (OSM extract or H3) |
 | **M5** k-anonymous heatmaps | Strong if homes are excluded and k ≥ 5 | Strong with fixed windows | Good ambient signal, no individuals | Independent | Medium: a scheduled aggregate, possibly a TimescaleDB continuous aggregate |
@@ -373,12 +373,12 @@ No single mechanism meets G1 to G7. M1 protects the home, M2 protects walks, and
 | --- | --- | --- | --- |
 | **1. Home Privacy Zone** | The home, at rest | Owner-scoped asymmetric zone, hysteresis, night-cluster fallback, neighborhood roster | V2, V3 (home end), V6 (absence while at home) |
 | **2. Lost mode and Home Guard** | The home, during emergencies | Explicit `is_lost` state with confirmation, TTL, and scope; no exact broadcast from inside the zone | V5 |
-| **3. Outside-home obfuscation** | Walks and routines | Owner-keyed secret hex grid (pure Gleam), static anchors, 15-minute coarse time, 15-minute delay, change-only frames | V4, V6 (cadence and absence) |
+| **3. Outside-home obfuscation** | Walks and routines | Owner-keyed secret hex grid (pure Elixir), static anchors, 15-minute coarse time, 15-minute delay, change-only frames | V4, V6 (cadence and absence) |
 | **4. Materialized projection and hardening** | The API surface | `community_*` columns as the only read source; opt-in default; viewport-scoped WebSockets; rate limits; household hygiene | V1 (by construction), V6 (fan-out, default, linkage) |
 
 ### 4.2 Layer 1: asymmetric owner-scoped Home Privacy Zone
 
-**Scope.** One zone per **owner**, shared by all their pets, stored in a new `owner_privacy_zones` table. It is not a safe zone. Today's `safe_zones` are per device and carry alert semantics, and their centre is the owner's exact chosen point ([safe_zone.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/safe_zone.gleam)). The UI may *prefill* the home point from a safe zone named "Home", but only the offset centre is stored.
+**Scope.** One zone per **owner**, shared by all their pets, stored in a new `owner_privacy_zones` table. It is not a safe zone. Today's `safe_zones` are per device and carry alert semantics, and their centre is the owner's exact chosen point (`domain/safe_zone`). The UI may *prefill* the home point from a safe zone named "Home", but only the offset centre is stored.
 
 **Radius by density.** Recommended defaults are **400 m** urban, **600–800 m** suburban, and **up to 1,500 m** rural, configurable. The worst case assumes the attacker reconstructs the zone exactly. The algorithm is public, so the home is then known to lie in the disc of radius 0.55 R around the centre (the offset below), an area of π·0.55²·R² ≈ 0.950 R². `[Model]` households in that residual area, at the densities assumed in §2.4:
 
@@ -411,9 +411,9 @@ HIDDEN ──(fix outside R_out; streak := streak + 1)──▶ HIDDEN ──(st
    └────────────────────────────── dist ≤ R_in ────────────────────────────────┘
 ```
 
-- **Entering the hidden state is immediate and fails closed.** A single fix within R_in, a fix whose reported `accuracy_m` (optional in the protocol, [telemetry.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/telemetry.gleam)) exceeds 50 m, or an unknown state all mean hidden.
+- **Entering the hidden state is immediate and fails closed.** A single fix within R_in, a fix whose reported `accuracy_m` (optional in the protocol, `domain/telemetry`) exceeds 50 m, or an unknown state all mean hidden.
 - **Leaving needs 2 consecutive fixes beyond R_out.** Between R_in and R_out the state does not change. A pet hovering at R_in ± 15 m can cause at most one visible-to-hidden transition and never a hidden-to-visible one. The home's 0.45 R_in clearance means no plausible indoor drift reaches R_in at all.
-- **Stale fixes are ignored.** Collars buffer fixes on flash and upload them in batches that can arrive late or out of order. Today the telemetry handler sorts each batch oldest first before `ingest.ingest` processes it (`telemetry_batch.in_chronological_order`, [telemetry_batch.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/telemetry_batch.gleam), lines 77–108; called from [handlers/telemetry.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/telemetry.gleam), line 64). The geofence and battery state machines skip a fix older than their stored `updated_at` ([geofence.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/geofence.gleam) `decide`, lines 37–50; [battery.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/battery.gleam) `decide`, lines 83–105). The zone state follows the same pattern with a new `devices.privacy_zone_updated_at`: the `recorded_at` of the newest fix the state machine evaluated, matching `safe_zone_states.updated_at` and `devices.battery_tier_updated_at`. A fix with `recorded_at <= privacy_zone_updated_at` changes neither the state nor `outside_streak`. A delayed batch of walk fixes that arrives after the pet is home therefore cannot make it visible or count toward the 2-fix streak. The guard is deliberately stricter than the geofence and battery ones, which treat an equal timestamp as current, so that one instant can never count twice toward the streak. In practice, the `(device_id, recorded_at)` primary key on `telemetry` already drops such duplicates before evaluation.
+- **Stale fixes are ignored.** Collars buffer fixes on flash and upload them in batches that can arrive late or out of order. Today the telemetry handler sorts each batch oldest first before `ingest.ingest` processes it (`telemetry_batch.in_chronological_order`, `domain/telemetry_batch`, lines 77–108; called from `handlers/telemetry`, line 64). The geofence and battery state machines skip a fix older than their stored `updated_at` (`domain/geofence` `decide`, lines 37–50; `domain/battery` `decide`, lines 83–105). The zone state follows the same pattern with a new `devices.privacy_zone_updated_at`: the `recorded_at` of the newest fix the state machine evaluated, matching `safe_zone_states.updated_at` and `devices.battery_tier_updated_at`. A fix with `recorded_at <= privacy_zone_updated_at` changes neither the state nor `outside_streak`. A delayed batch of walk fixes that arrives after the pet is home therefore cannot make it visible or count toward the 2-fix streak. The guard is deliberately stricter than the geofence and battery ones, which treat an equal timestamp as current, so that one instant can never count twice toward the streak. In practice, the `(device_id, recorded_at)` primary key on `telemetry` already drops such duplicates before evaluation.
 
 **Fallback: automatic nighttime home-cluster detection.** Suppose an owner enables `community` without a zone, or a device migrated from `004` is still `community`. Then:
 
@@ -451,14 +451,14 @@ HIDDEN ──(fix outside R_out; streak := streak + 1)──▶ HIDDEN ──(st
 
 Layer 3 applies only when a pet is `community`, not lost, and visible under Layer 1, which means it is beyond the zone.
 
-**Spatial: an owner-keyed secret-origin hexagonal grid in pure Gleam.**
+**Spatial: an owner-keyed secret-origin hexagonal grid in pure Elixir.**
 
 - Derive a location subkey k_loc = HMAC-SHA256(`SECRET_KEY_BASE`, `"community-location-v1"`) for domain separation. The per-owner lattice offset is HMAC(k_loc, `"grid:" <> owner_id`), mapped to a point in the hexagon's fundamental domain.
 - Project with a local equirectangular projection around a per-owner reference latitude φ₀ (the zone centre's latitude): x = R_E·cos φ₀·Δλ, y = R_E·Δφ. At 100 km from φ₀ = −34.6° the east–west scale error is about 1 %.
   - **Scale drift far from home.** The true east–west size of a cell scales as cos φ / cos φ₀: 10° of latitude poleward of φ₀ = −34.6°, cells are about 13.5 % narrower (a modest privacy loss at mid-latitudes, which grows large only near the poles), and 10° equatorward they are about 10.5 % wider, which puts the real fix up to about 663 m from its anchor, beyond the 600 m `approximate_radius_m` below. If such trips must keep that bound, either pad `approximate_radius_m` by a constant per-owner margin for the worst stretch, 1/cos φ₀ at the equator (729 m here), or re-reference the projection by latitude band; do not publish a per-fix radius, because its changes would trace latitudes tied to φ₀.
 - Convert to axial hexagon coordinates (q, r) with the standard cube-rounding algorithm.
 - **The recommended size is R_hex (circumradius) = 300 m**, a cell of 0.234 km², or 10.4× today's cell. The alternative is 400 m (0.416 km²).
-- **Why pure Gleam rather than H3.** The code is about 100 lines using only `gleam/float` and the `math` externals that [community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/community.gleam) already declares (`sin`, `cos`, `pi`). It needs no NIF, no C extension, and no change to the Docker image. H3 would bring a **public** global grid (the same class of edge exposure as today, only with larger cells), a C dependency (a NIF or `h3-pg`), and pentagon edge cases. H3's strength is standard ids for *aggregates*, so keep it in mind for M5 heatmaps, where a public grid is fine.
+- **Why pure Elixir rather than H3.** The code is about 100 lines using only float arithmetic and the Erlang `:math` functions that [`domain/community.ex`](../backend/lib/internet_of_dogs/domain/community.ex) already calls (`sin`, `cos`, `pi`). It needs no NIF, no C extension, and no change to the Docker image. H3 would bring a **public** global grid (the same class of edge exposure as today, only with larger cells), a C dependency (a NIF or `h3-pg`), and pentagon edge cases. H3's strength is standard ids for *aggregates*, so keep it in mind for M5 heatmaps, where a public grid is fine.
 
 **Static cell representative (no 15-minute re-jitter).** The displayed point is
 
@@ -488,7 +488,7 @@ with **no time input**. Map the HMAC bytes to a uniform point in the hexagon, fo
 - `db/community.list_visible` selects and filters **only** these columns, with exact (non-widened) `ST_DWithin` or `ST_Intersects` on `community_location`, and returns a new type with no real coordinates (for example `PublishedPet`).
 - The `LIMIT` then truncates exactly the set the response shows, and **V1 disappears by construction**. There is no margin and no post-filter left to disagree with.
 
-To reach ROADMAP's **"Enforced by construction"** column (a database constraint rejects the violation), go further. Expose the read path as a view (`community_pets`) and run it through a PostgreSQL role granted `SELECT` only on the view's columns. Any future query that touches `last_location` on that connection then fails at runtime. The cost is a second `pog` pool.
+To reach ROADMAP's **"Enforced by construction"** column (a database constraint rejects the violation), go further. Expose the read path as a view (`community_pets`) and run it through a PostgreSQL role granted `SELECT` only on the view's columns. Any future query that touches `last_location` on that connection then fails at runtime. The cost is a second connection pool.
 
 **Privacy by default (opt-in).**
 
@@ -498,7 +498,7 @@ To reach ROADMAP's **"Enforced by construction"** column (a database constraint 
 
 **Viewport-scoped WebSockets and rate limits.**
 
-- Replace the global `OtherOwners` fan-out with region-scoped subscriptions. The client sends `{"type": "community_viewport", "bbox": [...]}`, which the socket handler ignores today (`mist.Text(_)`). `pubsub.matches` tests the event's published point against the subscriber's box.
+- Replace the global `OtherOwners` fan-out with region-scoped subscriptions. The client sends `{"type": "community_viewport", "bbox": [...]}`, which the socket handler ignores today. `Events.matches?/2` tests the event's published point against the subscriber's box.
 - Cap the box area (for example 25 km × 25 km), the re-subscription rate (for example once per 10 s), and the number of distinct boxes per hour, so one socket cannot sweep the world.
 - Apply the same caps to `GET /api/v1/community/pets`. That means dropping or bounding the `Anywhere` query and capping area per request.
 - Add per-owner and per-IP rate limits on `GET /api/v1/community/pets` and `POST /api/v1/auth/register` (`429` with `Retry-After`), which is B2's open criterion in [ROADMAP.md](../ROADMAP.md).
@@ -608,37 +608,48 @@ flowchart TD
     W["GET /api/v1/community/pets"] --> Y["db/community.list_visible reads community_* only, exact filter, then LIMIT"]
 ```
 
-The **community ticker** is a new supervised OTP actor, a sibling of the PubSub actor. Publication has to happen on the BEAM, because it emits PubSub events, so a TimescaleDB background job would not be enough. The ticker selects due queue rows with `FOR UPDATE SKIP LOCKED`, promotes each device's newest due row to `community_*`, deletes it together with that device's older rows, and publishes after commit, which mirrors the existing "publish after the write commits" rule in [pubsub.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/pubsub.gleam).
+The **community ticker** is a new supervised OTP actor, a sibling of the PubSub actor. Publication has to happen on the BEAM, because it emits PubSub events, so a TimescaleDB background job would not be enough. The ticker selects due queue rows with `FOR UPDATE SKIP LOCKED`, promotes each device's newest due row to `community_*`, deletes it together with that device's older rows, and publishes after commit, which mirrors the existing "publish after the write commits" rule in [`events.ex`](../backend/lib/internet_of_dogs/events.ex).
 
-**Domain sketch (Gleam).**
+**Domain sketch (Elixir).**
 
-```gleam
-// PROPOSED: not on the tree.
-pub type ZoneState {
-  Hidden(outside_streak: Int)
-  Visible
-}
+```elixir
+# PROPOSED: not on the tree.
+defmodule InternetOfDogs.Domain.PrivacyZone do
+  @type zone_state :: {:hidden, outside_streak :: non_neg_integer()} | :visible
 
-pub type ZoneDecision {
-  /// Store the state and set privacy_zone_updated_at to the fix's recorded_at.
-  Advance(state: ZoneState)
-  /// recorded_at <= privacy_zone_updated_at (a late batch): keep the state
-  /// and outside_streak unchanged, like geofence.IgnoreStale.
-  IgnoreStale
-}
+  @typedoc """
+  `{:advance, state}`: store the state and set privacy_zone_updated_at to the
+  fix's recorded_at. `:ignore_stale`: recorded_at <= privacy_zone_updated_at
+  (a late batch), so keep the state and outside_streak unchanged, like
+  `Geofence.decide/3`'s `:ignore_stale`.
+  """
+  @type zone_decision :: {:advance, zone_state()} | :ignore_stale
 
-/// Fail closed: poor accuracy or any fix within R_in hides; two consecutive
-/// fixes beyond R_out are needed to show. Stale fixes are ignored.
-pub fn next_zone_state(state: ZoneState, updated_at: Option(Timestamp),
-                       recorded_at: Timestamp, distance_m: Float,
-                       accuracy_m: Float, zone: PrivacyZone) -> ZoneDecision
+  @doc """
+  Fail closed: poor accuracy or any fix within R_in hides; two consecutive
+  fixes beyond R_out are needed to show. Stale fixes are ignored.
+  """
+  @spec next_zone_state(
+          zone_state(),
+          updated_at :: Time.t() | nil,
+          recorded_at :: Time.t(),
+          distance_m :: float(),
+          accuracy_m :: float(),
+          zone :: t()
+        ) :: zone_decision()
 
-/// The only coordinates the community read path ever sees.
-pub type PublishedPet {
-  PublishedPet(pet_id: Uuid, name: String, handle: Option(String), is_lost: Bool,
-               latitude: Float, longitude: Float,
-               approximate_radius_m: Option(Int), recorded_at: Timestamp)
-}
+  @typedoc "The only coordinates the community read path ever sees."
+  @type published_pet :: %{
+          pet_id: Uuid.t(),
+          name: String.t(),
+          handle: String.t() | nil,
+          is_lost: boolean(),
+          latitude: float(),
+          longitude: float(),
+          approximate_radius_m: pos_integer() | nil,
+          recorded_at: Time.t()
+        }
+end
 ```
 
 **UI impact on [community.js](../backend/priv/static/community.js):**
@@ -665,9 +676,9 @@ These risks remain and should be stated, not hidden:
 
 | Phase | Status | Items | Main code touchpoints | Closes |
 | --- | --- | --- | --- | --- |
-| **P0: immediate hardening (critical leaks first)** | `Done (#34)` | **(1)** Materialize `community_location` / `community_recorded_at`, still using today's 150 m cell, and make `list_visible` read only them. This kills the `LIMIT` oracle. **(2)** Decouple `is_lost` from `tracking_mode = live`: explicit state, confirmation, TTL. **(3)** Default `map_visibility` to `lost_only`, plus the existing-device sub-decision. **(4)** Remove the 15-minute jitter rotation: a static anchor per (owner, cell), keyed by `owner_id`. **(5)** No frame when the published state is unchanged. | `db/community.gleam`, `handlers/community.gleam`, `domain/community.gleam`, `ingest.gleam`, `handlers/telemetry.gleam`, `handlers/devices.gleam`, `domain/device.gleam`, migration [`007`](../backend/priv/migrations/007_community_privacy_hardening.sql) (planned as `005`), `app.js` | V1, V5, V4, V6 (default and cadence) |
-| **P1: core home protection** | `Planned` | Owner-scoped asymmetric Home Privacy Zones with hysteresis; Home Guard; owner-keyed offset hex grid (R_hex = 300 m) outside home; 15-minute temporal coarsening and 15-minute publication delay (community ticker actor) | New `domain/privacy_zone.gleam` and `domain/hex_grid.gleam`, `owner_privacy_zones`, ticker actor in the supervision tree, `community.js`, zone onboarding, migration `008` or later | V2, V3, V6 (absence) |
-| **P2: community belonging and anti-scraping** | `Planned` | Neighborhood roster for pets at home; automatic nighttime home-cluster prompt; viewport-scoped WebSockets and rate limits (B2); optional park and POI snapping; optional k ≥ 5 heatmaps; community handle instead of `owner_display_name` (shipped early, in P0: `owners.community_handle`, [#34]); freshness cutoff | Migration `009` or later, `pubsub.gleam` (geo filter), `ws.gleam` (inbound viewport message), rate-limit middleware in `web.gleam`, OSM POI and neighborhood data, `community.js` | V6 (fan-out, linkage), G7 |
+| **P0: immediate hardening (critical leaks first)** | `Done (#34)` | **(1)** Materialize `community_location` / `community_recorded_at`, still using today's 150 m cell, and make `list_visible` read only them. This kills the `LIMIT` oracle. **(2)** Decouple `is_lost` from `tracking_mode = live`: explicit state, confirmation, TTL. **(3)** Default `map_visibility` to `lost_only`, plus the existing-device sub-decision. **(4)** Remove the 15-minute jitter rotation: a static anchor per (owner, cell), keyed by `owner_id`. **(5)** No frame when the published state is unchanged. | `db/community.ex`, `controllers/community_controller.ex`, `domain/community.ex`, `ingest.ex`, `controllers/telemetry_controller.ex`, `controllers/devices_controller.ex`, `domain/device.ex`, migration [`007`](../backend/priv/migrations/007_community_privacy_hardening.sql) (planned as `005`), `app.js` | V1, V5, V4, V6 (default and cadence) |
+| **P1: core home protection** | `Planned` | Owner-scoped asymmetric Home Privacy Zones with hysteresis; Home Guard; owner-keyed offset hex grid (R_hex = 300 m) outside home; 15-minute temporal coarsening and 15-minute publication delay (community ticker actor) | New `domain/privacy_zone.ex` and `domain/hex_grid.ex`, `owner_privacy_zones`, ticker actor in the supervision tree, `community.js`, zone onboarding, migration `008` or later | V2, V3, V6 (absence) |
+| **P2: community belonging and anti-scraping** | `Planned` | Neighborhood roster for pets at home; automatic nighttime home-cluster prompt; viewport-scoped WebSockets and rate limits (B2); optional park and POI snapping; optional k ≥ 5 heatmaps; community handle instead of `owner_display_name` (shipped early, in P0: `owners.community_handle`, [#34]); freshness cutoff | Migration `009` or later, `events.ex` (geo filter), `live_socket.ex` (inbound viewport message), a rate-limit plug in `endpoint.ex`, OSM POI and neighborhood data, `community.js` | V6 (fan-out, linkage), G7 |
 
 P0 is deliberately small. Items (1), (2), and (4) change no visible UI except the Lost confirmation. Item (3) changes only a default.
 
@@ -678,14 +689,14 @@ This matches the rigor of `internet-of-dogs`'s V3 and V4: each property gets a c
 | ID | Test | Asserts | Kind and CI job | Phase |
 | --- | --- | --- | --- | --- |
 | T1 | **SQL `LIMIT` oracle regression** | Against the real database: create a victim V, a Sybil dummy D older than V, and an attacker A. (a) **Noninterference:** move V's real `last_location` between two points with identical published projection. A fixed suite of probes (circles, boxes, `limit` from 1 to 500, `lost_only`) returns byte-identical responses. (b) **End-to-end:** run the full binary search from §2.3 and assert that the recovered estimate is no closer to the real fix than the published anchor's bound. | E2E script (for example `backend/scripts/privacy_probe.py --verify`) in CI `backend-e2e` | P0 |
-| T2 | **Averaging convergence** | 100 or more fixes spread across at least 100 15-minute buckets and random positions inside one cell yield exactly **one** distinct published point. Moving the fix inside the cell does not change it. | `gleeunit` property test, CI `backend-unit` | P0 (cell), P1 (hex) |
-| T3 | **Boundary ping-pong hysteresis** | Simulated fixes alternating at R_in ± 15 m and at R_out ± 15 m, with poor-accuracy fixes mixed in, cause **at most one** visibility transition and never a hidden-to-visible transition without 2 consecutive fixes beyond R_out. A late batch of walk fixes recorded at or before `privacy_zone_updated_at` changes neither the state nor `outside_streak`. | `gleeunit` property test | P1 |
-| T4 | **Multi-pet household** | Two devices of one owner in the same cell produce identical anchors and the same zone suppression. Devices of two different owners in the same cell produce independent anchors. | `gleeunit` and DB test | P0 (anchor), P1 (zone) |
+| T2 | **Averaging convergence** | 100 or more fixes spread across at least 100 15-minute buckets and random positions inside one cell yield exactly **one** distinct published point. Moving the fix inside the cell does not change it. | ExUnit property test, CI `backend-unit` | P0 (cell), P1 (hex) |
+| T3 | **Boundary ping-pong hysteresis** | Simulated fixes alternating at R_in ± 15 m and at R_out ± 15 m, with poor-accuracy fixes mixed in, cause **at most one** visibility transition and never a hidden-to-visible transition without 2 consecutive fixes beyond R_out. A late batch of walk fixes recorded at or before `privacy_zone_updated_at` changes neither the state nor `outside_streak`. | ExUnit property test | P1 |
+| T4 | **Multi-pet household** | Two devices of one owner in the same cell produce identical anchors and the same zone suppression. Devices of two different owners in the same cell produce independent anchors. | ExUnit and DB test | P0 (anchor), P1 (zone) |
 | T5 | **Lost-at-home guard** | Activating `is_lost` while the zone state is hidden emits **no** frame or REST row with exact coordinates (captured through a `pubsub_test` subscriber). Re-entering R_in while lost removes the exact pin and sets the auto-pause notice. Toggling `tracking_mode = live` alone changes nothing that others see. | `pubsub_test` + `simulate_community.py --verify` scenario | P0 (decoupling), P1 (guard) |
 | T6 | **Default visibility** | A device created without `map_visibility` is `lost_only`. The schema default is checked in CI `backend-e2e`, like the existing `004` column checks. | Unit + E2E | P0 |
 | T7 | **Temporal coarsening and delay** | A non-lost `community_recorded_at` is aligned to a 15-minute boundary with no fractional seconds (also enforced by the `date_bin` CHECK constraint). No frame is emitted before its queue row's `publish_at`. Removals are delayed too. A continuous walk that changes cell every 5 minutes shows each cell 15 minutes after the pet entered it, not 15 minutes after the walk ends. Uploads without a state change emit zero frames. | Unit + E2E | P0 (frames), P1 (delay) |
 | T8 | **Viewport scoping and rate limits** | A subscriber whose viewport excludes the pet receives no frame. Oversized viewports and fast re-subscriptions are rejected. Bursts get `429` with `Retry-After`. | `ws_test`, `router_test`, E2E | P2 |
-| T9 | **Fail-closed V3 mutants** | Each mutant must make at least one of T1–T8 fail: **(m1)** `db/community.gleam` reverted to filter on `last_location` with a margin; **(m2)** `Live` re-coupled to exact projection; **(m3)** hysteresis removed (hide and show both at R_in); **(m4)** the anchor HMAC re-includes a time bucket; **(m5)** the grid keyed by `device_id`; **(m6)** the publication delay set to 0; **(m7)** the `map_visibility` default reverted to `community`; **(m8)** the Home Guard check removed | Added to the mutant list of ROADMAP V3 (`scripts/bug_injection_test.sh`, CI `bug-injection`, both planned) | P0–P2 |
+| T9 | **Fail-closed V3 mutants** | Each mutant must make at least one of T1–T8 fail: **(m1)** `db/community.ex` reverted to filter on `last_location` with a margin; **(m2)** `Live` re-coupled to exact projection; **(m3)** hysteresis removed (hide and show both at R_in); **(m4)** the anchor HMAC re-includes a time bucket; **(m5)** the grid keyed by `device_id`; **(m6)** the publication delay set to 0; **(m7)** the `map_visibility` default reverted to `community`; **(m8)** the Home Guard check removed | Added to the mutant list of ROADMAP V3 (`scripts/bug_injection_test.sh`, CI `bug-injection`, both planned) | P0–P2 |
 
 ## 6. Out-of-scope threats and future defense layers
 
@@ -718,7 +729,7 @@ Rows 2, 3, and 5, and the other decisions listed under the table, are not separa
 | 2 | Default Privacy Zone radius by density | Urban 400 m; suburban 600–800 m; rural 1,500 m (owner-adjustable, minimum 300 m) | Larger radii protect better (§4.2) but hide more walks and widen the Lost-near-home gap. Density can be inferred from OSM building counts or chosen by the owner. | **400 / 700 / 1,500 m** presets chosen by the owner at onboarding, with a density-based suggestion |
 | 3 | Non-lost walk publication delay | 0 min; 15 min; 30 min; "after the walk ends" | 0 min gives a live absence signal. 15 min puts the pet about 1.1–1.35 km away at walking pace. 30 min or after the walk is stronger but less social. | **15 min**, owner-selectable up to "after the walk" |
 | 4 | Owner identity on the community map | Full `owner_display_name`; pet-only; optional community handle (first name or nickname) | The full name enables doxxing and household linkage. Pet-only maximizes privacy but weakens "who are my neighbors". A handle is the owner's choice. | **Optional community handle**, pet-only by default |
-| 5 | Outside-home spatial grid | Pure-Gleam owner-keyed offset hexagons; PostGIS with `h3-pg`; an H3 NIF | Pure Gleam: secret per-owner edges, no native dependency, about 100 lines. H3: standard ids and a public grid, but a C extension or NIF and public edges. | **Pure-Gleam owner-keyed hexagons** for per-pet projection; H3 only for future aggregates (M5) |
+| 5 | Outside-home spatial grid | Pure-Elixir owner-keyed offset hexagons; PostGIS with `h3-pg`; an H3 NIF | Pure Elixir: secret per-owner edges, no native dependency, about 100 lines. H3: standard ids and a public grid, but a C extension or NIF and public edges. | **Pure-Elixir owner-keyed hexagons** for per-pet projection; H3 only for future aggregates (M5) |
 
 Other decisions raised in this document: R_hex = 300 m or 400 m (§4.4); the treatment of existing `community` devices in P0 (§4.5; resolved in [#34]: `007` downgrades them to `lost_only`); the lost-pet visibility radius (25 km) and TTL (24 h) (§4.3; [#34] shipped the TTL, 24 h by default); and whether community access requires account age or a verified email (§4.5).
 
@@ -736,7 +747,7 @@ Other decisions raised in this document: R_hex = 300 m or 400 m (§4.4); the tre
   - [research/backend-and-database.md](backend-and-database.md).
   - [research/power-budget.md](power-budget.md).
   - [research/firmware-architecture.md](firmware-architecture.md).
-  - The audited code: [migration 004](../backend/priv/migrations/004_owners_sessions_and_community_map.sql), [domain/community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/community.gleam), [domain/sharing.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/sharing.gleam), [domain/safe_zone.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/safe_zone.gleam), [domain/query_params.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/domain/query_params.gleam), [db/community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/db/community.gleam), [handlers/community.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/community.gleam), [handlers/devices.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/devices.gleam), [handlers/telemetry.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/telemetry.gleam), [handlers/auth.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/handlers/auth.gleam), [pubsub.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/pubsub.gleam), [ws.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker/ws.gleam), [community.js](../backend/priv/static/community.js), [community_test.gleam](https://github.com/lambdaclass/internet-of-dogs/blob/6edd88afd686e787c521a699c67bb127b1247968/backend/test/pet_tracker/domain/community_test.gleam).
+  - The audited code, in [the tree at `6edd88a`](https://github.com/lambdaclass/internet-of-dogs/tree/6edd88afd686e787c521a699c67bb127b1247968/backend/src/pet_tracker): [migration 004](../backend/priv/migrations/004_owners_sessions_and_community_map.sql), `domain/community`, `domain/sharing`, `domain/safe_zone`, `domain/query_params`, `db/community`, `handlers/community`, `handlers/devices`, `handlers/telemetry`, `handlers/auth`, `pubsub`, `ws`, [community.js](../backend/priv/static/community.js), and the tests in `test/domain/community_test`.
 
 [#20]: https://github.com/lambdaclass/internet-of-dogs/pull/20
 [#21]: https://github.com/lambdaclass/internet-of-dogs/pull/21

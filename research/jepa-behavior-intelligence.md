@@ -7,7 +7,7 @@
 > - [hardware-research.md](hardware-research.md): the collar's size, weight, and battery constraints, and the 3-axis accelerometer planned for rev 1 ([Supporting silicon](hardware-research.md#supporting-silicon)).
 > - [firmware-architecture.md](firmware-architecture.md): the wake cycle, the flash telemetry queue, and the planned `MotionDetector` port a motion sensor would plug into (§7).
 > - [power-budget.md](power-budget.md): the wake-cycle energy model that any IMU sampling rate would have to fit.
-> - [backend-and-database.md](backend-and-database.md): the Gleam + TimescaleDB + PostGIS backend that would store sensor windows for offline analysis.
+> - [backend-and-database.md](backend-and-database.md): the Elixir + TimescaleDB + PostGIS backend that would store sensor windows for offline analysis.
 > - [location-privacy.md](location-privacy.md): the threat model for location history, which applies to any dataset collected for this research.
 > - [ROADMAP.md](../ROADMAP.md): the work that comes first (M3 board bring-up, H1 bench validation, H2 rev 1 PCB), telemetry retention (B4), and community-map privacy (B5).
 
@@ -177,7 +177,7 @@ This would likely require adapting an existing time-series architecture or imple
 
 For the first versions, model inference and training should run on a server or development workstation. The ESP32-S3 should focus on sensor acquisition, basic preprocessing, power management, and data transmission. On-device inference can be considered later if a small model demonstrably fits the device's memory, compute, and energy budget.
 
-In `internet-of-dogs` today, the device box is the ESP32-S3 firmware ([firmware-architecture.md](firmware-architecture.md)) and the backend / storage box is the Gleam + TimescaleDB + PostGIS service ([backend-and-database.md](backend-and-database.md)); the sensor-window collection and the AI layer do not exist yet.
+In `internet-of-dogs` today, the device box is the ESP32-S3 firmware ([firmware-architecture.md](firmware-architecture.md)) and the backend / storage box is the Elixir + TimescaleDB + PostGIS service ([backend-and-database.md](backend-and-database.md)); the sensor-window collection and the AI layer do not exist yet.
 
 ## 5. Data Collection Strategy
 

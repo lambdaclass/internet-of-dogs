@@ -51,16 +51,12 @@ impl RegistrationStatus {
     }
 }
 
-/// The result of an HTTP request: `+SHREQ: "<method>",<status>,<data_len>`,
-/// or `+HTTPTOFS: <status>,<data_len>` for a download to the modem's file
-/// system.
+/// The result of an HTTP request: `+SHREQ: "<method>",<status>,<data_len>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HttpResult {
-    /// HTTP status code. `+HTTPTOFS` also reports the modem's own failures
-    /// as `6xx` (`601` network error, `603` DNS error, ...) or `65535`.
+    /// HTTP status code.
     pub status: u16,
-    /// Response body length held by the modem (or written to its file
-    /// system), in bytes.
+    /// Response body length held by the modem, in bytes.
     pub data_len: u32,
 }
 
@@ -98,9 +94,6 @@ pub enum Urc {
     Registration(RegistrationStatus),
     /// `+SHREQ: "<method>",<status>,<data_len>`.
     HttpResponse(HttpResult),
-    /// `+HTTPTOFS: <status>,<data_len>`: an `AT+HTTPTOFS` download to the
-    /// modem's file system ended.
-    FileDownload(HttpResult),
 }
 
 impl Urc {
@@ -135,9 +128,6 @@ impl Urc {
         }
         if let Some(rest) = line.strip_prefix("+SHREQ:") {
             return parse_shreq(rest).map(Self::HttpResponse);
-        }
-        if let Some(rest) = line.strip_prefix("+HTTPTOFS:") {
-            return parse_httptofs(rest).map(Self::FileDownload);
         }
         if let Some(rest) = line.strip_prefix("+CFUN:") {
             return parse::u8_dec(rest.trim()).map(Self::Functionality);
@@ -182,65 +172,40 @@ fn parse_shreq(rest: &str) -> Option<HttpResult> {
     Some(HttpResult { status, data_len })
 }
 
-/// `<status>,<data_len>`. The `AT+HTTPTOFS?` answer
-/// (`<status>,<url>,<file_path>`) and the `AT+HTTPTOFS=?` ranges do not
-/// match.
-fn parse_httptofs(rest: &str) -> Option<HttpResult> {
-    let (status, data_len) = rest.split_once(',')?;
-    Some(HttpResult {
-        status: parse::u16_dec(status.trim())?,
-        data_len: parse::u32_dec(data_len.trim())?,
-    })
-}
-
-/// What the URCs seen so far say about the modem.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// What the URCs seen so far say about the modem: only what the driver acts
+/// on. The other URCs are recognised and dropped.
+#[derive(Debug, Default)]
 pub struct UrcState {
-    /// `RDY` was seen.
-    pub ready: bool,
     /// `NORMAL POWER DOWN` or an under/over-voltage power down was seen.
     pub powered_down: bool,
-    /// An under-voltage warning was seen.
-    pub undervoltage_warning: bool,
     /// Last reported state of PDP context 0 (`Some(true)`: active).
     pub pdp_active: Option<bool>,
     /// Sticky: PDP context 0 was deactivated since the flag was cleared.
     pub pdp_deactivated: bool,
-    /// Last reported network registration status.
-    pub registration: Option<RegistrationStatus>,
     /// Last `+SHREQ` result, cleared before each HTTP request.
     pub http_response: Option<HttpResult>,
-    /// Last `+HTTPTOFS` result, cleared before each file download.
-    pub file_download: Option<HttpResult>,
-    /// The most recent URC of any kind.
-    pub last: Option<Urc>,
-    /// URCs recorded since the state was created (saturating).
-    pub count: u32,
 }
 
 impl UrcState {
     /// Folds one URC into the state.
     pub fn record(&mut self, urc: Urc) {
-        self.count = self.count.saturating_add(1);
-        self.last = Some(urc);
         match urc {
-            Urc::Ready => self.ready = true,
             Urc::NormalPowerDown | Urc::UnderVoltagePowerDown | Urc::OverVoltagePowerDown => {
                 self.powered_down = true;
                 self.pdp_active = Some(false);
             }
-            Urc::UnderVoltageWarning => self.undervoltage_warning = true,
             Urc::PdpActive { context: 0 } => self.pdp_active = Some(true),
             Urc::PdpDeactive { context: 0 } => {
                 self.pdp_active = Some(false);
                 self.pdp_deactivated = true;
             }
-            Urc::Registration(status) => self.registration = Some(status),
             Urc::HttpResponse(result) => self.http_response = Some(result),
-            Urc::FileDownload(result) => self.file_download = Some(result),
-            Urc::SimReady
+            Urc::Ready
+            | Urc::UnderVoltageWarning
+            | Urc::SimReady
             | Urc::SmsReady
             | Urc::Functionality(_)
+            | Urc::Registration(_)
             | Urc::PdpActive { .. }
             | Urc::PdpDeactive { .. } => {}
         }
@@ -280,20 +245,6 @@ mod tests {
                     data_len: 15,
                 }),
             ),
-            (
-                "+HTTPTOFS: 200,34335",
-                Urc::FileDownload(HttpResult {
-                    status: 200,
-                    data_len: 34_335,
-                }),
-            ),
-            (
-                "+HTTPTOFS: 603,0",
-                Urc::FileDownload(HttpResult {
-                    status: 603,
-                    data_len: 0,
-                }),
-            ),
         ];
         for (line, urc) in cases {
             assert_eq!(Urc::parse(line), Some(urc), "{line}");
@@ -313,10 +264,6 @@ mod tests {
             "+SHREQ: POST,200,1",
             "+SHREQ: \"POST\",200",
             "+SHREQ: \"POST\",99999,1",
-            "+HTTPTOFS: 0,\"http://example.test/x.bin\",\"/customer/x.bin\"",
-            "+HTTPTOFS: (1-255),(1-127)",
-            "+HTTPTOFS: 200",
-            "+HTTPTOFS: 200,1,2",
             "+CEREG:",
             "+CEREG: banana",
             "RDYX",
@@ -339,8 +286,7 @@ mod tests {
         assert_eq!(state.pdp_active, Some(false));
         state.record(Urc::NormalPowerDown);
         assert!(state.powered_down);
-        assert_eq!(state.count, 4);
-        assert_eq!(state.last, Some(Urc::NormalPowerDown));
+        assert_eq!(state.pdp_active, Some(false));
     }
 
     #[test]

@@ -77,7 +77,7 @@
 //! settings, and `start_gnss` does not fail because of it.
 //!
 //! - **Constellations (`AT+CGNSMOD`).** [`Modem::configure_constellations`]
-//!   asks for [`GnssConstellations::PREFERENCE`]: GPS and GLONASS. The
+//!   asks for [`GnssConstellations::PREFERRED`]: GPS and GLONASS. The
 //!   SIM7080 manual V1.02 (section 8.2.6) says that only one of GLONASS,
 //!   BeiDou, Galileo and QZSS can be enabled at a time, and firmware
 //!   `1951B17SIM7080` confirms it on the bench: `AT+CGNSMOD=?` answers
@@ -112,12 +112,9 @@
 //! `AT+CGNSPWR=1`. It had a first fix in 24.0 s. That run changed two
 //! things at once, so whether `AT+CGNSCOLD` alone clears `+CGNSXTRA: -2` is
 //! not yet shown on hardware. If the state survives it, `start_gnss` sends
-//! `AT+CGNSCOLD` on every start, and every fix is a cold start. The XTRA
-//! helpers ([`XtraStatus`], [`parse_cgnsxtra`], [`Modem::query_xtra_status`],
-//! and `Modem::refresh_xtra` in [`crate::cellular`]) stay available,
-//! tested, and **opt-in**. Nothing in the driver or the wake cycle calls
-//! them. On `1951B17SIM7080`, the sequence `refresh_xtra` runs is the one
-//! that left the engine in that state.
+//! `AT+CGNSCOLD` on every start, and every fix is a cold start. The driver
+//! has no XTRA download. [`parse_cgnsxtra`] ([`XtraStatus`]) decodes the
+//! read-only status for `bench-modem-test`.
 //!
 //! # Settle window
 //!
@@ -140,6 +137,7 @@ use crate::modem::{Modem, TransitionError};
 use crate::parse;
 use crate::platform::{ModemControl, Transport};
 use crate::state::{Booted, GnssActive, Idle};
+use crate::timing;
 
 /// Prefix of the `AT+CGNSINF` information line.
 pub const CGNSINF_PREFIX: &str = "+CGNSINF:";
@@ -502,11 +500,10 @@ impl GnssConstellations {
         ..Self::ALL_BUT_QZSS
     };
 
-    /// What [`Modem::configure_constellations`] asks for, best first:
-    /// only [`Self::GPS_GLONASS`]. Firmware `1951B17SIM7080` refuses
-    /// [`Self::ALL`] and [`Self::ALL_BUT_QZSS`], so trying them would cost
-    /// a refused write on every wake.
-    pub const PREFERENCE: [Self; 1] = [Self::GPS_GLONASS];
+    /// What [`Modem::configure_constellations`] asks for. Firmware
+    /// `1951B17SIM7080` refuses [`Self::ALL`] and [`Self::ALL_BUT_QZSS`], so
+    /// trying them would cost a refused write on every wake.
+    pub const PREFERRED: Self = Self::GPS_GLONASS;
 
     /// Constellations tracked, GPS included (1 to 5).
     #[must_use]
@@ -560,14 +557,13 @@ pub(crate) fn cgnsmod_fields(rest: &str) -> Option<GnssConstellations> {
 
 /// The XTRA (assisted GNSS) file in the GNSS engine, per `AT+CGNSXTRA`.
 ///
-/// Read-only, and only for opt-in use: the driver never enables XTRA (see
-/// the module docs). Firmware `1951B17SIM7080` answered `AT+CGNSXTRA` with
-/// a lone `+CGNSXTRA: -2` after `AT+CGNSCPY`. That answer is neither of
-/// the manual's forms, so it maps to no variant here: [`parse_cgnsxtra`]
-/// returns `None` and [`Modem::query_xtra_status`] returns
-/// [`ModemError::UnexpectedResponse`]. On that modem it meant the engine
-/// was stuck, not that the file had expired. [`is_cgnsxtra_stalled`]
-/// recognises it, and [`Modem::start_gnss`] answers it with `AT+CGNSCOLD`.
+/// Read by `bench-modem-test` only: the driver never enables XTRA (see the
+/// module docs). Firmware `1951B17SIM7080` answered `AT+CGNSXTRA` with a
+/// lone `+CGNSXTRA: -2` after `AT+CGNSCPY`. That answer is neither of the
+/// manual's forms, so it maps to no variant here and [`parse_cgnsxtra`]
+/// returns `None`. On that modem it meant the engine was stuck, not that
+/// the file had expired. [`is_cgnsxtra_stalled`] recognises it, and
+/// [`Modem::start_gnss`] answers it with `AT+CGNSCOLD`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum XtraStatus {
     /// No XTRA file: `AT+CGNSXTRA` answered `ERROR`. It was never
@@ -608,14 +604,6 @@ impl XtraStatus {
             Self::Missing | Self::AgeUnknown { .. } | Self::Expired { .. } => None,
         }
     }
-
-    /// Whether a download would help: the file is missing or expired.
-    /// [`Self::AgeUnknown`] does not count. A new file would not set the
-    /// modem's clock, so downloading again would only spend data.
-    #[must_use]
-    pub const fn needs_refresh(self) -> bool {
-        matches!(self, Self::Missing | Self::Expired { .. })
-    }
 }
 
 /// Parses `+CGNSXTRA: <validDiffHours>,<validDurationHours>,<time>`, the
@@ -627,26 +615,7 @@ impl XtraStatus {
 /// `AT+CGNSCPY` (see [`XtraStatus`] and [`is_cgnsxtra_stalled`]).
 #[must_use]
 pub fn parse_cgnsxtra(line: &str) -> Option<XtraStatus> {
-    cgnsxtra_fields(line.trim().strip_prefix(CGNSXTRA_PREFIX)?)
-}
-
-/// Whether `line` is the lone `+CGNSXTRA: -2` that firmware
-/// `1951B17SIM7080` answered `AT+CGNSXTRA` with after `AT+CGNSCPY`. The
-/// engine then saw no satellites outdoors (see the module docs).
-///
-/// Only that exact answer counts. A validity line, including one whose
-/// age is `-2` (`+CGNSXTRA: -2,168,...`, the manual's "time is invalid"
-/// form, [`XtraStatus::AgeUnknown`]), and any other lone value are not
-/// the stalled state.
-#[must_use]
-pub fn is_cgnsxtra_stalled(line: &str) -> bool {
-    line.trim()
-        .strip_prefix(CGNSXTRA_PREFIX)
-        .is_some_and(|rest| rest.trim() == "-2")
-}
-
-/// The part of a `+CGNSXTRA:` validity line after the prefix.
-fn cgnsxtra_fields(rest: &str) -> Option<XtraStatus> {
+    let rest = line.trim().strip_prefix(CGNSXTRA_PREFIX)?;
     let mut fields = rest.split(',').map(str::trim);
     let age = fields.next()?;
     let validity_hours = parse::u32_dec(fields.next()?)?;
@@ -666,6 +635,21 @@ fn cgnsxtra_fields(rest: &str) -> Option<XtraStatus> {
             validity_hours,
         }
     })
+}
+
+/// Whether `line` is the lone `+CGNSXTRA: -2` that firmware
+/// `1951B17SIM7080` answered `AT+CGNSXTRA` with after `AT+CGNSCPY`. The
+/// engine then saw no satellites outdoors (see the module docs).
+///
+/// Only that exact answer counts. A validity line, including one whose
+/// age is `-2` (`+CGNSXTRA: -2,168,...`, the manual's "time is invalid"
+/// form, [`XtraStatus::AgeUnknown`]), and any other lone value are not
+/// the stalled state.
+#[must_use]
+pub fn is_cgnsxtra_stalled(line: &str) -> bool {
+    line.trim()
+        .strip_prefix(CGNSXTRA_PREFIX)
+        .is_some_and(|rest| rest.trim() == "-2")
 }
 
 /// Parses a `+CGNSINF: ...` line in either SIMCom layout: compact
@@ -883,29 +867,6 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
             .await
     }
 
-    /// The age and validity of the XTRA file in the GNSS engine
-    /// (`AT+CGNSXTRA`). `ERROR`, which the manual documents as "XTRA file is
-    /// not exist", reads as [`XtraStatus::Missing`].
-    ///
-    /// A read-only, opt-in helper: nothing in the driver calls it. It
-    /// changes nothing in the engine, so it is safe on any firmware.
-    ///
-    /// # Errors
-    ///
-    /// Any other AT error, or [`ModemError::UnexpectedResponse`] for an
-    /// answer [`parse_cgnsxtra`] does not accept. That includes the
-    /// `+CGNSXTRA: -2` of `1951B17SIM7080` after `AT+CGNSCPY` (see
-    /// [`XtraStatus`]), which [`Self::query_xtra_stalled`] recognises.
-    pub async fn query_xtra_status(&mut self) -> Result<XtraStatus, ModemError> {
-        match self
-            .query(b"AT+CGNSXTRA", CGNSXTRA_PREFIX, cgnsxtra_fields)
-            .await
-        {
-            Err(ModemError::CommandFailed | ModemError::CmeError(_)) => Ok(XtraStatus::Missing),
-            other => other,
-        }
-    }
-
     /// Whether the GNSS engine is in the stalled XTRA state: `AT+CGNSXTRA`
     /// answers the lone `+CGNSXTRA: -2` of [`is_cgnsxtra_stalled`]. `ERROR`
     /// (no file), a validity line and any other answer are `false`.
@@ -917,13 +878,12 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
     ///
     /// Any error other than `ERROR` / `+CME ERROR`: a timeout, a dead link.
     pub async fn query_xtra_stalled(&mut self) -> Result<bool, ModemError> {
-        let timeout_ms = self.config.command_timeout_ms;
         // The first `+CGNSXTRA:` line decides, as in `query`.
         let mut first = None;
         match self
             .exec(
                 b"AT+CGNSXTRA",
-                timeout_ms,
+                timing::COMMAND_TIMEOUT_MS,
                 Info::Prefixed(CGNSXTRA_PREFIX),
                 &mut |line| {
                     if first.is_none() {
@@ -1031,19 +991,16 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
         }
     }
 
-    /// Sets the GNSS engine to track as many constellations as it accepts,
-    /// and returns the set in effect.
+    /// Sets the GNSS engine to track [`GnssConstellations::PREFERRED`], and
+    /// returns the set in effect.
     ///
-    /// The current setting is read first (`AT+CGNSMOD?`). Then each entry of
-    /// [`GnssConstellations::PREFERENCE`] that tracks more constellations
-    /// than the current one is tried (`AT+CGNSMOD=...`), best first. The
-    /// first one the modem accepts is kept. An entry that tracks no more
-    /// than the current setting ends the search without a write. The
+    /// The current setting is read first (`AT+CGNSMOD?`), and rewritten
+    /// (`AT+CGNSMOD=...`) only if it tracks fewer constellations. The
     /// setting lives in the modem's NVRAM, so once it is in place, later
     /// calls only read it: on `1951B17SIM7080`, already at `1,1,0,0,0`,
     /// that is one `AT+CGNSMOD?` and no write. Only when the setting cannot
     /// be read (`ERROR`, or an answer [`parse_cgnsmod`] refuses) does every
-    /// call write the first set the modem accepts.
+    /// call write it.
     ///
     /// Call it while the engine is off: [`Self::start_gnss`] does, before
     /// `AT+CGNSPWR=1`. The manual says the setting takes effect after a
@@ -1051,10 +1008,9 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     ///
     /// # Errors
     ///
-    /// [`ModemError::CommandFailed`] if every write was refused and the
+    /// [`ModemError::CommandFailed`] if the write was refused and the
     /// current setting could not be read. Any error other than `ERROR` /
-    /// `+CME ERROR` (a timeout, a dead link) stops the search and is
-    /// returned.
+    /// `+CME ERROR` (a timeout, a dead link) is returned.
     pub async fn configure_constellations(&mut self) -> Result<GnssConstellations, ModemError> {
         let current = match self.query_constellations().await {
             Ok(current) => Some(current),
@@ -1065,21 +1021,23 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
             ) => None,
             Err(error) => return Err(error),
         };
-        let timeout_ms = self.config.command_timeout_ms;
-        for wanted in GnssConstellations::PREFERENCE {
-            if let Some(current) = current.filter(|current| current.count() >= wanted.count()) {
-                return Ok(current);
-            }
-            match self
-                .exec_fmt(timeout_ms, format_args!("AT+CGNSMOD={wanted}"))
-                .await
-            {
-                Ok(()) => return Ok(wanted),
-                Err(ModemError::CommandFailed | ModemError::CmeError(_)) => {}
-                Err(error) => return Err(error),
-            }
+        let wanted = GnssConstellations::PREFERRED;
+        if let Some(current) = current.filter(|current| current.count() >= wanted.count()) {
+            return Ok(current);
         }
-        current.ok_or(ModemError::CommandFailed)
+        match self
+            .exec_fmt(
+                timing::COMMAND_TIMEOUT_MS,
+                format_args!("AT+CGNSMOD={wanted}"),
+            )
+            .await
+        {
+            Ok(()) => Ok(wanted),
+            Err(ModemError::CommandFailed | ModemError::CmeError(_)) => {
+                current.ok_or(ModemError::CommandFailed)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1114,11 +1072,10 @@ impl<T: Transport, C: ModemControl> Modem<T, C, GnssActive> {
     }
 
     async fn poll_cgnsinf(&mut self) -> Result<Result<GnssSample, GnssParseError>, ModemError> {
-        let timeout_ms = self.config.command_timeout_ms;
         let mut sample = None;
         self.exec(
             b"AT+CGNSINF",
-            timeout_ms,
+            timing::COMMAND_TIMEOUT_MS,
             Info::Prefixed(CGNSINF_PREFIX),
             &mut |line| sample = Some(parse_cgnsinf(line)),
         )

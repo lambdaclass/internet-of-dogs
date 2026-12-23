@@ -123,7 +123,7 @@ use sim7080g::{
 };
 use storage::console::{ConsoleAction, ProvisioningConsole};
 use storage::{
-    CaSyncStatus, ConfigStore, MAX_STORED_CA_PEM_BYTES, RecordKind, StorageError,
+    CaSyncStatus, ConfigStore, MAX_STORED_CA_PEM_BYTES, QueueStats, RecordKind, StorageError,
     StoredRecordHeader, TelemetryQueue,
 };
 use tracker_core::cycle::FlushStatus;
@@ -560,7 +560,7 @@ async fn run_wake(wake: Wake<'_, '_, '_>, config: DeviceConfig) -> Result<u32, C
             active_config = update;
         }
         let stats = session.stats();
-        log_wake(&summary, &stats);
+        log_wake(&summary, &stats, stores.queue.stats());
         account_hard_resets(rtc, stats.hard_resets, &mut accounted_hard_resets);
 
         let cycle_elapsed_s = elapsed_s(cycle_start);
@@ -813,9 +813,10 @@ async fn cut_modem_rails(pmu: &SharedPmu) {
     }
 }
 
-/// Logs one wake cycle. `stats` are the session's counters, which add up
-/// over every cycle of this boot (several in a warm Live chain).
-fn log_wake(summary: &WakeSummary, stats: &sim7080g::session::SessionStats) {
+/// Logs one wake cycle. `stats` and `queue` are the session's and the
+/// telemetry queue's counters, which add up over every cycle of this boot
+/// (several in a warm Live chain).
+fn log_wake(summary: &WakeSummary, stats: &sim7080g::session::SessionStats, queue: QueueStats) {
     info!(
         "wake #{}: tier={:?} mode={:?} battery={} gnss={:?} queue={:?} flush={:?} \
          requests={} accepted={} duplicates={} dropped={} next_sleep={}s",
@@ -849,6 +850,12 @@ fn log_wake(summary: &WakeSummary, stats: &sim7080g::session::SessionStats) {
     }
     if let Some(error) = stats.last_config_error {
         warn!("  config downlink ignored: {error:?}");
+    }
+    if queue != QueueStats::default() {
+        warn!(
+            "  queue lost data: evicted={} skipped_invalid={} formats={}",
+            queue.evicted, queue.skipped_invalid, queue.formats
+        );
     }
     if summary.config_updates_rejected > 0 {
         warn!(

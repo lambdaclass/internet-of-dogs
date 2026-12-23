@@ -690,25 +690,14 @@ fn bringup_readback_follows_rail_switching() {
 }
 
 #[test]
-fn read_register_reads_without_writing() {
+fn read_bringup_registers_reads_without_writing() {
     let mut pmu = pmu();
-    for register in BringupReadback::REGISTERS {
-        let expected = SimPmu::new().register(register.addr());
-        assert_eq!(block_on(pmu.read_register(register)), Ok(expected));
-    }
-    assert_eq!(
-        block_on(pmu.read_register(Register::ChipId)),
-        Ok(crate::CHIP_ID)
-    );
+    assert!(block_on(pmu.read_bringup_registers()).is_ok());
     let mut bus = pmu.release();
     assert_eq!(bus.write_count(), 0);
 
     bus.set_bus_failure(true);
     let mut pmu = Axp2101::new(bus);
-    assert_eq!(
-        block_on(pmu.read_register(Register::DcdcEnable)),
-        Err(Error::Bus(ErrorKind::Other))
-    );
     assert_eq!(
         block_on(pmu.read_bringup_registers()),
         Err(Error::Bus(ErrorKind::Other))

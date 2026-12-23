@@ -1,9 +1,9 @@
 //! Async driver over any `embedded-hal-async` I2C bus.
 //!
-//! Reads are unrestricted ([`Axp2101::read_register`] and
-//! [`Axp2101::read_bringup_registers`] expose them read-only). Every write
-//! except the interrupt-status clear goes through one guarded
-//! read-modify-write path ([`Axp2101::modify`]) that:
+//! Reads are unrestricted ([`Axp2101::read_bringup_registers`] exposes the
+//! bring-up registers read-only). Every write except the interrupt-status
+//! clear goes through one guarded read-modify-write path
+//! ([`Axp2101::modify`]) that:
 //!
 //! * can only address a [`Register`] variant, so DC1's voltage register
 //!   (`0x82`) is unreachable;
@@ -188,16 +188,6 @@ impl<I: I2c> Axp2101<I> {
     pub async fn rail_enabled(&mut self, rail: ControllableRail) -> Result<bool, Error<I::Error>> {
         let value = self.read_byte(rail.enable_register()).await?;
         Ok(value & rail.enable_mask() != 0)
-    }
-
-    /// Reads one register. Read-only: only a [`Register`] variant can be
-    /// named, so DC1's voltage register (`0x82`) stays out of reach.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Bus`] if the transfer fails.
-    pub async fn read_register(&mut self, register: Register) -> Result<u8, Error<I::Error>> {
-        self.read_byte(register).await
     }
 
     /// Reads back every register [`Self::init_t_sim7080g_s3`] configures

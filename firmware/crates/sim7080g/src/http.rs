@@ -59,6 +59,7 @@ use crate::error::ModemError;
 use crate::modem::Modem;
 use crate::platform::{ModemControl, Transport};
 use crate::state::{Booted, CellularActive};
+use crate::timing;
 
 /// Largest request body the modem accepts: the ceiling of
 /// `AT+SHCONF="BODYLEN",<len>` and of `AT+SHBOD`.
@@ -115,8 +116,6 @@ const DATA_INPUT_TIMEOUT_MS: u32 = 10_000;
 pub enum HttpMethod {
     /// `GET`
     Get = 1,
-    /// `PUT`
-    Put = 2,
     /// `POST`, used for telemetry uploads.
     Post = 3,
 }
@@ -133,7 +132,6 @@ impl HttpMethod {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
-            Self::Put => "PUT",
             Self::Post => "POST",
         }
     }
@@ -238,22 +236,6 @@ impl BodySink for SliceSink<'_> {
             }
         }
         self.len < self.buf.len()
-    }
-}
-
-/// Checks that a telemetry batch body fits [`SAFE_BATCH_BODY_BYTES`].
-///
-/// # Errors
-///
-/// [`ModemError::BodyTooLarge`] if `len` exceeds the batch budget.
-pub const fn check_batch_body_len(len: usize) -> Result<(), ModemError> {
-    if len > SAFE_BATCH_BODY_BYTES {
-        Err(ModemError::BodyTooLarge {
-            len,
-            max: SAFE_BATCH_BODY_BYTES,
-        })
-    } else {
-        Ok(())
     }
 }
 
@@ -409,7 +391,6 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
                 max: MAX_CA_CERT_BYTES,
             });
         }
-        let timeout_ms = self.config.command_timeout_ms;
         self.exec_ok(b"AT+CFSINIT").await?;
         let written = match CmdBuf::format(format_args!(
             "AT+CFSWFILE={CUSTOMER_DIR},\"{name}\",0,{},{DATA_INPUT_TIMEOUT_MS}",
@@ -420,7 +401,7 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
                     command.as_bytes(),
                     Prompt::Download,
                     pem,
-                    timeout_ms.saturating_add(DATA_INPUT_TIMEOUT_MS),
+                    timing::COMMAND_TIMEOUT_MS + DATA_INPUT_TIMEOUT_MS,
                 )
                 .await
             }
@@ -431,7 +412,7 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
         written?;
         closed?;
         self.exec_fmt(
-            timeout_ms,
+            timing::COMMAND_TIMEOUT_MS,
             format_args!("AT+CSSLCFG=\"convert\",2,\"{name}\""),
         )
         .await
@@ -552,8 +533,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         endpoint: &HttpEndpoint<'_>,
         content_type: Option<&str>,
     ) -> Result<(), ModemError> {
-        let config = self.config;
-        let timeout_ms = config.command_timeout_ms;
+        let timeout_ms = timing::COMMAND_TIMEOUT_MS;
         self.exec_fmt(
             timeout_ms,
             format_args!("AT+SHCONF=\"URL\",\"{}\"", endpoint.base_url),
@@ -596,7 +576,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
                 let _ = self.exec_ok(b"AT+SHSSL=0,\"\"").await;
             }
         }
-        self.exec_fmt(config.http_connect_timeout_ms, format_args!("AT+SHCONN"))
+        self.exec_fmt(timing::HTTP_CONNECT_TIMEOUT_MS, format_args!("AT+SHCONN"))
             .await?;
         self.exec_ok(b"AT+SHCHEAD").await?;
         if let Some(content_type) = content_type {
@@ -624,10 +604,9 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         path: &str,
         method: HttpMethod,
     ) -> Result<crate::urc::HttpResult, ModemError> {
-        let config = self.config;
         self.at.urcs_mut().http_response = None;
         self.exec_fmt(
-            config.command_timeout_ms,
+            timing::COMMAND_TIMEOUT_MS,
             format_args!("AT+SHREQ=\"{path}\",{}", method.shreq_code()),
         )
         .await?;
@@ -635,7 +614,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
             return Ok(result);
         }
         let urc = self
-            .wait_urc(config.http_request_timeout_ms, &mut |urc| {
+            .wait_urc(timing::HTTP_REQUEST_TIMEOUT_MS, &mut |urc| {
                 matches!(urc, crate::urc::Urc::HttpResponse(_))
                     || *urc == crate::urc::Urc::PdpDeactive { context: 0 }
             })
@@ -653,7 +632,6 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         body: &[u8],
         sink: &mut B,
     ) -> Result<HttpResponse, ModemError> {
-        let timeout_ms = self.config.command_timeout_ms;
         self.open_session(endpoint, Some("application/json"))
             .await?;
         if !body.is_empty() {
@@ -665,7 +643,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
                 command.as_bytes(),
                 Prompt::Data,
                 body,
-                timeout_ms.saturating_add(DATA_INPUT_TIMEOUT_MS),
+                timing::COMMAND_TIMEOUT_MS + DATA_INPUT_TIMEOUT_MS,
             )
             .await?;
         }
@@ -777,12 +755,11 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
             transport,
             control,
             at,
-            config,
             ..
         } = self;
         let result = control
             .with_timeout(
-                config.command_timeout_ms,
+                timing::COMMAND_TIMEOUT_MS,
                 at.read_http_body_with(transport, command, on_data),
             )
             .await
@@ -798,25 +775,9 @@ mod tests {
     #[test]
     fn shreq_codes_match_the_at_manual() {
         assert_eq!(HttpMethod::Get.shreq_code(), 1);
-        assert_eq!(HttpMethod::Put.shreq_code(), 2);
         assert_eq!(HttpMethod::Post.shreq_code(), 3);
         assert_eq!(HttpMethod::Get.as_str(), "GET");
-        assert_eq!(HttpMethod::Put.as_str(), "PUT");
         assert_eq!(HttpMethod::Post.as_str(), "POST");
-    }
-
-    #[test]
-    fn batch_budget_is_enforced_at_the_boundary() {
-        assert_eq!(check_batch_body_len(0), Ok(()));
-        assert_eq!(check_batch_body_len(SAFE_BATCH_BODY_BYTES), Ok(()));
-        assert_eq!(
-            check_batch_body_len(SAFE_BATCH_BODY_BYTES + 1),
-            Err(ModemError::BodyTooLarge {
-                len: SAFE_BATCH_BODY_BYTES + 1,
-                max: SAFE_BATCH_BODY_BYTES,
-            })
-        );
-        assert!(check_batch_body_len(MAX_HTTP_BODY_BYTES).is_err());
     }
 
     fn https(base_url: &str) -> HttpEndpoint<'_> {

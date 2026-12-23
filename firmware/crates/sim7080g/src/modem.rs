@@ -8,7 +8,8 @@ use crate::at::{AtEngine, CmdBuf, Info, Prompt};
 use crate::error::ModemError;
 use crate::platform::{ModemControl, TimedOut, Transport};
 use crate::state::{Idle, ModemState, PoweredOff, StateKind};
-use crate::urc::{Urc, UrcState};
+use crate::timing;
+use crate::urc::Urc;
 
 /// AT probes sent before pulsing PWRKEY at power-on: the modem may already
 /// be running (the ESP32-S3 reset while `DC3` stayed on), and a PWRKEY pulse
@@ -20,71 +21,6 @@ const SOFT_PROBES: u8 = 3;
 
 /// Upper bound on late lines drained after a cancelled command.
 const MAX_DRAIN_LINES: u8 = 32;
-
-/// Smallest deadline given to `AT+CFUN=<fun>`: the SIM7080 manual allows up
-/// to 10 s, which covers an LTE detach over a weak signal. A real SIM7080G
-/// (`1951B17SIM7080`) answered `AT+CFUN=0` in 425 ms and 529 ms
-/// (`docs/hardware-modem-diagnostic.md`).
-pub(crate) const CFUN_TIMEOUT_MS: u32 = 10_000;
-
-/// Timing and behaviour of the modem driver. All durations in milliseconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ModemConfig {
-    /// Deadline of an ordinary AT command.
-    pub command_timeout_ms: u32,
-    /// Deadline of one `AT` probe while synchronising.
-    pub probe_timeout_ms: u32,
-    /// Pause between failed `AT` probes.
-    pub probe_retry_delay_ms: u32,
-    /// `AT` probes after a PWRKEY pulse before the boot counts as failed.
-    pub boot_sync_attempts: u8,
-    /// Settle time after switching `DC3` on.
-    pub supply_settle_ms: u32,
-    /// PWRKEY released before the pulse.
-    pub pwrkey_release_ms: u32,
-    /// PWRKEY asserted (SIM7080G power-on needs >= 1 s).
-    pub pwrkey_pulse_ms: u32,
-    /// `DC3` off time of a hard power cycle.
-    pub power_cycle_off_ms: u32,
-    /// Wait for `NORMAL POWER DOWN` after `AT+CPOWD=1`.
-    pub power_down_timeout_ms: u32,
-    /// Grace period between `NORMAL POWER DOWN` and cutting `DC3`.
-    pub power_down_settle_ms: u32,
-    /// Quiet time that ends a drain of late output.
-    pub drain_quiet_ms: u32,
-    /// Send `AT+CNETLIGHT=0` at boot (the network LED costs current).
-    pub disable_netlight: bool,
-    /// Deadline of `AT+SHCONN` (TCP + TLS handshake over LTE-M).
-    pub http_connect_timeout_ms: u32,
-    /// Wait for the `+SHREQ` result after `AT+SHREQ`.
-    pub http_request_timeout_ms: u32,
-}
-
-impl ModemConfig {
-    /// Defaults for the T-SIM7080G-S3 at 115200 baud.
-    pub const DEFAULT: Self = Self {
-        command_timeout_ms: 5_000,
-        probe_timeout_ms: 500,
-        probe_retry_delay_ms: 200,
-        boot_sync_attempts: 20,
-        supply_settle_ms: 100,
-        pwrkey_release_ms: 100,
-        pwrkey_pulse_ms: 1_000,
-        power_cycle_off_ms: 2_000,
-        power_down_timeout_ms: 5_000,
-        power_down_settle_ms: 1_500,
-        drain_quiet_ms: 50,
-        disable_netlight: true,
-        http_connect_timeout_ms: 60_000,
-        http_request_timeout_ms: 60_000,
-    };
-}
-
-impl Default for ModemConfig {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
 
 /// A SIM7080G in state `S`, talking over transport `T` (the UART) with
 /// control lines `C` (PWRKEY, `DC3`, `BLDO2`, delays and deadlines).
@@ -98,7 +34,6 @@ pub struct Modem<T, C, S: ModemState> {
     pub(crate) transport: T,
     pub(crate) control: C,
     pub(crate) at: AtEngine,
-    pub(crate) config: ModemConfig,
     state: PhantomData<S>,
 }
 
@@ -179,25 +114,11 @@ impl<T, C, S: ModemState> Modem<T, C, S> {
         S::KIND
     }
 
-    /// What the URCs received so far say (PDP drops, power-down notices,
-    /// registration).
-    #[must_use]
-    pub const fn urcs(&self) -> &UrcState {
-        self.at.urcs()
-    }
-
-    /// The driver configuration.
-    #[must_use]
-    pub const fn config(&self) -> &ModemConfig {
-        &self.config
-    }
-
     pub(crate) fn into_state<N: ModemState>(self) -> Modem<T, C, N> {
         Modem {
             transport: self.transport,
             control: self.control,
             at: self.at,
-            config: self.config,
             state: PhantomData,
         }
     }
@@ -211,21 +132,14 @@ impl<T, C, S: ModemState> Modem<T, C, S> {
 }
 
 impl<T, C> Modem<T, C, PoweredOff> {
-    /// Takes ownership of the UART and the control lines with the default
-    /// [`ModemConfig`]. No I/O happens until a transition is requested.
+    /// Takes ownership of the UART and the control lines. No I/O happens
+    /// until a transition is requested.
     #[must_use]
     pub const fn new(transport: T, control: C) -> Self {
-        Self::with_config(transport, control, ModemConfig::DEFAULT)
-    }
-
-    /// As [`Self::new`], with explicit timings.
-    #[must_use]
-    pub const fn with_config(transport: T, control: C, config: ModemConfig) -> Self {
         Self {
             transport,
             control,
             at: AtEngine::new(),
-            config,
             state: PhantomData,
         }
     }
@@ -243,18 +157,17 @@ impl<T, C> Modem<T, C, PoweredOff> {
 
 impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     /// Discards late output of a cancelled command (recording URCs) until the
-    /// line has been quiet for `drain_quiet_ms`.
+    /// line has been quiet for [`timing::DRAIN_QUIET_MS`].
     async fn drain(&mut self) {
         let Self {
             transport,
             control,
             at,
-            config,
             ..
         } = self;
         for _ in 0..MAX_DRAIN_LINES {
             match control
-                .with_timeout(config.drain_quiet_ms, at.drain_line(transport))
+                .with_timeout(timing::DRAIN_QUIET_MS, at.drain_line(transport))
                 .await
             {
                 Ok(Ok(()) | Err(ModemError::LineTooLong)) => {}
@@ -301,9 +214,13 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
 
     /// A command answered by `OK` alone, with the default deadline.
     pub(crate) async fn exec_ok(&mut self, command: &[u8]) -> Result<(), ModemError> {
-        let timeout_ms = self.config.command_timeout_ms;
-        self.exec(command, timeout_ms, Info::Ignore, &mut |_| {})
-            .await
+        self.exec(
+            command,
+            timing::COMMAND_TIMEOUT_MS,
+            Info::Ignore,
+            &mut |_| {},
+        )
+        .await
     }
 
     /// Formats a command line and runs it, expecting `OK` alone.
@@ -325,7 +242,7 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
         prefix: &str,
         parse: impl Fn(&str) -> Option<R>,
     ) -> Result<R, ModemError> {
-        let timeout_ms = self.config.command_timeout_ms;
+        let timeout_ms = timing::COMMAND_TIMEOUT_MS;
         let mut parsed = None;
         self.exec(command, timeout_ms, Info::Prefixed(prefix), &mut |line| {
             // The first well-formed line wins: a URC sharing the prefix
@@ -396,12 +313,11 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
             transport,
             control,
             at,
-            config,
             ..
         } = self;
         control
             .with_timeout(
-                config.command_timeout_ms,
+                timing::COMMAND_TIMEOUT_MS,
                 at.send_command(transport, command),
             )
             .await
@@ -413,11 +329,10 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     // -----------------------------------------------------------------------
 
     async fn pwrkey_sequence(&mut self) -> Result<(), C::Error> {
-        let config = self.config;
         self.control.set_pwrkey(false).await?;
-        self.control.delay_ms(config.pwrkey_release_ms).await;
+        self.control.delay_ms(timing::PWRKEY_RELEASE_MS).await;
         self.control.set_pwrkey(true).await?;
-        self.control.delay_ms(config.pwrkey_pulse_ms).await;
+        self.control.delay_ms(timing::PWRKEY_PULSE_MS).await;
         self.control.set_pwrkey(false).await
     }
 
@@ -433,13 +348,12 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
 
     /// Probes `AT` up to `attempts` times.
     async fn sync_at(&mut self, attempts: u8) -> bool {
-        let config = self.config;
         for attempt in 0..attempts {
             if attempt > 0 {
-                self.control.delay_ms(config.probe_retry_delay_ms).await;
+                self.control.delay_ms(timing::PROBE_RETRY_DELAY_MS).await;
             }
             if self
-                .exec(b"AT", config.probe_timeout_ms, Info::Ignore, &mut |_| {})
+                .exec(b"AT", timing::PROBE_TIMEOUT_MS, Info::Ignore, &mut |_| {})
                 .await
                 .is_ok()
             {
@@ -453,10 +367,8 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     async fn configure(&mut self) -> Result<(), ModemError> {
         self.exec_ok(b"ATE0").await?;
         self.exec_ok(b"AT+CMEE=1").await?;
-        if self.config.disable_netlight {
-            // Cosmetic and power-saving only: never fails the boot.
-            let _ = self.exec_ok(b"AT+CNETLIGHT=0").await;
-        }
+        // Cosmetic and power-saving only: never fails the boot.
+        let _ = self.exec_ok(b"AT+CNETLIGHT=0").await;
         self.at.urcs_mut().powered_down = false;
         Ok(())
     }
@@ -472,11 +384,11 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
             .set_modem_power(true)
             .await
             .map_err(|_| ModemError::Control)?;
-        self.control.delay_ms(self.config.supply_settle_ms).await;
+        self.control.delay_ms(timing::SUPPLY_SETTLE_MS).await;
         let running = warm_probe && self.sync_at(WARM_PROBES).await;
         if !running {
             self.pulse_pwrkey().await?;
-            if !self.sync_at(self.config.boot_sync_attempts).await {
+            if !self.sync_at(timing::BOOT_SYNC_ATTEMPTS).await {
                 return Err(ModemError::Unresponsive);
             }
         }
@@ -520,9 +432,8 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     ///
     /// 1. **Soft:** up to 3 `AT` probes, then `ATE0` / `AT+CMEE=1`.
     /// 2. **PWRKEY toggle:** a PWRKEY pulse, AT handshake, configuration.
-    /// 3. **Hard power cycle:** `BLDO2` and `DC3` off for
-    ///    [`ModemConfig::power_cycle_off_ms`], `DC3` on, PWRKEY pulse, AT
-    ///    handshake, configuration.
+    /// 3. **Hard power cycle:** `BLDO2` and `DC3` off for 2 s, `DC3` on,
+    ///    PWRKEY pulse, AT handshake, configuration.
     ///
     /// The RF is then normalised to the [`Idle`] invariants: GNSS engine off
     /// (`AT+CGNSPWR=0`) when coming from [`GnssActive`], HTTP and PDP closed
@@ -565,14 +476,14 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
 
         self.at.reset();
         if self.pulse_pwrkey().await.is_ok()
-            && self.sync_at(self.config.boot_sync_attempts).await
+            && self.sync_at(timing::BOOT_SYNC_ATTEMPTS).await
             && self.configure().await.is_ok()
         {
             return Ok(RecoveryLevel::PwrKeyToggle);
         }
 
         let _ = self.cut_power().await;
-        self.control.delay_ms(self.config.power_cycle_off_ms).await;
+        self.control.delay_ms(timing::POWER_CYCLE_OFF_MS).await;
         self.boot(false).await?;
         Ok(RecoveryLevel::HardPowerCycle)
     }
@@ -595,7 +506,6 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
         urcs.pdp_active = Some(false);
         urcs.pdp_deactivated = false;
         urcs.http_response = None;
-        urcs.file_download = None;
     }
 }
 
@@ -606,9 +516,8 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
 impl<T: Transport, C: ModemControl> Modem<T, C, PoweredOff> {
     /// Boots the modem: GNSS antenna off, `DC3` on, a short AT probe (the
     /// modem may still be running from before an MCU reset), otherwise a
-    /// PWRKEY pulse (released 100 ms, asserted 1 s, released) and up to
-    /// [`ModemConfig::boot_sync_attempts`] AT probes; then `ATE0`,
-    /// `AT+CMEE=1` and (optionally) `AT+CNETLIGHT=0`.
+    /// PWRKEY pulse (released 100 ms, asserted 1 s, released) and up to 20
+    /// AT probes; then `ATE0`, `AT+CMEE=1` and `AT+CNETLIGHT=0`.
     ///
     /// # Errors
     ///
@@ -633,7 +542,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, PoweredOff> {
 
 impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// Switches the cellular RF on (`AT+CFUN=1`) or off (`AT+CFUN=0`), with
-    /// a deadline of at least [`CFUN_TIMEOUT_MS`].
+    /// a deadline of [`timing::CFUN_TIMEOUT_MS`].
     ///
     /// The SIM7080G has one RF front end for LTE and GNSS. It boots with
     /// cellular RF on (`+CFUN: 1`) and starts scanning for LTE at once,
@@ -647,8 +556,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// final result nor a recognised URC, so the AT engine drops it.
     pub(crate) async fn set_cellular_rf(&mut self, on: bool) -> Result<(), ModemError> {
         let command: &[u8] = if on { b"AT+CFUN=1" } else { b"AT+CFUN=0" };
-        let timeout_ms = self.config.command_timeout_ms.max(CFUN_TIMEOUT_MS);
-        self.exec(command, timeout_ms, Info::Ignore, &mut |_| {})
+        self.exec(command, timing::CFUN_TIMEOUT_MS, Info::Ignore, &mut |_| {})
             .await
     }
 
@@ -662,9 +570,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
         self.at.urcs_mut().powered_down = false;
         let graceful = self.request_power_down().await;
         if graceful {
-            self.control
-                .delay_ms(self.config.power_down_settle_ms)
-                .await;
+            self.control.delay_ms(timing::POWER_DOWN_SETTLE_MS).await;
         }
         let rails_off = self.cut_power().await.is_ok();
         (
@@ -683,7 +589,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
         if self.at.urcs().powered_down {
             return true;
         }
-        let timeout_ms = self.config.power_down_timeout_ms;
+        let timeout_ms = timing::POWER_DOWN_TIMEOUT_MS;
         self.wait_urc(timeout_ms, &mut |urc| *urc == Urc::NormalPowerDown)
             .await
             .is_ok()

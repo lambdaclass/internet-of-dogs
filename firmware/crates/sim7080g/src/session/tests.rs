@@ -858,14 +858,6 @@ impl TelemetryQueuePort for RamQueue {
         Ok(QueuePushOutcome::Stored)
     }
 
-    async fn peek(&mut self) -> Result<Option<TelemetryFix>, ()> {
-        Ok(self.0.front().copied())
-    }
-
-    async fn pop(&mut self) -> Result<Option<TelemetryFix>, ()> {
-        Ok(self.0.pop_front())
-    }
-
     async fn peek_batch(&mut self, out: &mut [TelemetryFix]) -> Result<usize, ()> {
         let mut copied = 0;
         for (slot, fix) in out.iter_mut().zip(&self.0) {
@@ -873,6 +865,10 @@ impl TelemetryQueuePort for RamQueue {
             copied += 1;
         }
         Ok(copied)
+    }
+
+    async fn pop_batch(&mut self, count: usize) -> Result<usize, ()> {
+        Ok(self.0.drain(..count.min(self.0.len())).count())
     }
 }
 

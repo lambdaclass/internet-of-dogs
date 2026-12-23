@@ -47,23 +47,6 @@ pub const fn effective_mode(requested: TrackingMode, tier: BatteryTier) -> Track
     }
 }
 
-/// One step of the collar's wake cycle.
-///
-/// The scheduler decides the sequence of actions; the board executes them
-/// through the [`crate::ports`] traits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CycleAction {
-    /// Power the GNSS engine and acquire a position fix.
-    AcquireFix,
-    /// Attach to the cellular network and upload queued telemetry.
-    UploadBatch,
-    /// Deep-sleep for the given number of seconds.
-    Sleep {
-        /// Sleep duration in seconds.
-        seconds: u32,
-    },
-}
-
 /// Largest upload batch the wake cycle can buffer (the effective batch size
 /// is `min(TelemetryUplink::MAX_BATCH_FIXES, MAX_BATCH_FIXES)`).
 pub const MAX_BATCH_FIXES: usize = 8;
@@ -234,14 +217,6 @@ pub struct WakeSummary {
 }
 
 impl WakeSummary {
-    /// The action that ends this wake.
-    #[must_use]
-    pub const fn next_action(&self) -> CycleAction {
-        CycleAction::Sleep {
-            seconds: self.next_sleep_s,
-        }
-    }
-
     const fn new(
         boot_count: u32,
         started_at_s: u32,

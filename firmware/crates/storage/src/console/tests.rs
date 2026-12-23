@@ -97,8 +97,8 @@ fn full_provisioning_flow() {
     );
     assert_eq!(meta.name(), "isrg.pem");
     assert_eq!(
-        block_on(rig.store.ca_needs_modem_sync("isrg.pem")),
-        Ok(Some(meta))
+        block_on(rig.store.ca_sync_status("isrg.pem")),
+        Ok(CaSyncStatus::NeedsSync(meta))
     );
     assert!(!rig.transcript.contains(TOKEN_HEX));
 }

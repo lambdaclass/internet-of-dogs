@@ -7,7 +7,7 @@
 //! - **information responses** matching the command's prefix (e.g.
 //!   `+CSQ:` for `AT+CSQ`) go to the caller;
 //! - **URCs** ([`Urc`]) are folded into [`UrcState`] instead of being
-//!   mistaken for the response;
+//!   mistaken for the response; any other line is dropped;
 //! - command **echo** (before `ATE0`), blank lines, `\0` and non-ASCII boot
 //!   garbage are dropped.
 //!
@@ -156,8 +156,6 @@ pub enum Info<'p> {
     /// Lines starting with this prefix, e.g. `+CSQ:`. They take precedence
     /// over URC classification (`+CEREG:` is both).
     Prefixed(&'p str),
-    /// Every line that is not a URC (unprefixed responses such as `AT+CGMR`).
-    Any,
 }
 
 /// Bytes kept in a line: printable ASCII plus `\t` and `\r`. Drops `\0`,
@@ -209,16 +207,10 @@ impl AtEngine {
             discarding: false,
             stale: false,
             urcs: UrcState {
-                ready: false,
                 powered_down: false,
-                undervoltage_warning: false,
                 pdp_active: None,
                 pdp_deactivated: false,
-                registration: None,
                 http_response: None,
-                file_download: None,
-                last: None,
-                count: 0,
             },
         }
     }
@@ -335,14 +327,12 @@ impl AtEngine {
             Line::Text(text) => {
                 let solicited = match info {
                     Info::Prefixed(prefix) => text.starts_with(prefix),
-                    Info::Ignore | Info::Any => false,
+                    Info::Ignore => false,
                 };
                 if solicited {
                     on_info(text);
                 } else if let Some(urc) = Urc::parse(text) {
                     self.urcs.record(urc);
-                } else if info == Info::Any {
-                    on_info(text);
                 }
                 None
             }
@@ -494,39 +484,12 @@ impl AtEngine {
         Ok(())
     }
 
-    /// Runs `AT+SHREAD=...` and copies the response body into `out`.
-    ///
-    /// Accepts both orders seen on SIM7080G firmware: `OK` then
-    /// `+SHREAD: <n>\r\n<n bytes>`, or the data block before `OK`. Bytes
-    /// beyond `out.len()` are read and discarded. Returns the bytes stored.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::command`].
-    pub async fn read_http_body<T: Transport>(
-        &mut self,
-        transport: &mut T,
-        command: &[u8],
-        out: &mut [u8],
-    ) -> Result<usize, ModemError> {
-        let mut stored = 0;
-        self.read_http_body_with(transport, command, &mut |chunk| {
-            if let Some(dst) = out.get_mut(stored..) {
-                let take = chunk.len().min(dst.len());
-                if let (Some(dst), Some(src)) = (dst.get_mut(..take), chunk.get(..take)) {
-                    dst.copy_from_slice(src);
-                    stored += take;
-                }
-            }
-        })
-        .await?;
-        Ok(stored)
-    }
-
     /// Runs `AT+SHREAD=<offset>,<len>` and streams the data block to
-    /// `on_data` (in order, possibly in several slices). Returns the block
-    /// length `<n>` the modem announced with `+SHREAD: <n>`; every one of
-    /// those bytes was read, so the stream stays in sync.
+    /// `on_data` (in order, possibly in several slices). Accepts both orders
+    /// seen on SIM7080G firmware: `OK` then `+SHREAD: <n>\r\n<n bytes>`, or
+    /// the data block before `OK`. Returns the block length `<n>` the modem
+    /// announced; every one of those bytes was read, so the stream stays in
+    /// sync.
     ///
     /// # Errors
     ///

@@ -8,7 +8,7 @@ defmodule InternetOfDogs.Domain.QueryParams do
   key repeats, the first pair wins (`list.key_find`).
   """
 
-  alias InternetOfDogs.Domain.{Time, Validation}
+  alias InternetOfDogs.Domain.{Decode, Time, Validation}
 
   @default_history_limit 500
   @max_history_limit 5000
@@ -173,7 +173,8 @@ defmodule InternetOfDogs.Domain.QueryParams do
 
   # A numeric parameter that is required because another member of `group`
   # is present. Integers and decimals are both accepted: `float.parse` first
-  # (which needs a decimal point), then `int.parse`.
+  # (which needs a decimal point), then `int.parse`. An integer beyond the
+  # float range is not a number here, like `1.0e999`.
   defp required_number(params, key, group) do
     case key_find(params, key) do
       :error ->
@@ -185,9 +186,11 @@ defmodule InternetOfDogs.Domain.QueryParams do
             {:ok, value}
 
           :error ->
-            case Validation.parse_int(raw) do
-              {:ok, value} -> {:ok, :erlang.float(value)}
-              :error -> {:error, key <> " must be a number"}
+            with {:ok, integer} <- Validation.parse_int(raw),
+                 {:ok, value} <- Decode.number(integer) do
+              {:ok, value}
+            else
+              _ -> {:error, key <> " must be a number"}
             end
         end
     end

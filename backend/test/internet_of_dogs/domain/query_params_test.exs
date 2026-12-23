@@ -136,6 +136,12 @@ defmodule InternetOfDogs.Domain.QueryParamsTest do
     assert QueryParams.parse_community([{"min_lat", "x"} | Enum.drop(box, 1)]) ===
              {:error, "min_lat must be a number"}
 
+    # Too large for a float, in integer and in decimal notation.
+    for huge <- [String.duplicate("9", 400), "-" <> String.duplicate("9", 400), "1.0e999"] do
+      assert QueryParams.parse_community([{"min_lat", huge} | Enum.drop(box, 1)]) ===
+               {:error, "min_lat must be a number"}
+    end
+
     assert QueryParams.parse_community([{"min_lat", "-91"} | Enum.drop(box, 1)]) ===
              {:error, "min_lat must be between -90.0 and 90.0"}
 

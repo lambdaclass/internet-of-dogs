@@ -182,6 +182,29 @@ defmodule InternetOfDogs.Domain.DecodeTest do
             request.speed_mps} === {-34.0, 10.0, 7.0, 2.5, 0.0}
   end
 
+  test "number fields reject integers beyond the float range instead of raising" do
+    # JSON integers have no size limit, and `:erlang.float/1` raises above
+    # the largest float (about 1.8e308).
+    max_float = trunc(1.7976931348623157e308)
+    assert Decode.number(max_float) === {:ok, 1.7976931348623157e308}
+    assert Decode.number(-max_float) === {:ok, -1.7976931348623157e308}
+    assert Decode.number(max_float + 1) == {:error, {"Float", "OutOfRange", []}}
+    assert Decode.number(-max_float - 1) == {:error, {"Float", "OutOfRange", []}}
+
+    huge = String.duplicate("9", 400)
+
+    assert single_error(~s({"device_id": "x", "latitude": #{huge}, "longitude": 2})) ==
+             "Invalid field latitude: expected number, got a number out of range"
+
+    assert single_error(~s({"device_id": "x", "latitude": 1, "longitude": -#{huge}})) ==
+             "Invalid field longitude: expected number, got a number out of range"
+
+    assert batch_error(
+             ~s({"device_id": "x", "points": [{"latitude": 1, "longitude": 2, ) <>
+               ~s("recorded_at": "2026-01-01T00:00:00Z", "altitude_m": #{huge}}]})
+           ) == "Invalid field points.0.altitude_m: expected number, got a number out of range"
+  end
+
   test "single: optional fields accept null and absence alike" do
     all_null =
       single_with(%{

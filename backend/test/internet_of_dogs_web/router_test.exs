@@ -1055,6 +1055,31 @@ defmodule InternetOfDogsWeb.RouterTest do
     end
   end
 
+  test "telemetry answers 400 to numbers too large for a float, before any collar token check" do
+    # These bodies are decoded before the collar's token is looked up, so
+    # anyone can send them: they must not crash the request.
+    huge = String.duplicate("9", 400)
+
+    cases = [
+      {"/api/v1/telemetry", ~s({"device_id":"#{@device}","latitude":#{huge},"longitude":2}),
+       "Invalid field latitude: expected number, got a number out of range"},
+      {"/api/v1/telemetry", ~s({"device_id":"#{@device}","latitude":1,"longitude":-#{huge}}),
+       "Invalid field longitude: expected number, got a number out of range"},
+      {"/api/v1/telemetry/batch",
+       ~s({"device_id":"#{@device}","points":[{"latitude":#{huge},"longitude":2}]}),
+       "Invalid field points.0.latitude: expected number, got a number out of range"},
+      # A decimal that overflows is not JSON this server can read at all.
+      {"/api/v1/telemetry", ~s({"device_id":"#{@device}","latitude":1.0e999,"longitude":2}),
+       "Request body must be valid JSON"}
+    ]
+
+    for {path, body, message} <- cases do
+      conn = send_json(:post, path, body)
+      assert conn.status == 400, body
+      assert error_message(conn) == message, body
+    end
+  end
+
   test "telemetry validation errors are 400 before any database access" do
     single = fn fields -> Jason.encode!(Map.merge(%{"device_id" => @device}, point(fields))) end
 

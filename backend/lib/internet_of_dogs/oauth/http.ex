@@ -6,8 +6,9 @@ defmodule InternetOfDogs.OAuth.Http do
   `:internet_of_dogs_oauth`, so sign-ins never share connections with alert
   deliveries:
 
-  - cookies disabled and redirects never followed (`autoredirect: false`):
-    a provider endpoint must answer itself;
+  - cookies disabled, redirects never followed (`autoredirect: false`) and
+    no automatic retry of a `503` with `Retry-After` (`autoretry: 0`): a
+    provider endpoint must answer itself, and the caller sees its answer;
   - HTTPS peers verified against the operating system's CA store with
     hostname checking (`:httpc.ssl_verify_host_options/1`); without a CA
     store, HTTPS requests fail rather than going out unverified;
@@ -61,8 +62,12 @@ defmodule InternetOfDogs.OAuth.Http do
     :ok = ensure_started()
 
     http_options =
-      [timeout: @timeout_ms, connect_timeout: @connect_timeout_ms, autoredirect: false] ++
-        ssl_options(url)
+      [
+        timeout: @timeout_ms,
+        connect_timeout: @connect_timeout_ms,
+        autoredirect: false,
+        autoretry: 0
+      ] ++ ssl_options(url)
 
     case :httpc.request(method, httpc_request, http_options, [body_format: :binary], @profile) do
       {:ok, {{_version, status, _reason}, headers, body}} ->

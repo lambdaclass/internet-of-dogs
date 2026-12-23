@@ -63,9 +63,10 @@ id as the idempotency key on every attempt of every channel.
    Bearer access token and X-Internet-Of-Dogs-Delivery-Id. C's token gets a
    MessageRateExceeded ticket, then ok: delivered after 2 attempts. D's gets
    DeviceNotRegistered: dead letter after 1 attempt and the token is deleted.
-   E's answers 429 with Retry-After: 2 and is deleted through the API before
-   the retry: the delivery is dead lettered without another attempt. (Not
-   503: OTP's httpc retries a 503 with Retry-After once by itself.)
+   E's answers 503 with Retry-After: 2 and is deleted through the API before
+   the retry: the delivery is dead lettered without another attempt. (One
+   message only: the backend must not let OTP's httpc wait and resend a 503
+   that has a Retry-After by itself.)
 7. Mobile push token API: 400 for invalid platforms, providers, tokens and
    bodies; 201 on registration, and again (same id, new platform and label)
    when the same token is registered again; tokens are trimmed and listed
@@ -1005,8 +1006,9 @@ def check_mobile_push(args, anon, expo, first_gap):
     token_e = f"ExponentPushToken[verify-{run_id}-e]"
     expo_c = expo.register(token_c, [(200, [], expo_ticket_error("MessageRateExceeded"))], (200, [], expo_ticket_ok()))
     expo_d = expo.register(token_d, [], (200, [], expo_ticket_error("DeviceNotRegistered")))
-    # 429, not 503: httpc itself resends a 503 that has a Retry-After.
-    retry_later = (429, [("Retry-After", "2")], {"errors": [{"code": "TOO_MANY_REQUESTS", "message": "slow down"}]})
+    # A 503 with a short Retry-After: left to itself, httpc would wait and
+    # send the message a second time without the delivery worker knowing.
+    retry_later = (503, [("Retry-After", "2")], {"errors": [{"code": "SERVICE_UNAVAILABLE", "message": "try later"}]})
     expo_e = expo.register(token_e, [], retry_later)
     row_c = register_mobile_token(owner_c, token_c, "ios", "verify_deliveries.py C")
     row_d = register_mobile_token(owner_d, token_d, "android")
@@ -1023,7 +1025,7 @@ def check_mobile_push(args, anon, expo, first_gap):
     alert_d = raise_alert(owner_d)
     alert_e = raise_alert(owner_e)
 
-    # E's first message is answered 429 with Retry-After: 2; delete the
+    # E's first message is answered 503 with Retry-After: 2; delete the
     # token well before the retry is due.
     deadline = time.monotonic() + args.timeout
     while not expo_e.attempts:
@@ -1039,7 +1041,7 @@ def check_mobile_push(args, anon, expo, first_gap):
     check(expo.attempt_count() == attempts_seen, "the fake Expo Push API got more messages after every delivery was final")
     check(not expo.unexpected, f"unexpected messages to the fake Expo Push API: {expo.unexpected}")
 
-    for entry, alert_id, statuses in [(expo_c, alert_c, [200, 200]), (expo_d, alert_d, [200]), (expo_e, alert_e, [429])]:
+    for entry, alert_id, statuses in [(expo_c, alert_c, [200, 200]), (expo_d, alert_d, [200]), (expo_e, alert_e, [503])]:
         for index, attempt in enumerate(entry.attempts, start=1):
             check(not attempt.errors, f"message {index} to {entry.token} failed validation: {attempt.errors}")
         check(
@@ -1073,13 +1075,13 @@ def check_mobile_push(args, anon, expo, first_gap):
 
     expect_delivery(
         final_e, channel="mobile_push", alert_id=alert_e, target_id=row_e["id"],
-        status="dead_letter", attempts=1, last_status_code=429,
+        status="dead_letter", attempts=1, last_status_code=503,
     )
     check(
         final_e["last_error"] == "the mobile push token was deleted",
         f"E's delivery must be dead lettered because its token is gone: {final_e}",
     )
-    ok("E: 429 (Retry-After: 2), token deleted before the retry -> dead_letter without another message")
+    ok("E: 503 (Retry-After: 2), token deleted before the retry -> dead_letter without another message")
 
     # Leave no token behind: later CI steps restart the API without the
     # fake Expo Push API.

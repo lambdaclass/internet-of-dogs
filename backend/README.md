@@ -1921,7 +1921,8 @@ mobile push tokens and active webhooks:
   statement (`FOR UPDATE SKIP LOCKED`, moving `next_attempt_at` 60 s ahead so
   no other worker or API instance claims them meanwhile) and sends them
   concurrently with OTP's `httpc` (10 s timeout, redirects never followed,
-  HTTPS peers verified against the system CA store).
+  no automatic resend of a `503` with `Retry-After`, HTTPS peers verified
+  against the system CA store).
 - **At least once, keyed by the alert id.** Every attempt of every channel
   carries `X-Internet-Of-Dogs-Delivery-Id: <alert id>` (also `Idempotency-Key` for
   webhooks, the Web Push `Topic`, and `data.alert_id` of a mobile push
@@ -2144,7 +2145,7 @@ with one Expo push token, for the sixth):
    the alert id). A `MessageRateExceeded` ticket is retried after the
    backoff, then `delivered`; a `DeviceNotRegistered` ticket is
    `dead_letter` after 1 attempt and deletes the token; a token deleted
-   while its delivery waits for a retry (`429`, `Retry-After: 2`) is dead
+   while its delivery waits for a retry (`503`, `Retry-After: 2`) is dead
    lettered without another message.
 7. The mobile token API: `400` for each kind of invalid registration,
    `201` on registration and re-registration (same id), trimming, listing,

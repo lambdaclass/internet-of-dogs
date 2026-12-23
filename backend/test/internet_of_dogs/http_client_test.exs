@@ -130,6 +130,21 @@ defmodule InternetOfDogs.HttpClientTest do
     refute_receive {:request, _, _, _}, 200
   end
 
+  test "a 503 with Retry-After is returned as it is and never resent" do
+    # Left to itself, httpc waits out a short Retry-After and sends the
+    # request again, and reports a long one as a timeout.
+    for retry_after <- ["0", "3600"] do
+      busy = response("503 Service Unavailable", [{"Retry-After", retry_after}], "busy")
+      port = serve([busy, response("200 OK", [])])
+
+      assert {:ok, response} = HttpClient.send(request(port), 1000)
+      assert response.status == 503
+      assert HttpClient.header(response, "retry-after") == {:ok, retry_after}
+      assert_receive {:request, "POST /hook HTTP/1.1", _, _}
+      refute_receive {:request, _, _, _}, 300
+    end
+  end
+
   test "receivers cannot set cookies on later deliveries" do
     cookie = [{"Set-Cookie", "session=abc; Path=/"}]
     port = serve([response("200 OK", cookie), response("200 OK", [])])

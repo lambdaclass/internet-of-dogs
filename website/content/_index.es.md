@@ -87,11 +87,9 @@ text = "El puntito se mueve por el mapa, cuadra por cuadra, camino a casa."
 title = "En casa"
 text = "Cuando tu perro entra a la zona segura que rodea la casa, el teléfono le avisa a la familia."
 
-# Enlaces al mapa público de perros perdidos y encontrados de la aplicación, que no pide cuenta.
+# Botones de la portada al mapa público de perros perdidos y encontrados de la aplicación, que no pide cuenta.
 [extra.lost_found]
 hero = "¿Perdiste o encontraste un perro?"
-title = "¿Perdiste o encontraste un perro?"
-lede = "Publicalo en el mapa comunitario, con fotos y el lugar. Cualquiera puede mirar y ayudar, sin cuenta y sin collar."
 lost = "Se perdió mi perro"
 found = "Encontré un perro perdido"
 map = "Ver mapa comunitario"

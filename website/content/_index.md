@@ -87,11 +87,9 @@ text = "The dot moves along the map, block by block, on the way home."
 title = "Home"
 text = "When your dog enters the safe zone around the house, the phone lets the family know."
 
-# Links to the public Lost & Found of the web app, which needs no account.
+# Hero buttons to the public Lost & Found of the web app, which needs no account.
 [extra.lost_found]
 hero = "Lost or found a dog?"
-title = "Lost or found a dog?"
-lede = "Post it on the community map with photos and a pin. Anyone can look and help, with no account and no collar."
 lost = "My dog is lost"
 found = "I found a lost dog"
 map = "Open community map"

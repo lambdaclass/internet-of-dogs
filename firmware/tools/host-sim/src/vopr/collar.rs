@@ -338,7 +338,7 @@ impl Collar {
             &slot,
             SessionSettings::new(config.device_id, endpoint, CellularConfig::new(APN)),
         );
-        let mut gnss = session.position_source();
+        let mut gnss = &session;
         let client = HttpClient::new(proxy_url).map_err(|error| CollarError(error.to_string()))?;
         let mut uplink = VoprUplink {
             session: &session,
@@ -455,7 +455,7 @@ enum BridgeError {
 /// through the proxy (see the module docs).
 struct VoprUplink<'s, 'a> {
     session: &'s ModemSession<'a, SimUart<'a>, SimControl<'a>>,
-    sim: &'a SimModem,
+    sim: &'a SimModem<'a>,
     client: HttpClient,
     token: &'a DeviceToken,
     device_id: [u8; 16],
@@ -523,7 +523,7 @@ impl TelemetryUplink for VoprUplink<'_, '_> {
             proxy = records.pop();
         }
 
-        let result = self.session.uplink().upload(batch).await;
+        let result = self.session.upload(batch).await;
         self.sim
             .configure(|config| config.drop_pdp_on_request = false);
         self.sim.clear_http_response();

@@ -3,13 +3,13 @@
 //!
 //! The wake cycle borrows its GNSS port and its uplink port mutably at the
 //! same time, but both are the same modem. The modem therefore lives in a
-//! [`ModemSlot`] inside a [`RefCell`], and a [`ModemSession`] hands out two
-//! adapters that share it:
+//! [`ModemSlot`] inside a [`RefCell`], and both ports are implemented for
+//! `&ModemSession`, so two copies of one shared reference serve them:
 //!
-//! - [`ModemPositionSource`] ([`PositionSource`]): brings the modem to
+//! - [`PositionSource`]: brings the modem to
 //!   [`Idle`] (powering it on if needed), starts GNSS, runs
 //!   [`Modem::acquire_fix`], stops GNSS and parks the modem [`Idle`] again.
-//! - [`ModemUplink`] ([`TelemetryUplink`]): brings the modem to
+//! - [`TelemetryUplink`]: brings the modem to
 //!   [`CellularActive`] (through [`Idle`]: from GNSS it stops GNSS first),
 //!   stamps the session's signal strength on every fix that has none
 //!   ([`with_session_rssi`]), encodes the batch body
@@ -100,7 +100,7 @@
 //!     bearer_token: Some("ptk_example"),
 //! };
 //! let session = ModemSession::new(&slot, SessionSettings::new([7; 16], endpoint, CellularConfig::new("iot")));
-//! let (mut gnss, mut uplink) = (session.position_source(), session.uplink());
+//! let (mut gnss, mut uplink) = (&session, &session);
 //! embassy_futures::block_on(async {
 //!     let fix = gnss.acquire_fix(30).await.unwrap();
 //!     let response = uplink.upload(&[fix]).await.unwrap();
@@ -250,7 +250,8 @@ pub struct SessionStats {
     pub last_error: Option<ModemError>,
 }
 
-/// The modem shared by the two port adapters of one wake.
+/// The modem shared by the two ports of one wake. `&ModemSession` is both
+/// its [`PositionSource`] and its [`TelemetryUplink`].
 pub struct ModemSession<'a, T, C> {
     slot: &'a RefCell<ModemSlot<T, C>>,
     settings: SessionSettings<'a>,
@@ -269,6 +270,9 @@ impl<T, C> fmt::Debug for ModemSession<'_, T, C> {
 /// Modem state after an operation, and its result.
 type Outcome<T, C, R> = (ModemSlot<T, C>, Result<R, ModemError>);
 
+/// The modem in state `S`, or the slot it ended up in instead and why.
+type Reached<T, C, S> = Result<Modem<T, C, S>, (ModemSlot<T, C>, ModemError)>;
+
 /// `fix` as the uplink sends it: with `session_rssi_dbm` (the signal
 /// strength of the data session that carries it) if it has no signal
 /// strength of its own; a fix that already has one keeps it.
@@ -283,22 +287,11 @@ pub const fn with_session_rssi(fix: TelemetryFix, session_rssi_dbm: Option<i16>)
 impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
     /// A session over `slot`.
     #[must_use]
-    pub const fn new(slot: &'a RefCell<ModemSlot<T, C>>, settings: SessionSettings<'a>) -> Self {
+    pub fn new(slot: &'a RefCell<ModemSlot<T, C>>, settings: SessionSettings<'a>) -> Self {
         Self {
             slot,
             settings,
-            stats: Cell::new(SessionStats {
-                power_ons: 0,
-                gnss_sessions: 0,
-                attaches: 0,
-                requests: 0,
-                hard_resets: 0,
-                last_attach: None,
-                last_status: None,
-                last_reads: 0,
-                last_config_error: None,
-                last_error: None,
-            }),
+            stats: Cell::default(),
         }
     }
 
@@ -312,18 +305,6 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
     #[must_use]
     pub fn stats(&self) -> SessionStats {
         self.stats.get()
-    }
-
-    /// The [`PositionSource`] port.
-    #[must_use]
-    pub const fn position_source(&self) -> ModemPositionSource<'_, 'a, T, C> {
-        ModemPositionSource { session: self }
-    }
-
-    /// The [`TelemetryUplink`] port.
-    #[must_use]
-    pub const fn uplink(&self) -> ModemUplink<'_, 'a, T, C> {
-        ModemUplink { session: self }
     }
 
     /// Powers the modem off from whatever state it is in: back to [`Idle`]
@@ -522,14 +503,7 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
 
     /// Recovers a modem stuck in state `S` back to [`Idle`]; parks it
     /// powered off if every recovery level fails.
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
-    )]
-    async fn recover<S: ModemState>(
-        &self,
-        modem: Modem<T, C, S>,
-    ) -> Result<Modem<T, C, Idle>, (ModemSlot<T, C>, ModemError)> {
+    async fn recover<S: ModemState>(&self, modem: Modem<T, C, S>) -> Reached<T, C, Idle> {
         match modem.recover_to_idle().await {
             Ok((idle, report)) => {
                 if report.is_hard_reset() {
@@ -542,14 +516,7 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
     }
 
     /// Brings the modem to [`Idle`] through the legal transitions.
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
-    )]
-    async fn to_idle(
-        &self,
-        slot: ModemSlot<T, C>,
-    ) -> Result<Modem<T, C, Idle>, (ModemSlot<T, C>, ModemError)> {
+    async fn to_idle(&self, slot: ModemSlot<T, C>) -> Reached<T, C, Idle> {
         match slot {
             ModemSlot::Off(off) => match off.power_on().await {
                 Ok(idle) => {
@@ -572,14 +539,7 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
     }
 
     /// Brings the modem to [`CellularActive`] with a live PDP context.
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
-    )]
-    async fn to_cellular(
-        &self,
-        slot: ModemSlot<T, C>,
-    ) -> Result<Modem<T, C, CellularActive>, (ModemSlot<T, C>, ModemError)> {
+    async fn to_cellular(&self, slot: ModemSlot<T, C>) -> Reached<T, C, CellularActive> {
         let slot = match slot {
             ModemSlot::Cellular(cellular) if !cellular.pdp_dropped() => return Ok(cellular),
             other => other,
@@ -612,14 +572,11 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             .acquire_fix(&criteria, timeout_s.saturating_mul(1_000))
             .await;
         // Free the RF front end at once: the upload follows.
-        let slot = match gnss.stop_gnss().await {
-            Ok(idle) => ModemSlot::Idle(idle),
-            Err(failed) => match self.recover(failed.modem).await {
-                Ok(idle) => ModemSlot::Idle(idle),
-                Err((slot, _)) => slot,
-            },
+        let idle = match gnss.stop_gnss().await {
+            Ok(idle) => Ok(idle),
+            Err(failed) => self.recover(failed.modem).await,
         };
-        (slot, fix)
+        (settle_idle(idle), fix)
     }
 
     async fn upload_ca_cert(
@@ -637,11 +594,7 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             Err(error) => {
                 // A failed or timed-out `AT+CFSWFILE` can leave the modem
                 // waiting for file data: bring it back to a known `Idle`.
-                let slot = match self.recover(idle).await {
-                    Ok(idle) => ModemSlot::Idle(idle),
-                    Err((slot, _)) => slot,
-                };
-                (slot, Err(error))
+                (settle_idle(self.recover(idle).await), Err(error))
             }
         }
     }
@@ -668,14 +621,11 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             });
         }
         // Detaching tolerates a context the network already dropped.
-        let slot = match cellular.detach_cellular().await {
-            Ok(idle) => ModemSlot::Idle(idle),
-            Err(failed) => match self.recover(failed.modem).await {
-                Ok(idle) => ModemSlot::Idle(idle),
-                Err((slot, _)) => slot,
-            },
+        let idle = match cellular.detach_cellular().await {
+            Ok(idle) => Ok(idle),
+            Err(failed) => self.recover(failed.modem).await,
         };
-        (slot, result)
+        (settle_idle(idle), result)
     }
 
     /// Attaches, stamps the session's signal strength on the fixes without
@@ -834,43 +784,27 @@ async fn force_off<T: Transport, C: ModemControl>(
     (ModemSlot::Off(off), report)
 }
 
-/// [`PositionSource`] over a [`ModemSession`].
-pub struct ModemPositionSource<'s, 'a, T, C> {
-    session: &'s ModemSession<'a, T, C>,
-}
-
-impl<T, C> fmt::Debug for ModemPositionSource<'_, '_, T, C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModemPositionSource")
-            .finish_non_exhaustive()
+/// Ends an operation: the slot of a modem that is back in [`Idle`], or that
+/// [`ModemSession::recover`] had to leave powered off.
+fn settle_idle<T, C>(idle: Reached<T, C, Idle>) -> ModemSlot<T, C> {
+    match idle {
+        Ok(idle) => ModemSlot::Idle(idle),
+        Err((slot, _)) => slot,
     }
 }
 
-impl<T: Transport, C: ModemControl> PositionSource for ModemPositionSource<'_, '_, T, C> {
+impl<T: Transport, C: ModemControl> PositionSource for &ModemSession<'_, T, C> {
     type Error = SessionError;
 
     /// Powers the modem on if needed, runs GNSS for up to `timeout_s`
     /// seconds and leaves the modem [`Idle`] (GNSS stopped, antenna off).
     async fn acquire_fix(&mut self, timeout_s: u32) -> Result<TelemetryFix, SessionError> {
-        let session = self.session;
-        session
-            .with_modem(async |slot| session.acquire(slot, timeout_s).await)
+        self.with_modem(async |slot| self.acquire(slot, timeout_s).await)
             .await
     }
 }
 
-/// [`TelemetryUplink`] over a [`ModemSession`].
-pub struct ModemUplink<'s, 'a, T, C> {
-    session: &'s ModemSession<'a, T, C>,
-}
-
-impl<T, C> fmt::Debug for ModemUplink<'_, '_, T, C> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ModemUplink").finish_non_exhaustive()
-    }
-}
-
-impl<T: Transport, C: ModemControl> TelemetryUplink for ModemUplink<'_, '_, T, C> {
+impl<T: Transport, C: ModemControl> TelemetryUplink for &ModemSession<'_, T, C> {
     type Error = SessionError;
 
     /// The wake cycle's own cap: the encoder packs as many of them as fit
@@ -888,12 +822,11 @@ impl<T: Transport, C: ModemControl> TelemetryUplink for ModemUplink<'_, '_, T, C
     /// modem is touched (it is never powered on for nothing); a batch the
     /// encoder refuses after the attach is [`SessionError::Encode`] too.
     async fn upload(&mut self, batch: &[TelemetryFix]) -> Result<UplinkResponse, SessionError> {
-        let session = self.session;
         if batch.is_empty() {
             return Err(SessionError::Encode(ModemError::InvalidArgument("fixes")));
         }
-        let (posted, packed) = session
-            .with_modem(async |slot| session.post_batch(slot, batch).await)
+        let (posted, packed) = self
+            .with_modem(async |slot| self.post_batch(slot, batch).await)
             .await?
             .map_err(SessionError::Encode)?;
         let response = UplinkResponse::new(posted.outcome).with_fixes_sent(packed);

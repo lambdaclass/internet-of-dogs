@@ -25,15 +25,15 @@ use crate::urc::{RegistrationStatus, parse_cereg_query};
 
 type SimHandle<'a, S> = Modem<SimUart<'a>, SimControl<'a>, S>;
 
-fn off(sim: &SimModem) -> SimHandle<'_, PoweredOff> {
+fn off<'a>(sim: &'a SimModem<'a>) -> SimHandle<'a, PoweredOff> {
     Modem::new(sim.uart(), sim.control())
 }
 
-fn idle(sim: &SimModem) -> SimHandle<'_, Idle> {
+fn idle<'a>(sim: &'a SimModem<'a>) -> SimHandle<'a, Idle> {
     block_on(off(sim).power_on()).expect("power on")
 }
 
-fn cellular(sim: &SimModem) -> SimHandle<'_, CellularActive> {
+fn cellular<'a>(sim: &'a SimModem<'a>) -> SimHandle<'a, CellularActive> {
     let (modem, _) =
         block_on(idle(sim).attach_cellular(&CellularConfig::new("iot.test"))).expect("attach");
     modem
@@ -548,7 +548,7 @@ fn info_lines<S: crate::state::ModemState>(
 ) -> (Result<(), ModemError>, Vec<String>) {
     let mut lines = Vec::new();
     let result = block_on(
-        modem.exec(command, 10_000, Info::Prefixed(""), &mut |line| {
+        modem.exec_within(10_000, command, Info::Prefixed(""), &mut |line| {
             lines.push(String::from(line));
         }),
     );
@@ -598,7 +598,7 @@ fn cellular_rf_off_drops_registration_and_the_data_session() {
     // Only reachable by bypassing the typestate (`Idle` has no PDP context).
     let mut modem: SimHandle<'_, Idle> = modem.into_state();
     assert_eq!(
-        block_on(modem.exec(b"AT+CFUN=0", 10_000, Info::Ignore, &mut |_| {})),
+        block_on(modem.exec_within(10_000, b"AT+CFUN=0", Info::Ignore, &mut |_| {})),
         Ok(())
     );
     let snapshot = sim.snapshot();
@@ -1100,7 +1100,7 @@ impl DownloadSink for Collect {
     }
 }
 
-fn image_config(len: u32, seed: u32) -> SimConfig {
+fn image_config(len: u32, seed: u32) -> SimConfig<'static> {
     SimConfig {
         http_get_body: SimBody::Image { len, seed },
         ..SimConfig::DEFAULT

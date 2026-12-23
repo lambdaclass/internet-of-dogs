@@ -163,7 +163,6 @@ use crate::modem::{Modem, TransitionError};
 use crate::parse;
 use crate::platform::{ModemControl, Transport};
 use crate::state::{Booted, GnssActive, Idle};
-use crate::timing;
 
 /// Prefix of the `AT+CGNSINF` information line.
 pub const CGNSINF_PREFIX: &str = "+CGNSINF:";
@@ -459,10 +458,10 @@ impl GnssCriteria {
     }
 
     /// [`Self::evaluate`], plus the accuracy the fix was judged on.
-    fn qualify(&self, sample: &GnssSample) -> Result<(TelemetryFix, f32), FixRejection> {
+    fn qualify(&self, sample: &GnssSample) -> Result<Candidate, FixRejection> {
         let fix = self.evaluate(sample)?;
-        let accuracy = fix.accuracy_m().ok_or(FixRejection::NoAccuracy)?;
-        Ok((fix, accuracy))
+        let accuracy_m = fix.accuracy_m().ok_or(FixRejection::NoAccuracy)?;
+        Ok(Candidate { fix, accuracy_m })
     }
 }
 
@@ -911,7 +910,6 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
         match self
             .exec(
                 b"AT+CGNSXTRA",
-                timing::COMMAND_TIMEOUT_MS,
                 Info::Prefixed(CGNSXTRA_PREFIX),
                 &mut |line| {
                     if first.is_none() {
@@ -922,7 +920,7 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
             .await
         {
             Ok(()) => Ok(first == Some(true)),
-            Err(ModemError::CommandFailed | ModemError::CmeError(_)) => Ok(false),
+            Err(error) if error.is_refusal() => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -976,10 +974,6 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// cellular RF possibly still on). If a later step fails (a dead link
     /// during the set-up, the antenna rail, `AT+CGNSPWR=1`), `BLDO2` is
     /// switched off again.
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
-    )]
     pub async fn start_gnss(
         mut self,
     ) -> Result<Modem<T, C, GnssActive>, TransitionError<T, C, Idle>> {
@@ -1016,15 +1010,13 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// then the stalled-XTRA check. Returns whether the engine reported the
     /// stalled `+CGNSXTRA: -2`. Fails only on a dead link.
     async fn prepare_gnss(&mut self) -> Result<bool, ModemError> {
-        if let Err(error @ (ModemError::Transport | ModemError::PoweredDown)) =
-            self.configure_constellations().await
-        {
-            return Err(error);
+        match self.configure_constellations().await {
+            Err(error) if error.is_link_dead() => return Err(error),
+            _ => {}
         }
         match self.query_xtra_stalled().await {
-            Ok(stalled) => Ok(stalled),
-            Err(error @ (ModemError::Transport | ModemError::PoweredDown)) => Err(error),
-            Err(_) => Ok(false),
+            Err(error) if !error.is_link_dead() => Ok(false),
+            stalled => stalled,
         }
     }
 
@@ -1051,28 +1043,16 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     pub async fn configure_constellations(&mut self) -> Result<GnssConstellations, ModemError> {
         let current = match self.query_constellations().await {
             Ok(current) => Some(current),
-            Err(
-                ModemError::CommandFailed
-                | ModemError::CmeError(_)
-                | ModemError::UnexpectedResponse,
-            ) => None,
+            Err(error) if error.is_refusal() || error == ModemError::UnexpectedResponse => None,
             Err(error) => return Err(error),
         };
         let wanted = GnssConstellations::PREFERRED;
         if let Some(current) = current.filter(|current| current.count() >= wanted.count()) {
             return Ok(current);
         }
-        match self
-            .exec_fmt(
-                timing::COMMAND_TIMEOUT_MS,
-                format_args!("AT+CGNSMOD={wanted}"),
-            )
-            .await
-        {
+        match self.exec_fmt(format_args!("AT+CGNSMOD={wanted}")).await {
             Ok(()) => Ok(wanted),
-            Err(ModemError::CommandFailed | ModemError::CmeError(_)) => {
-                current.ok_or(ModemError::CommandFailed)
-            }
+            Err(error) if error.is_refusal() => current.ok_or(ModemError::CommandFailed),
             Err(error) => Err(error),
         }
     }
@@ -1092,10 +1072,6 @@ impl<T: Transport, C: ModemControl> Modem<T, C, GnssActive> {
     /// switched off), the modem stays in [`GnssActive`]: cellular remains
     /// unreachable at the type level until [`Self::stop_gnss`] is retried or
     /// [`Modem::recover_to_idle`] runs.
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
-    )]
     pub async fn stop_gnss(
         mut self,
     ) -> Result<Modem<T, C, Idle>, TransitionError<T, C, GnssActive>> {
@@ -1110,12 +1086,9 @@ impl<T: Transport, C: ModemControl> Modem<T, C, GnssActive> {
 
     async fn poll_cgnsinf(&mut self) -> Result<Result<GnssSample, GnssParseError>, ModemError> {
         let mut sample = None;
-        self.exec(
-            b"AT+CGNSINF",
-            timing::COMMAND_TIMEOUT_MS,
-            Info::Prefixed(CGNSINF_PREFIX),
-            &mut |line| sample = Some(parse_cgnsinf(line)),
-        )
+        self.exec(b"AT+CGNSINF", Info::Prefixed(CGNSINF_PREFIX), &mut |line| {
+            sample = Some(parse_cgnsinf(line))
+        })
         .await?;
         sample.ok_or(ModemError::UnexpectedResponse)
     }
@@ -1168,81 +1141,155 @@ impl<T: Transport, C: ModemControl> Modem<T, C, GnssActive> {
     ) -> Result<TelemetryFix, ModemError> {
         let interval = criteria.poll_interval_ms.max(1);
         let polls = (timeout_ms / interval).max(1);
-        let needed = criteria.min_consecutive_fixes.max(1);
-        let mut streak = 0_u8;
-        let mut last_rejection = None;
-        // The most accurate fix of the current streak, and, once the streak
-        // is complete, of the settle window too.
-        let mut best: Option<(TelemetryFix, f32)> = None;
-        // Settle polls left; `Some` once the streak is complete.
-        let mut settle_left: Option<u8> = None;
+        let mut acquisition = Acquisition::new(criteria);
         for poll in 0..polls {
             if poll > 0 {
                 self.control.delay_ms(interval).await;
             }
-            // `None`: the poll produced no sample (slow or garbled answer).
-            let verdict = match self.poll_cgnsinf().await {
-                Ok(Ok(sample)) => Some(criteria.qualify(&sample)),
-                Ok(Err(error)) => Some(Err(FixRejection::Parse(error))),
-                Err(error @ (ModemError::Transport | ModemError::PoweredDown)) => {
-                    return match (settle_left, best) {
-                        (Some(_), Some((fix, _))) => Ok(fix),
-                        _ => Err(error),
-                    };
+            let poll = match self.poll_cgnsinf().await {
+                Ok(Ok(sample)) => criteria
+                    .qualify(&sample)
+                    .map_or_else(Poll::Rejected, Poll::Qualified),
+                Ok(Err(error)) => Poll::Rejected(FixRejection::Parse(error)),
+                Err(error) if error.is_link_dead() => {
+                    return acquisition.confirmed().ok_or(error);
                 }
-                Err(_) => None,
+                Err(_) => Poll::NoSample,
             };
-            if let Some(left) = settle_left {
-                if let Some(Ok(candidate)) = verdict {
-                    keep_most_accurate(&mut best, candidate);
-                }
-                let left = left.saturating_sub(1);
-                match best {
-                    Some((fix, accuracy))
-                        if left == 0 || accuracy <= criteria.target_accuracy_m =>
-                    {
-                        return Ok(fix);
-                    }
-                    _ => settle_left = Some(left),
-                }
-                continue;
-            }
-            match verdict {
-                Some(Ok(candidate)) => {
-                    streak = streak.saturating_add(1);
-                    keep_most_accurate(&mut best, candidate);
-                    if streak >= needed
-                        && let Some((fix, accuracy)) = best
-                    {
-                        if criteria.settle_polls == 0 || accuracy <= criteria.target_accuracy_m {
-                            return Ok(fix);
-                        }
-                        settle_left = Some(criteria.settle_polls);
-                    }
-                }
-                Some(Err(rejection)) => {
-                    streak = 0;
-                    best = None;
-                    last_rejection = Some(rejection);
-                }
-                None => {
-                    streak = 0;
-                    best = None;
-                }
+            if let Some(fix) = acquisition.step(poll) {
+                return Ok(fix);
             }
         }
-        match (settle_left, best) {
-            (Some(_), Some((fix, _))) => Ok(fix),
-            _ => Err(ModemError::NoFix { last_rejection }),
+        acquisition.confirmed().ok_or(ModemError::NoFix {
+            last_rejection: acquisition.last_rejection,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The acquisition state machine.
+// ---------------------------------------------------------------------------
+
+/// A qualifying fix and the accuracy it was judged on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    fix: TelemetryFix,
+    accuracy_m: f32,
+}
+
+impl Candidate {
+    /// The more accurate of `self` and an older candidate; a tie goes to
+    /// `self`, the newer one.
+    fn or_better(self, older: Self) -> Self {
+        if self.accuracy_m <= older.accuracy_m {
+            self
+        } else {
+            older
         }
     }
 }
 
-/// Replaces `best` with `candidate` when it is at least as accurate (a tie
-/// goes to the newer fix).
-fn keep_most_accurate(best: &mut Option<(TelemetryFix, f32)>, candidate: (TelemetryFix, f32)) {
-    if best.is_none_or(|(_, accuracy)| candidate.1 <= accuracy) {
-        *best = Some(candidate);
+/// What one `AT+CGNSINF` poll gave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Poll {
+    /// A fix that passes the quality gates.
+    Qualified(Candidate),
+    /// A sample that does not.
+    Rejected(FixRejection),
+    /// No sample: a slow or garbled answer.
+    NoSample,
+}
+
+/// Where an acquisition stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    /// Waiting for [`GnssCriteria::min_consecutive_fixes`] qualifying fixes
+    /// in a row.
+    Streak {
+        /// Qualifying fixes so far.
+        fixes: u8,
+        /// The most accurate of them.
+        best: Option<Candidate>,
+    },
+    /// The streak is complete: a more accurate fix may still replace `best`.
+    Settle {
+        /// Polls left, at least 1.
+        polls_left: u8,
+        /// The fix to return.
+        best: Candidate,
+    },
+}
+
+/// The decisions of [`Modem::acquire_fix`], without its I/O: fed one
+/// [`Poll`] at a time, it says when to stop and with which fix.
+#[derive(Debug)]
+struct Acquisition<'a> {
+    criteria: &'a GnssCriteria,
+    phase: Phase,
+    /// Why the last sample before the streak was complete was rejected.
+    last_rejection: Option<FixRejection>,
+}
+
+impl<'a> Acquisition<'a> {
+    const NO_STREAK: Phase = Phase::Streak {
+        fixes: 0,
+        best: None,
+    };
+
+    const fn new(criteria: &'a GnssCriteria) -> Self {
+        Self {
+            criteria,
+            phase: Self::NO_STREAK,
+            last_rejection: None,
+        }
+    }
+
+    /// Takes one poll in. `Some`: the acquisition is over, with this fix.
+    fn step(&mut self, poll: Poll) -> Option<TelemetryFix> {
+        // Settle polls left after this one, and the best fix so far.
+        let (polls_left, best) = match (self.phase, poll) {
+            (Phase::Streak { fixes, best }, Poll::Qualified(new)) => {
+                let fixes = fixes.saturating_add(1);
+                let best = best.map_or(new, |older| new.or_better(older));
+                if fixes < self.criteria.min_consecutive_fixes {
+                    self.phase = Phase::Streak {
+                        fixes,
+                        best: Some(best),
+                    };
+                    return None;
+                }
+                (self.criteria.settle_polls, best)
+            }
+            (Phase::Streak { .. }, Poll::Rejected(rejection)) => {
+                self.last_rejection = Some(rejection);
+                self.phase = Self::NO_STREAK;
+                return None;
+            }
+            (Phase::Streak { .. }, Poll::NoSample) => {
+                self.phase = Self::NO_STREAK;
+                return None;
+            }
+            (Phase::Settle { polls_left, best }, Poll::Qualified(new)) => {
+                (polls_left.saturating_sub(1), new.or_better(best))
+            }
+            (Phase::Settle { polls_left, best }, Poll::Rejected(_) | Poll::NoSample) => {
+                (polls_left.saturating_sub(1), best)
+            }
+        };
+        if polls_left == 0 || best.accuracy_m <= self.criteria.target_accuracy_m {
+            return Some(best.fix);
+        }
+        self.phase = Phase::Settle { polls_left, best };
+        None
+    }
+
+    /// The fix to return if no poll follows: the best one, once the streak
+    /// is complete.
+    const fn confirmed(&self) -> Option<TelemetryFix> {
+        match self.phase {
+            Phase::Settle { best, .. } => Some(best.fix),
+            Phase::Streak { .. } => None,
+        }
     }
 }
 

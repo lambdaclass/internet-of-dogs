@@ -22,6 +22,16 @@ const SOFT_PROBES: u8 = 3;
 /// Upper bound on late lines drained after a cancelled command.
 const MAX_DRAIN_LINES: u8 = 32;
 
+/// What [`run!`] does about the late output of a cancelled command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drain {
+    /// Discards it first, so it cannot answer the command about to be sent.
+    Stale,
+    /// Leaves it to the operation: a URC wait reads what an earlier command
+    /// is still producing, and a drain would swallow it.
+    Never,
+}
+
 /// A SIM7080G in state `S`, talking over transport `T` (the UART) with
 /// control lines `C` (PWRKEY, `DC3`, `BLDO2`, delays and deadlines).
 ///
@@ -161,10 +171,36 @@ impl<T, C> Modem<T, C, PoweredOff> {
 // AT plumbing shared by every state.
 // ---------------------------------------------------------------------------
 
+/// `run!(modem, timeout_ms, drain, |at, transport| operation)`: awaits one AT
+/// engine operation under `timeout_ms`; a missed deadline is
+/// [`ModemError::Timeout`].
+///
+/// A macro because a function would wrap every command in one more future,
+/// which grows the board's image by 12 to 14 KB. [`Modem::exec`] returns the
+/// future of [`Modem::exec_within`] for the same reason.
+macro_rules! run {
+    ($modem:expr, $timeout_ms:expr, $drain:expr, |$at:ident, $transport:ident| $operation:expr) => {{
+        if $drain == Drain::Stale && $modem.at.is_stale() {
+            $modem.drain().await;
+        }
+        let Modem {
+            transport: $transport,
+            control,
+            at: $at,
+            ..
+        } = &mut *$modem;
+        control
+            .with_timeout($timeout_ms, $operation)
+            .await
+            .unwrap_or(Err(ModemError::Timeout))
+    }};
+}
+pub(crate) use run;
+
 impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     /// Discards late output of a cancelled command (recording URCs) until the
     /// line has been quiet for [`timing::DRAIN_QUIET_MS`].
-    async fn drain(&mut self) {
+    pub(crate) async fn drain(&mut self) {
         let Self {
             transport,
             control,
@@ -183,27 +219,27 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
         at.resync();
     }
 
-    /// Runs one command under `timeout_ms`.
-    pub(crate) async fn exec(
+    /// Runs one command with the default deadline.
+    pub(crate) fn exec(
         &mut self,
         command: &[u8],
+        info: Info<'_>,
+        on_info: &mut dyn FnMut(&str),
+    ) -> impl Future<Output = Result<(), ModemError>> {
+        self.exec_within(timing::COMMAND_TIMEOUT_MS, command, info, on_info)
+    }
+
+    /// Runs one command under `timeout_ms`.
+    pub(crate) async fn exec_within(
+        &mut self,
         timeout_ms: u32,
+        command: &[u8],
         info: Info<'_>,
         on_info: &mut dyn FnMut(&str),
     ) -> Result<(), ModemError> {
-        if self.at.is_stale() {
-            self.drain().await;
-        }
-        let Self {
-            transport,
-            control,
-            at,
-            ..
-        } = self;
-        let result = control
-            .with_timeout(timeout_ms, at.command(transport, command, info, on_info))
-            .await
-            .unwrap_or(Err(ModemError::Timeout));
+        let result = run!(self, timeout_ms, Drain::Stale, |at, transport| {
+            at.command(transport, command, info, on_info)
+        });
         self.classify_failure(result)
     }
 
@@ -220,24 +256,13 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
 
     /// A command answered by `OK` alone, with the default deadline.
     pub(crate) async fn exec_ok(&mut self, command: &[u8]) -> Result<(), ModemError> {
-        self.exec(
-            command,
-            timing::COMMAND_TIMEOUT_MS,
-            Info::Ignore,
-            &mut |_| {},
-        )
-        .await
+        self.exec(command, Info::Ignore, &mut |_| {}).await
     }
 
-    /// Formats a command line and runs it, expecting `OK` alone.
-    pub(crate) async fn exec_fmt(
-        &mut self,
-        timeout_ms: u32,
-        args: fmt::Arguments<'_>,
-    ) -> Result<(), ModemError> {
+    /// Formats a command line and runs it like [`Self::exec_ok`].
+    pub(crate) async fn exec_fmt(&mut self, args: fmt::Arguments<'_>) -> Result<(), ModemError> {
         let command = CmdBuf::format(args)?;
-        self.exec(command.as_bytes(), timeout_ms, Info::Ignore, &mut |_| {})
-            .await
+        self.exec_ok(command.as_bytes()).await
     }
 
     /// A command answered by one `prefix` line plus `OK`; returns what
@@ -248,9 +273,8 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
         prefix: &str,
         parse: impl Fn(&str) -> Option<R>,
     ) -> Result<R, ModemError> {
-        let timeout_ms = timing::COMMAND_TIMEOUT_MS;
         let mut parsed = None;
-        self.exec(command, timeout_ms, Info::Prefixed(prefix), &mut |line| {
+        self.exec(command, Info::Prefixed(prefix), &mut |line| {
             // The first well-formed line wins: a URC sharing the prefix
             // (`+CEREG: 5` during `AT+CEREG?`) must not overwrite it.
             if parsed.is_none() {
@@ -272,22 +296,9 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
         payload: &[u8],
         timeout_ms: u32,
     ) -> Result<(), ModemError> {
-        if self.at.is_stale() {
-            self.drain().await;
-        }
-        let Self {
-            transport,
-            control,
-            at,
-            ..
-        } = self;
-        let result = control
-            .with_timeout(
-                timeout_ms,
-                at.command_with_payload(transport, command, prompt, payload),
-            )
-            .await
-            .unwrap_or(Err(ModemError::Timeout));
+        let result = run!(self, timeout_ms, Drain::Stale, |at, transport| {
+            at.command_with_payload(transport, command, prompt, payload)
+        });
         self.classify_failure(result)
     }
 
@@ -297,37 +308,18 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
         timeout_ms: u32,
         wanted: &mut dyn FnMut(&Urc) -> bool,
     ) -> Result<Urc, ModemError> {
-        let Self {
-            transport,
-            control,
-            at,
-            ..
-        } = self;
-        control
-            .with_timeout(timeout_ms, at.wait_urc(transport, wanted))
-            .await
-            .unwrap_or(Err(ModemError::Timeout))
+        run!(self, timeout_ms, Drain::Never, |at, transport| {
+            at.wait_urc(transport, wanted)
+        })
     }
 
     /// Writes a command line without waiting for its result (`AT+CPOWD=1`
     /// answers with a URC, not `OK`).
     async fn send_only(&mut self, command: &[u8]) -> Result<(), ModemError> {
-        if self.at.is_stale() {
-            self.drain().await;
-        }
-        let Self {
-            transport,
-            control,
-            at,
-            ..
-        } = self;
-        control
-            .with_timeout(
-                timing::COMMAND_TIMEOUT_MS,
-                at.send_command(transport, command),
-            )
-            .await
-            .unwrap_or(Err(ModemError::Timeout))
+        let timeout_ms = timing::COMMAND_TIMEOUT_MS;
+        run!(self, timeout_ms, Drain::Stale, |at, transport| {
+            at.send_command(transport, command)
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -359,7 +351,7 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
                 self.control.delay_ms(timing::PROBE_RETRY_DELAY_MS).await;
             }
             if self
-                .exec(b"AT", timing::PROBE_TIMEOUT_MS, Info::Ignore, &mut |_| {})
+                .exec_within(timing::PROBE_TIMEOUT_MS, b"AT", Info::Ignore, &mut |_| {})
                 .await
                 .is_ok()
             {
@@ -455,10 +447,6 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     ///
     /// When every level fails, `BLDO2` and `DC3` are cut and the modem is
     /// returned in [`PoweredOff`] with [`ModemError::Unresponsive`].
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
-    )]
     pub async fn recover_to_idle(
         mut self,
     ) -> Result<(Modem<T, C, Idle>, RecoveryReport), TransitionError<T, C, PoweredOff>> {
@@ -533,10 +521,6 @@ impl<T: Transport, C: ModemControl> Modem<T, C, PoweredOff> {
     /// # Errors
     ///
     /// The rails are cut again and the modem is returned [`PoweredOff`].
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
-    )]
     pub async fn power_on(
         mut self,
     ) -> Result<Modem<T, C, Idle>, TransitionError<T, C, PoweredOff>> {
@@ -567,7 +551,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// final result nor a recognised URC, so the AT engine drops it.
     pub(crate) async fn set_cellular_rf(&mut self, on: bool) -> Result<(), ModemError> {
         let command: &[u8] = if on { b"AT+CFUN=1" } else { b"AT+CFUN=0" };
-        self.exec(command, timing::CFUN_TIMEOUT_MS, Info::Ignore, &mut |_| {})
+        self.exec_within(timing::CFUN_TIMEOUT_MS, command, Info::Ignore, &mut |_| {})
             .await
     }
 

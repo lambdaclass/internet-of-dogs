@@ -8,6 +8,7 @@
 //! construction (checked by a unit test).
 
 use core::fmt;
+use core::ops::RangeInclusive;
 
 use crate::cycle::TrackingMode;
 
@@ -105,51 +106,53 @@ impl DeviceConfig {
         check(
             ConfigField::LiveIntervalS,
             self.live_interval_s,
-            *LIVE_INTERVAL_S.start(),
-            *LIVE_INTERVAL_S.end(),
+            LIVE_INTERVAL_S,
         )?;
         check(
             ConfigField::NormalIntervalS,
             self.normal_interval_s,
-            (*NORMAL_INTERVAL_S.start()).max(self.live_interval_s),
-            *NORMAL_INTERVAL_S.end(),
+            at_least(self.live_interval_s, NORMAL_INTERVAL_S),
         )?;
         check(
             ConfigField::EcoIntervalS,
             self.eco_interval_s,
-            (*ECO_INTERVAL_S.start()).max(self.normal_interval_s),
-            *ECO_INTERVAL_S.end(),
+            at_least(self.normal_interval_s, ECO_INTERVAL_S),
         )?;
         check(
             ConfigField::StationaryMaxIntervalS,
             self.stationary_max_interval_s,
-            (*STATIONARY_MAX_INTERVAL_S.start()).max(self.normal_interval_s),
-            *STATIONARY_MAX_INTERVAL_S.end(),
+            at_least(self.normal_interval_s, STATIONARY_MAX_INTERVAL_S),
         )?;
         check(
             ConfigField::StationaryRadiusM,
-            u32::from(self.stationary_radius_m),
-            u32::from(*STATIONARY_RADIUS_M.start()),
-            u32::from(*STATIONARY_RADIUS_M.end()),
+            self.stationary_radius_m,
+            STATIONARY_RADIUS_M,
         )?;
         check(
             ConfigField::GnssTimeoutWarmS,
-            u32::from(self.gnss_timeout_warm_s),
-            u32::from(*GNSS_TIMEOUT_WARM_S.start()),
-            u32::from(*GNSS_TIMEOUT_WARM_S.end()),
+            self.gnss_timeout_warm_s,
+            GNSS_TIMEOUT_WARM_S,
         )?;
         check(
             ConfigField::GnssTimeoutColdS,
-            u32::from(self.gnss_timeout_cold_s),
-            u32::from((*GNSS_TIMEOUT_COLD_S.start()).max(self.gnss_timeout_warm_s)),
-            u32::from(*GNSS_TIMEOUT_COLD_S.end()),
+            self.gnss_timeout_cold_s,
+            at_least(self.gnss_timeout_warm_s, GNSS_TIMEOUT_COLD_S),
         )?;
         check(
             ConfigField::MaxBatchesPerWake,
-            u32::from(self.max_batches_per_wake),
-            u32::from(*MAX_BATCHES_PER_WAKE.start()),
-            u32::from(*MAX_BATCHES_PER_WAKE.end()),
+            self.max_batches_per_wake,
+            MAX_BATCHES_PER_WAKE,
         )
+    }
+
+    /// `self` if it passes [`Self::validate`], otherwise [`Self::DEFAULT`].
+    #[must_use]
+    pub fn validated_or_default(&self) -> &Self {
+        if self.validate().is_ok() {
+            self
+        } else {
+            &Self::DEFAULT
+        }
     }
 
     /// Decides whether `candidate` (e.g. pushed by the backend) may replace
@@ -192,17 +195,27 @@ impl Default for DeviceConfig {
     }
 }
 
-fn check(field: ConfigField, value: u32, min: u32, max: u32) -> Result<(), ConfigError> {
-    if (min..=max).contains(&value) {
-        Ok(())
-    } else {
-        Err(ConfigError::OutOfRange {
-            field,
-            value,
-            min,
-            max,
-        })
+/// `bounds` with its lower end raised to `floor` (a cross-field rule).
+fn at_least<T: Copy + Ord>(floor: T, bounds: RangeInclusive<T>) -> RangeInclusive<T> {
+    floor.max(*bounds.start())..=*bounds.end()
+}
+
+/// Checks one field; the error names it with the bounds it had to satisfy.
+fn check<T: Copy + Ord + Into<u32>>(
+    field: ConfigField,
+    value: T,
+    bounds: RangeInclusive<T>,
+) -> Result<(), ConfigError> {
+    if bounds.contains(&value) {
+        return Ok(());
     }
+    let (min, max) = bounds.into_inner();
+    Err(ConfigError::OutOfRange {
+        field,
+        value: value.into(),
+        min: min.into(),
+        max: max.into(),
+    })
 }
 
 /// A [`DeviceConfig`] field, for error reporting.

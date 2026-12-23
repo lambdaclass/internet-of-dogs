@@ -415,8 +415,8 @@ fn a_flash_provisioned_collar_syncs_its_ca_once_and_uploads_with_the_flash_token
         &mut rtc,
         &config,
         WakePorts {
-            gnss: &mut session.position_source(),
-            uplink: &mut session.uplink(),
+            gnss: &mut &session,
+            uplink: &mut &session,
             queue: &mut queue,
             battery: &mut FixedBattery::new(BatteryPercent::saturating(80), false),
             clock: &mut &SimClock::new(),

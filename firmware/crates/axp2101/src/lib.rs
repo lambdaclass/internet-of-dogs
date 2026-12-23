@@ -44,6 +44,7 @@
 extern crate std;
 
 pub mod battery;
+mod bits;
 pub mod driver;
 pub mod irq;
 pub mod rail;

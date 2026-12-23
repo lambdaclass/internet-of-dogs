@@ -209,8 +209,7 @@ impl BoardModemControl<'_> {
         };
         if let Err(error) = &result {
             log::error!(
-                "modem rail {} {}: {error}",
-                crate::RailName(rail),
+                "modem rail {rail} {}: {error}",
                 if enabled { "on" } else { "off" }
             );
         }

@@ -81,17 +81,7 @@ impl BackoffPolicy {
     /// failure (`failures >= 1`): `base * 2^(failures - 1)`, capped.
     #[must_use]
     pub const fn nominal_transient_delay_s(&self, failures: u16) -> u32 {
-        let exponent = if failures == 0 { 0 } else { failures - 1 };
-        // `exponent <= 32` keeps `base << exponent` within u64 for any u32 base.
-        let exponent = if exponent > 32 { 32 } else { exponent as u32 };
-        let raw = (self.base_s as u64) << exponent;
-        let capped = if raw > self.cap_s as u64 {
-            self.cap_s as u64
-        } else {
-            raw
-        };
-        // Lossless: capped <= cap_s, a u32.
-        capped as u32
+        capped_doubling(self.base_s, failures.saturating_sub(1), self.cap_s)
     }
 
     /// Jittered delay after the `failures`-th consecutive transient failure.
@@ -120,6 +110,21 @@ impl BackoffPolicy {
 impl Default for BackoffPolicy {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+/// `base * 2^doublings`, at most `cap`. Never overflows.
+#[must_use]
+pub(crate) const fn capped_doubling(base: u32, doublings: u16, cap: u32) -> u32 {
+    // 32 doublings take any non-zero u32 past the largest cap, and keep the
+    // shifted value within u64.
+    let exponent = if doublings > 32 { 32 } else { doublings };
+    let raw = (base as u64) << exponent;
+    if raw > cap as u64 {
+        cap
+    } else {
+        // Lossless: raw <= cap, a u32.
+        raw as u32
     }
 }
 

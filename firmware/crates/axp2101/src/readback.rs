@@ -7,35 +7,17 @@
 //! DC1's voltage register stays out of reach. The decoders here are pure, so
 //! the bit layouts are unit-tested on the host.
 
-use crate::rail::{ControllableRail, DC1_ENABLE_MASK};
+use crate::bits::{
+    ADC_TS_ENABLE, ADC_VBAT_ENABLE, DC1_ENABLE_MASK, DC3_VOLTAGE_CODE_MASK, LDO_VOLTAGE_CODE_MASK,
+    TS_PIN_EXTERNAL_INPUT, TS_PIN_FUNCTION_MASK,
+};
+use crate::rail::ControllableRail;
 use crate::register::Register;
 
-/// Battery-voltage ADC channel enable bit in [`Register::AdcChannelCtrl`].
-const ADC_VBAT_ENABLE: u8 = 1 << 0;
-
-/// TS-pin (NTC) ADC channel enable bit in [`Register::AdcChannelCtrl`].
-const ADC_TS_ENABLE: u8 = 1 << 1;
-
-/// The raw values of the bring-up registers, as read back from the PMU.
+/// The raw values of the bring-up registers, as read back from the PMU, in
+/// the order of [`Self::REGISTERS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BringupReadback {
-    /// [`Register::AdcChannelCtrl`] (`0x30`).
-    pub adc_channel_ctrl: u8,
-    /// [`Register::TsPinCtrl`] (`0x50`).
-    pub ts_pin_ctrl: u8,
-    /// [`Register::DcdcEnable`] (`0x80`).
-    pub dcdc_enable: u8,
-    /// [`Register::Dc3Voltage`] (`0x84`).
-    pub dc3_voltage: u8,
-    /// [`Register::LdoEnable0`] (`0x90`).
-    pub ldo_enable0: u8,
-    /// [`Register::Aldo3Voltage`] (`0x94`).
-    pub aldo3_voltage: u8,
-    /// [`Register::Bldo1Voltage`] (`0x96`).
-    pub bldo1_voltage: u8,
-    /// [`Register::Bldo2Voltage`] (`0x97`).
-    pub bldo2_voltage: u8,
-}
+pub struct BringupReadback([u8; 8]);
 
 impl BringupReadback {
     /// The registers read back, in bus order.
@@ -54,57 +36,46 @@ impl BringupReadback {
     /// order.
     #[must_use]
     pub const fn from_values(values: [u8; 8]) -> Self {
-        let [
-            adc_channel_ctrl,
-            ts_pin_ctrl,
-            dcdc_enable,
-            dc3_voltage,
-            ldo_enable0,
-            aldo3_voltage,
-            bldo1_voltage,
-            bldo2_voltage,
-        ] = values;
-        Self {
-            adc_channel_ctrl,
-            ts_pin_ctrl,
-            dcdc_enable,
-            dc3_voltage,
-            ldo_enable0,
-            aldo3_voltage,
-            bldo1_voltage,
-            bldo2_voltage,
-        }
+        Self(values)
     }
 
     /// `(register, value)` pairs in the order of [`Self::REGISTERS`].
+    pub fn values(&self) -> impl Iterator<Item = (Register, u8)> {
+        Self::REGISTERS.into_iter().zip(self.0)
+    }
+
+    const fn adc_channel_ctrl(&self) -> u8 {
+        let [value, ..] = self.0;
+        value
+    }
+
+    /// The raw [`Register::TsPinCtrl`] value.
     #[must_use]
-    pub const fn values(&self) -> [(Register, u8); 8] {
-        [
-            (Register::AdcChannelCtrl, self.adc_channel_ctrl),
-            (Register::TsPinCtrl, self.ts_pin_ctrl),
-            (Register::DcdcEnable, self.dcdc_enable),
-            (Register::Dc3Voltage, self.dc3_voltage),
-            (Register::LdoEnable0, self.ldo_enable0),
-            (Register::Aldo3Voltage, self.aldo3_voltage),
-            (Register::Bldo1Voltage, self.bldo1_voltage),
-            (Register::Bldo2Voltage, self.bldo2_voltage),
-        ]
+    pub const fn ts_pin_ctrl(&self) -> u8 {
+        let [_, value, ..] = self.0;
+        value
+    }
+
+    const fn dcdc_enable(&self) -> u8 {
+        let [_, _, value, ..] = self.0;
+        value
     }
 
     /// Whether DC1 (the ESP32-S3 core supply) is on. Always `true` on a
     /// running board; read, never written.
     #[must_use]
     pub const fn dc1_enabled(&self) -> bool {
-        self.dcdc_enable & DC1_ENABLE_MASK != 0
+        self.dcdc_enable() & DC1_ENABLE_MASK != 0
     }
 
     /// Whether `rail` is switched on.
     #[must_use]
     pub const fn rail_enabled(&self, rail: ControllableRail) -> bool {
+        let [_, _, _, _, ldo_enable0, ..] = self.0;
         let enable = match rail {
-            ControllableRail::Dc3 => self.dcdc_enable,
+            ControllableRail::Dc3 => self.dcdc_enable(),
             ControllableRail::Bldo1 | ControllableRail::Bldo2 | ControllableRail::Aldo3 => {
-                self.ldo_enable0
+                ldo_enable0
             }
         };
         enable & rail.enable_mask() != 0
@@ -114,24 +85,25 @@ impl BringupReadback {
     /// code).
     #[must_use]
     pub const fn rail_millivolts(&self, rail: ControllableRail) -> Option<u16> {
+        let [_, _, _, dc3, _, aldo3, bldo1, bldo2] = self.0;
         match rail {
-            ControllableRail::Dc3 => dc3_code_millivolts(self.dc3_voltage),
-            ControllableRail::Bldo1 => ldo_code_millivolts(self.bldo1_voltage),
-            ControllableRail::Bldo2 => ldo_code_millivolts(self.bldo2_voltage),
-            ControllableRail::Aldo3 => ldo_code_millivolts(self.aldo3_voltage),
+            ControllableRail::Dc3 => dc3_code_millivolts(dc3),
+            ControllableRail::Bldo1 => ldo_code_millivolts(bldo1),
+            ControllableRail::Bldo2 => ldo_code_millivolts(bldo2),
+            ControllableRail::Aldo3 => ldo_code_millivolts(aldo3),
         }
     }
 
     /// Whether the TS-pin (NTC) ADC channel is on.
     #[must_use]
     pub const fn ts_measurement_enabled(&self) -> bool {
-        self.adc_channel_ctrl & ADC_TS_ENABLE != 0
+        self.adc_channel_ctrl() & ADC_TS_ENABLE != 0
     }
 
     /// Whether the battery-voltage ADC channel is on.
     #[must_use]
     pub const fn battery_voltage_measurement_enabled(&self) -> bool {
-        self.adc_channel_ctrl & ADC_VBAT_ENABLE != 0
+        self.adc_channel_ctrl() & ADC_VBAT_ENABLE != 0
     }
 
     /// The state [`crate::Axp2101::init_t_sim7080g_s3`] leaves behind, as
@@ -164,7 +136,10 @@ impl BringupReadback {
             ),
             ("ALDO3 off", !self.rail_enabled(ControllableRail::Aldo3)),
             ("TS ADC off", !self.ts_measurement_enabled()),
-            ("TS pin = external input", self.ts_pin_ctrl & 0x1F == 0x10),
+            (
+                "TS pin = external input",
+                self.ts_pin_ctrl() & TS_PIN_FUNCTION_MASK == TS_PIN_EXTERNAL_INPUT,
+            ),
             ("VBAT ADC on", self.battery_voltage_measurement_enabled()),
         ]
     }
@@ -182,7 +157,7 @@ impl BringupReadback {
 /// (XPowersLib `getDC3Voltage()`). `None` for the reserved codes 107–127.
 #[must_use]
 pub const fn dc3_code_millivolts(value: u8) -> Option<u16> {
-    let code = (value & 0x7F) as u16;
+    let code = (value & DC3_VOLTAGE_CODE_MASK) as u16;
     match code {
         0..=70 => Some(500 + code * 10),
         71..=87 => Some(1220 + (code - 71) * 20),
@@ -196,7 +171,7 @@ pub const fn dc3_code_millivolts(value: u8) -> Option<u16> {
 /// for the reserved code 31.
 #[must_use]
 pub const fn ldo_code_millivolts(value: u8) -> Option<u16> {
-    let code = (value & 0x1F) as u16;
+    let code = (value & LDO_VOLTAGE_CODE_MASK) as u16;
     if code <= 30 {
         Some(500 + code * 100)
     } else {
@@ -248,8 +223,7 @@ mod tests {
     #[test]
     fn values_follow_the_register_order() {
         let readback = BringupReadback::from_values([1, 2, 3, 4, 5, 6, 7, 8]);
-        let pairs = readback.values();
-        for (index, (register, value)) in pairs.into_iter().enumerate() {
+        for (index, (register, value)) in readback.values().enumerate() {
             assert_eq!(register, BringupReadback::REGISTERS[index]);
             assert_eq!(usize::from(value), index + 1);
         }
@@ -302,65 +276,31 @@ mod tests {
 
     #[test]
     fn baseline_fails_on_any_single_deviation() {
-        let baseline = BringupReadback {
-            adc_channel_ctrl: 0x01,
-            ts_pin_ctrl: 0xB0,
-            dcdc_enable: 0x01,
-            dc3_voltage: 0x80 | 102,
-            ldo_enable0: 0x10,
-            aldo3_voltage: 0xBC,
-            bldo1_voltage: 0x0D,
-            bldo2_voltage: 0xE0 | 28,
-        };
-        assert!(baseline.matches_baseline());
+        // In the order of `BringupReadback::REGISTERS`.
+        let baseline = [0x01, 0xB0, 0x01, 0x80 | 102, 0x10, 0xBC, 0x0D, 0xE0 | 28];
+        assert!(BringupReadback::from_values(baseline).matches_baseline());
         let deviations = [
-            BringupReadback {
-                adc_channel_ctrl: 0x03,
-                ..baseline
-            },
-            BringupReadback {
-                adc_channel_ctrl: 0x00,
-                ..baseline
-            },
-            BringupReadback {
-                ts_pin_ctrl: 0xA7,
-                ..baseline
-            },
-            BringupReadback {
-                dcdc_enable: 0x00,
-                ..baseline
-            },
-            BringupReadback {
-                dcdc_enable: 0x05,
-                ..baseline
-            },
-            BringupReadback {
-                dc3_voltage: 0x80 | 106,
-                ..baseline
-            },
-            BringupReadback {
-                ldo_enable0: 0x00,
-                ..baseline
-            },
-            BringupReadback {
-                ldo_enable0: 0x30,
-                ..baseline
-            },
-            BringupReadback {
-                ldo_enable0: 0x14,
-                ..baseline
-            },
+            (Register::AdcChannelCtrl, 0x03),
+            (Register::AdcChannelCtrl, 0x00),
+            (Register::TsPinCtrl, 0xA7),
+            (Register::DcdcEnable, 0x00),
+            (Register::DcdcEnable, 0x05),
+            (Register::Dc3Voltage, 0x80 | 106),
+            (Register::LdoEnable0, 0x00),
+            (Register::LdoEnable0, 0x30),
+            (Register::LdoEnable0, 0x14),
             // 3300 mV: the old, wrong level-shifter assumption.
-            BringupReadback {
-                bldo1_voltage: 0x1C,
-                ..baseline
-            },
-            BringupReadback {
-                bldo2_voltage: 0xE0 | 13,
-                ..baseline
-            },
+            (Register::Bldo1Voltage, 0x1C),
+            (Register::Bldo2Voltage, 0xE0 | 13),
         ];
-        for readback in deviations {
+        for (register, value) in deviations {
+            let mut values = baseline;
+            let index = BringupReadback::REGISTERS
+                .iter()
+                .position(|&other| other == register)
+                .unwrap();
+            values[index] = value;
+            let readback = BringupReadback::from_values(values);
             assert!(!readback.matches_baseline(), "{readback:x?}");
         }
     }

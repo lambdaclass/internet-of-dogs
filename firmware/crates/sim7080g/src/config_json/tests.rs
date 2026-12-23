@@ -90,7 +90,7 @@ fn whitespace_key_order_unknown_keys_and_upper_case_uuid_are_accepted() {
 #[test]
 fn every_field_is_required() {
     let full: Map<String, Value> = serde_json::from_str(BACKEND_CONFIG).unwrap();
-    for name in FIELDS {
+    for (name, _) in FIELDS {
         let mut object = full.clone();
         object.remove(name);
         let text = serde_json::to_string(&object).unwrap();

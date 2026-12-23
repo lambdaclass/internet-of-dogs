@@ -178,11 +178,27 @@ defmodule InternetOfDogs.DB.SafeZones do
   @doc """
   Delete a safe zone, scoped to its device so a zone cannot be deleted
   through another device's URL.
+
+  The device row is locked first, as in `update/3`: telemetry ingestion
+  holds that lock while it reads the zones of a device and then writes one
+  `safe_zone_states` row per zone. Without it, a zone deleted in between
+  fails that write's foreign key, or the two deadlock on the cascading
+  delete, and a valid upload or the delete itself fails.
   """
   @spec delete(String.t(), String.t()) :: :ok | {:error, DB.error()}
   def delete(device_id, zone_id) do
     sql = "DELETE FROM safe_zones WHERE id = $1 AND device_id = $2"
-    DB.affected_some(DB.query(sql, [DB.uuid_param(zone_id), DB.uuid_param(device_id)]))
+    params = [DB.uuid_param(zone_id), DB.uuid_param(device_id)]
+
+    deleted =
+      DB.transaction(fn ->
+        with {:ok, _locked} <- Devices.lock(device_id),
+             :ok <- DB.affected_some(DB.query(sql, params)) do
+          {:ok, :deleted}
+        end
+      end)
+
+    with {:ok, :deleted} <- deleted, do: :ok
   end
 
   # Polygons -----------------------------------------------------------------

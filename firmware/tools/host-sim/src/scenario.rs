@@ -6,12 +6,16 @@
 //! acknowledgement, a power cut in the middle of a flash write, a fix the
 //! backend rejects, a critical battery and a boot loop ([`PLAN`]).
 //!
-//! Every wake is a fresh boot, as after ESP32-S3 deep sleep: the RTC state is
-//! decoded from its [`RtcState::ENCODED_LEN`]-byte RTC-memory image, the
-//! configuration is loaded from the config partition and the queue is
-//! reopened from the telemetry partition. Nothing else survives a wake.
+//! Every wake is a boot of a [`SimChip`], so RTC memory, the RTC timer, the
+//! reset causes and the bookkeeping around them (deep sleep, panics, the
+//! brown-out) are the board's own `collar_app::rtc_image`. The configuration
+//! is loaded from the config partition and the queue is reopened from the
+//! telemetry partition. Nothing else survives a wake.
+//!
+//! In a boot loop the board sleeps before the controller runs
+//! ([`Boot::boot_looping`]; [`crate::deep_sleep`] plays that path). Here the
+//! controller runs anyway, so its own guard is exercised too.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fmt;
@@ -30,6 +34,9 @@ use tracker_core::{
     UploadOutcome, WakePorts, WakeSummary, run_wake_cycle,
 };
 
+use crate::collar::{HOME, MICRODEG_PER_METRE};
+use crate::deep_sleep::{Boot, SimChip, WakeSource};
+
 /// Size of the simulated telemetry partition: four 4 KiB sectors.
 pub const QUEUE_FLASH_BYTES: usize = 4 * SECTOR_SIZE;
 const CONFIG_FLASH_BYTES: usize = 2 * SECTOR_SIZE;
@@ -41,7 +48,7 @@ type ConfigFlash = SimNorFlash<CONFIG_FLASH_BYTES>;
 
 /// Fixes per upload request (below the default of 4, so batching shows).
 pub const BATCH_FIXES: usize = 2;
-/// Panic code the boot path records for the simulated crashes.
+/// Panic code the panic handler records for the simulated crashes.
 pub const PANIC_CODE: u16 = 0x0B01;
 /// Device identity provisioned into the config partition.
 pub const DEVICE_ID: [u8; 16] = [
@@ -52,10 +59,8 @@ pub const DEVICE_ID: [u8; 16] = [
 const START_UTC: u32 = 1_765_000_000;
 /// Active time of one upload request.
 const REQUEST_S: u32 = 4;
-/// Reset to wake-cycle start after a brown-out.
-const REBOOT_S: u32 = 2;
-/// Time between the crashes of a boot loop.
-const CRASH_INTERVAL_S: u32 = 20;
+/// Seconds into a boot at which the crashes of the boot loop happen.
+const CRASH_UPTIME_S: u32 = 20;
 /// GPS week-number rollover: receivers with a stale epoch report dates
 /// exactly 1024 weeks early.
 const GPS_WEEK_ROLLOVER_S: u32 = 1024 * 7 * 86_400;
@@ -63,18 +68,13 @@ const GPS_WEEK_ROLLOVER_S: u32 = 1024 * 7 * 86_400;
 const BACKEND_MIN_UTC: u32 = 1_577_836_800;
 /// ...or more than a day in the future.
 const BACKEND_MAX_SKEW_S: u32 = 86_400;
-/// Reference position; scripted fixes are offset north from it.
-const BASE_LAT_MICRODEG: i32 = -34_603_700;
-const BASE_LON_MICRODEG: i32 = -58_381_600;
-/// One metre of latitude, to within 0.1 %.
-const MICRODEG_PER_METRE: i32 = 9;
 
 /// How the scripted backend answers during one wake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendMode {
-    /// Validates and stores idempotently: `201`, `409` when the batch
-    /// repeats stored fixes (the new ones are stored too), `400` when a fix
-    /// is implausibly dated (nothing is stored).
+    /// Validates and stores idempotently: `201` when any fix of the batch is
+    /// new (repeated ones are skipped), `409` when all of them were stored
+    /// before, `400` when a fix is implausibly dated (nothing is stored).
     Up,
     /// `503 Service Unavailable`; nothing is stored.
     Down,
@@ -86,7 +86,7 @@ pub enum BackendMode {
 /// A fix the scripted GNSS reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FixPlan {
-    /// Metres north of the reference position.
+    /// Metres north of [`HOME`].
     pub north_m: i32,
     /// Dated 1024 weeks in the past (GPS week rollover).
     pub bogus_date: bool,
@@ -100,19 +100,19 @@ impl FixPlan {
         })
     }
 
-    fn fix(self, utc: u32) -> Option<TelemetryFix> {
-        let latitude =
-            BASE_LAT_MICRODEG.saturating_add(self.north_m.saturating_mul(MICRODEG_PER_METRE));
-        let coordinates = Coordinates::from_microdegrees(latitude, BASE_LON_MICRODEG).ok()?;
+    fn fix(self, utc: u32) -> TelemetryFix {
+        let latitude = HOME.0 + self.north_m * MICRODEG_PER_METRE;
+        let coordinates =
+            Coordinates::from_microdegrees(latitude, HOME.1).expect("a position near home");
         let recorded_at = if self.bogus_date {
-            utc.saturating_sub(GPS_WEEK_ROLLOVER_S)
+            utc - GPS_WEEK_ROLLOVER_S
         } else {
             utc
         };
         TelemetryFix::new(coordinates, UnixTime::from_secs(recorded_at))
             .with_altitude_m(25.0)
             .and_then(|fix| fix.with_accuracy_m(4.5))
-            .ok()
+            .expect("a plausible altitude and accuracy")
     }
 }
 
@@ -131,7 +131,7 @@ pub struct WakePlan {
     pub backend: BackendMode,
     /// Power fails during the first flash write or erase of the wake.
     pub power_cut: bool,
-    /// Crash-and-reboot cycles recorded by the boot path before this wake.
+    /// Boots that end in a panic before this wake.
     pub panics_before: u8,
 }
 
@@ -215,6 +215,8 @@ pub struct WakeRecord {
     pub plan: WakePlan,
     /// The controller's own account of the wake.
     pub summary: WakeSummary,
+    /// What the boot found in RTC memory.
+    pub boot: Boot,
     /// RTC memory did not decode at boot (and why); defaults were used.
     pub rtc_reset: Option<RtcStateError>,
     /// HTTP statuses the backend returned, in order.
@@ -237,10 +239,7 @@ impl WakeRecord {
     /// Peripheral accesses of any kind during the wake.
     #[must_use]
     pub fn peripheral_calls(&self) -> usize {
-        let calls = self.gnss_calls + self.battery_reads + self.flash_ops;
-        usize::try_from(calls)
-            .unwrap_or(usize::MAX)
-            .saturating_add(self.statuses.len())
+        (self.gnss_calls + self.battery_reads + self.flash_ops) as usize + self.statuses.len()
     }
 
     /// Seconds until the next upload is allowed, measured at wake end.
@@ -282,9 +281,7 @@ impl Scenario {
     /// The RTC state after the last wake.
     #[must_use]
     pub fn final_rtc(&self) -> RtcState {
-        self.wakes
-            .last()
-            .map_or(RtcState::DEFAULT, |record| record.rtc_after)
+        self.wakes.last().expect("PLAN has wakes").rtc_after
     }
 }
 
@@ -308,30 +305,6 @@ pub fn run() -> Result<Scenario, StorageError> {
     })
 }
 
-/// Wall clock and wake-relative clock.
-#[derive(Debug, Default)]
-struct Clock {
-    /// Seconds since [`START_UTC`] at the start of the current wake.
-    real_s: Cell<u32>,
-    /// Seconds into the current wake.
-    wake: SimClock,
-}
-
-impl Clock {
-    fn utc(&self) -> u32 {
-        START_UTC
-            .saturating_add(self.real_s.get())
-            .saturating_add(self.wake.now_s())
-    }
-
-    /// Ends the current wake; the next one starts `then_s` later.
-    fn finish_wake(&self, then_s: u32) {
-        let end = self.real_s.get().saturating_add(self.wake.now_s());
-        self.real_s.set(end.saturating_add(then_s));
-        self.wake.restart();
-    }
-}
-
 #[derive(Debug, Default)]
 struct Backend {
     stored: BTreeSet<u32>,
@@ -342,7 +315,7 @@ impl Backend {
         if mode == BackendMode::Down {
             return 503;
         }
-        let latest = now_utc.saturating_add(BACKEND_MAX_SKEW_S);
+        let latest = now_utc + BACKEND_MAX_SKEW_S;
         let implausible = batch.iter().any(|fix| {
             let secs = fix.recorded_at().as_secs();
             secs < BACKEND_MIN_UTC || secs > latest
@@ -350,13 +323,13 @@ impl Backend {
         if implausible {
             return 400;
         }
-        let mut repeated = false;
+        let mut accepted = 0;
         for fix in batch {
-            repeated |= !self.stored.insert(fix.recorded_at().as_secs());
+            accepted += u32::from(self.stored.insert(fix.recorded_at().as_secs()));
         }
         match mode {
             BackendMode::CommitThenTimeout => 504,
-            _ if repeated => 409,
+            _ if accepted == 0 => 409,
             _ => 201,
         }
     }
@@ -368,15 +341,14 @@ struct NoFix;
 
 /// Everything that survives between wakes.
 struct Device {
-    rtc_memory: [u8; RtcState::ENCODED_LEN],
+    chip: SimChip,
     queue_flash: QueueFlash,
     config_flash: ConfigFlash,
-    clock: Clock,
 }
 
 impl Device {
     /// Factory state: erased telemetry partition, provisioned configuration,
-    /// RTC memory holding power-on noise.
+    /// a chip just powered on.
     fn provision() -> Result<Self, StorageError> {
         let config = DeviceConfig {
             device_id: DEVICE_ID,
@@ -386,10 +358,9 @@ impl Device {
         let mut store = ConfigStore::new(ConfigFlash::new(), CONFIG_REGION)?;
         block_on(store.save(&config))?;
         Ok(Self {
-            rtc_memory: [0xA5; RtcState::ENCODED_LEN],
+            chip: SimChip::power_on(),
             queue_flash: QueueFlash::new(),
             config_flash: store.into_flash(),
-            clock: Clock::default(),
         })
     }
 
@@ -399,18 +370,16 @@ impl Device {
         plan: &WakePlan,
         backend: &mut Backend,
     ) -> Result<WakeRecord, StorageError> {
-        // Boot path: decode RTC memory. After a panic reset the board records
-        // the panic and saves the state at once; the monotonic clock is not
-        // advanced by crashes.
-        let (mut rtc, rtc_reset) = RtcState::decode_or_default(&self.rtc_memory);
         for _ in 0..plan.panics_before {
-            rtc.record_panic(rtc.monotonic_secs, PANIC_CODE);
-            self.rtc_memory = rtc.encode();
-            self.clock.finish_wake(CRASH_INTERVAL_S);
+            self.chip.boot();
+            self.chip.panic(CRASH_UPTIME_S, PANIC_CODE);
         }
+        let (_, rtc_reset) = self.chip.stored_state();
+        let boot = self.chip.boot();
+        let mut rtc = boot.state;
 
         let mut config_store = ConfigStore::new(mem::take(&mut self.config_flash), CONFIG_REGION)?;
-        let config = block_on(config_store.load())?.unwrap_or(DeviceConfig::DEFAULT);
+        let config = block_on(config_store.load())?.expect("the device is provisioned");
         self.config_flash = config_store.into_flash();
 
         let mut flash = mem::take(&mut self.queue_flash);
@@ -419,24 +388,25 @@ impl Device {
         }
         let ops_before = flash_ops(flash.stats());
         let mut queue = TelemetryQueue::new(flash, QUEUE_REGION)?;
-        let clock = &self.clock;
+        let clock = SimClock::new();
+        let utc_at_boot = START_UTC + boot.rtc_timer_s;
         let (mut fix_plan, mut gnss_calls) = (plan.fix, 0);
         let mut gnss = ScriptedGnss::new(|timeout_s| {
             gnss_calls += 1;
             let Some(plan) = fix_plan.take() else {
-                clock.wake.spend(timeout_s);
+                clock.spend(timeout_s);
                 return Err(NoFix);
             };
             // Time to fix: a third of the granted window (warm or cold).
-            clock.wake.spend(timeout_s / 3);
-            plan.fix(clock.utc()).ok_or(NoFix)
+            clock.spend(timeout_s / 3);
+            Ok(plan.fix(utc_at_boot + clock.now_s()))
         });
         let mut battery =
             FixedBattery::new(BatteryPercent::saturating(plan.battery_pct), plan.charging);
         let mut statuses = Vec::new();
         let mut uplink = ScriptedUplink::<_, BATCH_FIXES>::with_batch_limit(|batch| {
-            clock.wake.spend(REQUEST_S);
-            let status = backend.handle(plan.backend, batch, clock.utc());
+            clock.spend(REQUEST_S);
+            let status = backend.handle(plan.backend, batch, utc_at_boot + clock.now_s());
             statuses.push(status);
             let outcome = UploadOutcome::from_http_status(status);
             Ok::<_, Infallible>(UplinkResponse::new(outcome))
@@ -449,7 +419,7 @@ impl Device {
                 uplink: &mut uplink,
                 queue: &mut queue,
                 battery: &mut battery,
-                clock: &mut &clock.wake,
+                clock: &mut &clock,
             },
         ));
         let mut flash = queue.into_flash();
@@ -457,17 +427,17 @@ impl Device {
 
         let committed = flash.is_powered();
         if committed {
-            // The board saves the RTC state right before deep sleep.
-            self.rtc_memory = rtc.encode();
-            self.clock.finish_wake(summary.next_sleep_s);
+            self.chip.run_for(clock.now_s());
+            self.chip
+                .deep_sleep(&rtc, summary.next_sleep_s, WakeSource::Timer);
         } else {
             // Brown-out: this wake's RTC state is never saved, so the next
             // boot sees the image from before the previous sleep, and the
             // flash exactly as the cut left it.
+            self.chip.brownout(clock.now_s());
             let mut rebooted = QueueFlash::new();
             *rebooted.image_mut() = *flash.image();
             flash = rebooted;
-            self.clock.finish_wake(REBOOT_S);
         }
 
         let mut queue = TelemetryQueue::new(flash, QUEUE_REGION)?;
@@ -478,6 +448,7 @@ impl Device {
             wake,
             plan: *plan,
             summary,
+            boot,
             rtc_reset,
             statuses,
             gnss_calls,
@@ -485,7 +456,7 @@ impl Device {
             flash_ops,
             committed,
             queued_after,
-            rtc_after: RtcState::decode_or_default(&self.rtc_memory).0,
+            rtc_after: self.chip.stored_state().0,
         })
     }
 }
@@ -604,6 +575,12 @@ fn notes(record: &WakeRecord) -> Vec<String> {
             "cold boot: RTC memory rejected ({error}), defaults"
         ));
     }
+    if let Some(code) = record.boot.effects.hw_fault_recorded {
+        notes.push(format!(
+            "unannounced {:?} reset counted as a fault (code {code:#06x})",
+            record.boot.cause
+        ));
+    }
     if record.plan.panics_before > 0 {
         notes.push(format!(
             "{} panics (code {PANIC_CODE:#06x}) within {BOOT_LOOP_WINDOW_S} s: boot-loop breaker, \
@@ -645,4 +622,34 @@ fn notes(record: &WakeRecord) -> Vec<String> {
         ));
     }
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_batch_of_duplicates_is_a_409() {
+        let mut backend = Backend::default();
+        let mut post = |mode, dated: &[u32]| {
+            let batch: Vec<TelemetryFix> = dated
+                .iter()
+                .map(|age_s| PLAN[0].fix.unwrap().fix(START_UTC - age_s))
+                .collect();
+            backend.handle(mode, &batch, START_UTC)
+        };
+        assert_eq!(post(BackendMode::Up, &[600]), 201);
+        // One repeated fix and one new one: the new one is stored.
+        assert_eq!(post(BackendMode::Up, &[600, 300]), 201);
+        assert_eq!(post(BackendMode::Up, &[600, 300]), 409);
+        assert_eq!(post(BackendMode::Up, &[300]), 409);
+        // Committed, but the answer is lost: the retry is all duplicates.
+        assert_eq!(post(BackendMode::CommitThenTimeout, &[200, 100]), 504);
+        assert_eq!(post(BackendMode::Up, &[200, 100]), 409);
+        // Nothing is stored during an outage or with a rejected fix.
+        assert_eq!(post(BackendMode::Down, &[50]), 503);
+        assert_eq!(post(BackendMode::Up, &[50, GPS_WEEK_ROLLOVER_S]), 400);
+        assert_eq!(post(BackendMode::Up, &[50]), 201);
+        assert_eq!(backend.stored.len(), 5);
+    }
 }

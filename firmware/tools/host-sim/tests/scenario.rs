@@ -11,8 +11,10 @@ use host_sim::scenario::{self, PANIC_CODE, PLAN, Scenario, WakeRecord};
 use tracker_core::cycle::{FlushStatus, GnssOutcome, QueueWrite, SkipReason};
 use tracker_core::policy::CRITICAL_SLEEP_S;
 use tracker_core::ports::QueuePushOutcome;
-use tracker_core::rtc_state::BOOT_LOOP_SLEEP_S;
-use tracker_core::{BackoffState, BatteryPercent, BatteryTier, RtcStateError, TrackingMode};
+use tracker_core::rtc_state::{BOOT_LOOP_SLEEP_S, panic_code};
+use tracker_core::{
+    BackoffState, BatteryPercent, BatteryTier, ResetCause, RtcStateError, TrackingMode,
+};
 
 fn run() -> Scenario {
     let outcome = scenario::run().unwrap();
@@ -95,8 +97,15 @@ fn power_cut_mid_write_loses_only_the_fix_being_written() {
     // RTC memory still holds the state saved before the previous sleep.
     assert_eq!(cut.rtc_after, fourth.rtc_after);
 
+    // The chip reports the brown-out, and the board counts it as a fault.
     let restored = wake(&outcome, 6);
     assert_eq!(restored.rtc_reset, None);
+    assert_eq!(restored.boot.cause, ResetCause::Brownout);
+    assert_eq!(
+        restored.boot.effects.hw_fault_recorded,
+        Some(panic_code::BROWNOUT_RESET)
+    );
+    assert_eq!(restored.rtc_after.panic_count_window, 1);
     assert_eq!(restored.summary.boot_count, fourth.summary.boot_count + 1);
     assert_eq!(
         restored.summary.started_at_s, cut.summary.started_at_s,
@@ -213,12 +222,38 @@ fn every_durably_queued_fix_reaches_the_backend_exactly() {
 }
 
 #[test]
+fn every_wake_boots_through_the_board_bookkeeping() {
+    for record in &run().wakes {
+        let expected = match record.wake {
+            1 => ResetCause::PowerOn,
+            6 => ResetCause::Brownout,
+            9 => ResetCause::Software,
+            _ => ResetCause::DeepSleepWake,
+        };
+        assert_eq!(record.boot.cause, expected, "wake {}", record.wake);
+        assert_eq!(
+            record.boot.effects.reconciled_sleep.is_some(),
+            expected == ResetCause::DeepSleepWake,
+            "wake {}",
+            record.wake
+        );
+        // The board's breaker and the controller's guard agree.
+        assert_eq!(
+            record.boot.boot_looping, record.summary.boot_loop,
+            "wake {}",
+            record.wake
+        );
+    }
+}
+
+#[test]
 fn scenario_report_renders() {
     let text = run().to_string();
     for needle in [
         "[scenario] 10 wakes",
         "409 201",
         "power lost mid-write",
+        "unannounced Brownout reset counted",
         "0 peripheral accesses",
         "missing at the backend: none",
     ] {

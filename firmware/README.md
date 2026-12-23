@@ -113,7 +113,7 @@ flowchart TB
 | `crates/axp2101` | `no_std` lib | AXP2101 register map, `ControllableRail` (DC3, BLDO1, BLDO2, ALDO3, with **no DC1 variant**), validated `Dc3VoltageMv` / `LdoVoltageMv`, `BatteryStatus` and battery-voltage decoding, and an async driver over `embedded-hal-async` I2C whose writes all go through one guarded read-modify-write path: TS-pin disable, rail enable/disable, DC3 and LDO voltages, and the `init_t_sim7080g_s3` bring-up. Interrupts: `IrqMask` (24 sources) with `set_irq_enable`, `irq_status` and `clear_irq_status`, whose write-1-to-clear path can address only the three status registers. Feature `sim`: `SimPmu`, a register file that logs writes, flags any DC1 change and models the write-1-to-clear status registers. See [AXP2101 driver](#axp2101-driver). |
 | `crates/storage` | `no_std` lib | `TelemetryQueue` (FIFO, drop-oldest when full) and `ConfigStore` on `sequential-storage` over any `embedded-storage-async` `NorFlash`; compact versioned record codecs for fixes and configuration (`StoredRecordHeader`, `codec`); `SimNorFlash`, a fault-injecting NOR flash model. M5: `ProvisioningData` (validated identity, token, backend, APN, CA name; the token redacted by every `Debug`/`Display`), the chunked CA certificate with its SHA-256 (`ca_cert`, `sha256`) and modem sync record, all in the same `ConfigStore`; and `ProvisioningConsole` (`console`), the line-oriented provisioning console the board serves on USB. M6: `ota`, the dual-slot OTA engine: `OtaWriter` streams an image into the inactive slot (image magic, per-sector erase, SHA-256 on the stream and on a full flash read-back), and `OtaDataStore` reads and writes the ESP-IDF `otadata` (CRC, activation writing only the inactive copy, confirmation, rollback, the update guard, and a model of the bootloader's selection). Partition labels are shared with `partitions.csv`. See [Persistence](#persistence) and [Provisioning](#provisioning). |
 | `crates/collar-app` | `no_std` lib | What the collar does with the crates above, without its board. The board and the host run this same code; the platform comes in through small traits. `wake`: one provisioned wake (CA sync, `run_wake_cycle`, configuration saved, the warm Live chain, modem off) over `WakePlatform`; only its `&mut self` method `feed_between_cycles` restarts the wake ceiling, so a cycle cannot. `provisioning`: flash record, then build-time credentials (`BuildTimeEnv`), then none. `ca_sync`: whether the modem needs the stored certificate. `ota`: download, verify and activate an update into an `OtaSink` (`OtaInstaller` is the one over a real slot). `rtc_image`: boot, panic and sleep bookkeeping over `RtcImages`. `self_test`: the pure self-tests, always built; feature `self-test` adds the ones that run the drivers, the console, the OTA lifecycle and a wake cycle over their simulators. The host runs every self-test as a `#[test]`. |
-| `tools/host-sim` | `std` bin + lib | Summary report that calls the driver, storage and logic crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a std-only HTTP client (`http_client`, `backend_api`); the M4 boot path over simulated RTC memory (`deep_sleep`); M5 `provision` / `inspect-config` (`provision`): verified `config` partition images and the CA sync flow; the V4 deterministic fault simulation (`vopr`): a seeded workload, a fault-injecting TCP reverse proxy in front of the backend, and an independent oracle; M6: the OTA download, activation, confirmation and rollback end to end, and watchdog and brown-out resets (`tests/ota.rs`, `SimChip::hang_until_watchdog` / `brownout`). See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e), [Provisioning](#provisioning) and [Deterministic fault simulation](#deterministic-fault-simulation-host-sim-vopr). |
+| `tools/host-sim` | `std` bin + lib | Summary report that calls the driver, storage and logic crates; the M2 driver runs (`drivers`: `+CGNSINF` → `TelemetryFix` → JSON, one full simulated wake with HTTPS upload, and the PMU bring-up with its write log); the M1 multi-wake fault scenario (`scenario`), printed by the binary and asserted by `cargo test`; ESP-IDF partition table parser/validator; the M3 end-to-end flow (`e2e`) against the real backend or an in-process model of it (`mock_backend`), over a plain-HTTP `ureq` client with typed `serde` bodies (`backend_api`); the simulated collar both end-to-end runs share (`collar`); the M4 boot path over simulated RTC memory (`deep_sleep`); M5 `provision` / `inspect-config` (`provision`): verified `config` partition images and the CA sync flow; the V4 deterministic fault simulation (`vopr`): a seeded workload, an in-process fault proxy that forwards to the backend over HTTP, and an independent oracle; M6: the OTA download, activation, confirmation and rollback end to end, and watchdog and brown-out resets (`tests/ota.rs`, `SimChip::hang_until_watchdog` / `brownout`). See [End-to-end](#end-to-end-against-the-backend-host-sim-e2e), [Provisioning](#provisioning) and [Deterministic fault simulation](#deterministic-fault-simulation-host-sim-vopr). |
 | `boards/lilygo-t-sim7080g-s3` | `no_std` bin | Separate Cargo workspace, Xtensa only. It contains:<br/>• the verified pin and power map (`src/board.rs`), with compile-time checks;<br/>• the SPI flash partitions under the stores, and the OTA layout with the booted slot (`src/flash.rs`, `esp-storage`);<br/>• the AXP2101 bring-up, battery reads, rails and wake interrupts, every transaction bounded (`src/pmu.rs`);<br/>• the SIM7080G UART, PWRKEY and DTR, lent to the drivers for one wake and isolated for sleep (`src/modem_hw.rs`);<br/>• the platform behind `collar_app::wake` (`src/wake.rs`);<br/>• the `RtcState` and `SleepMeta` images in RTC slow memory (`src/rtc_mem.rs`);<br/>• the panic handler (`src/panic.rs`);<br/>• boot inspection, wake sources and deep-sleep entry (`src/sleep.rs`);<br/>• the provisioning console on USB-Serial-JTAG (`src/console_io.rs`);<br/>• M6: the two-layer hardware watchdog (`src/watchdog.rs`), the stack high-water monitor (`src/stack.rs`), and the OTA boot gate (`src/ota.rs`);<br/>• bench mode and the `bench-*` features (`src/bench.rs`, `src/modem_diag.rs`).<br/>The Embassy `main` (`src/main.rs`) arms the watchdogs, inspects the boot, applies the boot-loop breaker, mounts the flash, reads `otadata` and resolves the provisioning. It then runs the self-tests and the PMU bring-up (skipped on a provisioned collar's deep-sleep wakes, unless a new OTA image awaits verification), then the OTA boot gate. Then a `BootMode`, chosen once, says what the boot is for: one collar wake and deep sleep (provisioned; after a button wake on USB power, a console maintenance window first) or a heartbeat with the radio off and the console on (unprovisioned). A compile-time check proves that esp-hal's async UART is a `sim7080g::Transport`. |
 
 ### Robustness policy
@@ -1369,7 +1369,7 @@ The script runs, in order:
 
 `host-sim` exits non-zero if a driver run fails, a power-safety invariant
 breaks, the deep-sleep timeline breaks an invariant, an end-to-end check
-fails, or a VOPR invariant breaks. The test suites (759 tests, 60 of them
+fails, or a VOPR invariant breaks. The test suites (760 tests, 60 of them
 `proptest` properties, and 11 doctests in total):
 
 | Suite | Covers | Tests |
@@ -1387,17 +1387,19 @@ fails, or a VOPR invariant breaks. The test suites (759 tests, 60 of them
 | `sim7080g/tests/protocol_vectors.rs` | The shared protocol vectors: exact bytes of every single and batch request vector (and the packed count), with and without a `cell`, batch and cell constants, the empty batch; `ConfigExtractor` on every upload response (whole, 7- and 1-byte chunks) and the exact `ConfigParseError` of every refused one; `parse_device_config_json` on every config and tracking mode; out-of-range fixes the firmware cannot even construct | 14 |
 | `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, BLDO1 pinned at 1800 mV (3300 mV refused), bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; the bring-up readback (read-only, DC3 and LDO decoders against the encoders, every baseline check, the register values read from a real board); `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 53 + 1 doctest |
 | `collar-app` tests | `tests/wake.rs`: the warm Live chain over `SimModem` and `SimNorFlash`: when the modem is parked and what ends the chain (no fix, a hard reset in the cycle or in the park, another mode, the button, 60 cycles), the wake ceiling fed only while the modem is parked, the state saved between cycles, hard resets counted once, the rails cut when the driver cannot switch them, the CA certificate synced once and deferred on a critical battery. `tests/self_test.rs`: every self-test the board runs at boot, and a failing one reported. `tests/provisioning.rs`: flash before build time, and every refusal. `tests/ca_sync.rs`: an upload that cannot be recorded, is refused or finds a damaged certificate | 16 + 20 + 6 + 4 |
-| `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`), and M5 provisioning (`tests/provisioning.rs`: the `provision` and `inspect-config` binary, every argument error, a flash-provisioned collar syncing its CA once and uploading with the flash token, a full console session, and every rendering, each asserting that neither the token nor any piece of it is printed); M6 (`tests/ota.rs`): an update downloaded over the simulated modem, verified, activated, confirmed and kept, and refused while the running image is unconfirmed; a failed gate rolled back; an image that hangs before its gate aborted after the watchdog reset; bad downloads (a `404`, bad magic, wrong SHA-256, oversized, a PDP drop, a byte corrupted in transit) never touching `otadata`; a bit flipped in flash failing the read-back; watchdog and brown-out resets keeping the `RtcState`, the queue and the `ConfigStore`; a brown-out torn into a queue write | 23 + 8 + 5 + 2 + 10 + 6 + 8 |
-| `host-sim` VOPR (`src/vopr/`, `tests/vopr_mock.rs`) | Library units (cargo reports them together with the 23 above, 42 in all): xoshiro256** determinism and ranges, schedule determinism, geofence clearance, battery threshold crossings, patch validity, the proxy's batch parsing and passthrough, storm and drop actions over a real socket, oracle rules (stale points raise no alert, every transition one alert, unexplained disappearance and config regressions caught), CLI parsing. Integration (`tests/vopr_mock.rs`): all five profiles pass against the mock with their fault classes exercised; same seed, same trace hash; different seeds, different hashes; the oracle rejects injected violations (missing, fabricated and duplicate rows, a changed payload, a stored malformed fix, a regressed `config_version`, missing, duplicate and retyped alerts); the concurrency smoke; a failure prints its seed and replay command | 19 + 8 |
+| `host-sim` tests | Library units (partition table; HTTP client: base URLs, request headers, every status as an answer and broken or mistyped answers as errors, over a real socket; token redaction, mock backend battery and distance rules, `+CGNSINF` scripting, the scenario backend's `409` rule), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`), and M5 provisioning (`tests/provisioning.rs`: the `provision` and `inspect-config` binary, every argument error, a flash-provisioned collar syncing its CA once and uploading with the flash token, a full console session, and every rendering, each asserting that neither the token nor any piece of it is printed); M6 (`tests/ota.rs`): an update downloaded over the simulated modem, verified, activated, confirmed and kept, and refused while the running image is unconfirmed; a failed gate rolled back; an image that hangs before its gate aborted after the watchdog reset; bad downloads (a `404`, bad magic, wrong SHA-256, oversized, a PDP drop, a byte corrupted in transit) never touching `otadata`; a bit flipped in flash failing the read-back; watchdog and brown-out resets keeping the `RtcState`, the queue and the `ConfigStore`; a brown-out torn into a queue write | 24 + 9 + 5 + 2 + 10 + 6 + 8 |
+| `host-sim` VOPR (`src/vopr/`, `tests/vopr_mock.rs`) | Library units (cargo reports them together with the 24 above, 42 in all): xoshiro256** determinism and ranges, schedule determinism, geofence clearance, battery threshold crossings, patch validity, the proxy's batch parsing and its passthrough, storm and drop actions against the mock backend, oracle rules (stale points raise no alert, every transition one alert, unexplained disappearance and config regressions caught), CLI parsing. Integration (`tests/vopr_mock.rs`): all five profiles pass against the mock with their fault classes exercised; same seed, same trace hash; different seeds, different hashes; the oracle rejects injected violations (missing, fabricated and duplicate rows, a changed payload, a stored malformed fix, a regressed `config_version`, missing, duplicate and retyped alerts); the concurrency smoke; a failure prints its seed and replay command | 18 + 8 |
 
 The `host-sim` scenario drives the real controller, queue and config store
-over `SimNorFlash` through ten wakes:
+over `SimNorFlash` through ten wakes. Each one boots through `SimChip`
+(described below), so the board's own RTC bookkeeping counts the faults:
 
 1. Two healthy uploads (`201`).
 2. A backend outage (`503`): the fix is buffered and the backoff engages.
 3. A batch the backend stores but whose acknowledgement is lost (`504`).
-4. A power cut in the middle of a flash write. The next boot reopens the
-   queue from the raw flash image and the RTC state from the last sleep.
+4. A power cut in the middle of a flash write. The next boot is a brown-out
+   reset: it reopens the queue from the raw flash image and the RTC state
+   from the last sleep, and counts the fault.
 5. Recovery: `409` for the re-sent batch, `201` for the rest, queue drained,
    backoff reset.
 6. A fix with a GPS week-rollover date, dropped after a `400`.
@@ -1435,7 +1437,8 @@ hang that nothing could record.
 backend. Every wake reopens the `TelemetryQueue` and `ConfigStore` from raw
 `SimNorFlash` bytes and decodes `RtcState` from its RTC-memory image. It
 then runs `run_wake_cycle` with `ModemSession` driving the `Modem`
-typestate over `SimModem`.
+typestate over `SimModem`. This collar (`host_sim::collar`) is also the one
+`host-sim vopr` drives; only what carries its uploads differs.
 
 The simulated modem has no network, so each upload is **bridged**:
 
@@ -1520,16 +1523,17 @@ profile) and `ConfigStore` reopened from raw `SimNorFlash` bytes every wake,
      of a wake, or during the config save, in every tear mode (a cut the
      wake never reaches is counted as missed);
    - owner `PATCH`es of the configuration.
-2. **Fault phase.** Every upload is a real HTTP request through a seeded
-   reverse proxy (`vopr/proxy.rs`, plain TCP on 127.0.0.1) in front of the
-   backend. Per request it picks one action:
+2. **Fault phase.** The collar hands every upload to a seeded fault proxy
+   (`vopr/proxy.rs`), in process and on the same thread. What the proxy
+   delivers reaches the backend as a real HTTP request. Per upload it picks
+   one action:
 
    | Action | Effect |
    | --- | --- |
    | `forward` | Pass through. |
-   | `drop` | Close the connection without contacting the backend (a transport error on the collar). |
+   | `drop` | Give no answer, without contacting the backend (a transport error on the collar). |
    | `lost504` | Forward; the backend commits, the collar gets `504`. |
-   | `inject:N` | `500`, `502`, `503` or `429` (with `Retry-After: 30`) without contacting the backend. Storm wakes use only this. |
+   | `inject:N` | `500`, `502`, `503` or `429` without contacting the backend. Storm wakes use only this. |
    | `hold504->wN` | `504` now; the request reaches the backend 1 to 4 wakes later, usually after newer requests. |
    | `relay201->wN` | A relay-style `201` now and delivery 1 to 4 wakes later: out-of-order points that the backend must treat as stale for the geofence and the battery tier. Never used for a batch with a malformed fix. |
    | `dup-late->wN` | Forward, and replay the same body 1 to 4 wakes later (a `409`). |
@@ -1617,11 +1621,11 @@ cargo run -p host-sim -- vopr --mock --random-seeds 20 --wakes 60 \
 Options: `--seed S`, `--seeds S1,S2,...` (hex or decimal), `--random-seeds N`,
 `--wakes N` (default 50), `--profile`, `--epoch-unix T` (default
 1775001600, 2026-04-01T00:00:00Z), `--dump-trace`. With no seed option the
-five curated seeds run. Every proxied request opens a new TCP connection,
-so a local sweep of hundreds of seeds can run out of ephemeral ports
-(sockets in `TIME_WAIT`, seen on macOS); run such sweeps in batches of about
-100 seeds. A failure prints the seed, profile, wake, invariant, details, the
-last 30 trace lines and the replay command, then exits 1:
+five curated seeds run. Every request to the backend opens a new TCP
+connection, so a local sweep of hundreds of seeds can run out of ephemeral
+ports (sockets in `TIME_WAIT`, seen on macOS); run such sweeps in batches of
+about 100 seeds. A failure prints the seed, profile, wake, invariant,
+details, the last 30 trace lines and the replay command, then exits 1:
 
 ```text
 [vopr] FAIL seed=0x5eed0003 profile=eviction-malformed wakes=50
@@ -1999,7 +2003,9 @@ port (USB-Serial-JTAG). The boot log shows, in order:
 | `embassy-executor` / `embassy-time` | 0.10.0 / 0.5.2 | |
 | `embedded-hal-async` | 1.0.0 | `axp2101` driver bus trait |
 | `embedded-io-async` / `embedded-io` | 0.7.0 / 0.7.1 | `sim7080g` UART traits; the version esp-hal 1.2.3 implements for `Uart<'_, Async>` (it also implements 0.6) |
-| `serde_json` | 1 | Host dev-dependency only: JSON schema checks in `sim7080g` tests |
+| `serde` | 1 | `host-sim` only: `default-features = false`, `derive` and `std`; the typed bodies of the backend API |
+| `serde_json` | 1 | Host only: `host-sim`, and JSON checks in the `tracker-core` and `sim7080g` tests |
+| `ureq` | 3.6 | `host-sim` only: `default-features = false`, so plain HTTP without TLS, compression or cookies |
 | `sequential-storage` | 8.0.2 | `default-features = false`; MSRV 1.87 |
 | `embedded-storage-async` / `embedded-storage` | 0.4.2 / 0.3.2 | `NorFlash` traits (MSRV 1.87) |
 | `sha2` | 0.11.3 | `default-features = false`; behind the `storage::sha256` facade. The board builds it with `--cfg sha2_backend_soft="compact"` (`.cargo/config.toml`): the default backend adds 12 KB of `.text` |

@@ -18,12 +18,12 @@
 //!    session of the client it is given (`host-sim vopr` signs in once and
 //!    reuses it for every seed, the determinism re-run and the concurrency
 //!    smoke);
-//! 3. runs the real collar firmware ([`collar`]) wake by wake. Every upload
-//!    is a real HTTP request through a seeded fault-injecting reverse proxy
-//!    ([`proxy`]) that drops requests, loses answers after the backend
-//!    committed (`504`), injects `5xx`/`429`, holds and reorders requests,
-//!    replays late duplicates, and patches the configuration right before
-//!    (or between) uploads;
+//! 3. runs the real collar firmware ([`crate::collar`]) wake by wake. Every
+//!    upload goes through a seeded fault-injecting proxy ([`proxy`], in
+//!    process; its hop to the backend is real HTTP) that drops requests,
+//!    loses answers after the backend committed (`504`), injects
+//!    `5xx`/`429`, holds and reorders requests, replays late duplicates, and
+//!    patches the configuration right before (or between) uploads;
 //! 4. appends a fault-free recovery tail until the queue is drained,
 //!    nothing is held by the proxy, and the collar runs the backend's
 //!    latest configuration, failing if that takes more wakes than the
@@ -34,11 +34,9 @@
 //!
 //! Same seed, same trace hash: nothing in the trace depends on wall-clock
 //! time, thread scheduling, ids the backend assigns, or the owner account
-//! (its session token never leaves [`BackendApi`] and the proxy's
-//! `Authorization` header).
+//! (its session token never leaves [`BackendApi`]).
 
 pub mod cli;
-pub mod collar;
 pub mod oracle;
 pub mod prng;
 pub mod proxy;
@@ -47,25 +45,26 @@ pub mod workload;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use tracker_core::cycle::{FlushStatus, QueueWrite};
 use tracker_core::{BatteryPercent, DeviceConfig, parse_uuid};
 
-use crate::backend_api::{AlertRecord, BackendApi, HistoryPoint};
-use collar::{Collar, CollarError, WakeResult, gnss_fix, probe_capacity};
+use crate::backend_api::{AlertRecord, BackendApi, HistoryPoint, RemoteConfig, unix_now};
+use crate::collar::{
+    CollarError, FlashTarget, GnssReport, HOME, MICRODEG_PER_METRE, SAFE_ZONE_RADIUS_M, SimCollar,
+    WakeInput, WakeResult, probe_capacity,
+};
 use oracle::{
     ExchangeObservation, Expectations, ExpectedFix, Oracle, Violation, WakeObservation,
     check_alerts, check_config_monotonic, check_counters, check_history,
 };
-use proxy::{ActionCounts, Proxy, ProxyController, WakeRegime};
+use proxy::{ActionCounts, FaultProxy, ProxyExchange, WakeRegime};
 use trace::{
-    DbAlert, DbPoint, ExchangeRecord, Header, PatchRecord, ReleaseRecord, Trace, WakeRecord, offset,
+    DbAlert, DbPoint, ExchangeRecord, Header, PatchRecord, Phase, ReleaseRecord, Trace, WakeRecord,
+    offset,
 };
-use workload::{
-    FUTURE_FIX_BASE, FlashTarget, Gnss, HOME, PatchEvent, Profile, SAFE_ZONE_RADIUS_M, WakePlan,
-    is_inside,
-};
+use workload::{FUTURE_FIX_BASE, Gnss, PatchEvent, PatchTrigger, Profile, WakePlan, is_inside};
 
 /// Default logical epoch: 2026-04-01T00:00:00Z (after the GNSS driver's
 /// 2026-01-01 floor, and in the past for the backend's clock-skew check).
@@ -390,7 +389,7 @@ pub fn run_with_api(
     config: &RunConfig,
     mock: bool,
 ) -> Result<RunReport, Box<Failure>> {
-    let replay_url = (!mock).then(|| api.base_url());
+    let replay_url = (!mock).then(|| api.base_url().to_owned());
     match api.ensure_owner_session(OWNER_LABEL) {
         Ok(api) => run_as_owner(&api, config, replay_url),
         Err(error) => Err(Box::new(Failure {
@@ -447,10 +446,8 @@ struct Done {
 struct Runner<'c> {
     config: &'c RunConfig,
     api: BackendApi,
-    // Declared before `controller` users go away; dropped last.
-    proxy: Proxy,
-    controller: ProxyController,
-    collar: Collar,
+    proxy: FaultProxy,
+    collar: SimCollar,
     oracle: Oracle,
     device_id: String,
     backend_version: u32,
@@ -491,9 +488,7 @@ impl<'c> Runner<'c> {
         let api = api.clone();
         api.health()?;
 
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
+        let stamp = unix_now().as_nanos();
         let created = api.create_device(
             &format!("VOPR 0x{:x}", config.seed),
             &format!("host-sim-vopr-{:x}-{stamp}", config.seed),
@@ -501,15 +496,9 @@ impl<'c> Runner<'c> {
         ensure(created.token.is_well_formed(), "harness", || {
             format!("device token is not ptk_ + 64 hex ({})", created.token)
         })?;
-        ensure(
-            created
-                .config
-                .get("config_version")
-                .and_then(serde_json::Value::as_u64)
-                == Some(1),
-            "harness",
-            || format!("new device config is not version 1: {}", created.config),
-        )?;
+        ensure(created.config.config_version == 1, "harness", || {
+            format!("new device config is not version 1: {:?}", created.config)
+        })?;
         let uuid = parse_uuid(&created.id)
             .ok_or_else(|| harness(format!("device id {:?} is not a UUID", created.id)))?;
         api.create_safe_zone(
@@ -520,17 +509,14 @@ impl<'c> Runner<'c> {
         )?;
 
         // The proxy's own configuration patches act as the same owner.
-        let proxy = Proxy::start(
-            &api.base_url(),
-            api.session_token().cloned(),
+        let proxy = FaultProxy::new(
+            api.clone(),
+            created.id.clone(),
             config.seed,
             config.epoch_unix.saturating_add(RELAY_HORIZON_S),
-        )
-        .map_err(|error| harness(format!("starting the proxy: {error}")))?;
-        let controller = proxy.controller();
-        controller.set_device(&created.id);
+        );
 
-        let mut collar = Collar::provision(
+        let mut collar = SimCollar::provision(
             uuid,
             created.token,
             u64::from(config.epoch_unix),
@@ -550,9 +536,12 @@ impl<'c> Runner<'c> {
             let positions = workload::backlog_positions(config.seed, count);
             let mut fixes = Vec::with_capacity(count);
             for (index, north_m) in positions.iter().enumerate() {
-                let back = u32::try_from((count - index) * 60).unwrap_or(u32::MAX);
-                let at = config.epoch_unix.saturating_sub(back);
-                let fix = gnss_fix(*north_m, at, 90)?;
+                let back = u32::try_from((count - index) * 60).expect("at most 1023 fixes");
+                let report = GnssReport {
+                    north_m: *north_m,
+                    utc: config.epoch_unix - back,
+                };
+                let fix = report.fix(90)?;
                 oracle.generated(expected_fix(&fix, *north_m, false))?;
                 fixes.push(fix);
             }
@@ -563,7 +552,7 @@ impl<'c> Runner<'c> {
         oracle.initial_scan(&scan)?;
         trace.record(Header {
             seed: config.seed,
-            profile: config.profile.name(),
+            profile: config.profile,
             wakes: config.wakes,
             queue_sectors: schedule.queue_sectors,
             backlog: stats.backlog,
@@ -572,7 +561,6 @@ impl<'c> Runner<'c> {
             config,
             api,
             proxy,
-            controller,
             collar,
             oracle,
             device_id: created.id,
@@ -586,7 +574,7 @@ impl<'c> Runner<'c> {
         let plans = std::mem::take(&mut self.plans);
         for plan in &plans {
             *wake = Some(plan.wake);
-            self.step(plan, "fault", false, trace)?;
+            self.step(plan, Phase::Fault, false, trace)?;
         }
 
         // Recovery: no new faults; every held request is delivered first.
@@ -597,7 +585,7 @@ impl<'c> Runner<'c> {
             *wake = Some(number);
             let queued_before = self.oracle.last_scan().to_vec();
             let plan = WakePlan::recovery(number);
-            let result = self.step(&plan, "recovery", index == 1, trace)?;
+            let result = self.step(&plan, Phase::Recovery, index == 1, trace)?;
             if convergence.is_none()
                 && !matches!(
                     result.summary.flush.status,
@@ -619,7 +607,7 @@ impl<'c> Runner<'c> {
             }
             let stored = self.collar.load_config()?;
             if self.oracle.last_scan().is_empty()
-                && self.controller.held_len() == 0
+                && self.proxy.held_len() == 0
                 && stored.config_version == self.backend_version
             {
                 self.stats.recovery_wakes = index;
@@ -632,7 +620,7 @@ impl<'c> Runner<'c> {
                         "uploads resumed at recovery wake {since}; {} wakes later {} fixes are still queued, {} requests held, collar config v{} vs backend v{} (bound {bound} wakes)",
                         index + 1 - since,
                         self.oracle.last_scan().len(),
-                        self.controller.held_len(),
+                        self.proxy.held_len(),
                         stored.config_version,
                         self.backend_version
                     )
@@ -654,74 +642,71 @@ impl<'c> Runner<'c> {
     fn step(
         &mut self,
         plan: &WakePlan,
-        phase: &'static str,
+        phase: Phase,
         release_all: bool,
         trace: &mut Trace,
-    ) -> Result<WakeResult, Violation> {
+    ) -> Result<WakeResult<ProxyExchange>, Violation> {
         let wake = plan.wake;
         if let Some(patch) = &plan.owner_patch {
-            let config = self.api.patch_config(&self.device_id, &patch.to_json())?;
-            let version = config
-                .get("config_version")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|version| u32::try_from(version).ok())
-                .ok_or_else(|| harness(format!("PATCH answer without a version: {config}")))?;
+            let config = self.api.patch_config(&self.device_id, patch)?;
             let event = PatchEvent {
                 wake,
-                trigger: "owner-before-wake".to_owned(),
-                version,
+                trigger: PatchTrigger::OwnerBeforeWake,
+                version: config.config_version,
                 patch: patch.clone(),
             };
             self.record_patch(&event, trace);
             self.stats.owner_patches += 1;
         }
         let releases = if release_all {
-            self.controller.flush_all(wake)
+            self.proxy.flush_all(wake)
         } else {
-            self.controller.flush_due(wake)
-        };
+            self.proxy.flush_due(wake)
+        }?;
         for release in &releases {
             trace.record(ReleaseRecord(release));
         }
 
-        self.controller.begin_wake(WakeRegime {
+        self.proxy.begin_wake(WakeRegime {
             wake,
             storm: plan.storm,
             faults: plan.faults,
         });
-        let proxy_url = self.proxy.base_url();
-        let result = self.collar.wake(plan, &proxy_url, &self.controller)?;
-        let errors = self.controller.take_errors();
-        if let Some(error) = errors.first() {
-            return Err(harness(format!("proxy: {error}")));
-        }
+        let gnss = match plan.gnss {
+            Gnss::Fix { north_m } => Some(GnssReport {
+                north_m,
+                utc: self.collar.next_fix_utc(),
+            }),
+            Gnss::Malformed { north_m } => Some(GnssReport {
+                north_m,
+                utc: FUTURE_FIX_BASE + u32::try_from(wake).expect("a wake number"),
+            }),
+            Gnss::NoFix => None,
+        };
+        let input = WakeInput {
+            gnss,
+            battery_pct: plan.battery_pct,
+            charging: plan.charging,
+            coverage: plan.coverage,
+            cut: plan.cut,
+        };
+        let result = self.collar.wake(&input, &mut self.proxy)?;
 
         // The fix this wake produced, checked against the plan.
         if let Some(fix) = result.summary.fix {
             let at = fix.recorded_at().as_secs();
-            let (north_m, malformed, expected_at) = match plan.gnss {
-                Gnss::Fix { north_m } => (
-                    north_m,
-                    false,
-                    u32::try_from(result.utc_start.saturating_add(2)).unwrap_or(u32::MAX),
-                ),
-                Gnss::Malformed { north_m } => (
-                    north_m,
-                    true,
-                    FUTURE_FIX_BASE.saturating_add(u32::try_from(wake).unwrap_or(0)),
-                ),
-                Gnss::NoFix => {
-                    return Err(Violation::new(
-                        "gnss-pipeline",
-                        format!("wake {wake}: a fix at {at} without a GNSS fix"),
-                    ));
-                }
-            };
+            let GnssReport { north_m, utc } = gnss.ok_or_else(|| {
+                Violation::new(
+                    "gnss-pipeline",
+                    format!("wake {wake}: a fix at {at} without a GNSS fix"),
+                )
+            })?;
+            let malformed = matches!(plan.gnss, Gnss::Malformed { .. });
             let expected = expected_fix(&fix, north_m, malformed);
             ensure(
-                at == expected_at
+                at == utc
                     && fix.battery().map(BatteryPercent::get) == Some(plan.battery_pct)
-                    && expected.lat_microdeg == HOME.0 + north_m * crate::e2e::MICRODEG_PER_METRE
+                    && expected.lat_microdeg == HOME.0 + north_m * MICRODEG_PER_METRE
                     && expected.lon_microdeg == HOME.1,
                 "gnss-pipeline",
                 || {
@@ -735,12 +720,12 @@ impl<'c> Runner<'c> {
         }
 
         // Proxy patches, then every upstream commit in upstream order.
-        let patches = self.controller.take_patches();
+        let patches = self.proxy.take_patches();
         self.stats.proxy_patches += patches.len();
         for event in &patches {
             self.backend_version = self.backend_version.max(event.version);
         }
-        for commit in self.controller.take_commits() {
+        for commit in self.proxy.take_commits() {
             *self.stats.upstream_status.entry(commit.status).or_default() += 1;
             self.oracle.observe_commit(&commit)?;
         }
@@ -774,17 +759,14 @@ impl<'c> Runner<'c> {
 
         // Trace and counters.
         for exchange in &result.exchanges {
-            let seq = exchange.proxy.as_ref().map(|record| record.seq);
-            for event in patches.iter().filter(|event| {
-                seq.is_some_and(|seq| {
-                    event
-                        .trigger
-                        .starts_with(&format!("before-forward:seq={seq}:"))
-                })
+            let record = exchange.record.as_ref();
+            let seq = record.map(|record| record.seq);
+            for event in patches.iter().filter(|event| match event.trigger {
+                PatchTrigger::BeforeForward { seq: patched, .. } => Some(patched) == seq,
+                PatchTrigger::OwnerBeforeWake => false,
             }) {
                 self.record_patch(event, trace);
             }
-            let record = exchange.proxy.as_ref();
             trace.record(ExchangeRecord {
                 wake,
                 seq,
@@ -805,7 +787,7 @@ impl<'c> Runner<'c> {
         trace.record(WakeRecord {
             wake,
             phase,
-            t_offset_s: i64::try_from(result.utc_start).unwrap_or(i64::MAX)
+            t_offset_s: i64::try_from(result.utc_start).expect("the simulated clock is small")
                 - i64::from(self.config.epoch_unix),
             battery_pct: plan.battery_pct,
             charging: plan.charging,
@@ -835,9 +817,7 @@ impl<'c> Runner<'c> {
                     storage::sim_flash::Tear::Midway => 1,
                     storage::sim_flash::Tear::After => 2,
                 };
-                if let Some(slot) = self.stats.tears_hit.get_mut(index) {
-                    *slot += 1;
-                }
+                self.stats.tears_hit[index] += 1;
             } else {
                 self.stats.cuts_missed += 1;
             }
@@ -925,7 +905,7 @@ impl<'c> Runner<'c> {
 
         let fates = self.oracle.fates();
         let stats = &mut self.stats;
-        stats.proxy = self.controller.counts();
+        stats.proxy = self.proxy.counts();
         stats.fixes_generated = expectations.generated.len();
         stats.durable = fates.durable.len();
         stats.delivered = history.len();
@@ -984,38 +964,68 @@ fn expected_fix(fix: &tracker_core::TelemetryFix, north_m: i32, malformed: bool)
 /// The first difference.
 pub fn check_config_matches(
     stored: &DeviceConfig,
-    backend: &serde_json::Value,
+    backend: &RemoteConfig,
 ) -> Result<(), Violation> {
-    let int = |name: &str| backend.get(name).and_then(serde_json::Value::as_u64);
-    let mode = stored.tracking_mode.as_str();
     let fields = [
-        ("config_version", u64::from(stored.config_version)),
-        ("normal_interval_s", u64::from(stored.normal_interval_s)),
-        ("live_interval_s", u64::from(stored.live_interval_s)),
-        ("eco_interval_s", u64::from(stored.eco_interval_s)),
+        (
+            "config_version",
+            stored.config_version,
+            backend.config_version,
+        ),
+        (
+            "normal_interval_s",
+            stored.normal_interval_s,
+            backend.normal_interval_s,
+        ),
+        (
+            "live_interval_s",
+            stored.live_interval_s,
+            backend.live_interval_s,
+        ),
+        (
+            "eco_interval_s",
+            stored.eco_interval_s,
+            backend.eco_interval_s,
+        ),
         (
             "stationary_max_interval_s",
-            u64::from(stored.stationary_max_interval_s),
+            stored.stationary_max_interval_s,
+            backend.stationary_max_interval_s,
         ),
-        ("stationary_radius_m", u64::from(stored.stationary_radius_m)),
-        ("gnss_timeout_warm_s", u64::from(stored.gnss_timeout_warm_s)),
-        ("gnss_timeout_cold_s", u64::from(stored.gnss_timeout_cold_s)),
+        (
+            "stationary_radius_m",
+            stored.stationary_radius_m.into(),
+            backend.stationary_radius_m,
+        ),
+        (
+            "gnss_timeout_warm_s",
+            stored.gnss_timeout_warm_s.into(),
+            backend.gnss_timeout_warm_s,
+        ),
+        (
+            "gnss_timeout_cold_s",
+            stored.gnss_timeout_cold_s.into(),
+            backend.gnss_timeout_cold_s,
+        ),
         (
             "max_batches_per_wake",
-            u64::from(stored.max_batches_per_wake),
+            stored.max_batches_per_wake.into(),
+            backend.max_batches_per_wake,
         ),
     ];
-    for (name, value) in fields {
-        ensure(int(name) == Some(value), "config-convergence", || {
-            format!("collar {name} = {value}, backend {backend}")
+    for (name, collar, backend) in fields {
+        ensure(collar == backend, "config-convergence", || {
+            format!("collar {name} = {collar}, backend {backend}")
         })?;
     }
     ensure(
-        backend
-            .get("tracking_mode")
-            .and_then(serde_json::Value::as_str)
-            == Some(mode),
+        stored.tracking_mode == backend.tracking_mode,
         "config-convergence",
-        || format!("collar tracking_mode = {mode}, backend {backend}"),
+        || {
+            format!(
+                "collar tracking_mode = {:?}, backend {:?}",
+                stored.tracking_mode, backend.tracking_mode
+            )
+        },
     )
 }

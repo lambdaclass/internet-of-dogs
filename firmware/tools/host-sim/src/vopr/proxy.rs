@@ -1,62 +1,48 @@
-//! A real, seeded, fault-injecting HTTP/1.1 reverse proxy.
+//! A seeded, fault-injecting proxy between the collar and the backend.
 //!
-//! [`Proxy::start`] listens on `127.0.0.1:0` (a background thread, stopped
-//! and joined on drop) and forwards to the upstream backend with
-//! [`HttpClient`]. The collar's bridged uplink sends its real
-//! `POST /api/v1/telemetry/batch` requests here; every other request is
-//! passed through untouched.
+//! [`FaultProxy`] is the [`Carrier`] of a VOPR run: the simulated collar
+//! hands it every `POST /api/v1/telemetry/batch` body in process, and it
+//! forwards to the real backend over HTTP ([`BackendApi::post_batch`]).
 //!
 //! Each batch request gets one [`ProxyAction`], drawn from
 //! `Rng::derive(seed, PROXY, request_seq)` under the fault regime of the
-//! current wake ([`ProxyController::begin_wake`]). The collar blocks on its
-//! request while the proxy handles it, and the harness only touches the
-//! proxy between requests, so there is no race and no `sleep`: the same
-//! seed yields the same actions in the same order.
+//! current wake ([`FaultProxy::begin_wake`]). Everything runs on the caller's
+//! thread, one request at a time: the same seed yields the same actions in
+//! the same order.
 //!
-//! Collar requests keep their own `Authorization` (the collar's `ptk_`
-//! token). The configuration `PATCH`es the proxy runs itself
-//! ([`ProxyAction::PatchBeforeForward`]) carry the owner session given to
-//! [`Proxy::start`] (`Authorization: Bearer pts_...`), which is never
-//! logged, traced or forwarded on collar requests.
+//! Collar requests keep the collar's own `ptk_` token. The configuration
+//! `PATCH`es the proxy runs itself ([`ProxyAction::PatchBeforeForward`])
+//! carry the owner session of the client given to [`FaultProxy::new`], which
+//! is never logged, traced or sent with collar requests.
 //!
 //! The proxy keeps the commit log the oracle needs: every request that
-//! reached the upstream (inline, or released later from
-//! [`ProxyController::flush_due`]), its points, and the upstream's real
-//! status and counts, in upstream order.
+//! reached the backend (inline, or released later by
+//! [`FaultProxy::flush_due`]), its points, and the backend's real status and
+//! counts, in backend order. A failure of the hop to the backend, or of one
+//! of the proxy's own `PATCH`es, is a harness error that aborts the run.
 
 use std::fmt;
-use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
-use serde_json::Value;
+use serde::Deserialize;
 
 use super::prng::Rng;
-use super::workload::{ConfigPatch, PatchEvent, UplinkFaults, random_patch, stream};
-use crate::backend_api::{SessionToken, parse_rfc3339, redact_tokens};
-use crate::http_client::{HttpClient, HttpError, HttpResponse};
+use super::workload::{ConfigPatch, PatchEvent, PatchTrigger, UplinkFaults, random_patch, stream};
+use crate::backend_api::{BackendApi, BatchAnswer, DeviceToken, HistoryPoint, HttpResponse};
+use crate::collar::{Carried, Carrier, CollarError};
 
-/// The batch upload path.
-pub const BATCH_PATH: &str = "/api/v1/telemetry/batch";
-/// Largest request accepted from the collar.
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// Body of the synthetic gateway timeout.
-const GATEWAY_TIMEOUT_BODY: &[u8] = br#"{"error":"upstream request timeout"}"#;
+const GATEWAY_TIMEOUT_BODY: &str = r#"{"error":"upstream request timeout"}"#;
 
 /// What the proxy does with one batch request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProxyAction {
-    /// Forward verbatim; return the upstream's answer verbatim.
+    /// Forward verbatim; return the backend's answer verbatim.
     Forward,
-    /// Close the connection without contacting the upstream.
+    /// Drop the connection without contacting the backend.
     Drop,
-    /// Forward (the upstream commits), discard its answer, return `504`.
+    /// Forward (the backend commits), discard its answer, return `504`.
     ResponseLost504,
-    /// Answer `code` without contacting the upstream (`429` carries
-    /// `Retry-After: 30`).
+    /// Answer `code` without contacting the backend.
     InjectStatus(u16),
     /// Answer `504` now; forward the request at the start of
     /// `release_wake`.
@@ -145,50 +131,48 @@ pub fn microdegrees(degrees: f64) -> i32 {
     (degrees * 1e6).round() as i32
 }
 
-/// The points of a `POST /api/v1/telemetry/batch` body, `None` if it is
-/// not one.
-#[must_use]
-pub fn parse_batch_points(body: &[u8]) -> Option<Vec<WirePoint>> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    value
-        .get("points")?
-        .as_array()?
+/// The points of a `POST /api/v1/telemetry/batch` body.
+///
+/// # Errors
+///
+/// The body is not one.
+pub fn parse_batch_points(body: &[u8]) -> Result<Vec<WirePoint>, CollarError> {
+    #[derive(Deserialize)]
+    struct Batch {
+        points: Vec<HistoryPoint>,
+    }
+    let batch: Batch = serde_json::from_slice(body)
+        .map_err(|error| CollarError(format!("not a telemetry batch: {error}")))?;
+    Ok(batch
+        .points
         .iter()
-        .map(|point| {
-            Some(WirePoint {
-                recorded_at: point
-                    .get("recorded_at")
-                    .and_then(Value::as_str)
-                    .and_then(parse_rfc3339)?,
-                lat_microdeg: microdegrees(point.get("latitude")?.as_f64()?),
-                lon_microdeg: microdegrees(point.get("longitude")?.as_f64()?),
-                battery_pct: point
-                    .get("battery_pct")
-                    .and_then(Value::as_u64)
-                    .and_then(|pct| u8::try_from(pct).ok()),
-            })
+        .map(|point| WirePoint {
+            recorded_at: point.recorded_at,
+            lat_microdeg: microdegrees(point.latitude),
+            lon_microdeg: microdegrees(point.longitude),
+            battery_pct: point.battery_pct,
         })
-        .collect()
+        .collect())
 }
 
-/// A batch request that reached the upstream.
+/// A batch request that reached the backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
-    /// Position in upstream order (1-based).
+    /// Position in backend order (1-based).
     pub upstream_seq: u64,
     /// The collar request it carries.
     pub origin_seq: u64,
-    /// Wake during which it reached the upstream.
+    /// Wake during which it reached the backend.
     pub wake: usize,
     /// Delivered late, from the held queue.
     pub released: bool,
     /// The points, in body order.
     pub points: Vec<WirePoint>,
-    /// The upstream's status.
+    /// The backend's status.
     pub status: u16,
-    /// `accepted` of the upstream's answer.
+    /// `accepted` of the backend's `201` or `409`.
     pub accepted: Option<u64>,
-    /// `duplicates` of the upstream's answer.
+    /// `duplicates` of the backend's `201` or `409`.
     pub duplicates: Option<u64>,
 }
 
@@ -205,13 +189,13 @@ pub struct ProxyExchange {
     pub points: usize,
     /// What the proxy did.
     pub action: ProxyAction,
-    /// The upstream's status (`None`: not contacted).
+    /// The backend's status (`None`: not contacted).
     pub backend_status: Option<u16>,
     /// The status the collar got (`None`: connection dropped).
     pub collar_status: Option<u16>,
 }
 
-/// A held request delivered to the upstream.
+/// A held request delivered to the backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Release {
     /// Wake at whose start it was delivered.
@@ -224,8 +208,8 @@ pub struct Release {
     pub release_wake: usize,
     /// Points in the body.
     pub points: usize,
-    /// The upstream's status (`None`: transport failure).
-    pub backend_status: Option<u16>,
+    /// The backend's status.
+    pub backend_status: u16,
 }
 
 /// The fault regime of one wake.
@@ -287,31 +271,165 @@ struct Held {
     origin_seq: u64,
     release_wake: usize,
     kind: HeldKind,
-    authorization: Option<String>,
+    token: DeviceToken,
     body: Vec<u8>,
-    points: usize,
+    points: Vec<WirePoint>,
 }
 
-struct ProxyState {
+/// The proxy (see the module docs).
+pub struct FaultProxy {
     seed: u64,
-    upstream: HttpClient,
-    /// Presented on the proxy's own `PATCH .../config` calls.
-    owner_session: Option<SessionToken>,
+    /// The backend, as the device's owner.
+    backend: BackendApi,
+    device_id: String,
     relay_horizon: u32,
-    device_id: Option<String>,
     regime: WakeRegime,
     seq: u64,
     batch_in_wake: u32,
     upstream_seq: u64,
-    exchanges: Vec<ProxyExchange>,
     held: Vec<Held>,
     commits: Vec<Commit>,
     patches: Vec<PatchEvent>,
-    errors: Vec<String>,
     counts: ActionCounts,
 }
 
-impl ProxyState {
+impl FaultProxy {
+    /// A proxy to `backend` for the collar of `device_id`. Batches holding a
+    /// point recorded after `relay_horizon` are never relayed (a relay
+    /// validates what it acknowledges). [`ProxyAction::PatchBeforeForward`]
+    /// patches the device as `backend`'s owner (without an owner session the
+    /// backend answers `401` and the patch is a harness error).
+    #[must_use]
+    pub fn new(backend: BackendApi, device_id: String, seed: u64, relay_horizon: u32) -> Self {
+        Self {
+            seed,
+            backend,
+            device_id,
+            relay_horizon,
+            regime: WakeRegime {
+                wake: 0,
+                storm: None,
+                faults: UplinkFaults::NONE,
+            },
+            seq: 0,
+            batch_in_wake: 0,
+            upstream_seq: 0,
+            held: Vec::new(),
+            commits: Vec::new(),
+            patches: Vec::new(),
+            counts: ActionCounts::default(),
+        }
+    }
+
+    /// Enters a wake: its fault regime applies to the following requests.
+    pub const fn begin_wake(&mut self, regime: WakeRegime) {
+        self.regime = regime;
+        self.batch_in_wake = 0;
+    }
+
+    /// Backend commits since the last call, in backend order.
+    #[must_use]
+    pub fn take_commits(&mut self) -> Vec<Commit> {
+        std::mem::take(&mut self.commits)
+    }
+
+    /// Configuration patches the proxy ran since the last call.
+    #[must_use]
+    pub fn take_patches(&mut self) -> Vec<PatchEvent> {
+        std::mem::take(&mut self.patches)
+    }
+
+    /// Requests still held for later delivery.
+    #[must_use]
+    pub const fn held_len(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Action counters so far.
+    #[must_use]
+    pub const fn counts(&self) -> ActionCounts {
+        self.counts
+    }
+
+    /// Delivers every held request due at `wake` (`release_wake <= wake`),
+    /// in the order they were held.
+    ///
+    /// # Errors
+    ///
+    /// The backend did not answer.
+    pub fn flush_due(&mut self, wake: usize) -> Result<Vec<Release>, CollarError> {
+        self.release(wake, |held| held.release_wake <= wake)
+    }
+
+    /// Delivers every held request, due or not.
+    ///
+    /// # Errors
+    ///
+    /// The backend did not answer.
+    pub fn flush_all(&mut self, wake: usize) -> Result<Vec<Release>, CollarError> {
+        self.release(wake, |_| true)
+    }
+
+    fn release(
+        &mut self,
+        wake: usize,
+        due: impl Fn(&Held) -> bool,
+    ) -> Result<Vec<Release>, CollarError> {
+        let (due, keep): (Vec<Held>, Vec<Held>) =
+            std::mem::take(&mut self.held).into_iter().partition(due);
+        self.held = keep;
+        let mut releases = Vec::with_capacity(due.len());
+        for held in due {
+            let points = held.points.len();
+            let response =
+                self.forward(held.origin_seq, true, &held.token, &held.body, held.points)?;
+            self.counts.released += 1;
+            releases.push(Release {
+                wake,
+                origin_seq: held.origin_seq,
+                kind: held.kind,
+                release_wake: held.release_wake,
+                points,
+                backend_status: response.status,
+            });
+        }
+        Ok(releases)
+    }
+
+    /// One real HTTP round trip to the backend, recorded in the commit log.
+    fn forward(
+        &mut self,
+        origin_seq: u64,
+        released: bool,
+        token: &DeviceToken,
+        body: &[u8],
+        points: Vec<WirePoint>,
+    ) -> Result<HttpResponse, CollarError> {
+        let failed = |error: &dyn fmt::Display| {
+            CollarError(format!("proxy: collar request {origin_seq}: {error}"))
+        };
+        let response = self
+            .backend
+            .post_batch(token, body)
+            .map_err(|error| failed(&error))?;
+        let answer = match response.status {
+            201 | 409 => Some(BatchAnswer::parse(&response).map_err(|error| failed(&error))?),
+            _ => None,
+        };
+        self.upstream_seq += 1;
+        self.commits.push(Commit {
+            upstream_seq: self.upstream_seq,
+            origin_seq,
+            wake: self.regime.wake,
+            released,
+            points,
+            status: response.status,
+            accepted: answer.as_ref().map(|answer| answer.accepted),
+            duplicates: answer.as_ref().map(|answer| answer.duplicates),
+        });
+        Ok(response)
+    }
+
     fn decide(&self, seq: u64, relayable: bool) -> ProxyAction {
         if let Some(status) = self.regime.storm {
             return ProxyAction::InjectStatus(status);
@@ -341,7 +459,7 @@ impl ProxyState {
         let later = |rng: &mut Rng| wake + rng.gen_range_usize(1..=4);
         match picked {
             Some(0) => {
-                ProxyAction::InjectStatus(rng.choose(&[500, 502, 503, 429]).copied().unwrap_or(503))
+                ProxyAction::InjectStatus(*rng.choose(&[500, 502, 503, 429]).expect("not empty"))
             }
             Some(1) => ProxyAction::Drop,
             Some(2) => ProxyAction::ResponseLost504,
@@ -380,653 +498,199 @@ impl ProxyState {
             }
         }
     }
+}
 
-    fn record_commit(
+impl Carrier for FaultProxy {
+    type Record = ProxyExchange;
+
+    fn base_url(&self) -> &str {
+        self.backend.base_url()
+    }
+
+    fn carry(
         &mut self,
-        origin_seq: u64,
-        released: bool,
-        points: Vec<WirePoint>,
-        response: &HttpResponse,
-    ) {
-        self.upstream_seq += 1;
-        let (accepted, duplicates) = answer_counts(&response.body);
-        self.commits.push(Commit {
-            upstream_seq: self.upstream_seq,
-            origin_seq,
-            wake: self.regime.wake,
-            released,
-            points,
-            status: response.status,
-            accepted,
-            duplicates,
-        });
-    }
-}
+        token: &DeviceToken,
+        body: &[u8],
+    ) -> Result<Carried<ProxyExchange>, CollarError> {
+        self.seq += 1;
+        self.batch_in_wake += 1;
+        let (seq, wake, batch_in_wake) = (self.seq, self.regime.wake, self.batch_in_wake);
+        let points = parse_batch_points(body)?;
+        let relayable = points
+            .iter()
+            .all(|point| point.recorded_at <= self.relay_horizon);
+        let action = self.decide(seq, relayable);
+        self.count(&action, batch_in_wake);
 
-fn answer_counts(body: &[u8]) -> (Option<u64>, Option<u64>) {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return (None, None);
-    };
-    (
-        value.get("accepted").and_then(Value::as_u64),
-        value.get("duplicates").and_then(Value::as_u64),
-    )
-}
-
-fn lock(state: &Mutex<ProxyState>) -> MutexGuard<'_, ProxyState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Shared handle on the proxy's state, used by the harness between
-/// requests.
-#[derive(Clone)]
-pub struct ProxyController {
-    state: Arc<Mutex<ProxyState>>,
-}
-
-impl fmt::Debug for ProxyController {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ProxyController")
-    }
-}
-
-impl ProxyController {
-    /// The device whose configuration [`ProxyAction::PatchBeforeForward`]
-    /// patches.
-    pub fn set_device(&self, device_id: &str) {
-        lock(&self.state).device_id = Some(device_id.to_owned());
-    }
-
-    /// Enters a wake: its fault regime applies to the following requests.
-    pub fn begin_wake(&self, regime: WakeRegime) {
-        let mut state = lock(&self.state);
-        state.regime = regime;
-        state.batch_in_wake = 0;
-    }
-
-    /// Exchanges handled since the last call.
-    #[must_use]
-    pub fn take_exchanges(&self) -> Vec<ProxyExchange> {
-        std::mem::take(&mut lock(&self.state).exchanges)
-    }
-
-    /// Upstream commits since the last call, in upstream order.
-    #[must_use]
-    pub fn take_commits(&self) -> Vec<Commit> {
-        std::mem::take(&mut lock(&self.state).commits)
-    }
-
-    /// Configuration patches the proxy ran since the last call.
-    #[must_use]
-    pub fn take_patches(&self) -> Vec<PatchEvent> {
-        std::mem::take(&mut lock(&self.state).patches)
-    }
-
-    /// Harness failures (upstream unreachable, a patch rejected) since the
-    /// last call. Any is fatal for the run.
-    #[must_use]
-    pub fn take_errors(&self) -> Vec<String> {
-        std::mem::take(&mut lock(&self.state).errors)
-    }
-
-    /// Requests still held for later delivery.
-    #[must_use]
-    pub fn held_len(&self) -> usize {
-        lock(&self.state).held.len()
-    }
-
-    /// Action counters so far.
-    #[must_use]
-    pub fn counts(&self) -> ActionCounts {
-        lock(&self.state).counts
-    }
-
-    /// Delivers every held request due at `wake` (`release_wake <= wake`),
-    /// in the order they were held.
-    pub fn flush_due(&self, wake: usize) -> Vec<Release> {
-        self.release(wake, false)
-    }
-
-    /// Delivers every held request, due or not.
-    pub fn flush_all(&self, wake: usize) -> Vec<Release> {
-        self.release(wake, true)
-    }
-
-    fn release(&self, wake: usize, all: bool) -> Vec<Release> {
-        let (due, upstream) = {
-            let mut state = lock(&self.state);
-            let (due, keep): (Vec<Held>, Vec<Held>) = std::mem::take(&mut state.held)
-                .into_iter()
-                .partition(|held| all || held.release_wake <= wake);
-            state.held = keep;
-            (due, state.upstream.clone())
-        };
-        let mut releases = Vec::with_capacity(due.len());
-        for held in due {
-            let points = parse_batch_points(&held.body).unwrap_or_default();
-            let result = forward_batch(&upstream, held.authorization.as_deref(), &held.body);
-            let mut state = lock(&self.state);
-            state.counts.released += 1;
-            let backend_status = match result {
-                Ok(response) => {
-                    state.record_commit(held.origin_seq, true, points, &response);
-                    Some(response.status)
-                }
-                Err(error) => {
-                    state
-                        .errors
-                        .push(format!("releasing request {}: {error}", held.origin_seq));
-                    None
-                }
-            };
-            releases.push(Release {
+        if let ProxyAction::PatchBeforeForward { patch } = &action {
+            let config = self
+                .backend
+                .patch_config(&self.device_id, patch)
+                .map_err(|error| CollarError(format!("proxy: patch {patch}: {error}")))?;
+            self.patches.push(PatchEvent {
                 wake,
-                origin_seq: held.origin_seq,
-                kind: held.kind,
-                release_wake: held.release_wake,
-                points: held.points,
-                backend_status,
+                trigger: PatchTrigger::BeforeForward {
+                    seq,
+                    batch: batch_in_wake,
+                },
+                version: config.config_version,
+                patch: patch.clone(),
             });
         }
-        releases
-    }
-}
-
-/// The running proxy. Stops (and joins its thread) when dropped.
-#[derive(Debug)]
-pub struct Proxy {
-    addr: SocketAddr,
-    stop: Arc<AtomicBool>,
-    controller: ProxyController,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Proxy {
-    /// Binds `127.0.0.1:0` and proxies to `upstream_url`. Batches holding a
-    /// point recorded after `relay_horizon` are never relayed (a relay
-    /// validates what it acknowledges). [`ProxyAction::PatchBeforeForward`]
-    /// patches as the owner of `owner_session` (without one, the backend
-    /// answers `401` and the patch is a harness error).
-    ///
-    /// # Errors
-    ///
-    /// The URL is invalid, or the socket could not be bound.
-    pub fn start(
-        upstream_url: &str,
-        owner_session: Option<SessionToken>,
-        seed: u64,
-        relay_horizon: u32,
-    ) -> io::Result<Self> {
-        let upstream = HttpClient::new(upstream_url)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(ProxyState {
-            seed,
-            upstream,
-            owner_session,
-            relay_horizon,
-            device_id: None,
-            regime: WakeRegime {
-                wake: 0,
-                storm: None,
-                faults: UplinkFaults::NONE,
-            },
-            seq: 0,
-            batch_in_wake: 0,
-            upstream_seq: 0,
-            exchanges: Vec::new(),
-            held: Vec::new(),
-            commits: Vec::new(),
-            patches: Vec::new(),
-            errors: Vec::new(),
-            counts: ActionCounts::default(),
-        }));
-        let thread = {
-            let stop = Arc::clone(&stop);
-            let state = Arc::clone(&state);
-            thread::Builder::new()
-                .name("vopr-proxy".to_owned())
-                .spawn(move || serve(&listener, &stop, &state))?
-        };
-        Ok(Self {
-            addr,
-            stop,
-            controller: ProxyController { state },
-            thread: Some(thread),
-        })
-    }
-
-    /// `http://127.0.0.1:<port>`.
-    #[must_use]
-    pub fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    /// The control handle.
-    #[must_use]
-    pub fn controller(&self) -> ProxyController {
-        self.controller.clone()
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // Unblock `accept`.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn serve(listener: &TcpListener, stop: &AtomicBool, state: &Mutex<ProxyState>) {
-    for stream in listener.incoming() {
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        if let Ok(stream) = stream {
-            handle_connection(stream, state);
-        }
-    }
-}
-
-struct Request {
-    method: String,
-    target: String,
-    authorization: Option<String>,
-    body: Vec<u8>,
-}
-
-fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
-    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
-    let mut buf = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    let head_end = loop {
-        if let Some(end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-            break end;
-        }
-        if buf.len() > MAX_REQUEST_BYTES {
-            return Err(invalid("head too large"));
-        }
-        let read = stream.read(&mut chunk)?;
-        if read == 0 {
-            return Err(invalid("closed in the head"));
-        }
-        buf.extend_from_slice(chunk.get(..read).unwrap_or_default());
-    };
-    let head = String::from_utf8(buf.get(..head_end).unwrap_or_default().to_vec())
-        .map_err(|_| invalid("non-UTF-8 head"))?;
-    let mut lines = head.split("\r\n");
-    let mut request_line = lines.next().unwrap_or_default().split(' ');
-    let method = request_line.next().unwrap_or_default().to_owned();
-    let target = request_line.next().unwrap_or_default().to_owned();
-    let mut length = 0;
-    let mut authorization = None;
-    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
-        let (name, value) = (name.trim(), value.trim());
-        if name.eq_ignore_ascii_case("content-length") {
-            length = value
-                .parse::<usize>()
-                .map_err(|_| invalid("bad content-length"))?;
-        } else if name.eq_ignore_ascii_case("authorization") {
-            authorization = Some(value.to_owned());
-        }
-    }
-    if length > MAX_REQUEST_BYTES {
-        return Err(invalid("body too large"));
-    }
-    let mut body = buf.get(head_end + 4..).unwrap_or_default().to_vec();
-    while body.len() < length {
-        let read = stream.read(&mut chunk)?;
-        if read == 0 {
-            return Err(invalid("closed in the body"));
-        }
-        body.extend_from_slice(chunk.get(..read).unwrap_or_default());
-    }
-    body.truncate(length);
-    Ok(Request {
-        method,
-        target,
-        authorization,
-        body,
-    })
-}
-
-fn reason(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        201 => "Created",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        409 => "Conflict",
-        429 => "Too Many Requests",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "Status",
-    }
-}
-
-fn write_response(stream: &mut TcpStream, status: u16, body: &[u8]) -> io::Result<()> {
-    let mut head = format!(
-        "HTTP/1.1 {status} {}\r\ncontent-type: application/json; charset=utf-8\r\n\
-         content-length: {}\r\nconnection: close\r\n",
-        reason(status),
-        body.len()
-    );
-    if status == 429 {
-        head.push_str("retry-after: 30\r\n");
-    }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
-}
-
-fn forward_batch(
-    upstream: &HttpClient,
-    authorization: Option<&str>,
-    body: &[u8],
-) -> Result<HttpResponse, HttpError> {
-    let headers: Vec<(&str, &str)> = authorization
-        .map(|value| vec![("Authorization", value)])
-        .unwrap_or_default();
-    upstream.request("POST", BATCH_PATH, &headers, Some(body))
-}
-
-fn handle_connection(mut stream: TcpStream, state: &Mutex<ProxyState>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let request = match read_request(&mut stream) {
-        Ok(request) => request,
-        Err(_) => {
-            let _ = write_response(&mut stream, 400, br#"{"error":"Bad request"}"#);
-            return;
-        }
-    };
-    if request.method == "POST" && request.target == BATCH_PATH {
-        handle_batch(stream, &request, state);
-    } else {
-        passthrough(stream, &request, state);
-    }
-}
-
-fn passthrough(mut stream: TcpStream, request: &Request, state: &Mutex<ProxyState>) {
-    let upstream = lock(state).upstream.clone();
-    let headers: Vec<(&str, &str)> = request
-        .authorization
-        .as_deref()
-        .map(|value| vec![("Authorization", value)])
-        .unwrap_or_default();
-    let body = (!request.body.is_empty()).then_some(request.body.as_slice());
-    match upstream.request(&request.method, &request.target, &headers, body) {
-        Ok(response) => {
-            let _ = write_response(&mut stream, response.status, &response.body);
-        }
-        Err(error) => {
-            lock(state)
-                .errors
-                .push(format!("{} {}: {error}", request.method, request.target));
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-    }
-}
-
-fn handle_batch(mut stream: TcpStream, request: &Request, state: &Mutex<ProxyState>) {
-    let points = parse_batch_points(&request.body).unwrap_or_default();
-    let (seq, wake, batch_in_wake, action, upstream, device_id, owner_session) = {
-        let mut state = lock(state);
-        state.seq += 1;
-        state.batch_in_wake += 1;
-        let seq = state.seq;
-        let batch_in_wake = state.batch_in_wake;
-        let horizon = state.relay_horizon;
-        let relayable = points.iter().all(|point| point.recorded_at <= horizon);
-        let action = state.decide(seq, relayable);
-        state.count(&action, batch_in_wake);
-        (
-            seq,
-            state.regime.wake,
-            batch_in_wake,
-            action,
-            state.upstream.clone(),
-            state.device_id.clone(),
-            state.owner_session.clone(),
-        )
-    };
-    let authorization = request.authorization.as_deref();
-    let body = request.body.as_slice();
-
-    // The upstream round trip(s), outside the lock.
-    let mut backend: Option<HttpResponse> = None;
-    let mut failure: Option<String> = None;
-    let mut patch_event = None;
-    let forwards = !matches!(
-        action,
-        ProxyAction::Drop
+        let backend = match action {
+            ProxyAction::Forward
+            | ProxyAction::ResponseLost504
+            | ProxyAction::ForwardAndDuplicateLate { .. }
+            | ProxyAction::PatchBeforeForward { .. } => {
+                Some(self.forward(seq, false, token, body, points.clone())?)
+            }
+            ProxyAction::Drop
             | ProxyAction::InjectStatus(_)
             | ProxyAction::HoldForReorder { .. }
-            | ProxyAction::StoreAndForward { .. }
-    );
-    if let ProxyAction::PatchBeforeForward { patch } = &action {
-        match run_patch(
-            &upstream,
-            owner_session.as_ref(),
-            device_id.as_deref(),
-            patch,
-        ) {
-            Ok(version) => {
-                patch_event = Some(PatchEvent {
-                    wake,
-                    trigger: format!("before-forward:seq={seq}:batch={batch_in_wake}"),
-                    version,
-                    patch: patch.clone(),
-                });
-            }
-            Err(error) => failure = Some(error),
-        }
-    }
-    if forwards && failure.is_none() {
-        match forward_batch(&upstream, authorization, body) {
-            Ok(response) => backend = Some(response),
-            Err(error) => failure = Some(format!("POST {BATCH_PATH} (seq {seq}): {error}")),
-        }
-    }
-
-    // What the collar sees.
-    let reply: Option<(u16, Vec<u8>)> = if failure.is_some() {
-        None
-    } else {
-        match &action {
-            ProxyAction::Drop => None,
-            ProxyAction::InjectStatus(code) => Some((
-                *code,
-                format!(r#"{{"error":"injected {code}"}}"#).into_bytes(),
-            )),
-            ProxyAction::ResponseLost504 | ProxyAction::HoldForReorder { .. } => {
-                Some((504, GATEWAY_TIMEOUT_BODY.to_vec()))
-            }
-            ProxyAction::StoreAndForward { .. } => Some((
-                201,
-                format!(
-                    r#"{{"accepted":{},"duplicates":0,"relayed":true}}"#,
-                    points.len()
-                )
-                .into_bytes(),
-            )),
-            ProxyAction::Forward
-            | ProxyAction::ForwardAndDuplicateLate { .. }
-            | ProxyAction::PatchBeforeForward { .. } => backend
-                .as_ref()
-                .map(|response| (response.status, response.body.clone())),
-        }
-    };
-
-    {
-        let mut state = lock(state);
-        if let Some(error) = failure {
-            state.errors.push(error);
-        }
-        if let Some(event) = patch_event {
-            state.patches.push(event);
-        }
-        if let Some(response) = &backend {
-            state.record_commit(seq, false, points.clone(), response);
-        }
-        let held_kind = match &action {
-            ProxyAction::HoldForReorder { release_wake } => Some((HeldKind::Hold, *release_wake)),
-            ProxyAction::StoreAndForward { release_wake } => Some((HeldKind::Relay, *release_wake)),
-            ProxyAction::ForwardAndDuplicateLate { release_wake } if backend.is_some() => {
-                Some((HeldKind::DuplicateLate, *release_wake))
+            | ProxyAction::StoreAndForward { .. } => None,
+        };
+        let backend_status = backend.as_ref().map(|response| response.status);
+        let held = match action {
+            ProxyAction::HoldForReorder { release_wake } => Some((HeldKind::Hold, release_wake)),
+            ProxyAction::StoreAndForward { release_wake } => Some((HeldKind::Relay, release_wake)),
+            ProxyAction::ForwardAndDuplicateLate { release_wake } => {
+                Some((HeldKind::DuplicateLate, release_wake))
             }
             _ => None,
         };
-        if let Some((kind, release_wake)) = held_kind {
-            state.held.push(Held {
+        let count = points.len();
+        if let Some((kind, release_wake)) = held {
+            self.held.push(Held {
                 origin_seq: seq,
                 release_wake,
                 kind,
-                authorization: request.authorization.clone(),
-                body: request.body.clone(),
-                points: points.len(),
+                token: token.clone(),
+                body: body.to_vec(),
+                points,
             });
         }
-        // Recorded before the collar sees anything, so the harness always
-        // finds it once its request returns.
-        state.exchanges.push(ProxyExchange {
-            seq,
-            wake,
-            batch_in_wake,
-            points: points.len(),
-            action,
-            backend_status: backend.as_ref().map(|response| response.status),
-            collar_status: reply.as_ref().map(|(status, _)| *status),
-        });
-    }
 
-    match reply {
-        Some((status, body)) => {
-            let _ = write_response(&mut stream, status, &body);
-        }
-        None => {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
+        // What the collar sees.
+        let synthetic = |status, body: String| {
+            Some(HttpResponse {
+                status,
+                body: body.into_bytes(),
+            })
+        };
+        let answer = match action {
+            ProxyAction::Drop => None,
+            ProxyAction::InjectStatus(code) => {
+                synthetic(code, format!(r#"{{"error":"injected {code}"}}"#))
+            }
+            ProxyAction::ResponseLost504 | ProxyAction::HoldForReorder { .. } => {
+                synthetic(504, GATEWAY_TIMEOUT_BODY.to_owned())
+            }
+            ProxyAction::StoreAndForward { .. } => synthetic(
+                201,
+                format!(r#"{{"accepted":{count},"duplicates":0,"relayed":true}}"#),
+            ),
+            ProxyAction::Forward
+            | ProxyAction::ForwardAndDuplicateLate { .. }
+            | ProxyAction::PatchBeforeForward { .. } => backend,
+        };
+        Ok(Carried {
+            record: ProxyExchange {
+                seq,
+                wake,
+                batch_in_wake,
+                points: count,
+                action,
+                backend_status,
+                collar_status: answer.as_ref().map(|response| response.status),
+            },
+            answer,
+        })
     }
-}
-
-fn run_patch(
-    upstream: &HttpClient,
-    owner_session: Option<&SessionToken>,
-    device_id: Option<&str>,
-    patch: &ConfigPatch,
-) -> Result<u32, String> {
-    let device_id = device_id.ok_or("PATCH before forward: no device set")?;
-    let path = format!("/api/v1/devices/{device_id}/config");
-    let body = patch.to_json().to_string();
-    let authorization = owner_session.map(|token| format!("Bearer {}", token.expose()));
-    let headers: Vec<(&str, &str)> = authorization
-        .as_deref()
-        .map(|value| vec![("Authorization", value)])
-        .unwrap_or_default();
-    let response = upstream
-        .request("PATCH", &path, &headers, Some(body.as_bytes()))
-        .map_err(|error| format!("PATCH /api/v1/devices/:id/config: {error}"))?;
-    if response.status != 200 {
-        return Err(format!(
-            "PATCH /api/v1/devices/:id/config {patch}: HTTP {} {}",
-            response.status,
-            redact_tokens(&response.text())
-        ));
-    }
-    serde_json::from_slice::<Value>(&response.body)
-        .ok()
-        .and_then(|value| value.get("config_version").and_then(Value::as_u64))
-        .and_then(|version| u32::try_from(version).ok())
-        .ok_or_else(|| "PATCH answer without config_version".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend_api::BackendApi;
     use crate::mock_backend::MockBackend;
 
-    /// One collar batch through a proxy whose every request is
-    /// [`ProxyAction::PatchBeforeForward`]: the controller, the status the
-    /// collar saw (`0`: none) and the device's `config_version` afterwards.
-    fn patch_before_forward(owner_session: bool) -> (ProxyController, u16, String) {
-        let mock = MockBackend::start().unwrap();
-        let owner = BackendApi::new(&mock.base_url())
-            .unwrap()
-            .create_ephemeral_owner("proxy-test")
-            .unwrap();
+    const BATCH_AT: &str = "2026-04-01T00:00:00Z";
+
+    /// The fault regime of `wake`.
+    fn regime(wake: usize, storm: Option<u16>, faults: UplinkFaults) -> WakeRegime {
+        WakeRegime {
+            wake,
+            storm,
+            faults,
+        }
+    }
+
+    /// A proxy in front of `mock` for a new device, its collar token and a
+    /// one-point batch body. The proxy acts as the device's owner only with
+    /// `owner_session`.
+    fn proxy(mock: &MockBackend, owner_session: bool) -> (FaultProxy, DeviceToken, Vec<u8>) {
+        let anonymous = BackendApi::new(&mock.base_url()).unwrap();
+        let owner = anonymous.create_ephemeral_owner("proxy-test").unwrap();
         let device = owner.create_device("Rex", "hw-proxy").unwrap();
-        let session = owner_session.then(|| owner.session_token().unwrap().clone());
-        let proxy = Proxy::start(&mock.base_url(), session, 7, u32::MAX).unwrap();
-        let controller = proxy.controller();
-        controller.set_device(&device.id);
-        controller.begin_wake(WakeRegime {
-            wake: 1,
-            storm: None,
-            faults: UplinkFaults {
-                patch_pct: 100,
-                ..UplinkFaults::NONE
-            },
-        });
         let body = format!(
-            r#"{{"device_id":"{}","points":[{{"recorded_at":"2026-04-01T00:00:00Z","latitude":1.0,"longitude":2.0}}]}}"#,
+            r#"{{"device_id":"{}","points":[{{"recorded_at":"{BATCH_AT}","latitude":1.0,"longitude":2.0}}]}}"#,
             device.id
         );
-        let collar = format!("Bearer {}", device.token.expose());
-        let status = HttpClient::new(&proxy.base_url())
-            .unwrap()
-            .request(
-                "POST",
-                BATCH_PATH,
-                &[("Authorization", &collar)],
-                Some(body.as_bytes()),
-            )
-            .map_or(0, |response| response.status);
-        let version = owner.get_config(&device.id).unwrap()["config_version"].to_string();
-        // Keep the mock alive until the checks above ran.
-        drop(proxy);
-        drop(mock);
-        (controller, status, version)
+        let backend = if owner_session { owner } else { anonymous };
+        (
+            FaultProxy::new(backend, device.id, 7, u32::MAX),
+            device.token,
+            body.into_bytes(),
+        )
     }
+
+    const PATCH_ALWAYS: UplinkFaults = UplinkFaults {
+        patch_pct: 100,
+        ..UplinkFaults::NONE
+    };
 
     #[test]
     fn patch_before_forward_acts_as_the_owner() {
-        let (controller, status, version) = patch_before_forward(true);
-        assert!(controller.take_errors().is_empty());
-        let patches = controller.take_patches();
+        let mock = MockBackend::start().unwrap();
+        let (mut proxy, token, body) = proxy(&mock, true);
+        proxy.begin_wake(regime(1, None, PATCH_ALWAYS));
+        let carried = proxy.carry(&token, &body).unwrap();
+        let patches = proxy.take_patches();
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].version, 2);
-        assert_eq!(version, "2");
+        assert_eq!(
+            patches[0].trigger,
+            PatchTrigger::BeforeForward { seq: 1, batch: 1 }
+        );
         // The batch was forwarded with the collar token after the patch.
-        assert_eq!(status, 201);
-        let commits = controller.take_commits();
+        let answer = carried.answer.unwrap();
+        assert_eq!(answer.status, 201);
+        assert_eq!(
+            BatchAnswer::parse(&answer).unwrap().config.config_version,
+            2
+        );
+        let commits = proxy.take_commits();
         assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0].status, 201);
-        assert_eq!(controller.counts().patch_before, 1);
+        assert_eq!((commits[0].status, commits[0].accepted), (201, Some(1)));
+        assert_eq!(proxy.counts().patch_before, 1);
     }
 
     #[test]
     fn patch_before_forward_without_a_session_is_a_harness_error() {
-        let (controller, status, version) = patch_before_forward(false);
-        let errors = controller.take_errors();
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("HTTP 401"), "{errors:?}");
-        assert!(!errors[0].contains("pts_"), "{errors:?}");
-        assert!(controller.take_patches().is_empty());
-        assert_eq!(version, "1");
-        // The collar saw a transport failure, and nothing was committed.
-        assert_eq!(status, 0);
-        assert!(controller.take_commits().is_empty());
+        let mock = MockBackend::start().unwrap();
+        let (mut proxy, token, body) = proxy(&mock, false);
+        proxy.begin_wake(regime(1, None, PATCH_ALWAYS));
+        let error = proxy.carry(&token, &body).unwrap_err().to_string();
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(!error.contains("pts_"), "{error}");
+        // Nothing was patched or committed.
+        assert!(proxy.take_patches().is_empty());
+        assert!(proxy.take_commits().is_empty());
+        assert!(
+            !mock
+                .requests()
+                .iter()
+                .any(|request| request.path == "/api/v1/telemetry/batch")
+        );
     }
 
     #[test]
@@ -1038,62 +702,68 @@ mod tests {
         assert_eq!(points[0].lat_microdeg, -34_603_700);
         assert_eq!(points[0].battery_pct, Some(82));
         assert_eq!(points[1].battery_pct, None);
-        assert!(parse_batch_points(b"{}").is_none());
+        // A body the proxy cannot read is an error, not an empty batch.
+        for bad in [
+            "{}",
+            r#"{"points":[{"recorded_at":"yesterday","latitude":1.0,"longitude":2.0}]}"#,
+            r#"{"points":[{"recorded_at":"2026-04-01T00:00:02Z","latitude":1.0,"longitude":2.0,"battery_pct":300}]}"#,
+        ] {
+            assert!(parse_batch_points(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]
-    fn proxy_forwards_drops_and_injects() {
+    fn proxy_forwards_drops_injects_and_replays() {
         let mock = MockBackend::start().unwrap();
-        let proxy = Proxy::start(&mock.base_url(), None, 1, u32::MAX).unwrap();
-        let client = HttpClient::new(&proxy.base_url()).unwrap();
-        // Passthrough.
-        let health = client.request("GET", "/health", &[], None).unwrap();
-        assert_eq!(health.status, 200);
-        // A storm answers without the upstream.
-        let controller = proxy.controller();
-        controller.begin_wake(WakeRegime {
-            wake: 1,
-            storm: Some(503),
-            faults: UplinkFaults::NONE,
-        });
-        let body = br#"{"device_id":"00000000-0000-4000-8000-000000000000","points":[]}"#;
-        let response = client
-            .request("POST", BATCH_PATH, &[], Some(&body[..]))
-            .unwrap();
-        assert_eq!(response.status, 503);
-        let exchanges = controller.take_exchanges();
-        assert_eq!(exchanges.len(), 1);
-        assert_eq!(exchanges[0].action, ProxyAction::InjectStatus(503));
-        assert_eq!(exchanges[0].backend_status, None);
-        // A clean wake forwards (the mock answers 400 for an empty batch).
-        controller.begin_wake(WakeRegime {
-            wake: 2,
-            storm: None,
-            faults: UplinkFaults::NONE,
-        });
-        let response = client
-            .request("POST", BATCH_PATH, &[], Some(&body[..]))
-            .unwrap();
-        assert_eq!(response.status, 400);
-        assert_eq!(controller.take_commits().len(), 1);
-        // Dropping always: the client sees a transport error.
-        controller.begin_wake(WakeRegime {
-            wake: 3,
-            storm: None,
-            faults: UplinkFaults {
-                drop_pct: 100,
-                ..UplinkFaults::NONE
-            },
-        });
-        assert!(
-            client
-                .request("POST", BATCH_PATH, &[], Some(&body[..]))
-                .is_err()
-        );
+        let (mut proxy, token, body) = proxy(&mock, true);
+        let batches = || {
+            mock.requests()
+                .iter()
+                .filter(|request| request.path == "/api/v1/telemetry/batch")
+                .count()
+        };
+        let status = |carried: &Carried<ProxyExchange>| {
+            let status = carried.answer.as_ref().map(|answer| answer.status);
+            assert_eq!(status, carried.record.collar_status);
+            status
+        };
+        // A storm answers without the backend.
+        proxy.begin_wake(regime(1, Some(503), UplinkFaults::NONE));
+        let carried = proxy.carry(&token, &body).unwrap();
+        assert_eq!(status(&carried), Some(503));
+        assert_eq!(carried.record.action, ProxyAction::InjectStatus(503));
+        assert_eq!(carried.record.backend_status, None);
+        // So does a dropped connection, which has no answer at all.
+        let drop_always = UplinkFaults {
+            drop_pct: 100,
+            ..UplinkFaults::NONE
+        };
+        proxy.begin_wake(regime(2, None, drop_always));
+        assert_eq!(status(&proxy.carry(&token, &body).unwrap()), None);
+        assert!(proxy.take_commits().is_empty());
+        assert_eq!(batches(), 0);
+        // A held request answers 504 and reaches the backend when released.
+        let hold_always = UplinkFaults {
+            hold_pct: 100,
+            ..UplinkFaults::NONE
+        };
+        proxy.begin_wake(regime(3, None, hold_always));
+        assert_eq!(status(&proxy.carry(&token, &body).unwrap()), Some(504));
+        assert_eq!((proxy.held_len(), batches()), (1, 0));
+        assert!(proxy.flush_due(3).unwrap().is_empty());
+        let releases = proxy.flush_all(4).unwrap();
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].backend_status, 201);
+        assert_eq!((proxy.held_len(), batches()), (0, 1));
+        // A clean wake forwards: the backend already has the point.
+        proxy.begin_wake(regime(5, None, UplinkFaults::NONE));
+        assert_eq!(status(&proxy.carry(&token, &body).unwrap()), Some(409));
+        let commits = proxy.take_commits();
+        assert_eq!(commits.len(), 2);
+        assert!(commits[0].released && !commits[1].released);
         assert_eq!(
-            controller.take_exchanges().last().unwrap().collar_status,
-            None
+            (commits[1].accepted, commits[1].duplicates),
+            (Some(0), Some(1))
         );
-        assert!(controller.take_errors().is_empty());
     }
 }

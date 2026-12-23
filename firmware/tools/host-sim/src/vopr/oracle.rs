@@ -27,14 +27,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Barrier;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::json;
 use tracker_core::{RtcState, UnixTime, UploadOutcome};
 
 use super::proxy::{Commit, microdegrees};
 use super::workload::HOME;
-use crate::backend_api::{AlertRecord, ApiError, BackendApi, HistoryPoint};
+use crate::backend_api::{
+    AlertRecord, ApiError, BackendApi, BatchAnswer, HistoryPoint, HttpResponse, unix_now,
+};
 
 /// A broken invariant (or a harness failure, `invariant == "harness"`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -841,13 +842,14 @@ fn one_point_batch(device_id: &str, recorded_at: u32) -> Vec<u8> {
     .into_bytes()
 }
 
-fn answer_version(body: &[u8]) -> Option<u32> {
-    serde_json::from_slice::<Value>(body)
-        .ok()?
-        .get("config")?
-        .get("config_version")?
-        .as_u64()
-        .and_then(|version| u32::try_from(version).ok())
+/// `config_version` piggybacked on a `201`, the only status this test expects.
+fn answer_version(posted: &HttpResponse) -> Result<u32, String> {
+    if posted.status != 201 {
+        return Err(format!("{} {}", posted.status, posted.text()));
+    }
+    BatchAnswer::parse(posted)
+        .map(|answer| answer.config.config_version)
+        .map_err(|error| error.to_string())
 }
 
 /// Lock-contention smoke test (not part of the trace hash): on a fresh
@@ -872,16 +874,14 @@ pub fn run_concurrency_smoke(
 ) -> Result<ConcurrencyReport, Violation> {
     const INVARIANT: &str = "concurrency-smoke";
     let api = &api.ensure_owner_session("vopr-concurrency")?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
+    let stamp = unix_now().as_nanos();
     let device = api.create_device(
         "VOPR concurrency smoke",
         &format!("host-sim-vopr-concurrency-{stamp}"),
     )?;
     let mut patch_first = 0;
     for round in 0..rounds {
-        let base = u32::try_from(round).unwrap_or(u32::MAX);
+        let base = u32::try_from(round).expect("a round number");
         let body = one_point_batch(&device.id, epoch.saturating_add(base * 60 + 30));
         let patch = json!({ "max_batches_per_wake": 2 + base % 5 });
         let barrier = Barrier::new(2);
@@ -904,52 +904,34 @@ pub fn run_concurrency_smoke(
             .map_err(|error| Violation::new(INVARIANT, format!("round {round}: POST: {error}")))?;
         let before = 1 + base;
         let after = before + 1;
-        ensure(
-            patched
-                .get("config_version")
-                .and_then(Value::as_u64)
-                .is_some_and(|version| version == u64::from(after)),
-            INVARIANT,
-            || format!("round {round}: PATCH answered {patched}"),
-        )?;
-        ensure(posted.status == 201, INVARIANT, || {
-            format!(
-                "round {round}: POST answered {} {}",
-                posted.status,
-                posted.text()
-            )
+        ensure(patched.config_version == after, INVARIANT, || {
+            format!("round {round}: PATCH answered {patched:?}")
         })?;
-        let seen = answer_version(&posted.body);
-        ensure(
-            seen == Some(before) || seen == Some(after),
-            INVARIANT,
-            || {
-                format!(
-                    "round {round}: upload saw config_version {seen:?}, expected {before} or {after}"
-                )
-            },
-        )?;
-        if seen == Some(after) {
+        let seen = answer_version(&posted).map_err(|error| {
+            Violation::new(INVARIANT, format!("round {round}: POST answered {error}"))
+        })?;
+        ensure(seen == before || seen == after, INVARIANT, || {
+            format!("round {round}: upload saw config_version {seen}, expected {before} or {after}")
+        })?;
+        if seen == after {
             patch_first += 1;
         }
     }
-    let rounds_u32 = u32::try_from(rounds).unwrap_or(u32::MAX);
+    let rounds_u32 = u32::try_from(rounds).expect("a round number");
     let latest = 1 + rounds_u32;
     let last = epoch.saturating_add(rounds_u32 * 60 + 30);
     let posted = api
         .post_batch(&device.token, &one_point_batch(&device.id, last))
         .map_err(|error| Violation::new(INVARIANT, format!("final POST: {error}")))?;
-    ensure(
-        posted.status == 201 && answer_version(&posted.body) == Some(latest),
-        INVARIANT,
-        || format!("final upload: {} {}", posted.status, posted.text()),
-    )?;
+    let seen = answer_version(&posted)
+        .map_err(|error| Violation::new(INVARIANT, format!("final upload: {error}")))?;
+    ensure(seen == latest, INVARIANT, || {
+        format!("final upload saw config_version {seen}, expected {latest}")
+    })?;
     let config = api.get_config(&device.id)?;
-    ensure(
-        config.get("config_version").and_then(Value::as_u64) == Some(u64::from(latest)),
-        INVARIANT,
-        || format!("GET config after {rounds} patches: {config}"),
-    )?;
+    ensure(config.config_version == latest, INVARIANT, || {
+        format!("GET config after {rounds} patches: {config:?}")
+    })?;
     let history = api.history(&device.id)?;
     let unique: BTreeSet<u32> = history.iter().map(|point| point.recorded_at).collect();
     ensure(

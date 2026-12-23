@@ -221,6 +221,45 @@ defmodule InternetOfDogsWeb.AdminController do
   end
 
   @doc """
+  `GET /api/v1/admin/cells?q=&rat=&device_id=&limit=&offset=`: the cells
+  collars reported, grouped by identity, the most recently seen first.
+  """
+  def cells(conn, _params) do
+    conn = Responses.no_store(conn)
+
+    with {:ok, _admin} <- Auth.require_admin(conn),
+         {:ok, query} <- Guards.valid(conn, Admin.parse_cells_query(Guards.query_params(conn))) do
+      case AdminDB.list_cells(query) do
+        {:ok, page} -> Responses.json(conn, 200, Admin.cells_page_to_json(page, query))
+        {:error, error} -> Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc """
+  `GET /api/v1/admin/cells/:rat/:mcc/:mnc/:tac/:cell_id?limit=`: one cell, the
+  collars that reported it and its newest `limit` observations.
+  """
+  def cell(conn, %{"rat" => rat, "mcc" => mcc, "mnc" => mnc, "tac" => tac, "cell_id" => cell_id}) do
+    conn = Responses.no_store(conn)
+
+    with {:ok, _admin} <- Auth.require_admin(conn),
+         {:ok, key} <- Guards.valid(conn, Admin.parse_cell_key(rat, mcc, mnc, tac, cell_id)),
+         {:ok, query} <-
+           Guards.valid(conn, Admin.parse_cell_detail_query(Guards.query_params(conn))) do
+      case AdminDB.get_cell_detail(key, query.limit) do
+        {:ok, detail} -> Responses.json(conn, 200, Admin.cell_detail_to_json(detail))
+        {:error, :not_found} -> Responses.not_found(conn, "Cell not found")
+        {:error, error} -> Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc """
   `DELETE /api/v1/admin/devices/:id/lost`: clears a lost report on the
   owner's behalf, with the rules (and live updates) of the owner's own
   `DELETE /api/v1/devices/:id/lost`, linked Lost & Found reports

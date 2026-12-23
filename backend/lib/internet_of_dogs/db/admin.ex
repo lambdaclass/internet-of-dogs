@@ -22,7 +22,17 @@ defmodule InternetOfDogs.DB.Admin do
   """
 
   alias InternetOfDogs.DB
-  alias InternetOfDogs.DB.{Alerts, Deliveries, Devices, OAuth, Owners, SafeZones, Telemetry}
+
+  alias InternetOfDogs.DB.{
+    Alerts,
+    CellObservations,
+    Deliveries,
+    Devices,
+    OAuth,
+    Owners,
+    SafeZones,
+    Telemetry
+  }
 
   alias InternetOfDogs.Domain.{
     Admin,
@@ -591,6 +601,339 @@ defmodule InternetOfDogs.DB.Admin do
       device_name: device_name,
       alert_type: alert_type,
       alert_message: alert_message
+    }
+  end
+
+  # Cells --------------------------------------------------------------------
+
+  @doc """
+  One page of the cells collars reported, across every owner: the
+  `cell_observations` matching `query`, grouped by `(rat, mcc, mnc, tac,
+  cell_id)`, the most recently seen first. `summary` totals every matching
+  observation, not only this page's.
+
+  The filters select observations, so a cell's figures only cover the
+  matching ones: with a `device_id`, what that collar saw of it.
+
+  An observation is located by the fix it was stored with (the `telemetry`
+  row of the same device and time). `centroid_lat`/`centroid_lng` is the mean
+  of those fixes weighted by RSRP (stronger counts more), and
+  `spread_radius_m` the distance from it to the farthest one.
+  """
+  @spec list_cells(Admin.cells_query()) ::
+          {:ok, %{summary: map(), cells: [map()], total: non_neg_integer()}}
+          | {:error, DB.error()}
+  def list_cells(query) do
+    with {:ok, {cells, summary}} <- cell_rows(query, query.limit, query.offset),
+         do: {:ok, %{summary: summary, cells: cells, total: summary.unique_cells}}
+  end
+
+  @doc """
+  The cell `key` as `list_cells/1` summarizes it, every collar that reported
+  it (the most recent first) and its newest `limit` observations.
+  `:not_found` if no collar reported it.
+  """
+  @spec get_cell_detail(Admin.cell_key(), pos_integer()) :: {:ok, map()} | {:error, DB.error()}
+  def get_cell_detail(key, limit) do
+    with {:ok, {[cell], _summary}} <- cell_rows(%{key: key}, 1, 0),
+         {:ok, devices} <- cell_devices(key),
+         {:ok, observations} <- cell_observations(key, limit) do
+      {:ok, %{cell: cell, devices: devices, observations: observations}}
+    else
+      {:ok, {[], _summary}} -> {:error, :not_found}
+      {:error, _} = error -> error
+    end
+  end
+
+  # The cells of the observations matching `filters` (any
+  # `Admin.cells_query()` keys, plus `key`), paged, and the totals of all of
+  # them. The totals are one row left-joined to the page, as in `paged/2`.
+  defp cell_rows(filters, limit, offset) do
+    sql = """
+    WITH samples AS (
+      SELECT c.id, c.rat, c.mcc, c.mnc, c.tac, c.cell_id, c.device_id, c.observed_at,
+             c.pci, c.earfcn, c.rsrp, c.rsrq, c.rssi, c.sinr,
+             jsonb_array_length(c.neighbors) > 0 AS has_neighbors,
+             t.latitude, t.longitude, t.location,
+             GREATEST(1.0, (COALESCE(c.rsrp, -110) + 160)::float8) AS weight
+      FROM cell_observations c
+      LEFT JOIN telemetry t ON t.device_id = c.device_id AND t.recorded_at = c.observed_at
+      WHERE ($1::text IS NULL OR c.rat = $1::text)
+        AND ($2::uuid IS NULL OR c.device_id = $2::uuid)
+        AND ($3::text IS NULL
+             OR c.cell_id::text ILIKE $3::text ESCAPE '\\'
+             OR c.tac::text ILIKE $3::text ESCAPE '\\'
+             OR c.mcc::text ILIKE $3::text ESCAPE '\\'
+             OR c.mnc::text ILIKE $3::text ESCAPE '\\'
+             OR c.mcc::text || '-' || c.mnc::text ILIKE $3::text ESCAPE '\\'
+             OR COALESCE(c.pci::text, '') ILIKE $3::text ESCAPE '\\'
+             OR COALESCE(c.earfcn::text, '') ILIKE $3::text ESCAPE '\\')
+        AND ($4::int IS NULL OR c.mcc = $4::int)
+        AND ($5::int IS NULL OR c.mnc = $5::int)
+        AND ($6::int IS NULL OR c.tac = $6::int)
+        AND ($7::int IS NULL OR c.cell_id = $7::int)
+    ),
+    cells AS (
+      SELECT rat, mcc, mnc, tac, cell_id,
+             COALESCE(ARRAY_AGG(DISTINCT pci ORDER BY pci)
+                        FILTER (WHERE pci IS NOT NULL), '{}') AS pcis,
+             COALESCE(ARRAY_AGG(DISTINCT earfcn ORDER BY earfcn)
+                        FILTER (WHERE earfcn IS NOT NULL), '{}') AS earfcns,
+             (ARRAY_AGG(earfcn ORDER BY observed_at DESC, id DESC)
+                FILTER (WHERE earfcn IS NOT NULL))[1] AS primary_earfcn,
+             count(*)::int AS observations_count,
+             count(DISTINCT device_id)::int AS devices_count,
+             (count(*) FILTER (WHERE has_neighbors))::int AS neighbors_observations,
+             min(observed_at) AS first_seen_at, max(observed_at) AS last_seen_at,
+             min(rsrp) AS rsrp_min, round(avg(rsrp), 1)::float8 AS rsrp_avg, max(rsrp) AS rsrp_max,
+             min(rsrq) AS rsrq_min, round(avg(rsrq), 1)::float8 AS rsrq_avg, max(rsrq) AS rsrq_max,
+             min(rssi) AS rssi_min, round(avg(rssi), 1)::float8 AS rssi_avg, max(rssi) AS rssi_max,
+             min(sinr) AS sinr_min, round(avg(sinr), 1)::float8 AS sinr_avg, max(sinr) AS sinr_max,
+             count(latitude)::int AS gnss_samples,
+             SUM(latitude * weight) FILTER (WHERE latitude IS NOT NULL)
+               / NULLIF(SUM(weight) FILTER (WHERE latitude IS NOT NULL), 0) AS centroid_lat,
+             SUM(longitude * weight) FILTER (WHERE longitude IS NOT NULL)
+               / NULLIF(SUM(weight) FILTER (WHERE longitude IS NOT NULL), 0) AS centroid_lng
+      FROM samples
+      GROUP BY rat, mcc, mnc, tac, cell_id
+    ),
+    page AS (
+      SELECT * FROM cells
+      ORDER BY last_seen_at DESC, observations_count DESC, cell_id, rat, mcc, mnc, tac
+      LIMIT $8 OFFSET $9
+    ),
+    spread AS (
+      SELECT p.rat, p.mcc, p.mnc, p.tac, p.cell_id,
+             MAX(ST_Distance(
+               s.location,
+               ST_SetSRID(ST_MakePoint(p.centroid_lng, p.centroid_lat), 4326)::geography
+             )) AS radius_m
+      FROM page p
+      JOIN samples s USING (rat, mcc, mnc, tac, cell_id)
+      WHERE s.location IS NOT NULL
+      GROUP BY p.rat, p.mcc, p.mnc, p.tac, p.cell_id
+    ),
+    totals AS (
+      SELECT (SELECT count(*)::int FROM cells) AS unique_cells,
+             count(*)::int AS total_observations,
+             count(DISTINCT device_id)::int AS unique_devices,
+             (SELECT count(*)::int FROM cells WHERE gnss_samples > 0) AS geolocated_cells,
+             round(avg(rsrp), 1)::float8 AS avg_rsrp
+      FROM samples
+    )
+    SELECT totals.unique_cells, totals.total_observations, totals.unique_devices,
+           totals.geolocated_cells, totals.avg_rsrp,
+           page.rat, page.mcc, page.mnc, page.tac, page.cell_id,
+           page.pcis, page.earfcns, page.primary_earfcn,
+           page.observations_count, page.devices_count, page.neighbors_observations,
+           page.first_seen_at, page.last_seen_at,
+           page.rsrp_min, page.rsrp_avg, page.rsrp_max,
+           page.rsrq_min, page.rsrq_avg, page.rsrq_max,
+           page.rssi_min, page.rssi_avg, page.rssi_max,
+           page.sinr_min, page.sinr_avg, page.sinr_max,
+           page.gnss_samples,
+           round(page.centroid_lat::numeric, 6)::float8,
+           round(page.centroid_lng::numeric, 6)::float8,
+           round(spread.radius_m::numeric, 1)::float8
+    FROM totals
+    LEFT JOIN page ON TRUE
+    LEFT JOIN spread ON spread.rat = page.rat AND spread.mcc = page.mcc
+      AND spread.mnc = page.mnc AND spread.tac = page.tac AND spread.cell_id = page.cell_id
+    ORDER BY page.last_seen_at DESC, page.observations_count DESC, page.cell_id,
+             page.rat, page.mcc, page.mnc, page.tac\
+    """
+
+    key = Map.get(filters, :key, %{})
+
+    params = [
+      Map.get(filters, :rat) || Map.get(key, :rat),
+      DB.uuid_param(Map.get(filters, :device_id)),
+      like_pattern(Map.get(filters, :q)),
+      Map.get(key, :mcc),
+      Map.get(key, :mnc),
+      Map.get(key, :tac),
+      Map.get(key, :cell_id),
+      limit,
+      offset
+    ]
+
+    with {:ok, %{rows: [first | _] = rows}} <- DB.query(sql, params) do
+      {totals, _cell} = Enum.split(first, 5)
+
+      cells =
+        for row <- rows, {_totals, [rat | _] = cell} = Enum.split(row, 5), rat != nil do
+          decode_cell(cell)
+        end
+
+      {:ok, {cells, decode_cells_summary(totals)}}
+    end
+  end
+
+  defp decode_cells_summary([
+         unique_cells,
+         total_observations,
+         unique_devices,
+         geolocated_cells,
+         avg_rsrp
+       ]) do
+    %{
+      unique_cells: unique_cells,
+      total_observations: total_observations,
+      unique_devices: unique_devices,
+      geolocated_cells: geolocated_cells,
+      avg_rsrp: avg_rsrp
+    }
+  end
+
+  defp decode_cell([
+         rat,
+         mcc,
+         mnc,
+         tac,
+         cell_id,
+         pcis,
+         earfcns,
+         primary_earfcn,
+         observations_count,
+         devices_count,
+         neighbors_observations,
+         first_seen_at,
+         last_seen_at,
+         rsrp_min,
+         rsrp_avg,
+         rsrp_max,
+         rsrq_min,
+         rsrq_avg,
+         rsrq_max,
+         rssi_min,
+         rssi_avg,
+         rssi_max,
+         sinr_min,
+         sinr_avg,
+         sinr_max,
+         gnss_samples,
+         centroid_lat,
+         centroid_lng,
+         spread_radius_m
+       ]) do
+    %{
+      rat: rat,
+      mcc: mcc,
+      mnc: mnc,
+      tac: tac,
+      cell_id: cell_id,
+      pcis: pcis,
+      earfcns: earfcns,
+      primary_earfcn: primary_earfcn,
+      observations_count: observations_count,
+      devices_count: devices_count,
+      neighbors_observations: neighbors_observations,
+      first_seen_at: DB.timestamp(first_seen_at),
+      last_seen_at: DB.timestamp(last_seen_at),
+      rsrp: %{min: rsrp_min, avg: rsrp_avg, max: rsrp_max},
+      rsrq: %{min: rsrq_min, avg: rsrq_avg, max: rsrq_max},
+      rssi: %{min: rssi_min, avg: rssi_avg, max: rssi_max},
+      sinr: %{min: sinr_min, avg: sinr_avg, max: sinr_max},
+      gnss_samples: gnss_samples,
+      centroid_lat: centroid_lat,
+      centroid_lng: centroid_lng,
+      spread_radius_m: spread_radius_m
+    }
+  end
+
+  # Selects the observations `c` of one cell; its parameters come first.
+  @cell_key_sql "c.rat = $1 AND c.mcc = $2 AND c.mnc = $3 AND c.tac = $4 AND c.cell_id = $5"
+
+  defp cell_key_params(key), do: [key.rat, key.mcc, key.mnc, key.tac, key.cell_id]
+
+  defp cell_devices(key) do
+    sql = """
+    SELECT d.id::text, d.name, d.hardware_id, o.id::text, o.display_name, o.email,
+           count(*)::int, round(avg(c.rsrp), 1)::float8, max(c.observed_at)
+    FROM cell_observations c
+    JOIN devices d ON d.id = c.device_id
+    LEFT JOIN owners o ON o.id = d.owner_id
+    WHERE #{@cell_key_sql}
+    GROUP BY d.id, o.id
+    ORDER BY max(c.observed_at) DESC, d.id\
+    """
+
+    DB.all(DB.query(sql, cell_key_params(key)), &decode_cell_device/1)
+  end
+
+  defp decode_cell_device([
+         id,
+         name,
+         hardware_id,
+         owner_id,
+         owner_name,
+         owner_email,
+         observations_count,
+         avg_rsrp,
+         last_seen_at
+       ]) do
+    %{
+      id: id,
+      name: name,
+      hardware_id: hardware_id,
+      owner_id: owner_id,
+      owner_name: owner_name,
+      owner_email: owner_email,
+      observations_count: observations_count,
+      avg_rsrp: avg_rsrp,
+      last_seen_at: DB.timestamp(last_seen_at)
+    }
+  end
+
+  defp cell_observations(key, limit) do
+    sql = """
+    SELECT c.id::text, c.device_id::text, d.name, c.observed_at, c.received_at,
+           c.pci, c.earfcn, c.rsrp, c.rsrq, c.rssi, c.sinr, c.neighbors,
+           t.latitude, t.longitude, t.accuracy_m
+    FROM cell_observations c
+    JOIN devices d ON d.id = c.device_id
+    LEFT JOIN telemetry t ON t.device_id = c.device_id AND t.recorded_at = c.observed_at
+    WHERE #{@cell_key_sql}
+    ORDER BY c.observed_at DESC, c.id DESC
+    LIMIT $6\
+    """
+
+    DB.all(DB.query(sql, cell_key_params(key) ++ [limit]), &decode_cell_observation/1)
+  end
+
+  defp decode_cell_observation([
+         id,
+         device_id,
+         device_name,
+         observed_at,
+         received_at,
+         pci,
+         earfcn,
+         rsrp,
+         rsrq,
+         rssi,
+         sinr,
+         neighbors,
+         latitude,
+         longitude,
+         accuracy_m
+       ]) do
+    %{
+      id: id,
+      device_id: device_id,
+      device_name: device_name,
+      observed_at: DB.timestamp(observed_at),
+      received_at: DB.timestamp(received_at),
+      pci: pci,
+      earfcn: earfcn,
+      rsrp: rsrp,
+      rsrq: rsrq,
+      rssi: rssi,
+      sinr: sinr,
+      neighbors: Enum.map(neighbors, &CellObservations.decode_neighbor/1),
+      latitude: latitude,
+      longitude: longitude,
+      accuracy_m: accuracy_m
     }
   end
 

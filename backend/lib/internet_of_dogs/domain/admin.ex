@@ -36,6 +36,7 @@ defmodule InternetOfDogs.Domain.Admin do
   alias InternetOfDogs.Domain.{
     Alert,
     Battery,
+    CellObservation,
     CommunityReport,
     Decode,
     Delivery,
@@ -68,6 +69,30 @@ defmodule InternetOfDogs.Domain.Admin do
     :community_report_removed
   ]
   @role_patch_fields ["role"]
+
+  # Cells of these RATs have an E-UTRAN identity (eNodeB id and sector).
+  @lte_rats ~w(lte_cat_m nb_iot lte)
+
+  # Downlink EARFCN ranges (3GPP TS 36.101, table 5.7.3-1) of the bands
+  # collars are likely to camp on.
+  @lte_bands [
+    {0..599, "B1"},
+    {600..1199, "B2"},
+    {1200..1949, "B3"},
+    {1950..2399, "B4"},
+    {2400..2649, "B5"},
+    {2750..3449, "B7"},
+    {3450..3799, "B8"},
+    {5010..5179, "B12"},
+    {5180..5279, "B13"},
+    {5730..5849, "B17"},
+    {6150..6449, "B20"},
+    {8040..8689, "B25"},
+    {8690..9039, "B26"},
+    {9210..9659, "B28"},
+    {66_436..67_335, "B66"},
+    {68_586..68_935, "B71"}
+  ]
 
   @type status :: :online | :stale | :offline | :never_seen
 
@@ -113,6 +138,24 @@ defmodule InternetOfDogs.Domain.Admin do
           flagged_only: boolean(),
           limit: 1..200,
           offset: non_neg_integer()
+        }
+
+  @typedoc "Filters of `GET /api/v1/admin/cells`."
+  @type cells_query :: %{
+          q: String.t() | nil,
+          rat: String.t() | nil,
+          device_id: Uuid.t() | nil,
+          limit: 1..200,
+          offset: non_neg_integer()
+        }
+
+  @typedoc "What identifies a cell: observations with the same key are one cell."
+  @type cell_key :: %{
+          rat: String.t(),
+          mcc: non_neg_integer(),
+          mnc: non_neg_integer(),
+          tac: non_neg_integer(),
+          cell_id: non_neg_integer()
         }
 
   @typedoc "Filters of `GET /api/v1/admin/audit-logs`."
@@ -318,6 +361,45 @@ defmodule InternetOfDogs.Domain.Admin do
     end
   end
 
+  @doc """
+  Parse `q` (case-insensitive substring of a cell's numbers), `rat`,
+  `device_id`, `limit` and `offset`.
+  """
+  @spec parse_cells_query([{String.t(), String.t()}]) ::
+          {:ok, cells_query()} | {:error, String.t()}
+  def parse_cells_query(params) do
+    with {:ok, q} <- search(params),
+         {:ok, rat} <- optional(params, "rat", &parse_rat/1),
+         {:ok, device_id} <- optional(params, "device_id", &parse_uuid(&1, "device_id")),
+         {:ok, limit} <- limit(params),
+         {:ok, offset} <- offset(params) do
+      {:ok, %{q: q, rat: rat, device_id: device_id, limit: limit, offset: offset}}
+    end
+  end
+
+  @doc """
+  Parse the path segments that identify a cell. The numbers are decimal and
+  within `CellObservation.bounds/0`; only the first problem is reported.
+  """
+  @spec parse_cell_key(String.t(), String.t(), String.t(), String.t(), String.t()) ::
+          {:ok, cell_key()} | {:error, String.t()}
+  def parse_cell_key(raw_rat, raw_mcc, raw_mnc, raw_tac, raw_cell_id) do
+    with {:ok, rat} <- parse_rat(raw_rat),
+         {:ok, mcc} <- parse_cell_number(raw_mcc, :mcc),
+         {:ok, mnc} <- parse_cell_number(raw_mnc, :mnc),
+         {:ok, tac} <- parse_cell_number(raw_tac, :tac),
+         {:ok, cell_id} <- parse_cell_number(raw_cell_id, :cell_id) do
+      {:ok, %{rat: rat, mcc: mcc, mnc: mnc, tac: tac, cell_id: cell_id}}
+    end
+  end
+
+  @doc "Parse `limit`, how many recent observations the detail of a cell lists."
+  @spec parse_cell_detail_query([{String.t(), String.t()}]) ::
+          {:ok, %{limit: 1..200}} | {:error, String.t()}
+  def parse_cell_detail_query(params) do
+    with {:ok, limit} <- limit(params), do: {:ok, %{limit: limit}}
+  end
+
   # The value of the first pair with `key` (a repeated key: the first wins).
   defp param(params, key) do
     case List.keyfind(params, key, 0) do
@@ -383,6 +465,23 @@ defmodule InternetOfDogs.Domain.Admin do
     end
   end
 
+  defp parse_rat(raw) do
+    rats = CellObservation.rats()
+
+    if raw in rats,
+      do: {:ok, raw},
+      else: {:error, "rat must be one of: " <> Enum.join(rats, ", ")}
+  end
+
+  defp parse_cell_number(raw, field) do
+    {min, max} = Keyword.fetch!(CellObservation.bounds(), field)
+
+    case Validation.parse_int(raw) do
+      {:ok, value} when value >= min and value <= max -> {:ok, value}
+      _ -> {:error, "#{field} must be an integer between #{min} and #{max}"}
+    end
+  end
+
   # `false` when absent.
   defp boolean(params, key) do
     case param(params, key) do
@@ -418,6 +517,33 @@ defmodule InternetOfDogs.Domain.Admin do
         end
     end
   end
+
+  # Cells ------------------------------------------------------------------
+
+  @doc """
+  The E-UTRA band of a downlink EARFCN (`"B28"`), or `nil` for a channel
+  outside the known ranges. Only meaningful for LTE: a GSM cell has no
+  EARFCN, and `cell_summary_to_json/1` never derives a band for one.
+  """
+  @spec lte_band_for_earfcn(term()) :: String.t() | nil
+  def lte_band_for_earfcn(earfcn) when is_integer(earfcn) do
+    Enum.find_value(@lte_bands, fn {range, band} -> if earfcn in range, do: band end)
+  end
+
+  def lte_band_for_earfcn(_), do: nil
+
+  @doc """
+  The eNodeB id of an LTE cell: the upper 20 bits of its 28-bit E-UTRAN
+  cell identity. `nil` for GSM.
+  """
+  @spec enodeb_id(String.t(), non_neg_integer()) :: non_neg_integer() | nil
+  def enodeb_id(rat, cell_id) when rat in @lte_rats, do: Bitwise.bsr(cell_id, 8)
+  def enodeb_id(_rat, _cell_id), do: nil
+
+  @doc "The sector of an LTE cell: the lower 8 bits of its identity. `nil` for GSM."
+  @spec sector_id(String.t(), non_neg_integer()) :: 0..255 | nil
+  def sector_id(rat, cell_id) when rat in @lte_rats, do: Bitwise.band(cell_id, 0xFF)
+  def sector_id(_rat, _cell_id), do: nil
 
   # Role patch -------------------------------------------------------------
 
@@ -658,6 +784,123 @@ defmodule InternetOfDogs.Domain.Admin do
         {"alert_message", row.alert_message}
       ] ++ delivery_fields
     )
+  end
+
+  @doc """
+  `GET /api/v1/admin/cells`: the totals of every observation matching the
+  filters (not only this page's), then the page of cells.
+  """
+  @spec cells_page_to_json(map(), cells_query()) :: Jason.OrderedObject.t()
+  def cells_page_to_json(%{summary: summary, cells: cells, total: total}, query) do
+    page =
+      page_to_json(
+        "cells",
+        Enum.map(cells, &cell_summary_to_json/1),
+        total,
+        query.limit,
+        query.offset
+      )
+
+    summary_json =
+      Jason.OrderedObject.new([
+        {"unique_cells", summary.unique_cells},
+        {"total_observations", summary.total_observations},
+        {"unique_devices", summary.unique_devices},
+        {"geolocated_cells", summary.geolocated_cells},
+        {"avg_rsrp", summary.avg_rsrp}
+      ])
+
+    Jason.OrderedObject.new([{"summary", summary_json} | page.values])
+  end
+
+  @doc """
+  A cell: its observations grouped by `(rat, mcc, mnc, tac, cell_id)`. The
+  radio statistics are `null` where no observation carried the value.
+  `centroid_lat`, `centroid_lng` and `spread_radius_m` describe where the
+  collars were when they reported the cell, not where its antenna is, and
+  are `null` without a GNSS fix (`gnss_samples` 0).
+  """
+  @spec cell_summary_to_json(map()) :: Jason.OrderedObject.t()
+  def cell_summary_to_json(cell) do
+    Jason.OrderedObject.new([
+      {"rat", cell.rat},
+      {"mcc", cell.mcc},
+      {"mnc", cell.mnc},
+      {"tac", cell.tac},
+      {"cell_id", cell.cell_id},
+      {"enodeb_id", enodeb_id(cell.rat, cell.cell_id)},
+      {"sector_id", sector_id(cell.rat, cell.cell_id)},
+      {"pcis", cell.pcis},
+      {"earfcns", cell.earfcns},
+      {"band", band(cell.rat, cell.primary_earfcn)},
+      {"observations_count", cell.observations_count},
+      {"devices_count", cell.devices_count},
+      {"neighbors_observations", cell.neighbors_observations},
+      {"first_seen_at", Time.to_rfc3339(cell.first_seen_at)},
+      {"last_seen_at", Time.to_rfc3339(cell.last_seen_at)},
+      {"rsrp", signal_stats_to_json(cell.rsrp)},
+      {"rsrq", signal_stats_to_json(cell.rsrq)},
+      {"rssi", signal_stats_to_json(cell.rssi)},
+      {"sinr", signal_stats_to_json(cell.sinr)},
+      {"gnss_samples", cell.gnss_samples},
+      {"centroid_lat", cell.centroid_lat},
+      {"centroid_lng", cell.centroid_lng},
+      {"spread_radius_m", cell.spread_radius_m}
+    ])
+  end
+
+  defp band(rat, earfcn) when rat in @lte_rats, do: lte_band_for_earfcn(earfcn)
+  defp band(_rat, _earfcn), do: nil
+
+  defp signal_stats_to_json(stats),
+    do: Jason.OrderedObject.new([{"min", stats.min}, {"avg", stats.avg}, {"max", stats.max}])
+
+  @doc """
+  `GET /api/v1/admin/cells/:rat/:mcc/:mnc/:tac/:cell_id`: the cell, every
+  collar that reported it (with its owner, `null` for a legacy ownerless
+  collar) and its newest observations, each with the fix it was stored with.
+  """
+  @spec cell_detail_to_json(map()) :: Jason.OrderedObject.t()
+  def cell_detail_to_json(detail) do
+    Jason.OrderedObject.new([
+      {"cell", cell_summary_to_json(detail.cell)},
+      {"devices", Enum.map(detail.devices, &cell_device_to_json/1)},
+      {"observations", Enum.map(detail.observations, &cell_observation_to_json/1)}
+    ])
+  end
+
+  defp cell_device_to_json(device) do
+    Jason.OrderedObject.new([
+      {"id", device.id},
+      {"name", device.name},
+      {"hardware_id", device.hardware_id},
+      {"owner_id", device.owner_id},
+      {"owner_name", device.owner_name},
+      {"owner_email", device.owner_email},
+      {"observations_count", device.observations_count},
+      {"avg_rsrp", device.avg_rsrp},
+      {"last_seen_at", Time.to_rfc3339(device.last_seen_at)}
+    ])
+  end
+
+  defp cell_observation_to_json(observation) do
+    Jason.OrderedObject.new([
+      {"id", observation.id},
+      {"device_id", observation.device_id},
+      {"device_name", observation.device_name},
+      {"observed_at", Time.to_rfc3339(observation.observed_at)},
+      {"received_at", Time.to_rfc3339(observation.received_at)},
+      {"pci", observation.pci},
+      {"earfcn", observation.earfcn},
+      {"rsrp", observation.rsrp},
+      {"rsrq", observation.rsrq},
+      {"rssi", observation.rssi},
+      {"sinr", observation.sinr},
+      {"neighbors", Enum.map(observation.neighbors, &CellObservation.neighbor_to_json/1)},
+      {"latitude", observation.latitude},
+      {"longitude", observation.longitude},
+      {"accuracy_m", observation.accuracy_m}
+    ])
   end
 
   @doc "A row of `GET /api/v1/admin/audit-logs`. `metadata` keys are sorted."

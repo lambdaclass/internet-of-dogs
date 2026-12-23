@@ -182,6 +182,17 @@ python3 scripts/simulate_community.py --with-admin</pre>
             Pets &amp; collars <span id="tab-pets-count" class="count"></span>
           </button>
           <button
+            id="tab-cells"
+            class="admin-tab"
+            role="tab"
+            type="button"
+            aria-controls="panel-cells"
+            data-tab="cells"
+            data-icon="radio"
+          >
+            Cell towers <span id="tab-cells-count" class="count"></span>
+          </button>
+          <button
             id="tab-deliveries"
             class="admin-tab"
             role="tab"
@@ -306,6 +317,60 @@ python3 scripts/simulate_community.py --with-admin</pre>
           </form>
           <div id="pets-table" class="admin-table-wrap"></div>
           <nav id="pets-pager" class="admin-pager" aria-label="Pets pages"></nav>
+        </section>
+
+        <!-- Cell towers -->
+        <section id="panel-cells" class="admin-panel" role="tabpanel" aria-labelledby="tab-cells" hidden>
+          <section id="cells-summary" class="kpis kpis--compact" aria-label="Matching cells" aria-busy="true"></section>
+          <form id="cells-filters" class="admin-toolbar" role="search" novalidate>
+            <label class="admin-search">
+              <span class="visually-hidden">Search cells</span>
+              <span class="admin-search__icon" data-icon="search" aria-hidden="true"></span>
+              <input
+                id="cells-q"
+                type="search"
+                maxlength="100"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Search cell ID, TAC, MCC-MNC, PCI or EARFCN"
+              />
+            </label>
+            <label class="admin-select">
+              <span>Radio</span>
+              <select id="cells-rat">
+                <option value="">All</option>
+                <option value="lte_cat_m">LTE-M</option>
+                <option value="nb_iot">NB-IoT</option>
+                <option value="lte">LTE</option>
+                <option value="gsm">GSM</option>
+              </select>
+            </label>
+            <div class="admin-toolbar__end">
+              <span id="cells-note" class="admin-note"></span>
+              <button id="cells-fit" class="btn btn--sm" type="button" data-icon="focus">Fit all</button>
+            </div>
+          </form>
+          <div class="fleet-map-wrap">
+            <div
+              id="cells-map"
+              class="fleet-map fleet-map--cells"
+              role="region"
+              aria-label="Cell coverage map"
+              aria-describedby="cells-map-help"
+            ></div>
+            <div class="fleet-legend" aria-hidden="true">
+              <span><i class="dot dot--strong"></i>Strong &ge; -95 dBm</span>
+              <span><i class="dot dot--fair"></i>Fair -95 to -110 dBm</span>
+              <span><i class="dot dot--weak"></i>Weak &lt; -110 dBm</span>
+              <span><i class="dot dot--none"></i>No RSRP</span>
+            </div>
+          </div>
+          <p id="cells-map-help" class="admin-note">
+            Each circle covers the GNSS fixes collars had while on a cell, centered on their RSRP-weighted mean, with a
+            radius of at least 150 m. It shows where the cell was heard, not where its antenna is.
+          </p>
+          <div id="cells-table" class="admin-table-wrap"></div>
+          <nav id="cells-pager" class="admin-pager" aria-label="Cell pages"></nav>
         </section>
 
         <!-- Deliveries -->

@@ -354,6 +354,18 @@ defmodule InternetOfDogsWeb.Router do
   match :*, "/api/v1/admin/devices/:id/lost", AdminController, :method_not_allowed,
     assigns: %{allow: "DELETE"}
 
+  get "/api/v1/admin/cells", AdminController, :cells
+
+  match :*, "/api/v1/admin/cells", AdminController, :method_not_allowed, assigns: %{allow: "GET"}
+
+  get "/api/v1/admin/cells/:rat/:mcc/:mnc/:tac/:cell_id", AdminController, :cell
+
+  match :*,
+        "/api/v1/admin/cells/:rat/:mcc/:mnc/:tac/:cell_id",
+        AdminController,
+        :method_not_allowed,
+        assigns: %{allow: "GET"}
+
   get "/api/v1/admin/deliveries", AdminController, :deliveries
 
   match :*, "/api/v1/admin/deliveries", AdminController, :method_not_allowed,

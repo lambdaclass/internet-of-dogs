@@ -3,7 +3,9 @@ defmodule InternetOfDogs.DB.CellObservations do
   The private `cell_observations` rows: the ingestion write, and the owner
   and admin reads.
 
-  Nothing else may read this table: a cell identity is a coarse location
+  Besides this module, only the admin cell listing reads this table
+  (`InternetOfDogs.DB.Admin.list_cells/1` and `get_cell_detail/2`). Nothing
+  else may: a cell identity is a coarse location
   (`InternetOfDogs.Domain.CellObservation`).
   """
 
@@ -80,7 +82,9 @@ defmodule InternetOfDogs.DB.CellObservations do
   # Only the fields the collar reported: an absent one is not stored as null.
   defp encode_neighbor(neighbor), do: Map.reject(neighbor, fn {_field, value} -> value == nil end)
 
-  defp decode_neighbor(stored) do
+  @doc "A neighbor cell as stored in `neighbors`; fields not stored are `nil`."
+  @spec decode_neighbor(map()) :: CellObservation.neighbor()
+  def decode_neighbor(stored) do
     %{
       earfcn: Map.fetch!(stored, "earfcn"),
       pci: Map.fetch!(stored, "pci"),

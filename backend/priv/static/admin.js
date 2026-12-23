@@ -5,9 +5,9 @@
 // without a session it shows a sign-in card (Sign in with Google / Apple,
 // coming back to `/admin`, plus one-click demo admin logins in DEMO_MODE), and
 // a signed-in owner who is not a platform admin gets a 403 card. Admins get the console: platform KPIs, a fleet map, members, pets and
-// collars, the delivery outbox, the public lost and found reports and the
-// audit log, with a slide-over drawer for member and device details and the
-// five audited support actions.
+// collars, the cell towers collars reported, the delivery outbox, the public
+// lost and found reports and the audit log, with a slide-over drawer for
+// member, device and cell details and the five audited support actions.
 //
 // Every request goes to `/api/v1/admin/*`, which checks the admin role on
 // the server; this page only decides what to show. A 401 at any point (the
@@ -31,11 +31,16 @@ const PAGE_SIZE = 25;
 /** The admin API's largest page; the fleet map pages through up to MAP_MAX devices. */
 const MAP_PAGE_SIZE = 200;
 const MAP_MAX_DEVICES = 1000;
+const MAP_MAX_CELLS = 1000;
 const AUTO_REFRESH_MS = 15_000;
 const STATUS_TICK_MS = 5_000;
 const SEARCH_DEBOUNCE_MS = 300;
 const FOCUS_ZOOM = 16;
-const TABS = ["map", "members", "pets", "deliveries", "reports", "audit"];
+/** A cell seen from a single spot still shows the streets around it. */
+const CELL_MAX_ZOOM = 15;
+/** The smallest coverage circle drawn: a single fix has no spread of its own. */
+const CELL_MIN_RADIUS_M = 150;
+const TABS = ["map", "members", "pets", "cells", "deliveries", "reports", "audit"];
 
 const COLORS = {
   lost: "#dc2626",
@@ -43,6 +48,13 @@ const COLORS = {
   stale: "#f59e0b",
   offline: "#64748b",
   never_seen: "#94a3b8",
+};
+/** RSRP quality of a cell: `signalLevel` picks one (legend in admin.html). */
+const SIGNAL = {
+  strong: { label: "Strong signal", color: "#16a34a", tone: "online" },
+  fair: { label: "Fair signal", color: "#f59e0b", tone: "stale" },
+  weak: { label: "Weak signal", color: "#dc2626", tone: "lost" },
+  none: { label: "RSRP not reported", color: "#64748b", tone: "muted" },
 };
 const AVATAR_COLORS = ["#2563eb", "#9333ea", "#db2777", "#ea580c", "#0891b2", "#4f46e5", "#ca8a04", "#0d9488"];
 
@@ -58,6 +70,7 @@ const ALERT_LABEL = {
   low_battery: "Low battery",
   critical_battery: "Critical battery",
 };
+const RAT_LABEL = { lte_cat_m: "LTE-M", nb_iot: "NB-IoT", lte: "LTE", gsm: "GSM" };
 const REPORT_KIND_LABEL = { lost: "Lost dog", found: "Found dog" };
 const REPORT_STATUS_LABEL = { active: "Active", reunited: "Reunited", expired: "Expired", removed: "Removed" };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -112,6 +125,7 @@ const ui = {
   tabCounts: {
     members: $("tab-members-count"),
     pets: $("tab-pets-count"),
+    cells: $("tab-cells-count"),
     deliveries: $("tab-deliveries-count"),
   },
   panels: Object.fromEntries(TABS.map((tab) => [tab, $(`panel-${tab}`)])),
@@ -134,6 +148,16 @@ const ui = {
   petsLost: $("pets-lost"),
   petsTable: $("pets-table"),
   petsPager: $("pets-pager"),
+  // Cell towers
+  cellsSummary: $("cells-summary"),
+  cellsForm: $("cells-filters"),
+  cellsQ: $("cells-q"),
+  cellsRat: $("cells-rat"),
+  cellsNote: $("cells-note"),
+  cellsFit: $("cells-fit"),
+  cellsMap: $("cells-map"),
+  cellsTable: $("cells-table"),
+  cellsPager: $("cells-pager"),
   // Deliveries
   deliveriesForm: $("deliveries-filters"),
   deliveriesStatus: $("deliveries-status"),
@@ -196,11 +220,16 @@ const state = {
   statusTimer: null,
   members: { q: "", role: "", offset: 0, data: null, request: 0 },
   pets: { q: "", status: "", battery: "", lost: false, offset: 0, data: null, request: 0 },
+  /** `located`: the matching cells with a centroid, for the map (null until loaded). */
+  cells: { q: "", rat: "", offset: 0, data: null, request: 0, located: null, fitted: false, mapRequest: 0 },
   deliveries: { status: "dead_letter", channel: "", offset: 0, data: null, request: 0 },
   reports: { status: "active", flagged: false, offset: 0, data: null, request: 0 },
   audit: { action: "", offset: 0, data: null, request: 0 },
   fleet: { filter: "all", devices: [], total: 0, loaded: false, fitted: false, request: 0 },
-  /** Drawer views, newest last: `{type: "owner" | "device", id}`. */
+  /**
+   * Drawer views, newest last: `{type: "owner" | "device", id}` or
+   * `{type: "cell", rat, mcc, mnc, tac, cell_id}`.
+   */
   drawer: { stack: [], request: 0, opener: null, busy: false },
 };
 
@@ -692,34 +721,41 @@ document.addEventListener("visibilitychange", () => {
 /** KPI cards are built once and updated in place, so focus survives refreshes. */
 const kpi = {};
 
+function kpiCard(key, { label, iconName, onClick, hint }) {
+  const value = h("span", { className: "kpi__value" }, "—");
+  const sub = h("span", { className: "kpi__sub" }, "");
+  const children = [
+    h("span", { className: "kpi__label" }, icon(iconName, { size: 15 }), label),
+    value,
+    sub,
+    onClick ? h("span", { className: "kpi__hint" }, hint, icon("chevronRight", { size: 13 })) : null,
+  ];
+  const node = onClick
+    ? h("button", { type: "button", className: "kpi kpi--action", onclick: onClick }, ...children)
+    : h("div", { className: "kpi" }, ...children);
+  kpi[key] = { node, value, sub };
+  return node;
+}
+
 function buildKpis() {
-  const card = (key, { label, iconName, onClick, hint }) => {
-    const value = h("span", { className: "kpi__value" }, "—");
-    const sub = h("span", { className: "kpi__sub" }, "");
-    const children = [
-      h("span", { className: "kpi__label" }, icon(iconName, { size: 15 }), label),
-      value,
-      sub,
-      onClick ? h("span", { className: "kpi__hint" }, hint, icon("chevronRight", { size: 13 })) : null,
-    ];
-    const node = onClick
-      ? h("button", { type: "button", className: "kpi kpi--action", onclick: onClick }, ...children)
-      : h("div", { className: "kpi" }, ...children);
-    kpi[key] = { node, value, sub };
-    return node;
-  };
   ui.kpis.replaceChildren(
-    card("members", { label: "Members", iconName: "users" }),
-    card("online", { label: "Online collars", iconName: "radio" }),
-    card("stale", { label: "Stale / offline", iconName: "history" }),
-    card("lost", { label: "Lost pets", iconName: "siren", onClick: showLostPets, hint: "Show lost pets" }),
-    card("alerts", { label: "Unacked alerts", iconName: "bell" }),
-    card("failed", {
+    kpiCard("members", { label: "Members", iconName: "users" }),
+    kpiCard("online", { label: "Online collars", iconName: "radio" }),
+    kpiCard("stale", { label: "Stale / offline", iconName: "history" }),
+    kpiCard("lost", { label: "Lost pets", iconName: "siren", onClick: showLostPets, hint: "Show lost pets" }),
+    kpiCard("alerts", { label: "Unacked alerts", iconName: "bell" }),
+    kpiCard("failed", {
       label: "Failed deliveries",
       iconName: "send",
       onClick: showDeadLetters,
       hint: "Open dead letters",
     }),
+  );
+  ui.cellsSummary.replaceChildren(
+    kpiCard("cells", { label: "Unique cells", iconName: "radio" }),
+    kpiCard("cellObservations", { label: "Observations", iconName: "list" }),
+    kpiCard("cellDevices", { label: "Collars seen", iconName: "paw" }),
+    kpiCard("cellRsrp", { label: "Avg RSRP", iconName: "gauge" }),
   );
 }
 
@@ -828,6 +864,13 @@ function selectTab(tab, { focus = false, load = true, force = false } = {}) {
     // The map container was hidden: let Leaflet measure it again.
     requestAnimationFrame(() => fleetMap?.invalidateSize());
   }
+  if (tab === "cells") {
+    ensureCellsMap();
+    requestAnimationFrame(() => {
+      cellsMap?.invalidateSize();
+      fitCellsOnce();
+    });
+  }
   if (load && (changed || force || !tabData(tab))) loadTab(tab, { silent: !force && Boolean(tabData(tab)) });
 }
 
@@ -844,6 +887,8 @@ function loadTab(tab, options) {
       return loadMembers(options);
     case "pets":
       return loadPets(options);
+    case "cells":
+      return loadCells(options);
     case "deliveries":
       return loadDeliveries(options);
     case "reports":
@@ -973,7 +1018,7 @@ function renderPager(nav, page, onOffset) {
 }
 
 /**
- * Load one page of a listing into `section` (one of state.members, pets,
+ * Load one page of a listing into `section` (one of state.members, pets, cells,
  * deliveries, reports, audit). Stale answers (a newer request was sent) are dropped;
  * a page past the end (rows deleted meanwhile) steps back to the last page.
  * Resolves true on success, or with the error.
@@ -1605,25 +1650,48 @@ const MAP_FILTERS = [
   },
 ];
 
-function ensureMap() {
-  if (fleetMap) return fleetMap;
+/** A Leaflet map with the OSM tiles and `panes` (`[name, zIndex]`), or null without Leaflet. */
+function createMap(container, panes) {
   if (typeof L === "undefined") {
-    ui.fleetMap.replaceChildren(
+    container.replaceChildren(
       emptyState("The map could not load", "Leaflet is loaded from unpkg.com: check the network or content blockers."),
     );
     return null;
   }
-  fleetMap = L.map(ui.fleetMap, { worldCopyJump: true }).setView([20, 0], 2);
-  L.tileLayer(OSM_TILES, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(fleetMap);
-  for (const [name, zIndex] of [
+  const map = L.map(container, { worldCopyJump: true }).setView([20, 0], 2);
+  L.tileLayer(OSM_TILES, { maxZoom: 19, attribution: OSM_ATTRIBUTION }).addTo(map);
+  for (const [name, zIndex] of panes) map.createPane(name).style.zIndex = String(zIndex);
+  return map;
+}
+
+function ensureMap() {
+  if (fleetMap) return fleetMap;
+  fleetMap = createMap(ui.fleetMap, [
     ["fleet-halos", 440],
     ["fleet-pins", 450],
     ["fleet-lost", 455],
-  ]) {
-    fleetMap.createPane(name).style.zIndex = String(zIndex);
-  }
-  fleetLayer = L.layerGroup().addTo(fleetMap);
+  ]);
+  if (fleetMap) fleetLayer = L.layerGroup().addTo(fleetMap);
   return fleetMap;
+}
+
+/** Pulse a ring around `latlng` for a few seconds, to find it on a busy map. */
+function pulseRing(map, pane, latlng, color) {
+  focusRing?.remove();
+  const ring = L.circleMarker(latlng, {
+    pane,
+    radius: 26,
+    className: "alert-pulse",
+    color,
+    weight: 3,
+    fill: false,
+    interactive: false,
+  }).addTo(map);
+  focusRing = ring;
+  setTimeout(() => {
+    ring.remove();
+    if (focusRing === ring) focusRing = null;
+  }, 3500);
 }
 
 const markerKind = (device) => (device.is_lost ? "lost" : device.operational_status);
@@ -1779,21 +1847,294 @@ async function showOnMap(device) {
   requestAnimationFrame(() => {
     fleetMap.invalidateSize();
     fleetMap.setView(latlng, Math.max(fleetMap.getZoom(), FOCUS_ZOOM), { animate: true });
-    if (focusRing) focusRing.remove();
-    focusRing = L.circleMarker(latlng, {
-      pane: "fleet-halos",
-      radius: 26,
-      className: "alert-pulse",
-      color: COLORS[markerKind(device)] ?? COLORS.offline,
-      weight: 3,
-      fill: false,
-      interactive: false,
-    }).addTo(fleetMap);
-    setTimeout(() => {
-      focusRing?.remove();
-      focusRing = null;
-    }, 3500);
+    pulseRing(fleetMap, "fleet-halos", latlng, COLORS[markerKind(device)] ?? COLORS.offline);
     fleetMarkers.get(device.id)?.openTooltip();
+  });
+}
+
+// Cell towers -----------------------------------------------------------------------------------
+
+let cellsMap = null;
+let cellsLayer = null;
+const cellMarkers = new Map();
+
+const cellKey = (cell) => [cell.rat, cell.mcc, cell.mnc, cell.tac, cell.cell_id].join("/");
+const ratLabel = (rat) => RAT_LABEL[rat] ?? String(rat);
+const isLocated = (cell) => fmt.isFiniteNumber(cell.centroid_lat) && fmt.isFiniteNumber(cell.centroid_lng);
+const coverageRadius = (cell) => Math.max(cell.spread_radius_m ?? 0, CELL_MIN_RADIUS_M);
+/** A radio value as text; averages keep the one decimal the API sends. */
+const signalValue = (value) => (fmt.isFiniteNumber(value) ? String(value) : "—");
+
+/** `strong` from -95 dBm, `fair` down to -110 dBm, `weak` below, `none` without RSRP. */
+function signalLevel(rsrp) {
+  if (!fmt.isFiniteNumber(rsrp)) return "none";
+  if (rsrp >= -95) return "strong";
+  return rsrp >= -110 ? "fair" : "weak";
+}
+
+/** An RSRP colored by its level; `named` says what it is where no column header does. */
+function rsrpPill(rsrp, { named = false } = {}) {
+  const { label, tone } = SIGNAL[signalLevel(rsrp)];
+  const text = fmt.isFiniteNumber(rsrp) ? `${named ? "RSRP " : ""}${rsrp} dBm` : "No RSRP";
+  return pill(text, tone, { title: label });
+}
+
+/** The first `max` of a list of numbers, and how many more there are. */
+function numberList(values, max = 3) {
+  if (!Array.isArray(values) || values.length === 0) return "—";
+  const more = values.length - max;
+  return values.slice(0, max).join(", ") + (more > 0 ? ` +${more}` : "");
+}
+
+/** The table page first, then the map, which shows every matching cell and not only that page. */
+async function loadCells() {
+  const s = state.cells;
+  let rendered = false;
+  const result = await loadPage(s, {
+    fetchPage: () => api.cells({ q: s.q, rat: s.rat, limit: PAGE_SIZE, offset: s.offset }),
+    key: "cells",
+    wrap: ui.cellsTable,
+    pager: ui.cellsPager,
+    render: (cells) => {
+      rendered = true;
+      renderCells(cells);
+    },
+  });
+  // Not rendered: it failed, or a newer request (which loads its own map) replaced it.
+  return rendered ? loadCellsMap() : result;
+}
+
+async function loadCellsMap() {
+  const s = state.cells;
+  const request = ++s.mapRequest;
+  if (!s.located) ui.cellsNote.textContent = "Loading coverage...";
+  try {
+    let cells = s.data?.cells ?? [];
+    let total = s.data?.total ?? 0;
+    // A single page holds every match: no need to ask for them again.
+    if (cells.length < total) {
+      cells = [];
+      do {
+        const page = await api.cells({ q: s.q, rat: s.rat, limit: MAP_PAGE_SIZE, offset: cells.length });
+        if (request !== s.mapRequest) return true;
+        total = page.total;
+        cells.push(...page.cells);
+        if (page.cells.length === 0) break;
+      } while (cells.length < total && cells.length < MAP_MAX_CELLS);
+    }
+    s.located = cells.filter(isLocated);
+    renderCellsMap({ loaded: cells.length, total });
+    return true;
+  } catch (error) {
+    if (request !== s.mapRequest) return true;
+    if (handleAccessError(error)) return error;
+    ui.cellsNote.textContent = `Could not load the coverage map: ${describeError(error)}`;
+    return error;
+  }
+}
+
+function renderCellsSummary() {
+  const s = state.cells;
+  const summary = s.data?.summary;
+  if (!summary) return;
+  const level = signalLevel(summary.avg_rsrp);
+  setKpi("cells", count(summary.unique_cells), `${count(summary.geolocated_cells)} with GNSS coverage`);
+  setKpi("cellObservations", count(summary.total_observations), "uploads that reported their cell");
+  setKpi("cellDevices", count(summary.unique_devices), "reported at least one of these cells");
+  setKpi(
+    "cellRsrp",
+    fmt.isFiniteNumber(summary.avg_rsrp) ? `${summary.avg_rsrp} dBm` : "—",
+    SIGNAL[level].label,
+    level === "none" ? null : SIGNAL[level].tone,
+  );
+  ui.cellsSummary.setAttribute("aria-busy", "false");
+  // The tab counts are platform totals: leave the last one while a filter is on.
+  if (!s.q && !s.rat) ui.tabCounts.cells.textContent = count(summary.unique_cells);
+}
+
+function renderCells(cells) {
+  renderCellsSummary();
+  if (cells.length === 0) {
+    const filtered = state.cells.q || state.cells.rat;
+    ui.cellsTable.replaceChildren(
+      emptyState(
+        filtered ? "No cells match these filters" : "No cells reported yet",
+        filtered ? "Clear the search or the radio filter." : "Collars report their serving cell with their uploads.",
+      ),
+    );
+    return;
+  }
+  ui.cellsTable.replaceChildren(
+    dataTable({
+      caption: "Cell towers",
+      rows: cells,
+      onRowClick: (cell) => openCell(cell),
+      columns: [
+        {
+          label: "Cell",
+          className: "col-main",
+          render: (c) =>
+            stack(
+              linkButton(`${c.mcc}-${c.mnc} · ${c.tac} · ${c.cell_id}`, () => openCell(c), {
+                title: "MCC-MNC · TAC · cell ID: open the cell details",
+              }),
+              c.enodeb_id === null ? null : `eNodeB ${c.enodeb_id} / sector ${c.sector_id}`,
+              { mono: true },
+            ),
+        },
+        {
+          label: "Radio",
+          render: (c) =>
+            stack(
+              pill(ratLabel(c.rat), "info"),
+              [
+                c.band,
+                c.earfcns.length > 0 ? `EARFCN ${numberList(c.earfcns)}` : null,
+                c.pcis.length > 0 ? `PCI ${numberList(c.pcis)}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+        },
+        {
+          label: "Avg signal",
+          render: (c) =>
+            stack(
+              rsrpPill(c.rsrp.avg, { named: true }),
+              `RSRQ ${signalValue(c.rsrq.avg)} · RSSI ${signalValue(c.rssi.avg)} · SINR ${signalValue(c.sinr.avg)}`,
+            ),
+        },
+        {
+          label: "Coverage",
+          className: "col-num",
+          render: (c) =>
+            isLocated(c)
+              ? `~${fmt.formatDistance(c.spread_radius_m)} · ${plural(c.gnss_samples, "fix", "fixes")}`
+              : h("span", { className: "muted-text" }, "No GNSS"),
+        },
+        {
+          label: "Activity",
+          className: "col-num",
+          render: (c) => `${count(c.observations_count)} obs · ${plural(c.devices_count, "collar")}`,
+        },
+        { label: "Last seen", className: "col-time", render: (c) => timeCell(c.last_seen_at) },
+      ],
+    }),
+  );
+}
+
+function ensureCellsMap() {
+  if (cellsMap) return cellsMap;
+  cellsMap = createMap(ui.cellsMap, [
+    ["cell-coverage", 440],
+    ["cell-centroids", 450],
+  ]);
+  if (cellsMap) cellsLayer = L.layerGroup().addTo(cellsMap);
+  return cellsMap;
+}
+
+function cellTooltip(cell) {
+  return h(
+    "div",
+    { className: "fleet-tooltip" },
+    h("strong", {}, `Cell ${cell.cell_id}`),
+    h("span", {}, [ratLabel(cell.rat), cell.band].filter(Boolean).join(" · ")),
+    h(
+      "span",
+      { className: "fleet-tooltip__meta" },
+      `${fmt.isFiniteNumber(cell.rsrp.avg) ? `RSRP ${cell.rsrp.avg} dBm` : "No RSRP"} · ${count(cell.observations_count)} obs.`,
+    ),
+  );
+}
+
+function renderCellsMap({ loaded, total }) {
+  const located = state.cells.located ?? [];
+  const notes = [`${count(located.length)} of ${plural(loaded, "cell")} with GNSS coverage`];
+  if (total > loaded) notes.push(`first ${count(loaded)} of ${count(total)} loaded`);
+  ui.cellsNote.textContent = notes.join(" · ");
+
+  if (!ensureCellsMap()) return;
+  cellsLayer.clearLayers();
+  cellMarkers.clear();
+  // The API lists the most recent first: draw it last, on top of cells heard from the same place.
+  for (const cell of [...located].reverse()) {
+    const latlng = [cell.centroid_lat, cell.centroid_lng];
+    const { color } = SIGNAL[signalLevel(cell.rsrp.avg)];
+    L.circle(latlng, {
+      pane: "cell-coverage",
+      radius: coverageRadius(cell),
+      color,
+      weight: 1.5,
+      fillColor: color,
+      fillOpacity: 0.14,
+      interactive: false,
+    }).addTo(cellsLayer);
+    const marker = L.circleMarker(latlng, {
+      pane: "cell-centroids",
+      radius: 8,
+      color: "#ffffff",
+      weight: 3,
+      fillColor: color,
+      fillOpacity: 1,
+    });
+    marker.bindTooltip(() => cellTooltip(cell), { direction: "top", offset: [0, -8] });
+    marker.on("click", () => openCell(cell));
+    marker.addTo(cellsLayer);
+    cellMarkers.set(cellKey(cell), marker);
+  }
+  fitCellsOnce();
+}
+
+const coverageBounds = (cell) => L.latLng(cell.centroid_lat, cell.centroid_lng).toBounds(2 * coverageRadius(cell));
+
+function fitCells({ animate = true } = {}) {
+  if (!ensureCellsMap()) return;
+  const located = state.cells.located ?? [];
+  if (located.length === 0) {
+    if (state.cells.located) showToast("No matching cell has GNSS coverage.", { tone: "warning" });
+    return;
+  }
+  const bounds = L.latLngBounds([]);
+  for (const cell of located) bounds.extend(coverageBounds(cell));
+  cellsMap.fitBounds(bounds, { padding: [32, 32], maxZoom: CELL_MAX_ZOOM, animate });
+}
+
+/** The first fit waits for both the cells and a visible map: a hidden one has no size to fit. */
+function fitCellsOnce() {
+  if (state.cells.fitted || state.tab !== "cells" || !cellsMap || !state.cells.located?.length) return;
+  state.cells.fitted = true;
+  fitCells({ animate: false });
+}
+
+ui.cellsFit.addEventListener("click", () => fitCells());
+
+wireSearch(ui.cellsForm, ui.cellsQ, (q) => {
+  if (q === state.cells.q) return;
+  state.cells.q = q;
+  state.cells.offset = 0;
+  loadCells();
+});
+
+ui.cellsRat.addEventListener("change", () => {
+  state.cells.rat = ui.cellsRat.value;
+  state.cells.offset = 0;
+  loadCells();
+});
+
+/** Close the drawer and frame `cell`'s coverage on the Cell towers map. */
+function showCellOnMap(cell) {
+  if (!isLocated(cell)) return;
+  closeDrawer({ restoreFocus: false });
+  state.cells.fitted = true;
+  selectTab("cells");
+  if (!ensureCellsMap()) return;
+  requestAnimationFrame(() => {
+    ui.cellsMap.scrollIntoView({ block: "center" });
+    cellsMap.invalidateSize();
+    cellsMap.fitBounds(coverageBounds(cell), { padding: [32, 32], maxZoom: CELL_MAX_ZOOM, animate: true });
+    const color = SIGNAL[signalLevel(cell.rsrp.avg)].color;
+    pulseRing(cellsMap, "cell-coverage", [cell.centroid_lat, cell.centroid_lng], color);
+    cellMarkers.get(cellKey(cell))?.openTooltip();
   });
 }
 
@@ -1849,6 +2190,21 @@ function openDevice(id, options) {
   return showView({ type: "device", id }, options);
 }
 
+function openCell({ rat, mcc, mnc, tac, cell_id }, options) {
+  return showView({ type: "cell", rat, mcc, mnc, tac, cell_id }, options);
+}
+
+/** What each drawer view shows while it loads, asks the API for, and renders. */
+const VIEWS = {
+  owner: { kicker: "Member", load: (view) => api.ownerDetail(view.id), render: (detail) => renderOwnerDetail(detail) },
+  device: {
+    kicker: "Pet & collar",
+    load: (view) => api.deviceDetail(view.id),
+    render: (detail) => renderDeviceDetail(detail),
+  },
+  cell: { kicker: "Cell tower", load: (view) => api.cellDetail(view), render: (detail) => renderCellDetail(detail) },
+};
+
 function reloadDrawer() {
   const view = state.drawer.stack.at(-1);
   return view ? renderView(view, { loading: false }) : Promise.resolve(true);
@@ -1856,29 +2212,25 @@ function reloadDrawer() {
 
 async function renderView(view, { loading }) {
   const request = ++state.drawer.request;
-  const isOwner = view.type === "owner";
+  const { kicker, load, render } = VIEWS[view.type];
   if (loading) {
-    setDrawerHeader({ kicker: isOwner ? "Member" : "Pet & collar", title: "Loading...", sub: "" });
+    setDrawerHeader({ kicker, title: "Loading...", sub: "" });
     ui.drawerBody.replaceChildren(
       h("div", { className: "admin-loading" }, h("span", { className: "spinner" }), "Loading..."),
     );
     ui.drawerBody.scrollTop = 0;
   }
   try {
-    const detail = isOwner ? await api.ownerDetail(view.id) : await api.deviceDetail(view.id);
+    const detail = await load(view);
     if (request !== state.drawer.request || ui.drawer.hidden) return true;
     const scroll = ui.drawerBody.scrollTop;
-    if (isOwner) renderOwnerDetail(detail);
-    else renderDeviceDetail(detail);
+    render(detail);
     if (!loading) ui.drawerBody.scrollTop = scroll;
     return true;
   } catch (error) {
     if (request !== state.drawer.request) return true;
     if (handleAccessError(error)) return error;
-    setDrawerHeader({
-      kicker: isOwner ? "Member" : "Pet & collar",
-      title: error.status === 404 ? "Not found" : "Could not load",
-    });
+    setDrawerHeader({ kicker, title: error.status === 404 ? "Not found" : "Could not load" });
     ui.drawerBody.replaceChildren(
       h(
         "div",
@@ -2463,6 +2815,184 @@ function renderDeviceDetail(device) {
             ),
       ),
       h("p", { className: "drawer-foot mono" }, `Device id ${device.id}`),
+    ),
+  );
+}
+
+// Cell detail -----------------------------------------------------------------------------------
+
+const SIGNAL_ROWS = [
+  ["rsrp", "RSRP", "dBm"],
+  ["rsrq", "RSRQ", "dB"],
+  ["rssi", "RSSI", "dBm"],
+  ["sinr", "SINR", "dB"],
+];
+
+/** A button that copies `text` and says so for two seconds. */
+function copyButton(label, text) {
+  const button = h("button", { type: "button", className: "btn btn--sm" }, icon("copy"), label);
+  button.addEventListener("click", async () => {
+    const copied = await copyText(text);
+    button.replaceChildren(icon(copied ? "check" : "x"), copied ? "Copied" : "Could not copy");
+    setTimeout(() => button.replaceChildren(icon("copy"), label), 2000);
+  });
+  return button;
+}
+
+/** How many neighbor cells an observation carried; their channels are in the title. */
+function neighborCount(neighbors) {
+  if (!Array.isArray(neighbors) || neighbors.length === 0) return h("span", { className: "muted-text" }, "—");
+  const title = neighbors
+    .map((n) => `PCI ${n.pci} · EARFCN ${n.earfcn}${fmt.isFiniteNumber(n.rsrp) ? ` · RSRP ${n.rsrp} dBm` : ""}`)
+    .join("\n");
+  return pill(count(neighbors.length), "muted", { title });
+}
+
+function coverageSection(cell) {
+  if (!isLocated(cell)) {
+    return h("p", { className: "drawer-empty" }, "No observation of this cell has a stored GNSS fix.");
+  }
+  const coordinates = fmt.formatLatLng(cell.centroid_lat, cell.centroid_lng);
+  return h(
+    "div",
+    { className: "drawer-location" },
+    facts([
+      ["GNSS fixes", `${count(cell.gnss_samples)} of ${plural(cell.observations_count, "observation")}`],
+      ["Spread radius", `~${fmt.formatDistance(cell.spread_radius_m)}`],
+      ["Centroid", h("span", { className: "mono" }, coordinates), { wide: true }],
+    ]),
+    h(
+      "p",
+      { className: "drawer-note" },
+      "Where collars were while on this cell, weighted by RSRP: not the position of its antenna.",
+    ),
+    h(
+      "div",
+      { className: "drawer-actions" },
+      copyButton("Copy coordinates", coordinates),
+      h(
+        "button",
+        { type: "button", className: "btn btn--soft btn--sm", onclick: () => showCellOnMap(cell) },
+        icon("focus"),
+        "Show on map",
+      ),
+    ),
+  );
+}
+
+function renderCellDetail({ cell, devices, observations }) {
+  setDrawerHeader({
+    kicker: `Cell tower · ${ratLabel(cell.rat)}`,
+    title: `Cell ${cell.cell_id}`,
+    sub: `MCC ${cell.mcc} · MNC ${cell.mnc} · TAC ${cell.tac} (0x${cell.tac.toString(16).toUpperCase().padStart(4, "0")})`,
+  });
+  ui.drawerBody.replaceChildren(
+    h(
+      "div",
+      { className: "drawer-content" },
+      h(
+        "div",
+        { className: "drawer-badges" },
+        pill(ratLabel(cell.rat), "info"),
+        cell.band ? pill(`Band ${cell.band}`, "muted") : null,
+        rsrpPill(cell.rsrp.avg, { named: true }),
+        pill(plural(cell.observations_count, "observation"), "muted"),
+      ),
+      section(
+        "Identity and radio",
+        facts([
+          ["eNodeB ID", cell.enodeb_id === null ? "—" : String(cell.enodeb_id)],
+          ["Sector", cell.sector_id === null ? "—" : String(cell.sector_id)],
+          ["Band", cell.band],
+          ["EARFCN", numberList(cell.earfcns, 8)],
+          ["PCI", numberList(cell.pcis, 8)],
+          ["With neighbor cells", `${count(cell.neighbors_observations)} of ${count(cell.observations_count)}`],
+          ["First seen", fmt.formatTime(cell.first_seen_at)],
+          ["Last seen", h("span", {}, fmt.formatTime(cell.last_seen_at), " · ", fmt.formatAgo(cell.last_seen_at))],
+        ]),
+      ),
+      section(
+        "Signal",
+        dataTable({
+          caption: `Signal of cell ${cell.cell_id}`,
+          rows: SIGNAL_ROWS,
+          columns: [
+            { label: "Metric", render: ([, label, unit]) => stack(label, unit) },
+            { label: "Min", className: "col-num", render: ([key]) => signalValue(cell[key].min) },
+            { label: "Avg", className: "col-num", render: ([key]) => signalValue(cell[key].avg) },
+            { label: "Max", className: "col-num", render: ([key]) => signalValue(cell[key].max) },
+          ],
+        }),
+      ),
+      section("Estimated coverage", coverageSection(cell)),
+      section(
+        `Collars seen on this cell (${count(devices.length)})`,
+        h(
+          "div",
+          { className: "drawer-scroll" },
+          dataTable({
+            caption: `Collars seen on cell ${cell.cell_id}`,
+            rows: devices,
+            onRowClick: (device) => openDevice(device.id, { push: true }),
+            columns: [
+              {
+                label: "Collar",
+                render: (d) =>
+                  stack(
+                    linkButton(d.name, () => openDevice(d.id, { push: true }), { title: "Open the device inspector" }),
+                    d.hardware_id,
+                    { mono: true },
+                  ),
+              },
+              {
+                label: "Owner",
+                render: (d) =>
+                  ownerLabel(d.owner_id ? { display_name: d.owner_name, email: d.owner_email } : null),
+              },
+              { label: "Obs.", className: "col-num", render: (d) => count(d.observations_count) },
+              { label: "Avg RSRP", render: (d) => rsrpPill(d.avg_rsrp) },
+              { label: "Last seen", className: "col-time", render: (d) => timeCell(d.last_seen_at) },
+            ],
+          }),
+        ),
+      ),
+      section(
+        observations.length < cell.observations_count
+          ? `Recent observations (newest ${count(observations.length)} of ${count(cell.observations_count)})`
+          : `Recent observations (${count(observations.length)})`,
+        h(
+          "div",
+          { className: "drawer-scroll" },
+          dataTable({
+            caption: `Recent observations of cell ${cell.cell_id}`,
+            rows: observations,
+            columns: [
+              { label: "Observed", className: "col-time", render: (o) => timeCell(o.observed_at) },
+              {
+                label: "Collar",
+                render: (o) => linkButton(o.device_name, () => openDevice(o.device_id, { push: true })),
+              },
+              { label: "PCI", className: "col-num", render: (o) => signalValue(o.pci) },
+              {
+                label: "RSRP / RSRQ / RSSI / SINR",
+                className: "col-num",
+                render: (o) => [o.rsrp, o.rsrq, o.rssi, o.sinr].map(signalValue).join(" / "),
+              },
+              { label: "Neighbors", render: (o) => neighborCount(o.neighbors) },
+              {
+                label: "GNSS",
+                render: (o) =>
+                  fmt.isFiniteNumber(o.latitude) && fmt.isFiniteNumber(o.longitude)
+                    ? stack(
+                        h("span", { className: "mono" }, fmt.formatLatLng(o.latitude, o.longitude, 5)),
+                        fmt.isFiniteNumber(o.accuracy_m) ? `±${o.accuracy_m.toFixed(1)} m` : null,
+                      )
+                    : h("span", { className: "muted-text" }, "No GNSS"),
+              },
+            ],
+          }),
+        ),
+      ),
     ),
   );
 }

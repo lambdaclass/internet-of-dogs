@@ -24,6 +24,36 @@ use host_sim::vopr::{
     DEFAULT_EPOCH_UNIX, RunConfig, RunReport, Stats, owner_api, run, run_with_api,
 };
 
+/// `trace_hash` of every curated seed x 50 wakes, recorded at `358b731`. The
+/// trace holds only logical values, so every platform gives these hashes,
+/// against the mock and against the real backend (CI job `vopr-e2e`).
+///
+/// A pure refactor leaves them alone. If one changes, diff the output of
+/// `host-sim vopr --mock --seed <seed> --dump-trace` before and after, and
+/// update the table only if the new behavior is intended.
+const GOLDEN_TRACE_HASHES: [(u64, &str); 5] = [
+    (
+        0x5eed_0000,
+        "001de7994c469bcc0ba0314876627303cc60cf0fc135016ba5e8f2009000c501",
+    ),
+    (
+        0x5eed_0001,
+        "3a6ba156881ca752e7db7fa3001b8fdfbe5146aed11efcb6615108ed385196b9",
+    ),
+    (
+        0x5eed_0002,
+        "f35e146d65ea64eb35848ee54de7825b19c3bbf6f0499f8f4ded1ca014b2bf4b",
+    ),
+    (
+        0x5eed_0003,
+        "ad3420609fc5bb106fd4db5cb556118c33b29e4e781abacf097c8052f3a96448",
+    ),
+    (
+        0x5eed_0004,
+        "52d33b6f50ad46aff7e4b43f4e7f2d90a6db8bc3daf9eecaff6d984f638cd362",
+    ),
+];
+
 fn run_on_fresh_mock(config: &RunConfig) -> RunReport {
     let mock = MockBackend::start().unwrap();
     match run(&mock.base_url(), config, true) {
@@ -120,6 +150,23 @@ fn vopr_all_five_profiles_pass_against_mock() {
     );
     assert!(total.backend_duplicates > 0, "409 deduplication");
     assert!(total.alerts > 0);
+}
+
+#[test]
+fn vopr_curated_seeds_match_the_golden_trace_hashes() {
+    assert_eq!(GOLDEN_TRACE_HASHES.map(|(seed, _)| seed), CURATED_SEEDS);
+    let changed: Vec<String> = GOLDEN_TRACE_HASHES
+        .iter()
+        .filter_map(|&(seed, golden)| {
+            let actual = run_on_fresh_mock(&RunConfig::for_seed(seed, 50)).trace_hash;
+            (actual != golden).then(|| format!("{seed:#x}: golden {golden}, now {actual}"))
+        })
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "the simulated behavior changed (see GOLDEN_TRACE_HASHES):\n{}",
+        changed.join("\n")
+    );
 }
 
 #[test]

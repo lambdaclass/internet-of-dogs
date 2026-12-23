@@ -5,8 +5,14 @@
 # Usage: container-build.sh <board> <out-dir>
 #   Runs clippy (-D warnings) and a warning-free release build, validates the
 #   app image against partitions.csv with espflash, and writes
-#   <board>.elf, <board>.app.bin and build-report.txt to <out-dir>.
+#   <board>.elf, <board>.app.bin and build-report.txt to <out-dir>. The report
+#   ends with the size change against `main`, which never fails the build.
 set -euo pipefail
+
+# Sizes of the default image on `main`, bytes. Update all three together.
+baseline_commit=358b731
+baseline_app_bin=736864
+baseline_text=605709
 
 board="$1"
 out="$2"
@@ -15,6 +21,10 @@ out="$2"
 # shellcheck source=/dev/null
 source "$HOME/export-esp.sh"
 cd "/work/boards/$board"
+
+# Every checkout shares the cached target/, and cargo compares only mtimes: the
+# crates of a worktree older than the last build would count as built already.
+find /work/crates . -path ./target -prune -o -type f -exec touch {} +
 
 echo "==> cargo clippy --release -- -D warnings"
 cargo clippy --release --locked -- -D warnings
@@ -57,6 +67,13 @@ espflash save-image --skip-update-check --chip esp32s3 --flash-size 16mb \
     echo
     echo "== Artifacts"
     (cd "$out" && ls -l "$board.elf" "$board.app.bin" && sha256sum "$board.elf" "$board.app.bin")
+    echo
+    echo "== Size vs main ($baseline_commit), bytes"
+    app_bin="$(stat -c %s "$bin")"
+    text="$(xtensa-esp32s3-elf-size -A "$elf" | awk '$1 == ".text" { print $2 }')"
+    printf '%-8s %9s %9s %9s\n' "" baseline now delta
+    printf '%-8s %9d %9d %+9d\n' app.bin "$baseline_app_bin" "$app_bin" "$((app_bin - baseline_app_bin))"
+    printf '%-8s %9d %9d %+9d\n' .text "$baseline_text" "$text" "$((text - baseline_text))"
 } >"$out/build-report.txt"
 
 cat "$out/build-report.txt"

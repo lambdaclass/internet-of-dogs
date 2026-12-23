@@ -1493,6 +1493,8 @@ wake numbers, time offsets from the epoch, statuses, actions and stored
 rows, never ids, tokens or wall-clock time, so the same seed gives the same
 hash against the mock and against the real backend.
 `--check-determinism` runs the first seed twice and compares hashes.
+`tests/vopr_mock.rs` pins the hashes of the five curated seeds x 50 wakes
+(`GOLDEN_TRACE_HASHES`): a pure refactor must not change them.
 `--concurrency-check` adds a separate smoke test outside the trace: 10
 rounds of a `PATCH` racing a `POST`, released together by a barrier; each
 upload must see config `r` or `r + 1`, and the backend must answer no
@@ -1757,8 +1759,10 @@ The build runs inside `firmware/Dockerfile`:
 2. `build`: `cargo clippy --release -- -D warnings`, then
    `cargo build --release --locked`, which fails on any warning. Then
    `espflash save-image` (partition fit check) and a report with the ELF
-   header, section sizes and SHA-256 hashes. The cargo registry and `target/`
-   use BuildKit cache mounts, so rebuilds are incremental.
+   header, section sizes, SHA-256 hashes, and the `app.bin` and `.text` sizes
+   against `main` (the baseline is in `scripts/container-build.sh`; a delta
+   never fails the build). The cargo registry and `target/` use BuildKit cache
+   mounts, so rebuilds compile only the workspace and board crates.
 3. `artifact`: exports only the outputs to `firmware/target/esp32s3/`:
    - `lilygo-t-sim7080g-s3.elf`: flashable ELF with debug info
    - `lilygo-t-sim7080g-s3.app.bin`: app image for `app0`

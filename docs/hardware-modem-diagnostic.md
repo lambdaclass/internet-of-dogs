@@ -273,7 +273,7 @@ The columns of the table below:
   `CellularConfig::new` (`cellular.rs`), and `GnssCriteria::DEFAULT`
   (`gnss.rs`).
 - **`SimModem` default.** What the simulator does with `SimConfig::DEFAULT`
-  (`sim.rs`). It answers every command as soon as it is written. On its
+  (`sim/mod.rs`). It answers every command as soon as it is written. On its
   virtual clock an answered command therefore takes 0 ms: virtual time
   passes only in the driver's own delays and timeouts. Commands it does not
   model get `ERROR`.

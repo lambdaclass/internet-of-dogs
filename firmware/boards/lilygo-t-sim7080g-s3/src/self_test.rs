@@ -525,13 +525,11 @@ pub async fn session_round_trip() -> Result<SessionRun, &'static str> {
         ),
     );
 
-    let fix = session
-        .position_source()
+    let fix = (&session)
         .acquire_fix(30)
         .await
         .map_err(|_| "GNSS fix failed")?;
-    let response = session
-        .uplink()
+    let response = (&session)
         .upload(&[fix])
         .await
         .map_err(|_| "batch upload failed")?;

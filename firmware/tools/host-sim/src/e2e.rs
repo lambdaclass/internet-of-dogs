@@ -881,7 +881,7 @@ impl Device {
             &slot,
             SessionSettings::new(config.device_id, endpoint, CellularConfig::new(APN)),
         );
-        let mut gnss = session.position_source();
+        let mut gnss = &session;
         let mut uplink = BridgedUplink {
             session: &session,
             sim: &sim,
@@ -983,13 +983,13 @@ pub(crate) fn cgnsinf(north_m: i32, utc: u32) -> String {
 /// Wake clock on the simulated modem's virtual time (every AT command,
 /// registration poll and GNSS poll advances it).
 pub(crate) struct ModemClock<'a> {
-    sim: &'a SimModem,
+    sim: &'a SimModem<'a>,
     last: Cell<u32>,
 }
 
 impl<'a> ModemClock<'a> {
     /// A clock reading `sim`'s virtual time from 0.
-    pub(crate) const fn new(sim: &'a SimModem) -> Self {
+    pub(crate) const fn new(sim: &'a SimModem<'a>) -> Self {
         Self {
             sim,
             last: Cell::new(0),
@@ -1019,7 +1019,7 @@ enum BridgeError {
 /// the real backend (see the module docs).
 struct BridgedUplink<'s, 'a> {
     session: &'s ModemSession<'a, SimUart<'a>, SimControl<'a>>,
-    sim: &'a SimModem,
+    sim: &'a SimModem<'a>,
     api: &'a BackendApi,
     token: &'a DeviceToken,
     device_id: [u8; 16],
@@ -1029,11 +1029,11 @@ struct BridgedUplink<'s, 'a> {
 }
 
 /// The signal strength the simulated modem reports (`+CSQ` code
-/// `SimConfig::DEFAULT.csq`), which `ModemUplink` stamps on every fix
+/// `SimConfig::DEFAULT.csq`), which `ModemSession` stamps on every fix
 /// without one once it has attached.
 pub const SIM_SESSION_RSSI_DBM: Option<i16> = csq_to_dbm(SimConfig::DEFAULT.csq);
 
-/// `batch` as `ModemUplink` sends it over the simulated modem: the session's
+/// `batch` as `ModemSession` sends it over the simulated modem: the session's
 /// signal strength on every fix without one ([`with_session_rssi`]).
 pub fn stamp_like_the_uplink(batch: &[TelemetryFix]) -> Vec<TelemetryFix> {
     batch
@@ -1092,7 +1092,7 @@ impl TelemetryUplink for BridgedUplink<'_, '_> {
             }
         };
 
-        let result = self.session.uplink().upload(batch).await;
+        let result = self.session.upload(batch).await;
 
         if backend_status.is_some() {
             let mut sent = [0_u8; MAX_HTTP_BODY_BYTES];

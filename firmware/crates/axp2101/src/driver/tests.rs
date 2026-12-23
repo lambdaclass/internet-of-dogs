@@ -595,16 +595,7 @@ fn bringup_readback_after_board_init_is_read_only_and_decodes_the_baseline() {
     }
     assert_eq!(
         readback,
-        BringupReadback {
-            adc_channel_ctrl: 0x01,
-            ts_pin_ctrl: 0xB0,
-            dcdc_enable: 0x01,
-            dc3_voltage: 0x80 | 102,
-            ldo_enable0: 0x10,
-            aldo3_voltage: 0xBC,
-            bldo1_voltage: 0x0D,
-            bldo2_voltage: 0xE0 | 28,
-        }
+        BringupReadback::from_values([0x01, 0xB0, 0x01, 0x80 | 102, 0x10, 0xBC, 0x0D, 0xE0 | 28])
     );
 
     // Decoded: the documented bring-up state.

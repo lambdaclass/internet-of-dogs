@@ -104,7 +104,7 @@ mod watchdog;
 
 use core::cell::RefCell;
 
-use axp2101::{Axp2101, BatteryStatus, ControllableRail};
+use axp2101::{Axp2101, BatteryStatus};
 use embassy_executor::Spawner;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
@@ -549,8 +549,8 @@ async fn run_wake(wake: Wake<'_, '_, '_>, config: DeviceConfig) -> Result<u32, C
             rtc,
             &active_config,
             WakePorts {
-                gnss: &mut session.position_source(),
-                uplink: &mut session.uplink(),
+                gnss: &mut &session,
+                uplink: &mut &session,
                 queue: &mut stores.queue,
                 battery: &mut PmuBattery(Some(pmu)),
                 clock: &mut UptimeClock(cycle_start),
@@ -811,8 +811,8 @@ async fn cut_modem_rails(pmu: &SharedPmu) {
     for rail in [board::power::GNSS_ANTENNA_RAIL, board::power::MODEM_RAIL] {
         match with_timeout(PMU_TIMEOUT, pmu.set_rail_enabled(rail, false)).await {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => error!("{} off failed: {error}", RailName(rail)),
-            Err(_) => error!("{} off timed out", RailName(rail)),
+            Ok(Err(error)) => error!("{rail} off failed: {error}"),
+            Err(_) => error!("{rail} off timed out"),
         }
     }
 }
@@ -1061,8 +1061,7 @@ fn log_board() {
     info!("  DC1    ESP32-S3 core (not controllable by firmware)");
     for (role, rail) in board::power::RAILS {
         info!(
-            "  {:<6} {role}: {}{}",
-            RailName(rail),
+            "  {rail:<6} {role}: {}{}",
             rail.load(),
             if rail.may_disable() {
                 ""
@@ -1641,20 +1640,6 @@ impl core::fmt::Display for ButtonDisplay<'_, '_> {
             "pressed"
         } else {
             "released"
-        })
-    }
-}
-
-/// Upper-case rail name for logs, e.g. `DC3`.
-struct RailName(ControllableRail);
-
-impl core::fmt::Display for RailName {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.pad(match self.0 {
-            ControllableRail::Dc3 => "DC3",
-            ControllableRail::Bldo1 => "BLDO1",
-            ControllableRail::Bldo2 => "BLDO2",
-            ControllableRail::Aldo3 => "ALDO3",
         })
     }
 }

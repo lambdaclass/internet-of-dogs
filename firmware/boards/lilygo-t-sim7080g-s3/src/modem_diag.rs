@@ -79,7 +79,6 @@ use sim7080g::{
     FinalResult, ModemControl, RegistrationStatus, check_quoted_arg, parse_cgnsinf, timing,
 };
 
-use crate::RailName;
 use crate::board;
 use crate::modem_hw::{BoardModemControl, ModemPins, ModemUart, PMU_TIMEOUT, SharedPmu};
 use crate::provisioning::{Provisioning, ProvisioningSource};
@@ -1011,15 +1010,11 @@ async fn log_rail(pmu: &SharedPmu, rail: ControllableRail) {
     };
     match result {
         Ok(Ok(enabled)) => info!(
-            "bench-modem-test: {} readback: {}",
-            RailName(rail),
+            "bench-modem-test: {rail} readback: {}",
             if enabled { "enabled" } else { "disabled" }
         ),
-        Ok(Err(error)) => warn!(
-            "bench-modem-test: {} readback failed: {error}",
-            RailName(rail)
-        ),
-        Err(_) => warn!("bench-modem-test: {} readback timed out", RailName(rail)),
+        Ok(Err(error)) => warn!("bench-modem-test: {rail} readback failed: {error}"),
+        Err(_) => warn!("bench-modem-test: {rail} readback timed out"),
     }
 }
 
@@ -1455,7 +1450,7 @@ struct RawRegisters<'a>(&'a BringupReadback);
 
 impl fmt::Display for RawRegisters<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, (register, value)) in self.0.values().into_iter().enumerate() {
+        for (index, (register, value)) in self.0.values().enumerate() {
             if index > 0 {
                 f.write_str(" ")?;
             }
@@ -1488,7 +1483,7 @@ impl fmt::Display for DecodedRegisters<'_> {
             mv(ControllableRail::Aldo3),
             u8::from(r.ts_measurement_enabled()),
             u8::from(r.battery_voltage_measurement_enabled()),
-            r.ts_pin_ctrl,
+            r.ts_pin_ctrl(),
         )
     }
 }

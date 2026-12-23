@@ -234,6 +234,23 @@ fn line_handling_and_errors() {
 }
 
 #[test]
+fn a_dash_clears_the_optional_values_but_is_not_a_url() {
+    let mut rig = Rig::new();
+    let (out, _, _) = session(&mut rig, &[b"set-url -\nset-apn -\nset-ca-name -\n"]);
+    // Between the greeting and the staged-value summary.
+    let replies: Vec<_> = out.lines().skip(1).take(3).collect();
+    assert_eq!(
+        replies,
+        [
+            "ERR: backend_url must be `https://host[:port]` or `http://host[:port]`: printable \
+             ASCII without quotes or backslashes, no path, at most 128 bytes; nothing staged",
+            "OK: apn staged (network-assigned)",
+            "OK: ca_cert_name cleared (http:// only)",
+        ]
+    );
+}
+
+#[test]
 fn oversized_and_invalid_certificates_are_refused() {
     let mut rig = Rig::new();
     let mut script = String::from("begin-ca\n-----BEGIN CERTIFICATE-----\n");

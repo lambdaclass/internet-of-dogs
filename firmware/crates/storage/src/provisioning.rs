@@ -298,7 +298,7 @@ pub fn validate_ca_cert_name(name: &str) -> Result<(), ProvisioningError> {
 }
 
 /// Validated `text` in its fixed-capacity field.
-fn fixed<const N: usize>(
+pub(crate) fn fixed<const N: usize>(
     text: &str,
     field: ProvisioningField,
 ) -> Result<ArrayString<N>, ProvisioningError> {

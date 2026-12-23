@@ -1,5 +1,7 @@
 //! Battery and charger status decoded from AXP2101 status registers.
 
+use crate::bits::{STATUS1_BATTERY_PRESENT, STATUS1_VBUS_GOOD};
+
 /// Charger direction reported in `STATUS2[7:5]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChargeState {
@@ -54,10 +56,10 @@ impl BatteryStatus {
     /// Decodes `STATUS1`, `STATUS2` and the fuel-gauge percentage register.
     #[must_use]
     pub const fn decode(status1: u8, status2: u8, percent: u8) -> Self {
-        let battery_present = status1 & (1 << 3) != 0;
+        let battery_present = status1 & STATUS1_BATTERY_PRESENT != 0;
         Self {
             battery_present,
-            vbus_good: status1 & (1 << 5) != 0,
+            vbus_good: status1 & STATUS1_VBUS_GOOD != 0,
             charge_state: ChargeState::from_status2(status2),
             percent: if battery_present && percent <= 100 {
                 Some(percent)

@@ -30,8 +30,8 @@
 
 use embedded_hal_async::i2c::{ErrorKind, ErrorType, I2c, NoAcknowledgeSource, Operation};
 
+use crate::bits::DC1_ENABLE_MASK;
 use crate::irq::IrqMask;
-use crate::rail::DC1_ENABLE_MASK;
 use crate::register::{DC1_VOLTAGE_ADDR, Register};
 use crate::{CHIP_ID, I2C_ADDR};
 

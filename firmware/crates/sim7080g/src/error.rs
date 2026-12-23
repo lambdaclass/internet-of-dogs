@@ -67,6 +67,24 @@ pub enum ModemError {
     },
 }
 
+impl ModemError {
+    /// The modem is gone: the UART failed ([`Self::Transport`]) or the modem
+    /// switched itself off ([`Self::PoweredDown`]). No later command can
+    /// succeed, so best-effort steps and polling loops stop here.
+    #[must_use]
+    pub const fn is_link_dead(self) -> bool {
+        matches!(self, Self::Transport | Self::PoweredDown)
+    }
+
+    /// The modem understood the command and said no: `ERROR`
+    /// ([`Self::CommandFailed`]) or `+CME ERROR` ([`Self::CmeError`]). The
+    /// link works.
+    #[must_use]
+    pub const fn is_refusal(self) -> bool {
+        matches!(self, Self::CommandFailed | Self::CmeError(_))
+    }
+}
+
 impl fmt::Display for ModemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -104,3 +122,30 @@ impl fmt::Display for ModemError {
 }
 
 impl core::error::Error for ModemError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_link_and_a_refusal_are_told_apart() {
+        for error in [ModemError::Transport, ModemError::PoweredDown] {
+            assert!(error.is_link_dead() && !error.is_refusal(), "{error:?}");
+        }
+        for error in [ModemError::CommandFailed, ModemError::CmeError(3)] {
+            assert!(error.is_refusal() && !error.is_link_dead(), "{error:?}");
+        }
+        // Neither: a slow or garbled answer says nothing about the link, and
+        // the driver sends no command that `+CMS ERROR` answers.
+        for error in [
+            ModemError::Timeout,
+            ModemError::LineTooLong,
+            ModemError::UnexpectedResponse,
+            ModemError::CmsError(3),
+            ModemError::Control,
+            ModemError::Unresponsive,
+        ] {
+            assert!(!error.is_link_dead() && !error.is_refusal(), "{error:?}");
+        }
+    }
+}

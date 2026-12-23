@@ -6,12 +6,13 @@
 
 use core::fmt;
 
+use crate::bits::{
+    ADC_TS_ENABLE, ALDO3_ENABLE, BLDO1_ENABLE, BLDO2_ENABLE, DC3_ENABLE, DC3_VOLTAGE_CODE_MASK,
+    LDO_VOLTAGE_CODE_MASK, TS_PIN_EXTERNAL_INPUT, TS_PIN_FUNCTION_MASK,
+};
 use crate::register::Register;
 
-/// DC1's enable bit in [`Register::DcdcEnable`]. Used only to prove (at
-/// compile time, in tests, and by the driver's write guard) that no rail
-/// operation can touch it.
-pub const DC1_ENABLE_MASK: u8 = 1 << 0;
+pub use crate::bits::DC1_ENABLE_MASK;
 
 /// A rail the firmware may switch or adjust. There is intentionally no DC1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,9 +56,10 @@ impl ControllableRail {
     #[must_use]
     pub const fn enable_mask(self) -> u8 {
         match self {
-            Self::Dc3 | Self::Aldo3 => 1 << 2,
-            Self::Bldo1 => 1 << 4,
-            Self::Bldo2 => 1 << 5,
+            Self::Dc3 => DC3_ENABLE,
+            Self::Bldo1 => BLDO1_ENABLE,
+            Self::Bldo2 => BLDO2_ENABLE,
+            Self::Aldo3 => ALDO3_ENABLE,
         }
     }
 
@@ -105,6 +107,18 @@ impl ControllableRail {
         } else {
             Ok(())
         }
+    }
+}
+
+/// The datasheet name, e.g. `DC3`.
+impl fmt::Display for ControllableRail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Dc3 => "DC3",
+            Self::Bldo1 => "BLDO1",
+            Self::Bldo2 => "BLDO2",
+            Self::Aldo3 => "ALDO3",
+        })
     }
 }
 
@@ -189,7 +203,7 @@ impl Dc3VoltageMv {
     /// New [`Register::Dc3Voltage`] value; preserves reserved bit 7.
     #[must_use]
     pub const fn register_value(self, current: u8) -> u8 {
-        (current & 0x80) | self.code()
+        (current & !DC3_VOLTAGE_CODE_MASK) | self.code()
     }
 }
 
@@ -254,36 +268,28 @@ impl LdoVoltageMv {
     /// New LDO voltage register value; preserves reserved bits 7:5.
     #[must_use]
     pub const fn register_value(self, current: u8) -> u8 {
-        (current & 0xE0) | self.code()
+        (current & !LDO_VOLTAGE_CODE_MASK) | self.code()
     }
 }
 
-/// [`Register::TsPinCtrl`] and [`Register::AdcChannelCtrl`] values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TsPinRegisters {
-    /// [`Register::TsPinCtrl`]
-    pub ts_pin_ctrl: u8,
-    /// [`Register::AdcChannelCtrl`]
-    pub adc_channel_ctrl: u8,
+/// New [`Register::TsPinCtrl`] value that disables TS-pin (NTC) measurement:
+/// the pin becomes a fixed external input (bits 4:0 = `0x10`); bits 7:5 are
+/// preserved.
+///
+/// The T-SIM7080G-S3 has no battery NTC. With TS measurement enabled the
+/// charger sees an invalid temperature and refuses to charge, so this and
+/// [`adc_channel_without_ts`] must be applied at PMU initialisation. Together
+/// they mirror XPowersLib `disableTSPinMeasure()`.
+#[must_use]
+pub const fn ts_pin_as_external_input(current: u8) -> u8 {
+    (current & !TS_PIN_FUNCTION_MASK) | TS_PIN_EXTERNAL_INPUT
 }
 
-impl TsPinRegisters {
-    /// Values that disable TS-pin (NTC) measurement.
-    ///
-    /// The T-SIM7080G-S3 has no battery NTC. With TS measurement enabled the
-    /// charger sees an invalid temperature and refuses to charge, so this must
-    /// be applied at PMU initialisation. Mirrors XPowersLib
-    /// `disableTSPinMeasure()`: in [`Register::TsPinCtrl`], bits 3:0 are
-    /// cleared (`& 0xF0`) and bit 4 (`0x10`, TS pin function = external
-    /// fixed input) is set, keeping bits 7:5; in [`Register::AdcChannelCtrl`],
-    /// bit 1 (TS channel enable) is cleared.
-    #[must_use]
-    pub const fn with_ts_measurement_disabled(self) -> Self {
-        Self {
-            ts_pin_ctrl: (self.ts_pin_ctrl & 0xF0) | 0x10,
-            adc_channel_ctrl: self.adc_channel_ctrl & !(1 << 1),
-        }
-    }
+/// New [`Register::AdcChannelCtrl`] value with the TS channel (bit 1) off;
+/// every other channel is preserved. See [`ts_pin_as_external_input`].
+#[must_use]
+pub const fn adc_channel_without_ts(current: u8) -> u8 {
+    current & !ADC_TS_ENABLE
 }
 
 /// Rejected rail operations.
@@ -366,6 +372,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rails_display_as_padded_datasheet_names() {
+        let names = ControllableRail::ALL.map(|rail| std::format!("{rail:<6}|"));
+        assert_eq!(names, ["DC3   |", "BLDO1 |", "BLDO2 |", "ALDO3 |"]);
     }
 
     #[test]
@@ -458,12 +470,12 @@ mod tests {
 
     #[test]
     fn ts_measurement_disable_matches_reference_driver() {
-        let disabled = TsPinRegisters {
-            ts_pin_ctrl: 0xA7,
-            adc_channel_ctrl: 0xFF,
+        assert_eq!(ts_pin_as_external_input(0xA7), 0xB0);
+        assert_eq!(adc_channel_without_ts(0xFF), 0xFD);
+        for current in 0..=u8::MAX {
+            // XPowersLib: `& 0xF0`, then `| 0x10`.
+            assert_eq!(ts_pin_as_external_input(current), (current & 0xF0) | 0x10);
+            assert_eq!(adc_channel_without_ts(current), current & 0xFD);
         }
-        .with_ts_measurement_disabled();
-        assert_eq!(disabled.ts_pin_ctrl, 0xB0);
-        assert_eq!(disabled.adc_channel_ctrl, 0xFD);
     }
 }

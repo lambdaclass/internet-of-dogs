@@ -68,7 +68,7 @@ fn image_sha(len: u32, seed: u32) -> [u8; DIGEST_LEN] {
     hasher.finalize()
 }
 
-fn modem_serving(body: SimBody) -> SimModem {
+fn modem_serving(body: SimBody<'_>) -> SimModem<'_> {
     SimModem::new(SimConfig {
         http_get_body: body,
         ..SimConfig::DEFAULT
@@ -77,7 +77,7 @@ fn modem_serving(body: SimBody) -> SimModem {
 
 type Slot<'a> = RefCell<ModemSlot<SimUart<'a>, SimControl<'a>>>;
 
-fn modem_slot(sim: &SimModem) -> Slot<'_> {
+fn modem_slot<'a>(sim: &'a SimModem<'a>) -> Slot<'a> {
     RefCell::new(ModemSlot::Off(Modem::new(sim.uart(), sim.control())))
 }
 

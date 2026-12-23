@@ -54,9 +54,9 @@
 
 use tracker_core::UploadOutcome;
 
-use crate::at::{CMD_BUF_LEN, CmdBuf, Prompt, check_quoted_arg};
+use crate::at::{CMD_BUF_LEN, CmdBuf, Info, Prompt, check_quoted_arg};
 use crate::error::ModemError;
-use crate::modem::Modem;
+use crate::modem::{Drain, Modem, run};
 use crate::platform::{ModemControl, Transport};
 use crate::state::{Booted, CellularActive};
 use crate::timing;
@@ -169,10 +169,6 @@ pub trait BodySink {
 
 /// Where a downloaded body goes, block by block ([`Modem::http_get_with`];
 /// see the module docs for how it differs from [`BodySink`]).
-#[allow(
-    async_fn_in_trait,
-    reason = "single-core Embassy executor: futures never cross threads, so no Send bound is needed"
-)]
 pub trait DownloadSink {
     /// Called once the status is known and the length is within the
     /// caller's limit: how many bytes of the `content_length`-byte body to
@@ -411,11 +407,8 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
         let closed = self.exec_ok(b"AT+CFSTERM").await;
         written?;
         closed?;
-        self.exec_fmt(
-            timing::COMMAND_TIMEOUT_MS,
-            format_args!("AT+CSSLCFG=\"convert\",2,\"{name}\""),
-        )
-        .await
+        self.exec_fmt(format_args!("AT+CSSLCFG=\"convert\",2,\"{name}\""))
+            .await
     }
 }
 
@@ -574,42 +567,26 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         endpoint: &HttpEndpoint<'_>,
         content_type: Option<&str>,
     ) -> Result<(), ModemError> {
-        let timeout_ms = timing::COMMAND_TIMEOUT_MS;
-        self.exec_fmt(
-            timeout_ms,
-            format_args!("AT+SHCONF=\"URL\",\"{}\"", endpoint.base_url),
-        )
-        .await?;
-        self.exec_fmt(
-            timeout_ms,
-            format_args!("AT+SHCONF=\"BODYLEN\",{MAX_HTTP_BODY_BYTES}"),
-        )
-        .await?;
-        self.exec_fmt(
-            timeout_ms,
-            format_args!("AT+SHCONF=\"HEADERLEN\",{HTTP_HEADER_LEN}"),
-        )
-        .await?;
+        self.exec_fmt(format_args!("AT+SHCONF=\"URL\",\"{}\"", endpoint.base_url))
+            .await?;
+        self.exec_fmt(format_args!("AT+SHCONF=\"BODYLEN\",{MAX_HTTP_BODY_BYTES}"))
+            .await?;
+        self.exec_fmt(format_args!("AT+SHCONF=\"HEADERLEN\",{HTTP_HEADER_LEN}"))
+            .await?;
         match endpoint.tls {
             TlsConfig::Tls12 { ca_cert_name } => {
-                self.exec_fmt(
-                    timeout_ms,
-                    format_args!("AT+CSSLCFG=\"sslversion\",{SSL_CONTEXT},3"),
-                )
-                .await?;
+                self.exec_fmt(format_args!("AT+CSSLCFG=\"sslversion\",{SSL_CONTEXT},3"))
+                    .await?;
                 // SNI is required by most CDN-fronted hosts; older modem
                 // firmware lacks the option, so it is best effort.
                 let _ = self
-                    .exec_fmt(
-                        timeout_ms,
-                        format_args!("AT+CSSLCFG=\"sni\",{SSL_CONTEXT},\"{}\"", endpoint.host()),
-                    )
+                    .exec_fmt(format_args!(
+                        "AT+CSSLCFG=\"sni\",{SSL_CONTEXT},\"{}\"",
+                        endpoint.host()
+                    ))
                     .await;
-                self.exec_fmt(
-                    timeout_ms,
-                    format_args!("AT+SHSSL={SSL_CONTEXT},\"{ca_cert_name}\""),
-                )
-                .await?;
+                self.exec_fmt(format_args!("AT+SHSSL={SSL_CONTEXT},\"{ca_cert_name}\""))
+                    .await?;
             }
             TlsConfig::PlainHttp => {
                 // The URL scheme already selects plain TCP; clearing the SSL
@@ -617,22 +594,25 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
                 let _ = self.exec_ok(b"AT+SHSSL=0,\"\"").await;
             }
         }
-        self.exec_fmt(timing::HTTP_CONNECT_TIMEOUT_MS, format_args!("AT+SHCONN"))
-            .await?;
+        self.exec_within(
+            timing::HTTP_CONNECT_TIMEOUT_MS,
+            b"AT+SHCONN",
+            Info::Ignore,
+            &mut |_| {},
+        )
+        .await?;
         self.exec_ok(b"AT+SHCHEAD").await?;
         if let Some(content_type) = content_type {
-            self.exec_fmt(
-                timeout_ms,
-                format_args!("AT+SHAHEAD=\"Content-Type\",\"{content_type}\""),
-            )
+            self.exec_fmt(format_args!(
+                "AT+SHAHEAD=\"Content-Type\",\"{content_type}\""
+            ))
             .await?;
         }
         if let Some(token) = endpoint.bearer_token {
             // `CmdBuf` wipes the token from RAM when dropped.
-            self.exec_fmt(
-                timeout_ms,
-                format_args!("AT+SHAHEAD=\"Authorization\",\"Bearer {token}\""),
-            )
+            self.exec_fmt(format_args!(
+                "AT+SHAHEAD=\"Authorization\",\"Bearer {token}\""
+            ))
             .await?;
         }
         Ok(())
@@ -646,11 +626,8 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         method: HttpMethod,
     ) -> Result<crate::urc::HttpResult, ModemError> {
         self.at.urcs_mut().http_response = None;
-        self.exec_fmt(
-            timing::COMMAND_TIMEOUT_MS,
-            format_args!("AT+SHREQ=\"{path}\",{}", method.shreq_code()),
-        )
-        .await?;
+        self.exec_fmt(format_args!("AT+SHREQ=\"{path}\",{}", method.shreq_code()))
+            .await?;
         if let Some(result) = self.at.urcs().http_response {
             return Ok(result);
         }
@@ -828,19 +805,10 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         command: &[u8],
         on_data: &mut dyn FnMut(&[u8]),
     ) -> Result<usize, ModemError> {
-        let Self {
-            transport,
-            control,
-            at,
-            ..
-        } = self;
-        let result = control
-            .with_timeout(
-                timing::COMMAND_TIMEOUT_MS,
-                at.read_http_body_with(transport, command, on_data),
-            )
-            .await
-            .unwrap_or(Err(ModemError::Timeout));
+        let timeout_ms = timing::COMMAND_TIMEOUT_MS;
+        let result = run!(self, timeout_ms, Drain::Never, |at, transport| {
+            at.read_http_body_with(transport, command, on_data)
+        });
         self.classify_failure(result)
     }
 }

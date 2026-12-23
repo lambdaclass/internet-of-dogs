@@ -365,12 +365,8 @@ where
         return summary;
     }
 
-    let config = if config.validate().is_ok() {
-        config
-    } else {
-        summary.config_fallback = true;
-        &DeviceConfig::DEFAULT
-    };
+    summary.config_fallback = config.validate().is_err();
+    let config = config.validated_or_default();
 
     // 3. Battery tier with hysteresis.
     let previous_tier = rtc.last_battery_tier;
@@ -409,7 +405,7 @@ where
     summary.stationary_streak = rtc.stationary_streak;
 
     // 5b. Upload, strictly after GNSS.
-    flush_queue(
+    summary.flush.status = flush_queue(
         rtc,
         uplink,
         queue,
@@ -502,6 +498,9 @@ async fn acquire_and_queue<G, Q>(
     };
 }
 
+/// Uploads queued fixes until the queue is empty, `max_requests` is reached
+/// or something fails. Counts what it did in [`WakeSummary::flush`] and
+/// returns how it ended, for [`FlushReport::status`].
 async fn flush_queue<U, Q, C>(
     rtc: &mut RtcState,
     uplink: &mut U,
@@ -510,20 +509,18 @@ async fn flush_queue<U, Q, C>(
     max_requests: u8,
     config: &DeviceConfig,
     summary: &mut WakeSummary,
-) where
+) -> FlushStatus
+where
     U: TelemetryUplink,
     Q: TelemetryQueuePort,
     C: WakeClock,
 {
     let report = &mut summary.flush;
-    *report = FlushReport::new(FlushStatus::QueueEmpty);
-
     let start = now.get();
     if !rtc.backoff.is_due(start) {
-        report.status = FlushStatus::BackoffActive {
+        return FlushStatus::BackoffActive {
             remaining_s: rtc.backoff.remaining_s(start),
         };
-        return;
     }
 
     let full_batch = U::MAX_BATCH_FIXES.clamp(1, MAX_BATCH_FIXES);
@@ -540,26 +537,21 @@ async fn flush_queue<U, Q, C>(
         let window = buffer.get_mut(..limit).unwrap_or_default();
         let count = match queue.peek_batch(window).await {
             Ok(count) => count.min(limit),
-            Err(_) => {
-                report.status = FlushStatus::QueueError;
-                return;
-            }
+            Err(_) => return FlushStatus::QueueError,
         };
         if count == 0 {
-            report.status = if report.requests == 0 {
+            return if report.requests == 0 {
                 FlushStatus::QueueEmpty
             } else {
                 FlushStatus::Drained
             };
-            return;
         }
         if isolating > 0 && extra_left > 0 {
             extra_left -= 1;
         } else if counted < max_requests {
             counted += 1;
         } else {
-            report.status = FlushStatus::BatchLimit;
-            return;
+            return FlushStatus::BatchLimit;
         }
         let batch = buffer.get(..count).unwrap_or_default();
 
@@ -578,8 +570,7 @@ async fn flush_queue<U, Q, C>(
         let Some((response, count)) = sent else {
             // No status, or nothing was sent: keep the data, back off.
             rtc.backoff.record_transient_failure(at, rtc.boot_count);
-            report.status = FlushStatus::TransportError;
-            return;
+            return FlushStatus::TransportError;
         };
 
         if let Some(candidate) = response.config_update {
@@ -601,8 +592,7 @@ async fn flush_queue<U, Q, C>(
                 if queue.pop_batch(count).await.is_err() {
                     // Acknowledged but still queued: the next wake re-sends
                     // it and the backend answers 409, which is harmless.
-                    report.status = FlushStatus::QueueError;
-                    return;
+                    return FlushStatus::QueueError;
                 }
                 rtc.backoff.reset();
                 let count = u32::try_from(count).unwrap_or(u32::MAX);
@@ -619,8 +609,7 @@ async fn flush_queue<U, Q, C>(
             }
             UploadOutcome::MalformedRejected => {
                 if queue.pop_batch(1).await.is_err() {
-                    report.status = FlushStatus::QueueError;
-                    return;
+                    return FlushStatus::QueueError;
                 }
                 rtc.dropped_malformed = rtc.dropped_malformed.saturating_add(1);
                 report.dropped_malformed = report.dropped_malformed.saturating_add(1);
@@ -628,13 +617,11 @@ async fn flush_queue<U, Q, C>(
             }
             UploadOutcome::AuthOrDeviceRejected => {
                 rtc.backoff.record_auth_failure(at, rtc.boot_count);
-                report.status = FlushStatus::AuthRejected;
-                return;
+                return FlushStatus::AuthRejected;
             }
             UploadOutcome::TransientFailure => {
                 rtc.backoff.record_transient_failure(at, rtc.boot_count);
-                report.status = FlushStatus::TransientFailure;
-                return;
+                return FlushStatus::TransientFailure;
             }
         }
     }

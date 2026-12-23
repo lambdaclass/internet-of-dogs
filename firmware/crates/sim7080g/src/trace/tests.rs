@@ -319,8 +319,8 @@ fn a_modem_session_trace_is_complete_and_redacted() {
         &slot,
         SessionSettings::new([7; 16], endpoint, CellularConfig::new("iot.test")),
     );
-    let fix = block_on(session.position_source().acquire_fix(30)).unwrap();
-    let response = block_on(session.uplink().upload(&[fix])).unwrap();
+    let fix = block_on((&session).acquire_fix(30)).unwrap();
+    let response = block_on((&session).upload(&[fix])).unwrap();
     assert_eq!(response.outcome, UploadOutcome::Accepted);
     assert!(sim.transcript_contains(TOKEN), "the modem got the token");
 

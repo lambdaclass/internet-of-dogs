@@ -1,5 +1,5 @@
 //! The milestone 3 end-to-end flow against the in-process mock backend
-//! (`127.0.0.1:0`): exercises the std HTTP client, the batch codec, the
+//! (`127.0.0.1:0`): exercises the HTTP client, the batch codec, the
 //! chunked `AT+SHREAD` config downlink and the whole collar stack without
 //! Docker. The same flow runs against `backend/docker-compose.yml` with
 //! `cargo run -p host-sim -- e2e --backend-url http://localhost:8080`.
@@ -59,7 +59,7 @@ fn e2e_flow_passes_against_the_mock_backend() {
     assert!(
         outage
             .iter()
-            .all(|w| w.exchanges.iter().all(|e| e.backend_status.is_none()))
+            .all(|w| w.exchanges.iter().all(|e| e.record.is_none()))
     );
     assert_eq!(report.wakes.iter().filter(|w| !w.committed).count(), 1);
     // Live mode ran from the persisted v2 configuration.

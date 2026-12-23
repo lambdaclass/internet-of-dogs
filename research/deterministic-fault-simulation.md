@@ -4,7 +4,7 @@ Design rationale for `host-sim vopr`, the seeded end-to-end fault simulator of m
 
 > **Status:** design-rationale document for a delivered milestone. V4 is `Done` in [ROADMAP.md](../ROADMAP.md). This document records why the simulator looks the way it does; it is not a user guide.
 >
-> **Verification:** code facts are read from `main` at `345ec91` (`firmware/tools/host-sim/src/vopr/`, `tests/vopr_mock.rs`, `.github/workflows/ci.yml`, `.github/workflows/vopr-nightly.yml`). V4 landed in [PR #23](https://github.com/lambdaclass/internet-of-dogs/pull/23) (merge `5f8f646`). [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) (`178098a`) gave `host-sim` an owner session after the owner-authentication work of [PR #20](https://github.com/lambdaclass/internet-of-dogs/pull/20) and turned CI `vopr-e2e` green. V5 landed in [PR #28](https://github.com/lambdaclass/internet-of-dogs/pull/28). Timings, hashes and sweep counts are quoted from [CHANGELOG.md](../CHANGELOG.md), where they were measured locally; they are not re-measured here.
+> **Verification:** code facts are read from `main` at `345ec91` (`firmware/tools/host-sim/src/vopr/`, `tests/vopr_mock.rs`, `.github/workflows/ci.yml`, `.github/workflows/vopr-nightly.yml`). V4 landed in [PR #23](https://github.com/lambdaclass/internet-of-dogs/pull/23) (merge `5f8f646`). [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) (`178098a`) gave `host-sim` an owner session after the owner-authentication work of [PR #20](https://github.com/lambdaclass/internet-of-dogs/pull/20) and turned CI `vopr-e2e` green. V5 landed in [PR #28](https://github.com/lambdaclass/internet-of-dogs/pull/28). Timings, hashes and sweep counts are quoted from [CHANGELOG.md](../CHANGELOG.md), where they were measured locally; they are not re-measured here. The proxy was a TCP server on 127.0.0.1 at that commit; Phase 6 of the firmware simplification moved it in process without changing any trace, and sections 1, 2.4 and 4 describe it as it is now.
 >
 > **Related documents:**
 >
@@ -20,9 +20,9 @@ flowchart LR
     seed["Seed (u64)"] --> prng["Seeded PRNG<br/>SplitMix64 + xoshiro256**<br/>Rng::derive(seed, stream, index)"]
     prng --> sched["Workload and fault schedule<br/>workload.rs, generated up front"]
     sched --> collar["Real firmware stack<br/>tracker-core run_wake_cycle<br/>storage over SimNorFlash<br/>RtcState image, ModemSession"]
-    collar -->|"real HTTP/1.1 over TCP"| proxy["Seeded fault proxy<br/>proxy.rs on 127.0.0.1"]
+    collar -->|"batch bodies and answers, in process"| proxy["Seeded fault proxy<br/>proxy.rs"]
     prng --> proxy
-    proxy -->|"forward, delay, duplicate, PATCH"| backend["Real backend<br/>Elixir + TimescaleDB + PostGIS<br/>or MockBackend with --mock"]
+    proxy -->|"real HTTP/1.1 over TCP:<br/>forward, delay, duplicate, PATCH"| backend["Real backend<br/>Elixir + TimescaleDB + PostGIS<br/>or MockBackend with --mock"]
     sched --> api["BackendApi<br/>provisioning, owner PATCHes, reads"]
     api --> backend
     collar -->|"flash scans, RtcState counters"| oracle["Independent reference oracle<br/>oracle.rs"]
@@ -51,7 +51,7 @@ If the oracle reused the mock's logic, a `--mock` run would compare the mock aga
 
 ### 1.3 Why every dashboard call goes through `BackendApi`
 
-Provisioning (owner registration, device and safe-zone creation), the schedule's owner `PATCH`es, and the final `GET /history`, `GET /alerts` and `GET /config` all go through the typed `BackendApi` client. When owner sessions arrived, [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) put most of its change into `backend_api.rs` and `mock_backend.rs`. The simulator core only threaded the session through. The one exception is the proxy, which issues its own `PATCH`es so that it can place them at exact request boundaries (section 2.4), and therefore had to carry the owner session as well. The evidence that the boundary held is the trace: at #26's branch commit the five curated seeds produced the same trace hashes as before (CHANGELOG), because the session token never leaves `BackendApi` and the proxy's `Authorization` header. `vopr_different_seeds_produce_different_trace_hashes` also asserts that no trace line contains `ptk_`, `pts_` or `device_id`.
+Provisioning (owner registration, device and safe-zone creation), the schedule's owner `PATCH`es, and the final `GET /history`, `GET /alerts` and `GET /config` all go through the typed `BackendApi` client. When owner sessions arrived, [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) put most of its change into `backend_api.rs` and `mock_backend.rs`. The simulator core only threaded the session through. The one exception was the proxy, then a TCP server with its own HTTP code: it issues `PATCH`es at exact request boundaries (section 2.4), and therefore had to carry the owner session as well. Now that it runs in process, it forwards batches and sends its `PATCH`es through `BackendApi` too. The evidence that the boundary held is the trace: at #26's branch commit the five curated seeds produced the same trace hashes as before (CHANGELOG), because the session token never left `BackendApi` and the proxy's `Authorization` header (today, `BackendApi` alone). `vopr_different_seeds_produce_different_trace_hashes` also asserts that no trace line contains `ptk_`, `pts_` or `device_id`.
 
 ## 2. Bit-identical determinism against a live database
 
@@ -89,7 +89,7 @@ Along the same line, `src/vopr/` uses only `BTreeMap` and `BTreeSet`, never `Has
 
 ### 2.4 Deterministic interleaving inside the trace, real contention outside it
 
-The proxy is a background thread, but the collar blocks on each request while the proxy handles it, and the harness touches the proxy only between requests. Delays are counted in wakes (`hold504->wN`, `relay201->wN`, `dup-late->wN`), released at wake boundaries, never by timers. There is no `thread::sleep` in `src/vopr/`. Configuration `PATCH`es that race uploads are placed at fixed request boundaries: right before forwarding a batch, or between two batches of one wake. The order of every event is a function of the seed.
+The proxy runs in process, on the collar's own thread: an upload is a call that returns once the proxy has picked its action and, if it forwards, the backend has answered. Only that hop to the backend is a socket. Delays are counted in wakes (`hold504->wN`, `relay201->wN`, `dup-late->wN`), released at wake boundaries, never by timers. There is no `thread::sleep` in `src/vopr/`. Configuration `PATCH`es that race uploads are placed at fixed request boundaries: right before forwarding a batch, or between two batches of one wake. The order of every event is a function of the seed.
 
 True concurrency cannot be hashed: which of two simultaneous requests wins PostgreSQL's row lock is decided by the OS scheduler. `run_concurrency_smoke` (`--concurrency-check`) therefore runs separately, on its own device: 10 rounds in which a `PATCH .../config` and a one-point `POST` are released together by a `std::sync::Barrier`. The check accepts either order (the upload must see version `r` or `r + 1`) and fails on any `5xx` or lost or duplicated point. Which side won is reported as a count, never hashed. The trade-off is explicit in ROADMAP: inside the hashed run, interleavings are sampled only at request granularity. Exhaustive interleavings of one owner change against uploads come from V5, within its bounds.
 
@@ -132,7 +132,7 @@ V4 reported the gap rather than fixing it, and until the fix generated patches k
 
 - **Stable gate, separate exploration.** A PR job that drew fresh random seeds could go red on a change that did not cause the failure. Fixed seeds keep a red `vopr-e2e` attributable to the PR. The fixed set still covers every profile on every PR, because the five seeds map to the five profiles. Exploration lives in the nightly sweep, where a failure is a finding: its step summary lists every seed, hash and failure block, and the `seed` and `profile` inputs replay one seed on CI.
 - **Its own job, not part of `backend-e2e`.** The `psql` step requires the database to hold exactly the rows and devices the run reported, which holds only if VOPR is the only writer. `simulate_collar.py` and `simulate_community.py` in `backend-e2e` would break that. A parallel job also keeps PR latency flat and makes a failure point at one suite.
-- **Simulation time is not the limit.** Locally, the whole CI command took 1.3 s of suite time and 30 seeds x 60 wakes took 8.1 s. Most of the job's time goes to building the Compose stack and the Rust code, not to the seeds. Large local sweeps hit a different limit: every proxied request opens a new TCP connection, and a 400-seed mock sweep took 5.7 s of simulation but 3.5 minutes of wall time on macOS because of sockets in `TIME_WAIT`. Hence the README's advice to run local sweeps in batches of about 100 seeds.
+- **Simulation time is not the limit.** Locally, the whole CI command took 1.3 s of suite time and 30 seeds x 60 wakes took 8.1 s. Most of the job's time goes to building the Compose stack and the Rust code, not to the seeds. Large local sweeps hit a different limit: every request to the backend opens a new TCP connection. With the original TCP proxy, which added a second one per upload, a 400-seed mock sweep took 5.7 s of simulation but 3.5 minutes of wall time on macOS because of sockets in `TIME_WAIT`. Hence the README's advice to run local sweeps in batches of about 100 seeds.
 
 ## 5. How V4 complements V2 and V5
 

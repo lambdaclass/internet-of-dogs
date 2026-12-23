@@ -18,7 +18,8 @@ use tracker_core::UploadOutcome;
 use tracker_core::cycle::{FlushStatus, GnssOutcome, QueueWrite, WakeSummary};
 
 use super::proxy::{ProxyAction, Release};
-use super::workload::{FlashCut, Gnss, PatchEvent};
+use super::workload::{Gnss, PatchEvent, Profile};
+use crate::collar::FlashCut;
 
 /// The ordered trace lines of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,7 +49,7 @@ impl Trace {
     #[must_use]
     pub fn tail(&self, count: usize) -> &[String] {
         let start = self.lines.len().saturating_sub(count);
-        self.lines.get(start..).unwrap_or_default()
+        &self.lines[start..]
     }
 
     /// SHA-256 of the lines, each terminated by `\n`: 64 lower-case hex
@@ -76,8 +77,8 @@ pub fn offset(recorded_at: u32, epoch: u32) -> i64 {
 pub struct Header {
     /// Seed.
     pub seed: u64,
-    /// Profile name.
-    pub profile: &'static str,
+    /// Fault profile.
+    pub profile: Profile,
     /// Fault-phase wakes.
     pub wakes: usize,
     /// Telemetry partition size, 4 KiB sectors.
@@ -96,13 +97,31 @@ impl fmt::Display for Header {
     }
 }
 
+/// The part of a run a wake belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// The scheduled faults.
+    Fault,
+    /// The fault-free tail.
+    Recovery,
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Fault => "fault",
+            Self::Recovery => "recovery",
+        })
+    }
+}
+
 /// One wake.
 #[derive(Clone, Debug)]
 pub struct WakeRecord {
     /// 1-based wake number.
     pub wake: usize,
-    /// `recovery` for the fault-free tail.
-    pub phase: &'static str,
+    /// The part of the run.
+    pub phase: Phase,
     /// Wall-clock offset at the start of the wake.
     pub t_offset_s: i64,
     /// Battery reported by the PMU.
@@ -281,7 +300,7 @@ impl fmt::Display for ReleaseRecord<'_> {
             release.kind,
             release.release_wake,
             release.points,
-            opt(release.backend_status),
+            release.backend_status,
         )
     }
 }

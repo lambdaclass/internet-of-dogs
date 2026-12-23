@@ -15,8 +15,10 @@ axp2101 = { workspace = true, features = ["sim"] }
 storage = { workspace = true, features = ["sim"] }
 collar-app.workspace = true
 embassy-futures.workspace = true
-# Host-only: JSON for the backend REST API (end-to-end mode and its mock).
+# Host-only: the backend REST API (end-to-end mode, VOPR and the mock).
+serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
 
 [lints]
 workspace = true

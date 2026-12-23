@@ -25,12 +25,13 @@
 
 use std::io::Write;
 use std::process::ExitCode;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use super::oracle::{Violation, run_concurrency_smoke};
 use super::prng::{Rng, mix64};
 use super::workload::Profile;
 use super::{DEFAULT_EPOCH_UNIX, DEFAULT_WAKES, Failure, RunConfig, owner_api, run_with_api};
+use crate::backend_api::unix_now;
 use crate::mock_backend::MockBackend;
 
 /// The seeds `host-sim vopr` runs when none is given (and CI runs on every
@@ -179,11 +180,9 @@ pub fn parse_args(args: &[&str]) -> Result<Options, String> {
 /// of them can be replayed).
 #[must_use]
 pub fn random_seeds(count: usize) -> Vec<u64> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let entropy = u64::try_from(nanos & u128::from(u64::MAX)).unwrap_or(0)
-        ^ u64::from(std::process::id()).rotate_left(32);
+    // The low 64 bits.
+    let nanos = unix_now().as_nanos() as u64;
+    let entropy = nanos ^ u64::from(std::process::id()).rotate_left(32);
     let mut rng = Rng::new(mix64(entropy));
     (0..count).map(|_| rng.next_u64()).collect()
 }

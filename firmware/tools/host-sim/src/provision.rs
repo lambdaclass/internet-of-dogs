@@ -364,7 +364,7 @@ pub fn provision_report(built: &ProvisionedImage, out: &Path) -> String {
 }
 
 fn whole_image() -> std::ops::Range<u32> {
-    0..u32::try_from(CONFIG_IMAGE_SIZE).unwrap_or(u32::MAX)
+    0..u32::try_from(CONFIG_IMAGE_SIZE).expect("a config image fits the flash")
 }
 
 /// Everything a `config` partition image holds.
@@ -397,9 +397,10 @@ pub fn read_image(image: &[u8]) -> Result<ImageContents, String> {
     let mut store = ConfigStore::new(flash, whole_image()).map_err(|error| error.to_string())?;
     block_on(async {
         let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
-        let ca = store.load_ca_cert(&mut pem).await.map(|found| {
-            found.map(|(meta, len)| (meta, pem.get(..len).unwrap_or_default().to_vec()))
-        });
+        let ca = store
+            .load_ca_cert(&mut pem)
+            .await
+            .map(|found| found.map(|(meta, len)| (meta, pem[..len].to_vec())));
         Ok(ImageContents {
             provisioning: store.load_provisioning().await?,
             ca,

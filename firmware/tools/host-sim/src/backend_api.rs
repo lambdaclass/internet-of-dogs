@@ -1,5 +1,12 @@
 //! Typed calls to the internet-of-dogs backend REST API
-//! (`backend/lib/internet_of_dogs_web/router.ex`) over [`HttpClient`].
+//! (`backend/lib/internet_of_dogs_web/router.ex`) over a plain-HTTP
+//! [`ureq::Agent`].
+//!
+//! The agent opens one connection per request, follows no redirect, reads no
+//! proxy setting from the environment and returns every status as a response,
+//! so callers see exactly what the backend answered. Response bodies are
+//! deserialized strictly: a missing or mistyped field is an
+//! [`ApiError::Body`], never a default.
 //!
 //! Every `/api/v1/devices/*` route needs an owner session. Owners sign in
 //! with Google or Apple in production; host-sim uses the development
@@ -18,16 +25,111 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use sim7080g::civil::days_from_civil;
+use tracker_core::TrackingMode;
+use ureq::http::{Request, Uri, header};
 
-use crate::http_client::{HttpClient, HttpError, HttpResponse};
+/// Wall clock, as the time since the Unix epoch.
+pub(crate) fn unix_now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the wall clock is set after 1970")
+}
+
+/// Why a request got no HTTP status.
+#[derive(Debug)]
+pub enum HttpError {
+    /// The base URL is not `http://host[:port]`.
+    InvalidUrl(String),
+    /// Connecting, writing or reading failed, or the response is not valid
+    /// HTTP.
+    Transport(ureq::Error),
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUrl(url) => {
+                write!(f, "invalid base URL {url:?} (expected http://host[:port])")
+            }
+            Self::Transport(ureq::Error::Io(error)) => write!(f, "I/O error: {error}"),
+            Self::Transport(error) => write!(f, "HTTP error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+impl From<ureq::Error> for HttpError {
+    fn from(error: ureq::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+/// A complete response, whatever its status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// Status code.
+    pub status: u16,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// The body as (lossy) UTF-8 text.
+    #[must_use]
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// The body as JSON; `call` names the request in the error.
+    fn json<T: DeserializeOwned>(&self, call: &'static str) -> Result<T, ApiError> {
+        serde_json::from_slice(&self.body).map_err(|error| ApiError::Body {
+            call,
+            detail: redact_tokens(&error.to_string()),
+        })
+    }
+}
+
+/// The agent every request goes through (see the module docs).
+pub(crate) fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_idle_connections(0)
+        // `HTTP_PROXY` and friends must not divert calls to localhost.
+        .proxy(None)
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
+        .timeout_per_write(Some(Duration::from_secs(15)))
+        .user_agent("internet-of-dogs-host-sim")
+        .accept("application/json")
+        .build()
+        .into()
+}
+
+/// `http://host:port` for `http://host[:port][/]`, `None` for anything else.
+fn normalize_base_url(base_url: &str) -> Option<String> {
+    let uri: Uri = base_url.parse().ok()?;
+    let host = uri.host().filter(|host| !host.is_empty())?;
+    let authority = format!("{host}:{}", uri.port_u16().unwrap_or(80));
+    // Rejects user info and ports that are not a `u16`.
+    let given = uri.authority()?.as_str();
+    let plain = uri.scheme_str() == Some("http")
+        && uri.path() == "/"
+        && uri.query().is_none()
+        && (given == host || given == authority);
+    plain.then(|| format!("http://{authority}"))
+}
 
 /// A device bearer token (`ptk_` + 64 hex digits). `Debug` and `Display`
 /// redact it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct DeviceToken(String);
 
 impl DeviceToken {
@@ -65,7 +167,7 @@ impl fmt::Display for DeviceToken {
 /// An owner session token (`pts_` + 64 hex digits), from
 /// `POST /api/v1/auth/dev-session` (or a Google or Apple sign-in, through
 /// the `pt_session` cookie). `Debug` and `Display` redact it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct SessionToken(String);
 
 impl SessionToken {
@@ -125,13 +227,13 @@ pub fn redact_tokens(text: &str) -> String {
             out.push_str(rest);
             return out;
         };
-        out.push_str(rest.get(..end).unwrap_or_default());
-        let after = rest.get(end..).unwrap_or_default();
+        let (seen, after) = rest.split_at(end);
+        out.push_str(seen);
         let secret = after.bytes().take_while(u8::is_ascii_alphanumeric).count();
         if secret > 0 {
             out.push_str("<redacted>");
         }
-        rest = after.get(secret..).unwrap_or_default();
+        rest = &after[secret..];
     }
 }
 
@@ -192,21 +294,62 @@ impl From<HttpError> for ApiError {
     }
 }
 
+/// The wire names of [`TrackingMode`], which has no `serde` support of its
+/// own.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "TrackingMode", rename_all = "lowercase")]
+pub(crate) enum TrackingModeName {
+    Normal,
+    Live,
+    Eco,
+}
+
+/// A device configuration as the backend sends it, in its member order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteConfig {
+    /// Device UUID.
+    pub device_id: String,
+    /// Raised by one on every `PATCH`.
+    pub config_version: u32,
+    /// Reporting mode.
+    #[serde(with = "TrackingModeName")]
+    pub tracking_mode: TrackingMode,
+    /// Fix interval in Normal mode, seconds.
+    pub normal_interval_s: u32,
+    /// Fix interval in Live mode, seconds.
+    pub live_interval_s: u32,
+    /// Fix interval in Eco mode, seconds.
+    pub eco_interval_s: u32,
+    /// Longest interval while the pet does not move, seconds.
+    pub stationary_max_interval_s: u32,
+    /// Moves shorter than this count as standing still, metres.
+    pub stationary_radius_m: u32,
+    /// GNSS timeout after a recent fix, seconds.
+    pub gnss_timeout_warm_s: u32,
+    /// GNSS timeout without one, seconds.
+    pub gnss_timeout_cold_s: u32,
+    /// Most upload requests per wake.
+    pub max_batches_per_wake: u32,
+}
+
 /// A device created by `POST /api/v1/devices`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct CreatedDevice {
     /// Device UUID (lower case).
     pub id: String,
     /// One-time bearer token.
+    #[serde(rename = "device_token")]
     pub token: DeviceToken,
     /// The device configuration the backend starts with.
-    pub config: Value,
+    pub config: RemoteConfig,
 }
 
-/// One stored telemetry row (`GET .../history`).
-#[derive(Clone, Debug, PartialEq)]
+/// One telemetry point: a stored row (`GET .../history`), or one of the
+/// points of a batch body.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct HistoryPoint {
     /// `recorded_at`, Unix seconds.
+    #[serde(deserialize_with = "unix_seconds")]
     pub recorded_at: u32,
     /// Latitude, degrees.
     pub latitude: f64,
@@ -217,15 +360,45 @@ pub struct HistoryPoint {
 }
 
 /// One alert (`GET .../alerts`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct AlertRecord {
     /// `exited_safe_zone`, `entered_safe_zone`, `low_battery` or
     /// `critical_battery`.
     pub alert_type: String,
     /// `recorded_at` of the point that raised it, Unix seconds.
+    #[serde(deserialize_with = "unix_seconds")]
     pub recorded_at: u32,
     /// Human-readable message.
     pub message: String,
+}
+
+/// The counts and configuration in a `201` or `409` answer to
+/// [`BackendApi::post_batch`].
+#[derive(Clone, Debug, Deserialize)]
+pub struct BatchAnswer {
+    /// Points stored now.
+    pub accepted: u64,
+    /// Points skipped because they were stored before.
+    pub duplicates: u64,
+    /// The piggybacked configuration.
+    pub config: RemoteConfig,
+}
+
+impl BatchAnswer {
+    /// Parses the body of a `201` or `409`.
+    ///
+    /// # Errors
+    ///
+    /// The body is not such an answer.
+    pub fn parse(response: &HttpResponse) -> Result<Self, ApiError> {
+        response.json("POST /api/v1/telemetry/batch")
+    }
+}
+
+/// Deserializes an RFC 3339 timestamp ([`parse_rfc3339`]).
+fn unix_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    parse_rfc3339(&text).ok_or_else(|| D::Error::custom(format!("bad RFC 3339 time {text:?}")))
 }
 
 /// Which credential a call presents.
@@ -247,7 +420,8 @@ const MAX_OWNER_LABEL_CHARS: usize = 24;
 /// The backend API, optionally acting as one owner (see the module docs).
 #[derive(Clone, Debug)]
 pub struct BackendApi {
-    client: HttpClient,
+    agent: ureq::Agent,
+    base_url: String,
     session_token: Option<SessionToken>,
 }
 
@@ -260,15 +434,17 @@ impl BackendApi {
     /// [`HttpError::InvalidUrl`].
     pub fn new(base_url: &str) -> Result<Self, HttpError> {
         Ok(Self {
-            client: HttpClient::new(base_url)?,
+            agent: http_agent(),
+            base_url: normalize_base_url(base_url)
+                .ok_or_else(|| HttpError::InvalidUrl(base_url.to_owned()))?,
             session_token: None,
         })
     }
 
-    /// The normalised base URL.
+    /// The normalised base URL, `http://host:port`.
     #[must_use]
-    pub fn base_url(&self) -> String {
-        self.client.base_url()
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     /// The same client, acting as the owner of `token` on every
@@ -276,8 +452,8 @@ impl BackendApi {
     #[must_use]
     pub fn with_session_token(&self, token: SessionToken) -> Self {
         Self {
-            client: self.client.clone(),
             session_token: Some(token),
+            ..self.clone()
         }
     }
 
@@ -287,7 +463,39 @@ impl BackendApi {
         self.session_token.as_ref()
     }
 
-    fn call(
+    /// Sends one request. `body`, when given, is sent as
+    /// `application/json`.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, HttpError> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base_url));
+        if let Some(token) = bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if body.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let mut response = if method == "GET" {
+            self.agent.run(request.body(()).map_err(ureq::Error::from)?)
+        } else {
+            // Without a body, an empty one: `Content-Length: 0`.
+            let body = body.unwrap_or_default();
+            self.agent
+                .run(request.body(body).map_err(ureq::Error::from)?)
+        }?;
+        Ok(HttpResponse {
+            status: response.status().as_u16(),
+            body: response.body_mut().read_to_vec()?,
+        })
+    }
+
+    fn call<T: DeserializeOwned>(
         &self,
         call: &'static str,
         auth: Auth,
@@ -295,19 +503,13 @@ impl BackendApi {
         path: &str,
         body: Option<&Value>,
         expected: u16,
-    ) -> Result<Value, ApiError> {
-        let body = body.map(Value::to_string);
-        let authorization = match (auth, &self.session_token) {
-            (Auth::Owner, Some(token)) => Some(format!("Bearer {}", token.expose())),
-            (Auth::Owner, None) | (Auth::Public, _) => None,
+    ) -> Result<T, ApiError> {
+        let bearer = match auth {
+            Auth::Owner => self.session_token.as_ref().map(SessionToken::expose),
+            Auth::Public => None,
         };
-        let headers: Vec<(&str, &str)> = authorization
-            .as_deref()
-            .map(|value| vec![("Authorization", value)])
-            .unwrap_or_default();
-        let response =
-            self.client
-                .request(method, path, &headers, body.as_deref().map(str::as_bytes))?;
+        let body = body.map(Value::to_string);
+        let response = self.send(method, path, bearer, body.as_deref().map(str::as_bytes))?;
         if response.status != expected {
             return Err(ApiError::Status {
                 call,
@@ -315,10 +517,7 @@ impl BackendApi {
                 body: redact_tokens(&response.text()),
             });
         }
-        serde_json::from_slice(&response.body).map_err(|error| ApiError::Body {
-            call,
-            detail: error.to_string(),
-        })
+        response.json(call)
     }
 
     /// `GET /health`: `200 {"status":"ok",...}`.
@@ -327,8 +526,8 @@ impl BackendApi {
     ///
     /// The backend is down or degraded.
     pub fn health(&self) -> Result<Value, ApiError> {
-        let value = self.call("GET /health", Auth::Public, "GET", "/health", None, 200)?;
-        if value.get("status").and_then(Value::as_str) == Some("ok") {
+        let value: Value = self.call("GET /health", Auth::Public, "GET", "/health", None, 200)?;
+        if value["status"] == "ok" {
             Ok(value)
         } else {
             Err(ApiError::Body {
@@ -357,11 +556,17 @@ impl BackendApi {
         display_name: Option<&str>,
     ) -> Result<SessionToken, ApiError> {
         const CALL: &str = "POST /api/v1/auth/dev-session";
+        #[derive(Deserialize)]
+        struct Answer {
+            session_token: SessionToken,
+        }
         let body = display_name.map_or_else(
             || json!({ "email": email }),
             |display_name| json!({ "email": email, "display_name": display_name }),
         );
-        let value = self
+        let Answer {
+            session_token: token,
+        } = self
             .call(
                 CALL,
                 Auth::Public,
@@ -373,14 +578,6 @@ impl BackendApi {
             .map_err(|error| match error {
                 ApiError::Status { status: 404, .. } => ApiError::DevAuthDisabled { call: CALL },
                 other => other,
-            })?;
-        let token = value
-            .get("session_token")
-            .and_then(Value::as_str)
-            .map(|token| SessionToken::new(token.to_owned()))
-            .ok_or_else(|| ApiError::Body {
-                call: CALL,
-                detail: "missing `session_token`".to_owned(),
             })?;
         if token.is_well_formed() {
             Ok(token)
@@ -404,9 +601,7 @@ impl BackendApi {
     /// See [`BackendApi::create_dev_session`].
     pub fn create_ephemeral_owner(&self, label: &str) -> Result<Self, ApiError> {
         let serial = EPHEMERAL_OWNERS.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
+        let nanos = unix_now().as_nanos();
         let mut label: String = label
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
@@ -442,33 +637,17 @@ impl BackendApi {
     ///
     /// # Errors
     ///
-    /// Anything but `201` with an `id` and a `device_token` (`401` without
-    /// an owner session).
+    /// Anything but `201` with a well-formed device (`401` without an owner
+    /// session).
     pub fn create_device(&self, name: &str, hardware_id: &str) -> Result<CreatedDevice, ApiError> {
-        const CALL: &str = "POST /api/v1/devices";
-        let value = self.call(
-            CALL,
+        self.call(
+            "POST /api/v1/devices",
             Auth::Owner,
             "POST",
             "/api/v1/devices",
             Some(&json!({ "name": name, "hardware_id": hardware_id })),
             201,
-        )?;
-        let text = |key: &str| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| ApiError::Body {
-                    call: CALL,
-                    detail: format!("missing `{key}`"),
-                })
-        };
-        Ok(CreatedDevice {
-            id: text("id")?,
-            token: DeviceToken::new(text("device_token")?),
-            config: value.get("config").cloned().unwrap_or(Value::Null),
-        })
+        )
     }
 
     /// `POST /api/v1/devices/:id/safe-zones` (a circle).
@@ -502,14 +681,18 @@ impl BackendApi {
     ///
     /// # Errors
     ///
-    /// Anything but `200`.
-    pub fn patch_config(&self, device_id: &str, patch: &Value) -> Result<Value, ApiError> {
+    /// Anything but `200` with a well-formed configuration.
+    pub fn patch_config(
+        &self,
+        device_id: &str,
+        patch: &impl Serialize,
+    ) -> Result<RemoteConfig, ApiError> {
         self.call(
             "PATCH /api/v1/devices/:id/config",
             Auth::Owner,
             "PATCH",
             &format!("/api/v1/devices/{device_id}/config"),
-            Some(patch),
+            Some(&json!(patch)),
             200,
         )
     }
@@ -518,8 +701,8 @@ impl BackendApi {
     ///
     /// # Errors
     ///
-    /// Anything but `200`.
-    pub fn get_config(&self, device_id: &str) -> Result<Value, ApiError> {
+    /// Anything but `200` with a well-formed configuration.
+    pub fn get_config(&self, device_id: &str) -> Result<RemoteConfig, ApiError> {
         self.call(
             "GET /api/v1/devices/:id/config",
             Auth::Owner,
@@ -536,23 +719,19 @@ impl BackendApi {
     ///
     /// Anything but `200` with a `device_token`.
     pub fn rotate_token(&self, device_id: &str) -> Result<DeviceToken, ApiError> {
-        const CALL: &str = "POST /api/v1/devices/:id/rotate-token";
-        let value = self.call(
-            CALL,
+        #[derive(Deserialize)]
+        struct Answer {
+            device_token: DeviceToken,
+        }
+        let answer: Answer = self.call(
+            "POST /api/v1/devices/:id/rotate-token",
             Auth::Owner,
             "POST",
             &format!("/api/v1/devices/{device_id}/rotate-token"),
             None,
             200,
         )?;
-        value
-            .get("device_token")
-            .and_then(Value::as_str)
-            .map(|token| DeviceToken::new(token.to_owned()))
-            .ok_or_else(|| ApiError::Body {
-                call: CALL,
-                detail: "missing `device_token`".to_owned(),
-            })
+        Ok(answer.device_token)
     }
 
     /// `POST /api/v1/telemetry/batch` with the collar's
@@ -563,11 +742,10 @@ impl BackendApi {
     ///
     /// No status was obtained.
     pub fn post_batch(&self, token: &DeviceToken, body: &[u8]) -> Result<HttpResponse, HttpError> {
-        let authorization = format!("Bearer {}", token.expose());
-        self.client.request(
+        self.send(
             "POST",
             "/api/v1/telemetry/batch",
-            &[("Authorization", &authorization)],
+            Some(token.expose()),
             Some(body),
         )
     }
@@ -578,47 +756,19 @@ impl BackendApi {
     ///
     /// Anything but `200` with well-formed points.
     pub fn history(&self, device_id: &str) -> Result<Vec<HistoryPoint>, ApiError> {
-        const CALL: &str = "GET /api/v1/devices/:id/history";
-        let value = self.call(
-            CALL,
+        #[derive(Deserialize)]
+        struct Answer {
+            points: Vec<HistoryPoint>,
+        }
+        let answer: Answer = self.call(
+            "GET /api/v1/devices/:id/history",
             Auth::Owner,
             "GET",
             &format!("/api/v1/devices/{device_id}/history?limit=5000"),
             None,
             200,
         )?;
-        let bad = |detail: &str| ApiError::Body {
-            call: CALL,
-            detail: detail.to_owned(),
-        };
-        let points = value
-            .get("points")
-            .and_then(Value::as_array)
-            .ok_or_else(|| bad("missing `points`"))?;
-        points
-            .iter()
-            .map(|point| {
-                Ok(HistoryPoint {
-                    recorded_at: point
-                        .get("recorded_at")
-                        .and_then(Value::as_str)
-                        .and_then(parse_rfc3339)
-                        .ok_or_else(|| bad("bad `recorded_at`"))?,
-                    latitude: point
-                        .get("latitude")
-                        .and_then(Value::as_f64)
-                        .ok_or_else(|| bad("bad `latitude`"))?,
-                    longitude: point
-                        .get("longitude")
-                        .and_then(Value::as_f64)
-                        .ok_or_else(|| bad("bad `longitude`"))?,
-                    battery_pct: point
-                        .get("battery_pct")
-                        .and_then(Value::as_u64)
-                        .and_then(|pct| u8::try_from(pct).ok()),
-                })
-            })
-            .collect()
+        Ok(answer.points)
     }
 
     /// `GET /api/v1/devices/:id/alerts?limit=500`.
@@ -627,44 +777,19 @@ impl BackendApi {
     ///
     /// Anything but `200` with well-formed alerts.
     pub fn alerts(&self, device_id: &str) -> Result<Vec<AlertRecord>, ApiError> {
-        const CALL: &str = "GET /api/v1/devices/:id/alerts";
-        let value = self.call(
-            CALL,
+        #[derive(Deserialize)]
+        struct Answer {
+            alerts: Vec<AlertRecord>,
+        }
+        let answer: Answer = self.call(
+            "GET /api/v1/devices/:id/alerts",
             Auth::Owner,
             "GET",
             &format!("/api/v1/devices/{device_id}/alerts?limit=500"),
             None,
             200,
         )?;
-        let bad = |detail: &str| ApiError::Body {
-            call: CALL,
-            detail: detail.to_owned(),
-        };
-        value
-            .get("alerts")
-            .and_then(Value::as_array)
-            .ok_or_else(|| bad("missing `alerts`"))?
-            .iter()
-            .map(|alert| {
-                Ok(AlertRecord {
-                    alert_type: alert
-                        .get("alert_type")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| bad("missing `alert_type`"))?
-                        .to_owned(),
-                    recorded_at: alert
-                        .get("recorded_at")
-                        .and_then(Value::as_str)
-                        .and_then(parse_rfc3339)
-                        .ok_or_else(|| bad("bad `recorded_at`"))?,
-                    message: alert
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                })
-            })
-            .collect()
+        Ok(answer.alerts)
     }
 }
 
@@ -698,7 +823,163 @@ pub fn parse_rfc3339(text: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
     use super::*;
+
+    #[test]
+    fn base_urls_are_validated_and_normalized() {
+        for (url, normalized) in [
+            ("http://localhost:8080", "http://localhost:8080"),
+            ("http://localhost:8080/", "http://localhost:8080"),
+            ("http://example.test", "http://example.test:80"),
+            ("http://[::1]:9000", "http://[::1]:9000"),
+        ] {
+            assert_eq!(BackendApi::new(url).unwrap().base_url(), normalized);
+        }
+        for bad in [
+            "",
+            "https://localhost",
+            "localhost:8080",
+            "http://",
+            "http://host:port",
+            "http://host:99999",
+            "http://host:",
+            "http://host:8080/api",
+            "http://host?x=1",
+            "http://user@host",
+        ] {
+            let error = BackendApi::new(bad).unwrap_err();
+            assert!(matches!(error, HttpError::InvalidUrl(_)), "{bad}: {error}");
+        }
+    }
+
+    /// Answers one request per element of `answers`, each on its own
+    /// connection and without closing it first, and returns the requests.
+    fn serve(answers: &'static [&'static str]) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            let mut open = Vec::new();
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                stream.write_all(answer.as_bytes()).unwrap();
+                requests.push(String::from_utf8(request).unwrap().to_lowercase());
+                open.push(stream);
+            }
+            requests
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn every_status_is_an_answer_and_every_request_a_connection() {
+        let (url, server) = serve(&[
+            "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 503 Busy\r\nRetry-After: 0\r\nContent-Length: 4\r\n\r\nbusy",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n",
+        ]);
+        let api = BackendApi::new(&url).unwrap();
+        let sent = [
+            api.send("GET", "/a?x=1", None, None),
+            api.send("POST", "/b", Some("secret"), Some(b"{}")),
+            api.send("POST", "/c", None, None),
+        ]
+        .map(|response| {
+            let response = response.unwrap();
+            (response.status, response.text())
+        });
+        assert_eq!(
+            sent,
+            [
+                (302, "{}".to_owned()),
+                (503, "busy".to_owned()),
+                (200, "body".to_owned())
+            ]
+        );
+        let requests = server.join().unwrap();
+        let host = url.strip_prefix("http://").unwrap();
+        for (request, line) in requests.iter().zip(["get /a?x=1 ", "post /b ", "post /c "]) {
+            assert!(request.starts_with(line), "{request}");
+            for header in [
+                &format!("host: {host}"),
+                "user-agent: internet-of-dogs-host-sim",
+                "accept: application/json",
+            ] {
+                assert!(request.contains(&format!("{header}\r\n")), "{request}");
+            }
+        }
+        assert!(!requests[0].contains("content-"), "{}", requests[0]);
+        assert!(requests[1].contains("authorization: bearer secret\r\n"));
+        assert!(requests[1].contains("content-type: application/json\r\n"));
+        assert!(requests[1].contains("content-length: 2\r\n"));
+        assert!(requests[2].contains("content-length: 0\r\n"));
+        assert!(!requests[2].contains("authorization"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn a_truncated_or_malformed_answer_is_an_error() {
+        // The server hangs up in the middle of the body.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = BackendApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = thread::spawn(move || {
+            for answer in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort",
+                "SMTP 220 hi\r\n\r\n",
+                "",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 1024]).unwrap();
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        for _ in 0..3 {
+            let error = api.send("GET", "/", None, None).unwrap_err();
+            assert!(matches!(error, HttpError::Transport(_)), "{error}");
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn answers_with_missing_or_mistyped_fields_are_errors() {
+        let parse = |body: &str| {
+            HttpResponse {
+                status: 200,
+                body: body.as_bytes().to_vec(),
+            }
+            .json::<HistoryPoint>("GET x")
+        };
+        let row = |battery: &str| {
+            format!(
+                r#"{{"recorded_at":"2026-12-14T14:30:00Z","latitude":1.0,"longitude":2.0,"battery_pct":{battery}}}"#
+            )
+        };
+        assert_eq!(parse(&row("82")).unwrap().battery_pct, Some(82));
+        assert_eq!(parse(&row("null")).unwrap().battery_pct, None);
+        for bad in [
+            row("300"),
+            row("\"82\""),
+            row("82").replace("2026-12-14T", ""),
+            row("82").replace("latitude", "lat"),
+        ] {
+            assert!(
+                matches!(parse(&bad), Err(ApiError::Body { call: "GET x", .. })),
+                "{bad}"
+            );
+        }
+        // A quoted value never leaks a token.
+        let error = parse(r#"{"recorded_at":"pts_0123abcd"}"#).unwrap_err();
+        assert!(!error.to_string().contains("0123"), "{error}");
+    }
 
     #[test]
     fn tokens_are_redacted() {

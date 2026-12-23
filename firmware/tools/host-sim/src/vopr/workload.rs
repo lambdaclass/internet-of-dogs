@@ -13,17 +13,18 @@
 //! spheroid and a spherical model could disagree.
 
 use std::fmt;
+use std::ops::RangeInclusive;
 
-use serde_json::{Map, Value};
+use serde::{Serialize, Serializer};
 use storage::sim_flash::Tear;
 use tracker_core::TrackingMode;
 
 use super::prng::Rng;
+use crate::backend_api::TrackingModeName;
+use crate::collar::{FlashCut, FlashTarget};
 
-pub use crate::e2e::HOME;
+pub use crate::collar::HOME;
 
-/// Radius of the Home safe zone, metres.
-pub const SAFE_ZONE_RADIUS_M: f64 = 150.0;
 /// Farthest generated position inside the zone, metres north of [`HOME`].
 pub const INSIDE_MAX_M: i32 = 110;
 /// Nearest generated position outside the zone, metres north of [`HOME`].
@@ -85,8 +86,7 @@ impl Profile {
     /// The profile `--profile auto` picks for `seed` (`seed % 5`).
     #[must_use]
     pub fn for_seed(seed: u64) -> Self {
-        let index = usize::try_from(seed % 5).unwrap_or(0);
-        Self::ALL.get(index).copied().unwrap_or(Self::Mix)
+        Self::ALL[(seed % 5) as usize]
     }
 
     /// CLI name.
@@ -329,42 +329,12 @@ impl fmt::Display for Gnss {
     }
 }
 
-/// Which partition a power cut hits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FlashTarget {
-    /// The telemetry queue (`TelemetryQueue` push and pops).
-    Queue,
-    /// The configuration store (`ConfigStore::save`).
-    Config,
-}
-
-/// A power cut during the `op_index`-th mutating flash operation of the
-/// wake on `target`, torn as `tear`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlashCut {
-    /// Partition.
-    pub target: FlashTarget,
-    /// 1-based mutating operation (write or erase) that fails.
-    pub op_index: u32,
-    /// How much of that operation reaches the cells.
-    pub tear: Tear,
-}
-
-impl fmt::Display for FlashCut {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let target = match self.target {
-            FlashTarget::Queue => "queue",
-            FlashTarget::Config => "config",
-        };
-        write!(f, "{target}@{}:{:?}", self.op_index, self.tear)
-    }
-}
-
 /// A field value of a configuration patch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
 pub enum PatchValue {
     /// `tracking_mode`.
-    Mode(&'static str),
+    Mode(#[serde(with = "TrackingModeName")] TrackingMode),
     /// An integer field.
     Int(u32),
 }
@@ -378,19 +348,9 @@ pub struct ConfigPatch {
     pub fields: Vec<(&'static str, PatchValue)>,
 }
 
-impl ConfigPatch {
-    /// The JSON body.
-    #[must_use]
-    pub fn to_json(&self) -> Value {
-        let mut object = Map::new();
-        for (name, value) in &self.fields {
-            let value = match value {
-                PatchValue::Mode(mode) => Value::from(*mode),
-                PatchValue::Int(number) => Value::from(*number),
-            };
-            object.insert((*name).to_owned(), value);
-        }
-        Value::Object(object)
+impl Serialize for ConfigPatch {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.fields.iter().copied())
     }
 }
 
@@ -401,11 +361,36 @@ impl fmt::Display for ConfigPatch {
                 f.write_str(",")?;
             }
             match value {
-                PatchValue::Mode(mode) => write!(f, "{name}={mode}")?,
+                PatchValue::Mode(mode) => write!(f, "{name}={}", mode.as_str())?,
                 PatchValue::Int(number) => write!(f, "{name}={number}")?,
             }
         }
         Ok(())
+    }
+}
+
+/// What made a [`ConfigPatch`] run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchTrigger {
+    /// The owner, right before the wake.
+    OwnerBeforeWake,
+    /// The proxy, right before forwarding a request.
+    BeforeForward {
+        /// The request's sequence number (`ProxyExchange::seq`).
+        seq: u64,
+        /// Its 1-based position among the wake's requests.
+        batch: u32,
+    },
+}
+
+impl fmt::Display for PatchTrigger {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OwnerBeforeWake => f.write_str("owner-before-wake"),
+            Self::BeforeForward { seq, batch } => {
+                write!(f, "before-forward:seq={seq}:batch={batch}")
+            }
+        }
     }
 }
 
@@ -414,9 +399,8 @@ impl fmt::Display for ConfigPatch {
 pub struct PatchEvent {
     /// Wake during (or before) which it ran.
     pub wake: usize,
-    /// `owner-before-wake`, or `before-forward:seq=<n>:batch=<k>` when the
-    /// proxy ran it right before forwarding the `k`-th request of the wake.
-    pub trigger: String,
+    /// Why it ran.
+    pub trigger: PatchTrigger,
     /// `config_version` the backend answered.
     pub version: u32,
     /// The body.
@@ -437,11 +421,11 @@ pub fn random_patch(rng: &mut Rng) -> ConfigPatch {
     }
     let [mode, intervals, radius, gnss, batches] = groups;
     if mode {
-        let value = rng.choose(&TrackingMode::ALL).copied().unwrap_or_default();
-        fields.push(("tracking_mode", PatchValue::Mode(value.as_str())));
+        let value = *rng.choose(&TrackingMode::ALL).expect("not empty");
+        fields.push(("tracking_mode", PatchValue::Mode(value)));
     }
     if intervals {
-        let live = rng.choose(&[15, 30, 60, 120]).copied().unwrap_or(30);
+        let live = *rng.choose(&[15, 30, 60, 120]).expect("not empty");
         let normal = rng.gen_range_u32(live.max(60)..=600);
         let eco = rng.gen_range_u32(normal.max(300)..=1800);
         let stationary = rng.gen_range_u32(normal..=3600);
@@ -451,7 +435,7 @@ pub fn random_patch(rng: &mut Rng) -> ConfigPatch {
         fields.push(("stationary_max_interval_s", PatchValue::Int(stationary)));
     }
     if radius {
-        let value = rng.choose(&[5, 10, 25, 50, 100]).copied().unwrap_or(25);
+        let value = *rng.choose(&[5, 10, 25, 50, 100]).expect("not empty");
         fields.push(("stationary_radius_m", PatchValue::Int(value)));
     }
     if gnss {
@@ -536,29 +520,35 @@ struct BatteryWalk {
 impl BatteryWalk {
     fn step(&mut self, rng: &mut Rng) -> (u8, bool) {
         if self.charging {
-            let gain = u8::try_from(rng.gen_range_u32(4..=12)).unwrap_or(4);
+            let gain = gen_u8(rng, 4..=12);
             self.pct = self.pct.saturating_add(gain).min(100);
             if self.pct >= self.target {
                 self.charging = false;
             }
         } else if (9..=22).contains(&self.pct) && rng.gen_bool_pct(35) {
             // Fuel-gauge chatter around the thresholds.
-            let delta = u8::try_from(rng.gen_range_u32(1..=3)).unwrap_or(1);
+            let delta = gen_u8(rng, 1..=3);
             self.pct = if rng.gen_bool_pct(50) {
                 self.pct.saturating_add(delta).min(100)
             } else {
                 self.pct.saturating_sub(delta).max(1)
             };
         } else {
-            let drain = u8::try_from(rng.gen_range_u32(1..=5)).unwrap_or(1);
+            let drain = gen_u8(rng, 1..=5);
             self.pct = self.pct.saturating_sub(drain).max(1);
             if self.pct <= 5 || (self.pct <= 30 && rng.gen_bool_pct(4)) {
                 self.charging = true;
-                self.target = u8::try_from(rng.gen_range_u32(26..=100)).unwrap_or(60);
+                self.target = gen_u8(rng, 26..=100);
             }
         }
         (self.pct, self.charging)
     }
+}
+
+/// Uniform in `range` (inclusive).
+fn gen_u8(rng: &mut Rng, range: RangeInclusive<u8>) -> u8 {
+    let value = rng.gen_range_u32(u32::from(*range.start())..=u32::from(*range.end()));
+    u8::try_from(value).expect("the range is of u8")
 }
 
 fn position(rng: &mut Rng, inside: bool) -> i32 {
@@ -592,10 +582,7 @@ pub fn generate(seed: u64, profile: Profile, wakes: usize) -> Schedule {
         }
         let len = rng.gen_range_usize(knobs.storm_len.0..=knobs.storm_len.1);
         let start = rng.gen_range_usize(0..=wakes.saturating_sub(1));
-        let status = rng
-            .choose(&[500_u16, 502, 503, 429])
-            .copied()
-            .unwrap_or(503);
+        let status = *rng.choose(&[500, 502, 503, 429]).expect("not empty");
         for slot in storm_at.iter_mut().skip(start).take(len) {
             *slot = Some(status);
         }
@@ -603,7 +590,7 @@ pub fn generate(seed: u64, profile: Profile, wakes: usize) -> Schedule {
     let initial_outage = rng.gen_range_usize(knobs.initial_outage.0..=knobs.initial_outage.1);
 
     let mut battery = BatteryWalk {
-        pct: u8::try_from(rng.gen_range_u32(40..=100)).unwrap_or(80),
+        pct: gen_u8(&mut rng, 40..=100),
         charging: false,
         target: 100,
     };
@@ -632,10 +619,9 @@ pub fn generate(seed: u64, profile: Profile, wakes: usize) -> Schedule {
         } else {
             None
         };
-        let tear = rng
+        let tear = *rng
             .choose(&[Tear::Before, Tear::Midway, Tear::After])
-            .copied()
-            .unwrap_or(Tear::Midway);
+            .expect("not empty");
         let cut = if rng.gen_bool_pct(knobs.queue_cut_pct) {
             Some(FlashCut {
                 target: FlashTarget::Queue,

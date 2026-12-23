@@ -1,6 +1,6 @@
 //! An in-process model of the internet-of-dogs backend on `127.0.0.1:0`, so the
-//! end-to-end flow ([`crate::e2e`]) and its HTTP client run in `cargo test`
-//! and `check-host.sh` without Docker.
+//! end-to-end flow ([`crate::e2e`]) and the VOPR ([`crate::vopr`]) run in
+//! `cargo test` and `check-host.sh` without Docker.
 //!
 //! It implements the subset of `backend/` the collar flow touches, with the
 //! same observable contract (status codes, JSON shapes and member order,
@@ -46,19 +46,20 @@
 //! model matches the real service; this mock keeps CI honest in between.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 use sim7080g::civil::CivilDateTime;
-use tracker_core::UnixTime;
+use tracker_core::{TrackingMode, UnixTime};
 
-use crate::backend_api::{SessionToken, parse_rfc3339};
+use crate::backend_api::{RemoteConfig, SessionToken, parse_rfc3339, unix_now};
 
 /// Largest request accepted.
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -68,7 +69,7 @@ const MAX_CLOCK_SKEW_S: u64 = 300;
 const MAX_EMAIL_BYTES: usize = 254;
 /// Display name length rules, Unicode code points
 /// (`InternetOfDogs.Domain.Owner`).
-const DISPLAY_NAME_CHARS: std::ops::RangeInclusive<usize> = 1..=60;
+const DISPLAY_NAME_CHARS: RangeInclusive<usize> = 1..=60;
 /// The display name of a new development owner whose email gives none.
 const DEFAULT_DISPLAY_NAME: &str = "Dev User";
 
@@ -149,7 +150,7 @@ impl Drop for MockBackend {
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+    state.lock().expect("the mock backend panicked")
 }
 
 fn serve(listener: &TcpListener, stop: &AtomicBool, state: &Mutex<State>) {
@@ -216,38 +217,45 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
         if read == 0 {
             return Err(invalid("closed in the head"));
         }
-        buf.extend_from_slice(chunk.get(..read).unwrap_or_default());
+        buf.extend_from_slice(&chunk[..read]);
     };
-    let head = String::from_utf8(buf.get(..head_end).unwrap_or_default().to_vec())
-        .map_err(|_| invalid("non-UTF-8 head"))?;
-    let mut lines = head.split("\r\n");
-    let mut request_line = lines.next().unwrap_or_default().split(' ');
-    let method = request_line.next().unwrap_or_default().to_owned();
-    let target = request_line.next().unwrap_or_default();
+    let head =
+        String::from_utf8(buf[..head_end].to_vec()).map_err(|_| invalid("non-UTF-8 head"))?;
+    let (request_line, header_lines) = head.split_once("\r\n").unwrap_or((&head, ""));
+    let [method, target, _version] = request_line.split(' ').collect::<Vec<_>>()[..] else {
+        return Err(invalid("bad request line"));
+    };
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
-        .collect();
-    let length = headers
-        .iter()
-        .find(|(name, _)| name == "content-length")
-        .and_then(|(_, value)| value.parse::<usize>().ok())
-        .unwrap_or(0);
+    let headers: Vec<(String, String)> = header_lines
+        .split("\r\n")
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let (name, value) = line
+                .split_once(':')
+                .ok_or_else(|| invalid("bad header line"))?;
+            Ok((name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        })
+        .collect::<std::io::Result<_>>()?;
+    let length = match headers.iter().find(|(name, _)| name == "content-length") {
+        Some((_, value)) => value
+            .parse::<usize>()
+            .map_err(|_| invalid("bad content-length"))?,
+        None => 0,
+    };
     if length > MAX_REQUEST_BYTES {
         return Err(invalid("body too large"));
     }
-    let mut body = buf.get(head_end + 4..).unwrap_or_default().to_vec();
+    let mut body = buf.split_off(head_end + 4);
     while body.len() < length {
         let read = stream.read(&mut chunk)?;
         if read == 0 {
             return Err(invalid("closed in the body"));
         }
-        body.extend_from_slice(chunk.get(..read).unwrap_or_default());
+        body.extend_from_slice(&chunk[..read]);
     }
     body.truncate(length);
     Ok(Request {
-        method,
+        method: method.to_owned(),
         path: path.to_owned(),
         query: query
             .split('&')
@@ -285,8 +293,14 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &str) -> io::Result
     stream.flush()
 }
 
+/// `status` with `body` as JSON, members in declaration order.
+fn json(status: u16, body: &impl Serialize) -> Response {
+    let body = serde_json::to_string(body).expect("the mock's answers serialize");
+    (status, body)
+}
+
 fn error_json(message: &str) -> String {
-    format!(r#"{{"error":{}}}"#, quote(message))
+    serde_json::json!({ "error": message }).to_string()
 }
 
 /// `InternetOfDogs.Domain.Decode.describe/1` for a field of the wrong type.
@@ -346,19 +360,22 @@ fn normalize_email(raw: &str) -> Option<String> {
     well_formed.then_some(email)
 }
 
-fn quote(text: &str) -> String {
-    Value::String(text.to_owned()).to_string()
-}
-
 fn now_s() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
+    unix_now().as_secs()
 }
 
 fn rfc3339(secs: u64) -> String {
-    let time = UnixTime::from_secs(u32::try_from(secs).unwrap_or(u32::MAX));
-    CivilDateTime::from_unix(time).to_string()
+    let secs = u32::try_from(secs).expect("timestamps before 2106");
+    CivilDateTime::from_unix(UnixTime::from_secs(secs)).to_string()
+}
+
+/// `#[serde(serialize_with)]` form of [`rfc3339`].
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature serde calls"
+)]
+fn as_rfc3339<S: Serializer>(secs: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&rfc3339(*secs))
 }
 
 /// Great-circle distance on a sphere of the WGS84 mean radius, metres.
@@ -389,76 +406,76 @@ const fn next_tier(current: Tier, pct: u8) -> Tier {
     }
 }
 
-#[derive(Clone, Debug)]
-struct Config {
-    version: u64,
-    ints: Vec<(&'static str, u64)>,
-    mode: String,
-}
-
-const INT_FIELDS: [(&str, u64, u64, u64); 8] = [
-    ("normal_interval_s", 300, 60, 3600),
-    ("live_interval_s", 30, 15, 300),
-    ("eco_interval_s", 900, 300, 7200),
-    ("stationary_max_interval_s", 1800, 60, 7200),
-    ("stationary_radius_m", 25, 5, 500),
-    ("gnss_timeout_warm_s", 75, 10, 300),
-    ("gnss_timeout_cold_s", 90, 10, 300),
-    ("max_batches_per_wake", 8, 1, 32),
-];
-
-impl Config {
-    fn new() -> Self {
-        Self {
-            version: 1,
-            ints: INT_FIELDS
-                .iter()
-                .map(|(name, default, _, _)| (*name, *default))
-                .collect(),
-            mode: "normal".to_owned(),
-        }
-    }
-
-    fn get(&self, name: &str) -> u64 {
-        self.ints
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map_or(0, |(_, value)| *value)
-    }
-
-    fn cross_field_ok(&self) -> bool {
-        self.get("live_interval_s") <= self.get("normal_interval_s")
-            && self.get("normal_interval_s") <= self.get("eco_interval_s")
-            && self.get("normal_interval_s") <= self.get("stationary_max_interval_s")
-            && self.get("gnss_timeout_warm_s") <= self.get("gnss_timeout_cold_s")
-    }
-
-    /// `to_json` member order.
-    fn to_json(&self, device_id: &str) -> String {
-        let mut out = format!(
-            r#"{{"device_id":"{device_id}","config_version":{},"tracking_mode":{}"#,
-            self.version,
-            quote(&self.mode)
-        );
-        for (name, value) in &self.ints {
-            let _ = write!(out, r#","{name}":{value}"#);
-        }
-        out.push('}');
-        out
+/// The configuration of a new device.
+const fn default_config(device_id: String) -> RemoteConfig {
+    RemoteConfig {
+        device_id,
+        config_version: 1,
+        tracking_mode: TrackingMode::Normal,
+        normal_interval_s: 300,
+        live_interval_s: 30,
+        eco_interval_s: 900,
+        stationary_max_interval_s: 1800,
+        stationary_radius_m: 25,
+        gnss_timeout_warm_s: 75,
+        gnss_timeout_cold_s: 90,
+        max_batches_per_wake: 8,
     }
 }
 
-#[derive(Clone, Debug)]
+/// The integer field `name` of `config` and the values the backend accepts.
+fn int_field<'a>(
+    config: &'a mut RemoteConfig,
+    name: &str,
+) -> Option<(&'a mut u32, RangeInclusive<u32>)> {
+    Some(match name {
+        "normal_interval_s" => (&mut config.normal_interval_s, 60..=3600),
+        "live_interval_s" => (&mut config.live_interval_s, 15..=300),
+        "eco_interval_s" => (&mut config.eco_interval_s, 300..=7200),
+        "stationary_max_interval_s" => (&mut config.stationary_max_interval_s, 60..=7200),
+        "stationary_radius_m" => (&mut config.stationary_radius_m, 5..=500),
+        "gnss_timeout_warm_s" => (&mut config.gnss_timeout_warm_s, 10..=300),
+        "gnss_timeout_cold_s" => (&mut config.gnss_timeout_cold_s, 10..=300),
+        "max_batches_per_wake" => (&mut config.max_batches_per_wake, 1..=32),
+        _ => return None,
+    })
+}
+
+const fn cross_field_ok(config: &RemoteConfig) -> bool {
+    config.live_interval_s <= config.normal_interval_s
+        && config.normal_interval_s <= config.eco_interval_s
+        && config.normal_interval_s <= config.stationary_max_interval_s
+        && config.gnss_timeout_warm_s <= config.gnss_timeout_cold_s
+}
+
+// The records below serialize as the backend's `to_json` functions do, in
+// the same member order.
+
+#[derive(Clone, Debug, Serialize)]
 struct Zone {
     id: String,
+    device_id: String,
     name: String,
-    center: (f64, f64),
+    center_lat: f64,
+    center_lng: f64,
     radius_m: f64,
+    active: bool,
+    #[serde(serialize_with = "as_rfc3339")]
+    created_at: u64,
 }
 
-#[derive(Clone, Debug)]
+impl Zone {
+    fn distance_m(&self, position: (f64, f64)) -> f64 {
+        haversine_m(position, (self.center_lat, self.center_lng))
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct Point {
+    device_id: String,
+    #[serde(serialize_with = "as_rfc3339")]
     recorded_at: u64,
+    #[serde(serialize_with = "as_rfc3339")]
     received_at: u64,
     latitude: f64,
     longitude: f64,
@@ -469,52 +486,21 @@ struct Point {
     signal_rssi: Option<i64>,
 }
 
-fn opt<T: ToString>(value: Option<T>) -> String {
-    value.map_or_else(|| "null".to_owned(), |value| value.to_string())
-}
-
-impl Point {
-    fn to_json(&self, device_id: &str) -> String {
-        format!(
-            r#"{{"device_id":"{device_id}","recorded_at":"{}","received_at":"{}","latitude":{:?},"longitude":{:?},"altitude_m":{},"accuracy_m":{},"speed_mps":{},"battery_pct":{},"signal_rssi":{}}}"#,
-            rfc3339(self.recorded_at),
-            rfc3339(self.received_at),
-            self.latitude,
-            self.longitude,
-            opt(self.altitude_m.map(|v| format!("{v:?}"))),
-            opt(self.accuracy_m.map(|v| format!("{v:?}"))),
-            opt(self.speed_mps.map(|v| format!("{v:?}"))),
-            opt(self.battery_pct),
-            opt(self.signal_rssi),
-        )
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct Alert {
     id: String,
-    zone_id: Option<String>,
-    kind: &'static str,
+    device_id: String,
+    safe_zone_id: Option<String>,
+    alert_type: &'static str,
     message: String,
-    position: (f64, f64),
+    latitude: f64,
+    longitude: f64,
+    #[serde(serialize_with = "as_rfc3339")]
     recorded_at: u64,
+    #[serde(serialize_with = "as_rfc3339")]
     created_at: u64,
-}
-
-impl Alert {
-    fn to_json(&self, device_id: &str) -> String {
-        format!(
-            r#"{{"id":"{}","device_id":"{device_id}","safe_zone_id":{},"alert_type":"{}","message":{},"latitude":{:?},"longitude":{:?},"recorded_at":"{}","created_at":"{}","acknowledged_at":null}}"#,
-            self.id,
-            opt(self.zone_id.as_deref().map(quote)),
-            self.kind,
-            quote(&self.message),
-            self.position.0,
-            self.position.1,
-            rfc3339(self.recorded_at),
-            rfc3339(self.created_at),
-        )
-    }
+    /// Always `null`: the mock has no acknowledgements.
+    acknowledged_at: (),
 }
 
 #[derive(Clone, Debug)]
@@ -523,7 +509,7 @@ struct Device {
     owner_id: String,
     name: String,
     token: String,
-    config: Config,
+    config: RemoteConfig,
     zones: Vec<Zone>,
     /// Per zone: (inside, `recorded_at` of the point that set it).
     zone_state: HashMap<String, (bool, u64)>,
@@ -533,26 +519,18 @@ struct Device {
     alerts: Vec<Alert>,
 }
 
-/// An owner account (`Owner.to_json/1` without the constant fields).
-#[derive(Clone, Debug)]
+/// An owner account (`Owner.to_json/1`).
+#[derive(Clone, Debug, Serialize)]
 struct Owner {
     id: String,
+    email: String,
     display_name: String,
+    /// Always `null`: the mock has no community handles.
+    community_handle: (),
+    /// Always `owner`: the mock has no admins.
+    role: &'static str,
+    #[serde(serialize_with = "as_rfc3339")]
     created_at: u64,
-}
-
-impl Owner {
-    /// `Owner.to_json/1` member order; the mock has no community handles
-    /// or admins.
-    fn to_json(&self, email: &str) -> String {
-        format!(
-            r#"{{"id":"{}","email":{},"display_name":{},"community_handle":null,"role":"owner","created_at":"{}"}}"#,
-            self.id,
-            quote(email),
-            quote(&self.display_name),
-            rfc3339(self.created_at)
-        )
-    }
 }
 
 /// The display name of a new development owner without one: the email's
@@ -579,7 +557,7 @@ struct State {
     sessions: HashMap<String, String>,
     devices: BTreeMap<String, Device>,
     hardware_ids: Vec<String>,
-    counter: u64,
+    ids: Ids,
     log: Vec<LoggedRequest>,
     /// `DEV_AUTH_ENABLED=false`: `POST /api/v1/auth/dev-session` is `404`.
     dev_auth_disabled: bool,
@@ -587,15 +565,18 @@ struct State {
 
 type Response = (u16, String);
 
-impl State {
+/// Generator of ids and secrets, distinct within a mock.
+#[derive(Debug, Default)]
+struct Ids {
+    counter: u64,
+}
+
+impl Ids {
     fn next_id(&mut self) -> String {
         self.counter += 1;
-        let salt = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.subsec_nanos());
         format!(
             "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
-            salt,
+            unix_now().subsec_nanos(),
             self.counter & 0xffff,
             (self.counter >> 16) & 0xfff,
             self.counter & 0xfff,
@@ -608,17 +589,30 @@ impl State {
         let mut token = String::from(prefix);
         for _ in 0..4 {
             let id = self.next_id().replace('-', "");
-            token.push_str(id.get(..16).unwrap_or("0000000000000000"));
+            token.push_str(&id[..16]);
         }
         token
     }
+}
 
+impl State {
     fn handle(&mut self, request: &Request) -> Response {
         let segments: Vec<&str> = request.path.trim_matches('/').split('/').collect();
         let method = request.method.as_str();
         match (method, segments.as_slice()) {
             ("GET", ["health"]) => {
-                return (200, r#"{"status":"ok","database":"connected"}"#.to_owned());
+                #[derive(Serialize)]
+                struct Answer {
+                    status: &'static str,
+                    database: &'static str,
+                }
+                return json(
+                    200,
+                    &Answer {
+                        status: "ok",
+                        database: "connected",
+                    },
+                );
             }
             ("POST", ["api", "v1", "auth", "dev-session"]) => return self.dev_session(request),
             ("POST", ["api", "v1", "telemetry", "batch"]) => return self.batch(request),
@@ -709,20 +703,31 @@ impl State {
             owner.clone()
         } else {
             let owner = Owner {
-                id: self.next_id(),
+                id: self.ids.next_id(),
+                email: email.clone(),
                 display_name,
+                community_handle: (),
+                role: "owner",
                 created_at: now_s(),
             };
-            self.owners.insert(email.clone(), owner.clone());
+            self.owners.insert(email, owner.clone());
             owner
         };
-        let token = self.next_secret("pts_");
-        let body = format!(
-            r#"{{"owner":{},"session_token":"{token}"}}"#,
-            owner.to_json(&email)
+        #[derive(Serialize)]
+        struct Answer<'a> {
+            owner: &'a Owner,
+            session_token: &'a str,
+        }
+        let token = self.ids.next_secret("pts_");
+        let answer = json(
+            200,
+            &Answer {
+                owner: &owner,
+                session_token: &token,
+            },
         );
         self.sessions.insert(token, owner.id);
-        (200, body)
+        answer
     }
 
     fn json_body(request: &Request) -> Result<Map<String, Value>, Response> {
@@ -758,17 +763,35 @@ impl State {
                 error_json("A device with this hardware_id already exists"),
             );
         }
-        self.hardware_ids.push(hardware_id.clone());
-        let id = self.next_id();
-        let token = self.next_secret("ptk_");
-        let config = Config::new();
-        let body = format!(
-            r#"{{"device_token":"{token}","id":"{id}","name":{},"hardware_id":{},"created_at":"{}","has_token":true,"battery_tier":"normal","config":{}}}"#,
-            quote(&name),
-            quote(&hardware_id),
-            rfc3339(now_s()),
-            config.to_json(&id)
+        #[derive(Serialize)]
+        struct Answer<'a> {
+            device_token: &'a str,
+            id: &'a str,
+            name: &'a str,
+            hardware_id: &'a str,
+            #[serde(serialize_with = "as_rfc3339")]
+            created_at: u64,
+            has_token: bool,
+            battery_tier: &'static str,
+            config: &'a RemoteConfig,
+        }
+        let id = self.ids.next_id();
+        let token = self.ids.next_secret("ptk_");
+        let config = default_config(id.clone());
+        let answer = json(
+            201,
+            &Answer {
+                device_token: &token,
+                id: &id,
+                name: &name,
+                hardware_id: &hardware_id,
+                created_at: now_s(),
+                has_token: true,
+                battery_tier: "normal",
+                config: &config,
+            },
         );
+        self.hardware_ids.push(hardware_id);
         self.devices.insert(
             id,
             Device {
@@ -784,7 +807,7 @@ impl State {
                 alerts: Vec::new(),
             },
         );
-        (201, body)
+        answer
     }
 
     fn create_zone(&mut self, owner: &str, id: &str, request: &Request) -> Response {
@@ -804,29 +827,28 @@ impl State {
         if name.trim().is_empty() || radius <= 0.0 || radius > 100_000.0 {
             return (400, error_json("Invalid safe zone"));
         }
-        let zone_id = self.next_id();
+        let zone_id = self.ids.next_id();
         let Some(device) = self.owned_mut(owner, id) else {
             return (404, error_json("Device not found"));
         };
         let zone = Zone {
             id: zone_id,
+            device_id: id.to_owned(),
             name: name.to_owned(),
-            center: (lat, lng),
+            center_lat: lat,
+            center_lng: lng,
             radius_m: radius,
+            active: true,
+            created_at: now_s(),
         };
-        let body = format!(
-            r#"{{"id":"{}","device_id":"{id}","name":{},"center_lat":{lat:?},"center_lng":{lng:?},"radius_m":{radius:?},"active":true,"created_at":"{}"}}"#,
-            zone.id,
-            quote(&zone.name),
-            rfc3339(now_s())
-        );
+        let answer = json(201, &zone);
         device.zones.push(zone);
-        (201, body)
+        answer
     }
 
     fn show_config(&self, owner: &str, id: &str) -> Response {
         match self.owned(owner, id) {
-            Some(device) => (200, device.config.to_json(id)),
+            Some(device) => json(200, &device.config),
             None => (404, error_json("Device not found")),
         }
     }
@@ -844,30 +866,29 @@ impl State {
         for (key, value) in &body {
             match key.as_str() {
                 "device_id" | "config_version" => {}
-                "tracking_mode" => match value.as_str() {
-                    Some(mode @ ("normal" | "live" | "eco")) => {
-                        config.mode = mode.to_owned();
-                        changed = true;
-                    }
-                    _ => {
-                        return (
-                            400,
-                            error_json("tracking_mode must be one of: normal, live, eco"),
-                        );
-                    }
-                },
+                "tracking_mode" => {
+                    config.tracking_mode = match value.as_str() {
+                        Some("normal") => TrackingMode::Normal,
+                        Some("live") => TrackingMode::Live,
+                        Some("eco") => TrackingMode::Eco,
+                        _ => {
+                            return (
+                                400,
+                                error_json("tracking_mode must be one of: normal, live, eco"),
+                            );
+                        }
+                    };
+                    changed = true;
+                }
                 name => {
-                    let Some((field, _, min, max)) =
-                        INT_FIELDS.iter().find(|(field, ..)| *field == name)
-                    else {
+                    let Some((slot, range)) = int_field(&mut config, name) else {
                         return (400, error_json(&format!("Unknown field: {name}")));
                     };
-                    let Some(number) = value.as_u64().filter(|n| (*min..=*max).contains(n)) else {
+                    let number = value.as_u64().and_then(|n| u32::try_from(n).ok());
+                    let Some(number) = number.filter(|n| range.contains(n)) else {
                         return (400, error_json(&format!("Invalid field {name}")));
                     };
-                    if let Some(slot) = config.ints.iter_mut().find(|(key, _)| key == field) {
-                        slot.1 = number;
-                    }
+                    *slot = number;
                     changed = true;
                 }
             }
@@ -878,23 +899,31 @@ impl State {
                 error_json("Request body must include at least one field"),
             );
         }
-        if !config.cross_field_ok() {
+        if !cross_field_ok(&config) {
             return (400, error_json("cross-field constraint violated"));
         }
-        config.version += 1;
+        config.config_version += 1;
         device.config = config;
-        (200, device.config.to_json(id))
+        json(200, &device.config)
     }
 
     fn rotate_token(&mut self, owner: &str, id: &str) -> Response {
-        let token = self.next_secret("ptk_");
+        #[derive(Serialize)]
+        struct Answer<'a> {
+            device_id: &'a str,
+            device_token: &'a str,
+        }
+        let token = self.ids.next_secret("ptk_");
         let Some(device) = self.owned_mut(owner, id) else {
             return (404, error_json("Device not found"));
         };
         device.token.clone_from(&token);
-        (
+        json(
             200,
-            format!(r#"{{"device_id":"{id}","device_token":"{token}"}}"#),
+            &Answer {
+                device_id: id,
+                device_token: &token,
+            },
         )
     }
 
@@ -902,23 +931,30 @@ impl State {
         let Some(device) = self.owned(owner, id) else {
             return (404, error_json("Device not found"));
         };
-        let limit = request
-            .query("limit")
-            .and_then(|limit| limit.parse::<usize>().ok())
-            .unwrap_or(500);
-        let points: Vec<String> = device
-            .points
-            .values()
-            .take(limit)
-            .map(|point| point.to_json(id))
-            .collect();
-        (
+        #[derive(Serialize)]
+        struct Answer<'a> {
+            device_id: &'a str,
+            count: usize,
+            points: Vec<&'a Point>,
+        }
+        let limit = match request.query("limit").map(str::parse) {
+            None => 500,
+            Some(Ok(limit @ 1..=5000)) => limit,
+            Some(_) => {
+                return (
+                    400,
+                    error_json("limit must be an integer between 1 and 5000"),
+                );
+            }
+        };
+        let points: Vec<&Point> = device.points.values().take(limit).collect();
+        json(
             200,
-            format!(
-                r#"{{"device_id":"{id}","count":{},"points":[{}]}}"#,
-                points.len(),
-                points.join(",")
-            ),
+            &Answer {
+                device_id: id,
+                count: points.len(),
+                points,
+            },
         )
     }
 
@@ -926,12 +962,19 @@ impl State {
         let Some(device) = self.owned(owner, id) else {
             return (404, error_json("Device not found"));
         };
+        #[derive(Serialize)]
+        struct Answer<'a> {
+            device_id: &'a str,
+            alerts: Vec<&'a Alert>,
+        }
         let mut alerts: Vec<&Alert> = device.alerts.iter().collect();
         alerts.sort_by_key(|alert| std::cmp::Reverse(alert.recorded_at));
-        let alerts: Vec<String> = alerts.iter().map(|alert| alert.to_json(id)).collect();
-        (
+        json(
             200,
-            format!(r#"{{"device_id":"{id}","alerts":[{}]}}"#, alerts.join(",")),
+            &Answer {
+                device_id: id,
+                alerts,
+            },
         )
     }
 
@@ -956,12 +999,11 @@ impl State {
         let now = now_s();
         let mut parsed = Vec::with_capacity(points.len());
         for (index, point) in points.iter().enumerate() {
-            match parse_point(point, now) {
+            match parse_point(&device_id, point, now) {
                 Ok(point) => parsed.push(point),
                 Err(message) => return (400, error_json(&format!("points[{index}]: {message}"))),
             }
         }
-        let alert_ids: Vec<String> = (0..parsed.len() * 4).map(|_| self.next_id()).collect();
         let Some(device) = self.devices.get_mut(&device_id) else {
             return (404, error_json("Device not found"));
         };
@@ -976,31 +1018,39 @@ impl State {
         parsed.sort_by_key(|point| point.recorded_at);
         let mut accepted = Vec::new();
         let mut duplicates = 0_usize;
-        for mut point in parsed {
+        for point in parsed {
             if device.points.contains_key(&point.recorded_at) {
                 duplicates += 1;
                 continue;
             }
-            point.received_at = now;
             device.points.insert(point.recorded_at, point.clone());
             accepted.push(point);
         }
-        let config = device.config.to_json(&device_id);
         if accepted.is_empty() {
-            return (
+            #[derive(Serialize)]
+            struct Answer<'a> {
+                error: &'static str,
+                accepted: usize,
+                duplicates: usize,
+                config: &'a RemoteConfig,
+            }
+            return json(
                 409,
-                format!(
-                    r#"{{"error":"All telemetry points in batch have already been received","accepted":0,"duplicates":{duplicates},"config":{config}}}"#
-                ),
+                &Answer {
+                    error: "All telemetry points in batch have already been received",
+                    accepted: 0,
+                    duplicates,
+                    config: &device.config,
+                },
             );
         }
 
-        let mut ids = alert_ids.into_iter();
         let mut triggered = Vec::new();
         for point in &accepted {
             let position = (point.latitude, point.longitude);
             for zone in &device.zones {
-                let inside = haversine_m(position, zone.center) <= zone.radius_m;
+                let distance_m = zone.distance_m(position);
+                let inside = distance_m <= zone.radius_m;
                 let entry = device.zone_state.get(&zone.id).copied();
                 let transition = match entry {
                     None => {
@@ -1021,20 +1071,21 @@ impl State {
                     }
                     Some(_) => None,
                 };
-                if let Some((kind, verb)) = transition {
+                if let Some((alert_type, verb)) = transition {
                     triggered.push(Alert {
-                        id: ids.next().unwrap_or_default(),
-                        zone_id: Some(zone.id.clone()),
-                        kind,
+                        id: self.ids.next_id(),
+                        device_id: device_id.clone(),
+                        safe_zone_id: Some(zone.id.clone()),
+                        alert_type,
                         message: format!(
-                            "{} {verb} safe zone '{}' ({:.1} m from center)",
-                            device.name,
-                            zone.name,
-                            haversine_m(position, zone.center)
+                            "{} {verb} safe zone '{}' ({distance_m:.1} m from center)",
+                            device.name, zone.name
                         ),
-                        position,
+                        latitude: point.latitude,
+                        longitude: point.longitude,
                         recorded_at: point.recorded_at,
                         created_at: now,
+                        acknowledged_at: (),
                     });
                 }
             }
@@ -1053,65 +1104,70 @@ impl State {
                 };
                 device.tier = next;
                 device.tier_updated_at = Some(point.recorded_at);
-                if let Some((kind, word)) = alert {
+                if let Some((alert_type, word)) = alert {
                     triggered.push(Alert {
-                        id: ids.next().unwrap_or_default(),
-                        zone_id: None,
-                        kind,
+                        id: self.ids.next_id(),
+                        device_id: device_id.clone(),
+                        safe_zone_id: None,
+                        alert_type,
                         message: format!("{} battery is {word} ({pct}%)", device.name),
-                        position,
+                        latitude: point.latitude,
+                        longitude: point.longitude,
                         recorded_at: point.recorded_at,
                         created_at: now,
+                        acknowledged_at: (),
                     });
                 }
             }
         }
         device.alerts.extend(triggered.iter().cloned());
 
-        let newest = accepted
+        #[derive(Serialize)]
+        struct GeofenceStatus<'a> {
+            safe_zone_id: &'a str,
+            name: &'a str,
+            inside: bool,
+            distance_m: f64,
+        }
+        #[derive(Serialize)]
+        struct Answer<'a> {
+            accepted: usize,
+            duplicates: usize,
+            telemetry: &'a [Point],
+            geofence_status: Vec<GeofenceStatus<'a>>,
+            alerts_triggered: &'a [Alert],
+            config: &'a RemoteConfig,
+        }
+        // `accepted` is in `recorded_at` order.
+        let newest = accepted.last().expect("at least one point was accepted");
+        let geofence_status = device
+            .zones
             .iter()
-            .max_by_key(|point| point.recorded_at)
-            .map(|point| (point.latitude, point.longitude));
-        let status: Vec<String> = newest
-            .map(|position| {
-                device
-                    .zones
-                    .iter()
-                    .map(|zone| {
-                        let distance = haversine_m(position, zone.center);
-                        format!(
-                            r#"{{"safe_zone_id":"{}","name":{},"inside":{},"distance_m":{:.2}}}"#,
-                            zone.id,
-                            quote(&zone.name),
-                            distance <= zone.radius_m,
-                            distance
-                        )
-                    })
-                    .collect()
+            .map(|zone| {
+                let distance = zone.distance_m((newest.latitude, newest.longitude));
+                GeofenceStatus {
+                    safe_zone_id: &zone.id,
+                    name: &zone.name,
+                    inside: distance <= zone.radius_m,
+                    distance_m: (distance * 100.0).round() / 100.0,
+                }
             })
-            .unwrap_or_default();
-        let rows: Vec<String> = accepted
-            .iter()
-            .map(|point| point.to_json(&device_id))
             .collect();
-        let alerts: Vec<String> = triggered
-            .iter()
-            .map(|alert| alert.to_json(&device_id))
-            .collect();
-        (
+        json(
             201,
-            format!(
-                r#"{{"accepted":{},"duplicates":{duplicates},"telemetry":[{}],"geofence_status":[{}],"alerts_triggered":[{}],"config":{config}}}"#,
-                accepted.len(),
-                rows.join(","),
-                status.join(","),
-                alerts.join(",")
-            ),
+            &Answer {
+                accepted: accepted.len(),
+                duplicates,
+                telemetry: &accepted,
+                geofence_status,
+                alerts_triggered: &triggered,
+                config: &device.config,
+            },
         )
     }
 }
 
-fn parse_point(point: &Value, now: u64) -> Result<Point, String> {
+fn parse_point(device_id: &str, point: &Value, now: u64) -> Result<Point, String> {
     let number = |key: &str| -> Result<Option<f64>, String> {
         match point.get(key) {
             None | Some(Value::Null) => Ok(None),
@@ -1163,6 +1219,7 @@ fn parse_point(point: &Value, now: u64) -> Result<Point, String> {
         ),
     };
     Ok(Point {
+        device_id: device_id.to_owned(),
         recorded_at,
         received_at: now,
         latitude,
@@ -1179,9 +1236,43 @@ fn parse_point(point: &Value, now: u64) -> Result<Point, String> {
 mod tests {
     use std::fmt;
 
+    use serde_json::json;
+    use ureq::http::{HeaderMap, Request};
+
     use super::*;
-    use crate::backend_api::{ApiError, BackendApi};
-    use crate::http_client::HttpClient;
+    use crate::backend_api::{ApiError, BackendApi, http_agent};
+
+    /// A raw answer of the mock.
+    struct Raw {
+        status: u16,
+        headers: HeaderMap,
+        text: String,
+    }
+
+    /// One request with a JSON content type unless `headers` sets another.
+    fn raw(
+        mock: &MockBackend,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Raw {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", mock.base_url()));
+        if !headers.iter().any(|(name, _)| *name == "Content-Type") {
+            request = request.header("Content-Type", "application/json");
+        }
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut response = http_agent().run(request.body(body).unwrap()).unwrap();
+        Raw {
+            status: response.status().as_u16(),
+            headers: response.headers().clone(),
+            text: response.body_mut().read_to_string().unwrap(),
+        }
+    }
 
     /// The status of a call that must fail with an HTTP status.
     fn status_of<T: fmt::Debug>(result: Result<T, ApiError>) -> u16 {
@@ -1194,22 +1285,19 @@ mod tests {
     #[test]
     fn device_routes_require_an_owner_session() {
         let mock = MockBackend::start().unwrap();
-        let client = HttpClient::new(&mock.base_url()).unwrap();
         let post_device = |authorization: Option<&str>, hardware_id: &str| {
             let headers: Vec<(&str, &str)> = authorization
                 .map(|value| vec![("Authorization", value)])
                 .unwrap_or_default();
             let body = format!(r#"{{"name":"Rex","hardware_id":"{hardware_id}"}}"#);
-            client
-                .request("POST", "/api/v1/devices", &headers, Some(body.as_bytes()))
-                .unwrap()
+            raw(&mock, "POST", "/api/v1/devices", &headers, &body)
         };
 
         // No session at all.
         let response = post_device(None, "hw-1");
         assert_eq!(response.status, 401);
-        assert_eq!(response.text(), r#"{"error":"Authentication required"}"#);
-        assert_eq!(response.header("www-authenticate"), Some("Bearer"));
+        assert_eq!(response.text, r#"{"error":"Authentication required"}"#);
+        assert_eq!(response.headers["www-authenticate"], "Bearer");
         let anonymous = BackendApi::new(&mock.base_url()).unwrap();
         assert_eq!(status_of(anonymous.create_device("Rex", "hw-1")), 401);
 
@@ -1239,27 +1327,24 @@ mod tests {
             );
         }
         let device = |route: &str| format!("/api/v1/devices/{}/{route}", created.id);
-        let patch = br#"{"tracking_mode":"live"}"#;
         for (method, path, body) in [
-            ("GET", device("config"), None),
-            ("PATCH", device("config"), Some(&patch[..])),
-            ("GET", device("history"), None),
-            ("GET", device("alerts"), None),
-            ("POST", device("rotate-token"), None),
+            ("GET", device("config"), ""),
+            ("PATCH", device("config"), r#"{"tracking_mode":"live"}"#),
+            ("GET", device("history"), ""),
+            ("GET", device("alerts"), ""),
+            ("POST", device("rotate-token"), ""),
             (
                 "POST",
                 device("safe-zones"),
-                Some(&br#"{"name":"Home","center_lat":1.0,"center_lng":2.0,"radius_m":150}"#[..]),
+                r#"{"name":"Home","center_lat":1.0,"center_lng":2.0,"radius_m":150}"#,
             ),
         ] {
-            let response = client
-                .request(method, &path, &[("Authorization", &collar)], body)
-                .unwrap();
+            let response = raw(&mock, method, &path, &[("Authorization", &collar)], body);
             assert_eq!(
                 response.status, 401,
                 "{method} {path} with the collar token"
             );
-            let response = client.request(method, &path, &[], body).unwrap();
+            let response = raw(&mock, method, &path, &[], body);
             assert_eq!(response.status, 401, "{method} {path} without a session");
         }
 
@@ -1268,7 +1353,7 @@ mod tests {
         assert_ne!(bob.session_token(), alice.session_token());
         assert_eq!(status_of(bob.get_config(&created.id)), 404);
         assert_eq!(
-            status_of(bob.patch_config(&created.id, &serde_json::json!({"tracking_mode": "eco"}))),
+            status_of(bob.patch_config(&created.id, &json!({"tracking_mode": "eco"}))),
             404
         );
         assert_eq!(status_of(bob.history(&created.id)), 404);
@@ -1280,8 +1365,7 @@ mod tests {
         );
         // Nothing bob tried changed alice's device.
         let config = alice.get_config(&created.id).unwrap();
-        assert_eq!(config["config_version"], 1);
-        assert_eq!(config["tracking_mode"], "normal");
+        assert_eq!(config, default_config(created.id.clone()));
 
         // The collar upload still uses the collar token, not a session.
         let batch = format!(
@@ -1308,35 +1392,29 @@ mod tests {
 
     /// `POST /api/v1/auth/dev-session` with a raw body: the status and
     /// the parsed JSON.
-    fn dev_session(client: &HttpClient, body: &[u8]) -> (u16, Value) {
-        let response = client
-            .request("POST", "/api/v1/auth/dev-session", &[], Some(body))
-            .unwrap();
-        let json = serde_json::from_slice(&response.body)
-            .unwrap_or_else(|error| panic!("{error}: {}", response.text()));
-        (response.status, json)
+    fn dev_session(mock: &MockBackend, body: &str) -> (u16, Value) {
+        let response = raw(mock, "POST", "/api/v1/auth/dev-session", &[], body);
+        (
+            response.status,
+            serde_json::from_str(&response.text).unwrap(),
+        )
     }
 
     #[test]
     fn dev_session_creates_a_passwordless_owner_then_signs_in_again() {
         let mock = MockBackend::start().unwrap();
         let api = BackendApi::new(&mock.base_url()).unwrap();
-        let client = HttpClient::new(&mock.base_url()).unwrap();
 
         // The response shape and member order of `session_response`. A
         // password and a role in the body are ignored.
-        let response = client
-            .request(
-                "POST",
-                "/api/v1/auth/dev-session",
-                &[],
-                Some(
-                    br#"{"email":" Ana@Example.TEST ","display_name":" Ana ","password":"x","role":"admin"}"#,
-                ),
-            )
-            .unwrap();
-        assert_eq!(response.status, 200, "{}", response.text());
-        let text = response.text();
+        let Raw { status, text, .. } = raw(
+            &mock,
+            "POST",
+            "/api/v1/auth/dev-session",
+            &[],
+            r#"{"email":" Ana@Example.TEST ","display_name":" Ana ","password":"x","role":"admin"}"#,
+        );
+        assert_eq!(status, 200, "{text}");
         assert!(text.starts_with(r#"{"owner":{"id":""#), "{text}");
         assert!(
             text.contains(
@@ -1345,15 +1423,15 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(r#"Z"},"session_token":"pts_"#), "{text}");
-        let first: Value = serde_json::from_slice(&response.body).unwrap();
+        let first: Value = serde_json::from_str(&text).unwrap();
         let first_token = SessionToken::new(first["session_token"].as_str().unwrap().to_owned());
         assert!(first_token.is_well_formed());
 
         // The same email, in any case, signs in to the same account, which
         // keeps its display name, with a new session token.
         let (status, again) = dev_session(
-            &client,
-            br#"{"email":"ANA@example.test","display_name":"Someone Else"}"#,
+            &mock,
+            r#"{"email":"ANA@example.test","display_name":"Someone Else"}"#,
         );
         assert_eq!(status, 200, "{again}");
         assert_eq!(again["owner"]["id"], first["owner"]["id"]);
@@ -1372,7 +1450,8 @@ mod tests {
         assert_eq!(
             api.with_session_token(third)
                 .get_config(&device.id)
-                .unwrap()["config_version"],
+                .unwrap()
+                .config_version,
             1
         );
 
@@ -1393,7 +1472,7 @@ mod tests {
                 "l".repeat(60),
             ),
         ] {
-            let (status, json) = dev_session(&client, body.as_bytes());
+            let (status, json) = dev_session(&mock, &body);
             assert_eq!(status, 200, "{body}: {json}");
             assert_eq!(json["owner"]["display_name"], expected.as_str(), "{body}");
             assert_eq!(json["owner"]["role"], "owner", "{body}");
@@ -1402,8 +1481,8 @@ mod tests {
         // The limits themselves pass; names count characters, not bytes.
         let max_name = "ñ".repeat(60);
         let (status, json) = dev_session(
-            &client,
-            format!(r#"{{"email":"max@example.test","display_name":"{max_name}"}}"#).as_bytes(),
+            &mock,
+            &format!(r#"{{"email":"max@example.test","display_name":"{max_name}"}}"#),
         );
         assert_eq!(status, 200, "{json}");
         assert_eq!(json["owner"]["display_name"], max_name.as_str());
@@ -1422,7 +1501,6 @@ mod tests {
     fn dev_session_validates_the_body_before_any_account() {
         let mock = MockBackend::start().unwrap();
         let api = BackendApi::new(&mock.base_url()).unwrap();
-        let client = HttpClient::new(&mock.base_url()).unwrap();
 
         let invalid_email = "email must be a valid email address";
         let invalid_name = "display_name must be between 1 and 60 characters long";
@@ -1470,20 +1548,19 @@ mod tests {
             ("[]", "Request body must be a JSON object"),
             ("{", "Request body must be valid JSON"),
         ] {
-            let (status, json) = dev_session(&client, body.as_bytes());
+            let (status, json) = dev_session(&mock, body);
             assert_eq!(status, 400, "{body}");
             assert_eq!(json["error"], message, "{body}");
         }
-        let response = client
-            .request(
-                "POST",
-                "/api/v1/auth/dev-session",
-                &[("Content-Type", "text/plain")],
-                Some(br#"{"email":"x@example.test"}"#),
-            )
-            .unwrap();
-        assert_eq!(response.status, 415, "{}", response.text());
-        assert_eq!(response.text(), r#"{"error":"Unsupported media type"}"#);
+        let response = raw(
+            &mock,
+            "POST",
+            "/api/v1/auth/dev-session",
+            &[("Content-Type", "text/plain")],
+            r#"{"email":"x@example.test"}"#,
+        );
+        assert_eq!(response.status, 415, "{}", response.text);
+        assert_eq!(response.text, r#"{"error":"Unsupported media type"}"#);
         assert_eq!(
             status_of(api.create_dev_session("x@example.test", Some(" "))),
             400
@@ -1495,18 +1572,15 @@ mod tests {
         // Password sign-in and registration are gone: 404, like any
         // unknown path.
         for path in ["/api/v1/auth/register", "/api/v1/auth/login"] {
-            let response = client
-                .request(
-                    "POST",
-                    path,
-                    &[],
-                    Some(
-                        br#"{"email":"x@example.test","password":"password1","display_name":"X"}"#,
-                    ),
-                )
-                .unwrap();
+            let response = raw(
+                &mock,
+                "POST",
+                path,
+                &[],
+                r#"{"email":"x@example.test","password":"password1","display_name":"X"}"#,
+            );
             assert_eq!(response.status, 404, "{path}");
-            assert_eq!(response.text(), r#"{"error":"Not found"}"#, "{path}");
+            assert_eq!(response.text, r#"{"error":"Not found"}"#, "{path}");
         }
     }
 
@@ -1515,13 +1589,12 @@ mod tests {
         let mock = MockBackend::start().unwrap();
         mock.set_dev_auth_enabled(false);
         let api = BackendApi::new(&mock.base_url()).unwrap();
-        let client = HttpClient::new(&mock.base_url()).unwrap();
 
         // Before the body is even read.
-        for body in [&br#"{"email":"x@example.test"}"#[..], b"{", b"[]"] {
-            let (status, json) = dev_session(&client, body);
+        for body in [r#"{"email":"x@example.test"}"#, "{", "[]"] {
+            let (status, json) = dev_session(&mock, body);
             assert_eq!(status, 404);
-            assert_eq!(json, serde_json::json!({"error": "Not found"}));
+            assert_eq!(json, json!({"error": "Not found"}));
         }
         let error = api.create_ephemeral_owner("e2e").unwrap_err();
         assert!(

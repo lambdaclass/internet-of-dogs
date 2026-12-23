@@ -1,25 +1,11 @@
 //! Milestone 3 end-to-end flow: the collar firmware against a real HTTP
 //! backend (`backend/docker-compose.yml`, or [`crate::mock_backend`]).
 //!
-//! Every wake runs the real firmware stack on the host:
-//!
-//! - `tracker_core::run_wake_cycle`, with
-//! - `storage::TelemetryQueue` and `storage::ConfigStore` on
-//!   [`SimNorFlash`] images that are reopened **from raw bytes** at every
-//!   boot, and `RtcState` decoded from its RTC-memory bytes, and
-//! - `sim7080g::ModemSession` (GNSS fix + batch uplink) driving the
-//!   `Modem` typestate over the simulated SIM7080G ([`SimModem`]).
-//!
-//! The simulated modem has no network, so each upload is **bridged**: the
-//! batch body (`encode_telemetry_batch_json` over the fixes with the
-//! simulated modem's signal strength stamped on as the uplink does,
-//! [`SIM_SESSION_RSSI_DBM`]: the same bytes the modem will send) is POSTed
-//! to the backend over a real TCP connection with the
-//! device's bearer token, the backend's real status and body are loaded
-//! into the simulated modem, and then the adapter runs the full AT sequence
-//! (`AT+SHBOD`, `AT+SHREQ`, chunked `AT+SHREAD=<offset>,<len>`) and parses
-//! the piggybacked `"config"` with the streaming `ConfigExtractor`. The
-//! bridge checks that the modem sent exactly the bytes the backend got.
+//! Every wake runs the real firmware stack on the host
+//! ([`crate::collar::SimCollar`]), and every upload is a real HTTP `POST
+//! /api/v1/telemetry/batch` to the backend with the device's bearer token,
+//! whose real status and body the collar then reads through the simulated
+//! modem.
 //!
 //! The flow ([`run`]) signs in as a throwaway owner through the
 //! development sign-in, `POST /api/v1/auth/dev-session` (every device
@@ -32,57 +18,30 @@
 //! backoff, re-provisioning, drain), and finally reconciles the backend's
 //! history and alerts with what the collar durably queued.
 
-use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Write;
-use std::ops::Range;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use embassy_futures::block_on;
 use serde_json::json;
-use sim7080g::cellular::csq_to_dbm;
-use sim7080g::sim::{NO_FIX_CGNSINF, SimConfig, SimControl, SimModem, SimUart};
-use sim7080g::{
-    CellularConfig, HttpEndpoint, MAX_HTTP_BODY_BYTES, Modem, ModemSession, ModemSlot,
-    SAFE_BATCH_BODY_BYTES, SessionSettings, TlsConfig, encode_telemetry_batch_json,
-    format_rfc3339_utc, with_session_rssi,
-};
-use storage::sim_flash::{SECTOR_SIZE, SimNorFlash, Tear};
-use storage::{ConfigStore, StorageError, TelemetryQueue};
+use storage::sim_flash::Tear;
 use tracker_core::cycle::{FlushStatus, GnssOutcome, QueueWrite};
-use tracker_core::ports::{TelemetryUplink, UplinkResponse, WakeClock};
-use tracker_core::sim::FixedBattery;
 use tracker_core::{
-    BatteryPercent, BatteryTier, DeviceConfig, MicroDegrees, RtcState, TelemetryFix, TrackingMode,
-    UnixTime, UploadOutcome, WakePorts, WakeSummary, parse_uuid, run_wake_cycle,
+    BatteryPercent, BatteryTier, DeviceConfig, TelemetryFix, TrackingMode, UploadOutcome,
+    WakeSummary, parse_uuid,
 };
 
-use crate::backend_api::{AlertRecord, ApiError, BackendApi, DeviceToken, HistoryPoint};
+use crate::backend_api::{
+    AlertRecord, ApiError, BackendApi, DeviceToken, HistoryPoint, HttpResponse, unix_now,
+};
+use crate::collar::{
+    Carried, Carrier, CollarError, CollarExchange, FlashCut, FlashTarget, GnssReport, HOME,
+    MAX_QUEUE_SECTORS, SAFE_ZONE_RADIUS_M, SimCollar, WakeInput,
+};
 
-/// Telemetry partition model: eight 4 KiB sectors.
-const QUEUE_FLASH_BYTES: usize = 8 * SECTOR_SIZE;
-/// Config partition model: two 4 KiB sectors.
-const CONFIG_FLASH_BYTES: usize = 2 * SECTOR_SIZE;
-const QUEUE_REGION: Range<u32> = 0..QUEUE_FLASH_BYTES as u32;
-const CONFIG_REGION: Range<u32> = 0..CONFIG_FLASH_BYTES as u32;
-type QueueFlash = SimNorFlash<QUEUE_FLASH_BYTES>;
-type ConfigFlash = SimNorFlash<CONFIG_FLASH_BYTES>;
-
-/// Centre of the Home Yard safe zone (microdegrees).
-pub const HOME: (i32, i32) = (-34_603_700, -58_381_600);
-/// Radius of the Home Yard safe zone, metres.
-pub const SAFE_ZONE_RADIUS_M: f64 = 150.0;
-/// One metre of latitude, to within 0.1 %.
-pub(crate) const MICRODEG_PER_METRE: i32 = 9;
-/// APN of the simulated attach.
-pub(crate) const APN: &str = "iot.e2e";
 /// The scenario starts this long before the wall clock, so every
 /// `recorded_at` is in the past (the backend rejects points more than
 /// 5 minutes in the future).
 const START_BEFORE_NOW_S: u64 = 8 * 3600;
-/// Reset-to-boot time after the brown-out.
-pub(crate) const REBOOT_S: u64 = 2;
 /// Wakes allowed for the auth backoff to expire after the token rotation.
 const MAX_BACKOFF_WAKES: usize = 16;
 /// Body of the simulated gateway timeout.
@@ -106,9 +65,9 @@ impl From<ApiError> for E2eError {
     }
 }
 
-impl From<StorageError> for E2eError {
-    fn from(error: StorageError) -> Self {
-        Self(format!("storage: {error}"))
+impl From<CollarError> for E2eError {
+    fn from(error: CollarError) -> Self {
+        Self(format!("collar: {error}"))
     }
 }
 
@@ -168,20 +127,9 @@ impl Step {
     }
 }
 
-/// One upload request as seen from both ends.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Exchange {
-    /// Fixes the request carried.
-    pub fixes: usize,
-    /// Status the backend returned (`None`: not contacted).
-    pub backend_status: Option<u16>,
-    /// What the collar concluded (`None`: transport error).
-    pub outcome: Option<UploadOutcome>,
-    /// `config_version` of the piggybacked configuration, if parsed.
-    pub config_version: Option<u32>,
-    /// The adapter's transport error, if any.
-    pub error: Option<String>,
-}
+/// One upload request; the record is the status the backend returned
+/// (`None`: not contacted).
+pub type Exchange = CollarExchange<u16>;
 
 /// What one wake did.
 #[derive(Clone, Debug)]
@@ -278,28 +226,19 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
     // One throwaway owner per run, through the development sign-in. Only
     // the redacted form of its session token is ever printed.
     let api = api.create_ephemeral_owner("e2e")?;
-    let session = api
-        .session_token()
-        .map_or_else(|| "<none>".to_owned(), ToString::to_string);
+    let session = api.session_token().expect("an ephemeral owner signed in");
     writeln!(
         out,
         "[e2e] POST /api/v1/auth/dev-session -> 200 owner session {session}"
     )?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
+    let stamp = unix_now().as_nanos();
     let created = api.create_device("Rex (host-sim e2e)", &format!("host-sim-e2e-{stamp}"))?;
     ensure(created.token.is_well_formed(), || {
         format!("device token is not ptk_ + 64 hex ({})", created.token)
     })?;
-    ensure(
-        created
-            .config
-            .get("config_version")
-            .and_then(serde_json::Value::as_u64)
-            == Some(1),
-        || format!("new device config is not version 1: {}", created.config),
-    )?;
+    ensure(created.config.config_version == 1, || {
+        format!("new device config is not version 1: {:?}", created.config)
+    })?;
     let device_uuid = parse_uuid(&created.id)
         .ok_or_else(|| E2eError(format!("device id {:?} is not a UUID", created.id)))?;
     writeln!(
@@ -315,14 +254,17 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
         home.0, home.1
     )?;
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs());
-    let mut device = Device::provision(
-        device_uuid,
-        created.token,
-        now.saturating_sub(START_BEFORE_NOW_S),
-    )?;
+    let mut device = Device {
+        collar: SimCollar::provision(
+            device_uuid,
+            created.token,
+            unix_now().as_secs() - START_BEFORE_NOW_S,
+            MAX_QUEUE_SECTORS,
+        )?,
+        expected: BTreeMap::new(),
+        lost_fix: None,
+        logs: Vec::new(),
+    };
     let mut flow = Flow {
         api: &api,
         device_id: created.id.clone(),
@@ -355,10 +297,9 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
                 )
             },
         )?;
-        ensure(
-            wake.exchanges.iter().all(|e| e.backend_status.is_none()),
-            || "the backend was contacted without coverage".to_owned(),
-        )?;
+        ensure(wake.exchanges.iter().all(|e| e.record.is_none()), || {
+            "the backend was contacted without coverage".to_owned()
+        })?;
         ensure(
             matches!(
                 wake.summary.flush.status,
@@ -367,13 +308,13 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
             || format!("outage flush status {:?}", wake.summary.flush.status),
         )?;
     }
-    ensure(device.queued()? == 2, || {
+    ensure(device.collar.scan()?.len() == 2, || {
         "two fixes should be buffered".to_owned()
     })?;
 
     // --- 5: power cut mid-write; reopen everything from raw bytes ----------
-    let rtc_before = device.rtc_memory;
-    let config_before = device.load_config()?;
+    let rtc_before = *device.collar.rtc_memory();
+    let config_before = device.collar.load_config()?;
     let wake = flow.wake(
         &mut device,
         Step {
@@ -387,13 +328,13 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
     ensure(wake.exchanges.is_empty(), || {
         "nothing may be sent after the cut".to_owned()
     })?;
-    ensure(device.rtc_memory == rtc_before, || {
+    ensure(*device.collar.rtc_memory() == rtc_before, || {
         "RTC memory must hold the image of the last completed sleep".to_owned()
     })?;
-    ensure(device.queued()? == 2, || {
+    ensure(device.collar.scan()?.len() == 2, || {
         "the reopened queue must hold the two buffered fixes intact".to_owned()
     })?;
-    ensure(device.load_config()? == config_before, || {
+    ensure(device.collar.load_config()? == config_before, || {
         "the reopened ConfigStore lost the configuration".to_owned()
     })?;
     writeln!(
@@ -416,12 +357,9 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
         },
     )?;
     ensure(
-        wake.exchanges.len() == 1
-            && wake
-                .exchanges
-                .first()
-                .map(|e| (e.backend_status, e.fixes, e.outcome))
-                == Some((Some(201), 3, Some(UploadOutcome::TransientFailure))),
+        matches!(&wake.exchanges[..], [e] if e.record == Some(201)
+            && e.sent.len() == 3
+            && e.outcome == Some(UploadOutcome::TransientFailure)),
         || format!("lost-response exchange: {:?}", wake.exchanges),
     )?;
     ensure(wake.queued_after == 3, || {
@@ -463,13 +401,9 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
 
     // --- 8-9: remote switch to Live (config v2) -----------------------------
     let config = api.patch_config(&flow.device_id, &json!({ "tracking_mode": "live" }))?;
-    ensure(
-        config
-            .get("config_version")
-            .and_then(serde_json::Value::as_u64)
-            == Some(2),
-        || format!("PATCH did not produce config v2: {config}"),
-    )?;
+    ensure(config.config_version == 2, || {
+        format!("PATCH did not produce config v2: {config:?}")
+    })?;
     writeln!(
         flow.out,
         "[e2e] PATCH /api/v1/devices/:id/config {{\"tracking_mode\":\"live\"}} -> 200 v2"
@@ -542,9 +476,10 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
 
     // --- 14+: token rotation ------------------------------------------------
     let rotated = api.rotate_token(&flow.device_id)?;
-    ensure(rotated.is_well_formed() && rotated != device.token, || {
-        "rotate-token did not return a new ptk_ token".to_owned()
-    })?;
+    ensure(
+        rotated.is_well_formed() && rotated != *device.collar.token(),
+        || "rotate-token did not return a new ptk_ token".to_owned(),
+    )?;
     writeln!(
         flow.out,
         "[e2e] POST /api/v1/devices/:id/rotate-token -> 200 {rotated}"
@@ -566,7 +501,7 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
             )
         },
     )?;
-    let rtc = RtcState::decode_or_default(&device.rtc_memory).0;
+    let rtc = device.collar.rtc();
     let wake_end = rtc.monotonic_secs.saturating_sub(wake.summary.next_sleep_s);
     let backoff = rtc.backoff.remaining_s(wake_end);
     ensure(backoff >= 3060, || {
@@ -576,11 +511,11 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
         flow.out,
         "      auth backoff {backoff} s; the collar is re-provisioned with the rotated token"
     )?;
-    device.token = rotated;
+    device.collar.set_token(rotated);
 
     let mut drained = false;
     for attempt in 0..MAX_BACKOFF_WAKES {
-        let battery = u8::try_from(16 + 2 * attempt).unwrap_or(100).min(100);
+        let battery = u8::try_from(16 + 2 * attempt).expect("at most 46 %");
         let wake = flow.wake(
             &mut device,
             Step {
@@ -604,10 +539,9 @@ pub fn run(base_url: &str, out: &mut dyn Write) -> Result<E2eReport, E2eError> {
             )?;
             continue;
         }
-        ensure(
-            wake.exchanges.iter().all(|e| e.backend_status == Some(201)),
-            || format!("rotated token must be accepted: {:?}", wake.exchanges),
-        )?;
+        ensure(wake.exchanges.iter().all(|e| e.record == Some(201)), || {
+            format!("rotated token must be accepted: {:?}", wake.exchanges)
+        })?;
         ensure(wake.queued_after == 0, || "the queue must drain".to_owned())?;
         drained = true;
         break;
@@ -638,11 +572,7 @@ impl Flow<'_> {
     }
 
     fn expect_statuses(&self, wake: &WakeLog, expected: &[u16]) -> Result<(), E2eError> {
-        let statuses: Vec<u16> = wake
-            .exchanges
-            .iter()
-            .filter_map(|e| e.backend_status)
-            .collect();
+        let statuses: Vec<u16> = wake.exchanges.iter().filter_map(|e| e.record).collect();
         ensure(statuses == expected, || {
             format!(
                 "wake {} ({}): backend statuses {statuses:?}, expected {expected:?}",
@@ -736,12 +666,12 @@ impl Flow<'_> {
 
         let mut statuses = BTreeMap::new();
         for wake in &device.logs {
-            for status in wake.exchanges.iter().filter_map(|e| e.backend_status) {
+            for status in wake.exchanges.iter().filter_map(|e| e.record) {
                 *statuses.entry(status).or_default() += 1;
             }
         }
         Ok(E2eReport {
-            base_url: self.api.base_url(),
+            base_url: self.api.base_url().to_owned(),
             device_id: self.device_id.clone(),
             wakes: device.logs.clone(),
             expected_points: expected.len(),
@@ -780,15 +710,9 @@ fn check_alert(alerts: &[AlertRecord], kind: &str, wake: &WakeLog) -> Result<(),
     )
 }
 
-/// Everything that survives between wakes, as raw bytes.
+/// The collar and what the flow knows about it from outside.
 struct Device {
-    uuid: [u8; 16],
-    token: DeviceToken,
-    rtc_memory: [u8; RtcState::ENCODED_LEN],
-    queue_image: Box<[u8; QUEUE_FLASH_BYTES]>,
-    config_image: Box<[u8; CONFIG_FLASH_BYTES]>,
-    /// Wall clock at the start of the next wake.
-    utc: u64,
+    collar: SimCollar,
     /// Durably queued fixes by `recorded_at`.
     expected: BTreeMap<u32, TelemetryFix>,
     /// The fix that was being written when power failed.
@@ -797,332 +721,82 @@ struct Device {
 }
 
 impl Device {
-    /// Factory state: erased telemetry partition, a config partition with
-    /// the provisioned UUID (version 0: the backend's v1 is newer), RTC
-    /// memory holding power-on noise.
-    fn provision(uuid: [u8; 16], token: DeviceToken, utc: u64) -> Result<Self, E2eError> {
-        let mut store = ConfigStore::new(ConfigFlash::new(), CONFIG_REGION)?;
-        block_on(store.save(&DeviceConfig {
-            device_id: uuid,
-            config_version: 0,
-            ..DeviceConfig::DEFAULT
-        }))?;
-        Ok(Self {
-            uuid,
-            token,
-            rtc_memory: [0xA5; RtcState::ENCODED_LEN],
-            queue_image: Box::new(*QueueFlash::new().image()),
-            config_image: Box::new(*store.into_flash().image()),
-            utc,
-            expected: BTreeMap::new(),
-            lost_fix: None,
-            logs: Vec::new(),
-        })
-    }
-
-    fn config_flash(&self) -> ConfigFlash {
-        let mut flash = ConfigFlash::new();
-        *flash.image_mut() = *self.config_image;
-        flash
-    }
-
-    fn queue_flash(&self) -> QueueFlash {
-        let mut flash = QueueFlash::new();
-        *flash.image_mut() = *self.queue_image;
-        flash
-    }
-
-    fn load_config(&self) -> Result<DeviceConfig, E2eError> {
-        let mut store = ConfigStore::new(self.config_flash(), CONFIG_REGION)?;
-        Ok(block_on(store.load())?.unwrap_or(DeviceConfig::DEFAULT))
-    }
-
-    fn queued(&self) -> Result<usize, E2eError> {
-        let mut queue = TelemetryQueue::new(self.queue_flash(), QUEUE_REGION)?;
-        Ok(block_on(queue.len())?)
-    }
-
     fn wake(&mut self, step: Step, api: &BackendApi) -> Result<WakeLog, E2eError> {
-        // Boot: everything from raw bytes.
-        let (mut rtc, _) = RtcState::decode_or_default(&self.rtc_memory);
-        let mut config_store = ConfigStore::new(self.config_flash(), CONFIG_REGION)?;
-        let config = block_on(config_store.load())?.unwrap_or(DeviceConfig::DEFAULT);
-        let mut queue_flash = self.queue_flash();
-        if step.power_cut {
-            queue_flash.fail_after_ops(1, Tear::Midway);
-        }
-        let mut queue = TelemetryQueue::new(queue_flash, QUEUE_REGION)?;
-
-        let sim = SimModem::new(SimConfig {
-            registration_polls: match step.network {
-                Network::NoCoverage => u32::MAX,
-                Network::Up | Network::ResponseLost => 1,
+        let utc = self.collar.next_fix_utc();
+        let result = self.collar.wake(
+            &WakeInput {
+                gnss: step.north_m.map(|north_m| GnssReport { north_m, utc }),
+                battery_pct: step.battery_pct,
+                charging: step.charging,
+                coverage: step.network != Network::NoCoverage,
+                cut: step.power_cut.then_some(FlashCut {
+                    target: FlashTarget::Queue,
+                    op_index: 1,
+                    tear: Tear::Midway,
+                }),
             },
-            ..SimConfig::DEFAULT
-        });
-        let fix_utc = u32::try_from(self.utc.saturating_add(2)).unwrap_or(u32::MAX);
-        let report = match step.north_m {
-            Some(north) => cgnsinf(north, fix_utc),
-            None => NO_FIX_CGNSINF.to_owned(),
-        };
-        if !sim.set_gnss_report(&report) {
-            return fail(format!(
-                "+CGNSINF report rejected by the simulator: {report}"
-            ));
-        }
-        let slot = RefCell::new(ModemSlot::Off(Modem::new(sim.uart(), sim.control())));
-        let base_url = api.base_url();
-        let endpoint = HttpEndpoint {
-            base_url: &base_url,
-            tls: TlsConfig::PlainHttp,
-            bearer_token: Some(self.token.expose()),
-        };
-        let session = ModemSession::new(
-            &slot,
-            SessionSettings::new(config.device_id, endpoint, CellularConfig::new(APN)),
-        );
-        let mut gnss = &session;
-        let mut uplink = BridgedUplink {
-            session: &session,
-            sim: &sim,
-            api,
-            token: &self.token,
-            device_id: config.device_id,
-            network: step.network,
-            exchanges: Vec::new(),
-            fatal: None,
-        };
-        let mut battery =
-            FixedBattery::new(BatteryPercent::saturating(step.battery_pct), step.charging);
-        let mut clock = ModemClock::new(&sim);
-        let summary = block_on(run_wake_cycle(
-            &mut rtc,
-            &config,
-            WakePorts {
-                gnss: &mut gnss,
-                uplink: &mut uplink,
-                queue: &mut queue,
-                battery: &mut battery,
-                clock: &mut clock,
+            &mut Internet {
+                api,
+                lose_answers: step.network == Network::ResponseLost,
             },
-        ));
-        let shutdown = block_on(session.power_off());
-        if let Some(fatal) = uplink.fatal.take() {
-            return fail(fatal);
+        )?;
+        let summary = result.summary;
+        let fix_utc = summary.fix.map(|fix| fix.recorded_at().as_secs());
+        if !result.committed {
+            self.lost_fix = fix_utc;
+        } else if let (QueueWrite::Stored(_), Some(fix)) = (summary.queue_write, summary.fix) {
+            self.expected.insert(fix.recorded_at().as_secs(), fix);
         }
-        if !shutdown.is_ok_and(|report| report.rails_off) || sim.snapshot().dc3 {
-            return fail(format!(
-                "modem not powered off at the end of wake: {shutdown:?}"
-            ));
-        }
-        if config.device_id != self.uuid {
-            return fail("the configuration lost the provisioned device id");
-        }
-        let exchanges = uplink.exchanges;
-        let elapsed = u64::from(clock.elapsed_s());
-
-        let flash = queue.into_flash();
-        let committed = flash.is_powered();
-        *self.queue_image = *flash.image();
-        if committed {
-            // The board persists a configuration update, then saves the RTC
-            // state right before deep sleep.
-            if let Some(update) = summary.config_update {
-                block_on(config_store.save(&update))?;
-            }
-            *self.config_image = *config_store.into_flash().image();
-            self.rtc_memory = rtc.encode();
-            self.utc = self
-                .utc
-                .saturating_add(elapsed)
-                .saturating_add(u64::from(summary.next_sleep_s));
-            if let (QueueWrite::Stored(_), Some(fix)) = (summary.queue_write, summary.fix) {
-                self.expected.insert(fix.recorded_at().as_secs(), fix);
-            }
-        } else {
-            // Brown-out: the RTC image of the last sleep stays, the flash
-            // is exactly what the cut left.
-            self.lost_fix = summary.fix.map(|fix| fix.recorded_at().as_secs());
-            self.utc = self.utc.saturating_add(elapsed).saturating_add(REBOOT_S);
-        }
-
         let log = WakeLog {
             wake: self.logs.len() + 1,
             step,
             summary,
-            exchanges,
-            committed,
-            queued_after: self.queued()?,
-            stored_config: self.load_config()?,
-            fix_utc: summary.fix.map(|fix| fix.recorded_at().as_secs()),
+            exchanges: result.exchanges,
+            committed: result.committed,
+            queued_after: self.collar.scan()?.len(),
+            stored_config: self.collar.load_config()?,
+            fix_utc,
         };
         self.logs.push(log.clone());
         Ok(log)
     }
 }
 
-/// `+CGNSINF` body of a good 3D fix `north_m` metres north of [`HOME`] at
-/// `utc` (4.5 km/h, HDOP 1.1, HPA 15.9 m), in the 18 fields of a real
-/// SIM7080G.
-pub(crate) fn cgnsinf(north_m: i32, utc: u32) -> String {
-    let stamp = format_rfc3339_utc(UnixTime::from_secs(utc));
-    let digits: String = String::from_utf8_lossy(&stamp)
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect();
-    let latitude = MicroDegrees::new(
-        HOME.0
-            .saturating_add(north_m.saturating_mul(MICRODEG_PER_METRE)),
-    );
-    let longitude = MicroDegrees::new(HOME.1);
-    format!(
-        "1,1,{digits}.000,{latitude},{longitude},25.500,4.500,90.0,0,,1.1,1.6,1.2,,12,,15.9,19.3"
-    )
-}
-
-/// Wake clock on the simulated modem's virtual time (every AT command,
-/// registration poll and GNSS poll advances it).
-pub(crate) struct ModemClock<'a> {
-    sim: &'a SimModem<'a>,
-    last: Cell<u32>,
-}
-
-impl<'a> ModemClock<'a> {
-    /// A clock reading `sim`'s virtual time from 0.
-    pub(crate) const fn new(sim: &'a SimModem<'a>) -> Self {
-        Self {
-            sim,
-            last: Cell::new(0),
-        }
-    }
-}
-
-impl WakeClock for ModemClock<'_> {
-    fn elapsed_s(&mut self) -> u32 {
-        let now = u32::try_from(self.sim.snapshot().now_ms / 1000).unwrap_or(u32::MAX);
-        let now = now.max(self.last.get());
-        self.last.set(now);
-        now
-    }
-}
-
-/// Why the bridge failed a request.
-#[derive(Debug)]
-enum BridgeError {
-    /// The adapter failed (no status); the error is in the [`Exchange`].
-    Session,
-    /// The harness failed (recorded as fatal; the flow aborts).
-    Harness,
-}
-
-/// The collar's uplink with the simulated modem's HTTP exchange bridged to
-/// the real backend (see the module docs).
-struct BridgedUplink<'s, 'a> {
-    session: &'s ModemSession<'a, SimUart<'a>, SimControl<'a>>,
-    sim: &'a SimModem<'a>,
+/// The way from the collar to the backend. Records the backend's status.
+struct Internet<'a> {
     api: &'a BackendApi,
-    token: &'a DeviceToken,
-    device_id: [u8; 16],
-    network: Network,
-    exchanges: Vec<Exchange>,
-    fatal: Option<String>,
+    /// Once the backend committed, the collar gets a gateway's `504`.
+    lose_answers: bool,
 }
 
-/// The signal strength the simulated modem reports (`+CSQ` code
-/// `SimConfig::DEFAULT.csq`), which `ModemSession` stamps on every fix
-/// without one once it has attached.
-pub const SIM_SESSION_RSSI_DBM: Option<i16> = csq_to_dbm(SimConfig::DEFAULT.csq);
+impl Carrier for Internet<'_> {
+    type Record = u16;
 
-/// `batch` as `ModemSession` sends it over the simulated modem: the session's
-/// signal strength on every fix without one ([`with_session_rssi`]).
-pub fn stamp_like_the_uplink(batch: &[TelemetryFix]) -> Vec<TelemetryFix> {
-    batch
-        .iter()
-        .map(|fix| with_session_rssi(*fix, SIM_SESSION_RSSI_DBM))
-        .collect()
-}
-
-impl BridgedUplink<'_, '_> {
-    fn harness_error(&mut self, message: String) -> BridgeError {
-        self.fatal.get_or_insert(message);
-        BridgeError::Harness
+    fn base_url(&self) -> &str {
+        self.api.base_url()
     }
-}
 
-impl TelemetryUplink for BridgedUplink<'_, '_> {
-    type Error = BridgeError;
-    const MAX_BATCH_FIXES: usize = tracker_core::cycle::MAX_BATCH_FIXES;
-
-    async fn upload(&mut self, batch: &[TelemetryFix]) -> Result<UplinkResponse, BridgeError> {
-        let mut buf = [0_u8; SAFE_BATCH_BODY_BYTES];
-        let stamped = stamp_like_the_uplink(batch);
-        let (len, packed) = encode_telemetry_batch_json(&self.device_id, &stamped, &mut buf)
-            .map_err(|error| self.harness_error(format!("encoding the batch: {error}")))?;
-        let body = buf.get(..len).unwrap_or_default();
-
-        let backend_status = match self.network {
-            Network::NoCoverage => None,
-            Network::Up | Network::ResponseLost => {
-                let response = match self.api.post_batch(self.token, body) {
-                    Ok(response) => response,
-                    Err(error) => {
-                        return Err(
-                            self.harness_error(format!("POST /api/v1/telemetry/batch: {error}"))
-                        );
-                    }
-                };
-                let (status, reply) = if self.network == Network::ResponseLost {
-                    if response.status != 201 {
-                        return Err(self.harness_error(format!(
-                            "the backend should commit before the lost answer, got {}",
-                            response.status
-                        )));
-                    }
-                    (504, GATEWAY_TIMEOUT_BODY)
-                } else {
-                    (response.status, response.body.as_slice())
-                };
-                if !self.sim.set_http_response(status, reply) {
-                    return Err(self.harness_error(format!(
-                        "backend answer of {} B exceeds the simulated modem buffer",
-                        reply.len()
-                    )));
-                }
-                Some(response.status)
+    fn carry(&mut self, token: &DeviceToken, body: &[u8]) -> Result<Carried<u16>, CollarError> {
+        let mut answer = self
+            .api
+            .post_batch(token, body)
+            .map_err(|error| CollarError(format!("POST /api/v1/telemetry/batch: {error}")))?;
+        let record = answer.status;
+        if self.lose_answers {
+            if record != 201 {
+                return Err(CollarError(format!(
+                    "the backend should commit before the lost answer, got {record}"
+                )));
             }
-        };
-
-        let result = self.session.upload(batch).await;
-
-        if backend_status.is_some() {
-            let mut sent = [0_u8; MAX_HTTP_BODY_BYTES];
-            let sent_len = self.sim.last_body(&mut sent);
-            if sent.get(..sent_len) != Some(body) {
-                return Err(self.harness_error(
-                    "the modem sent a different body than the backend received".to_owned(),
-                ));
-            }
+            answer = HttpResponse {
+                status: 504,
+                body: GATEWAY_TIMEOUT_BODY.to_vec(),
+            };
         }
-        if let Ok(response) = &result
-            && response.fixes_sent != Some(packed)
-        {
-            return Err(self.harness_error(format!(
-                "adapter sent {:?} fixes, encoder packed {packed}",
-                response.fixes_sent
-            )));
-        }
-        self.exchanges.push(Exchange {
-            fixes: packed,
-            backend_status,
-            outcome: result.as_ref().ok().map(|response| response.outcome),
-            config_version: result
-                .as_ref()
-                .ok()
-                .and_then(|response| response.config_update)
-                .map(|config| config.config_version),
-            error: result.as_ref().err().map(ToString::to_string),
-        });
-        result.map_err(|_| BridgeError::Session)
+        Ok(Carried {
+            answer: Some(answer),
+            record,
+        })
     }
 }
 
@@ -1146,12 +820,12 @@ fn write_wake(out: &mut dyn Write, log: &WakeLog) -> std::io::Result<()> {
                 None => "no-net",
             };
             let status = exchange
-                .backend_status
+                .record
                 .map_or_else(|| "-".to_owned(), |status| status.to_string());
             let config = exchange
                 .config_version
                 .map_or_else(String::new, |version| format!(" cfg v{version}"));
-            format!("{status}({}){seen}{config}", exchange.fixes)
+            format!("{status}({}){seen}{config}", exchange.sent.len())
         })
         .collect();
     let flush = match summary.flush.status {
@@ -1175,20 +849,4 @@ fn write_wake(out: &mut dyn Write, log: &WakeLog) -> std::io::Result<()> {
         if log.committed { "" } else { " [BROWN-OUT]" },
     )?;
     writeln!(out, "      {}", log.step.event)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cgnsinf_reports_parse_into_the_scripted_fix() {
-        let report = cgnsinf(400, 1_797_258_600);
-        let sample = sim7080g::parse_cgnsinf(&format!("+CGNSINF: {report}")).unwrap();
-        let fix = sim7080g::GnssCriteria::DEFAULT.evaluate(&sample).unwrap();
-        assert_eq!(fix.recorded_at().as_secs(), 1_797_258_600);
-        assert_eq!(fix.coordinates().latitude().get(), HOME.0 + 3600);
-        assert_eq!(fix.coordinates().longitude().get(), HOME.1);
-        assert_eq!(fix.accuracy_m(), Some(15.9), "HPA, not 5 m per HDOP");
-    }
 }

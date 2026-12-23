@@ -219,7 +219,7 @@ executable check exercises it; the column says whether that check runs in CI.
      [#13] (19 wakes, 16/16 fixes reconciled). `host-sim e2e --mock` runs in
      CI, against an in-process model of the backend.
    - **What V4 closed:** `host-sim vopr` runs the same firmware stack through
-     a seeded, deterministic workload and a fault-injecting TCP proxy in
+     a seeded, deterministic workload and a fault-injecting proxy in
      front of the real backend. CI job `vopr-e2e` runs 5 fixed seeds (one per
      fault profile) x 50 wakes on every PR, re-runs the first seed to compare
      trace hashes, and checks the database with `psql`;

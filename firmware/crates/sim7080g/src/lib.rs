@@ -97,6 +97,14 @@
 //! ```
 
 #![no_std]
+#![allow(
+    async_fn_in_trait,
+    reason = "single-core Embassy executor: futures never cross threads, so no Send bound is needed"
+)]
+#![allow(
+    clippy::result_large_err,
+    reason = "a failed transition hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
+)]
 
 #[cfg(test)]
 #[macro_use]

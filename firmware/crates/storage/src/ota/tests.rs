@@ -2,10 +2,12 @@
 //! own byte vectors, the slot and sequence arithmetic, the bootloader's
 //! selection rules, and the image writer's checks.
 
+use core::ops::Range;
 use std::vec::Vec;
 
 use embassy_futures::block_on;
 
+use super::otadata::next_seq_for;
 use super::*;
 use crate::sha256::sha256;
 use crate::sim_flash::{SECTOR_SIZE, SimNorFlash};

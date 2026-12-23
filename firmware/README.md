@@ -1268,8 +1268,8 @@ checks that the peripherals it claims match the map.
 
 The board has no battery NTC. **TS-pin measurement must be disabled at PMU
 initialisation, otherwise the charger refuses to charge** (vendor README note
-3). `axp2101::rail::TsPinRegisters::with_ts_measurement_disabled` computes the
-register values, and `Axp2101::init_t_sim7080g_s3` applies them first. The
+3). `axp2101::rail::ts_pin_as_external_input` and `adc_channel_without_ts`
+compute the register values, and `Axp2101::init_t_sim7080g_s3` applies them first. The
 board runs this bring-up at every boot, before anything touches the modem.
 If it fails or times out (500 ms), the firmware stays in bench mode and
 never powers the radio.

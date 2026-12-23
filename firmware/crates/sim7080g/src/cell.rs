@@ -54,7 +54,6 @@ use crate::modem::Modem;
 use crate::parse;
 use crate::platform::{ModemControl, Transport};
 use crate::state::CellularActive;
-use crate::timing;
 
 /// Most neighbor cells kept and sent (`+CENG` reports at most this many).
 pub const MAX_CELL_NEIGHBORS: usize = 6;
@@ -577,16 +576,11 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         self.exec_ok(b"AT+CENG=1,1").await?;
         let mut report = CengReport::default();
         let read = self
-            .exec(
-                b"AT+CENG?",
-                timing::COMMAND_TIMEOUT_MS,
-                Info::Prefixed("+CENG:"),
-                &mut |line| {
-                    if let Some(rest) = line.strip_prefix("+CENG:") {
-                        report.take(rest.trim());
-                    }
-                },
-            )
+            .exec(b"AT+CENG?", Info::Prefixed("+CENG:"), &mut |line| {
+                if let Some(rest) = line.strip_prefix("+CENG:") {
+                    report.take(rest.trim());
+                }
+            })
             .await;
         let _ = self.exec_ok(b"AT+CENG=0").await;
         read.map(|()| report.cell)

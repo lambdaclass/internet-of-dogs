@@ -325,7 +325,7 @@ fn logs_never_carry_the_identity() {
 
 type Attached<'a> = Modem<SimUart<'a>, SimControl<'a>, CellularActive>;
 
-fn attached(sim: &SimModem) -> Attached<'_> {
+fn attached<'a>(sim: &'a SimModem<'a>) -> Attached<'a> {
     let off = Modem::new(sim.uart(), sim.control());
     let idle = block_on(off.power_on()).ok().unwrap();
     let config = CellularConfig::new("iot.test");
@@ -333,7 +333,7 @@ fn attached(sim: &SimModem) -> Attached<'_> {
 }
 
 /// Reads the cell; also returns the `AT+CENG`/`AT+CPSI` commands it took.
-fn read(sim: &SimModem) -> (Option<CellInfo>, String) {
+fn read<'a>(sim: &'a SimModem<'a>) -> (Option<CellInfo>, String) {
     let mut modem = attached(sim);
     let cell = block_on(modem.read_cell_info());
     assert!(!sim.snapshot().engineering_mode, "left on");

@@ -25,21 +25,15 @@ use core::fmt;
 use embedded_hal_async::i2c::I2c;
 
 use crate::battery::{BatteryStatus, decode_battery_voltage_mv};
+use crate::bits::{ADC_VBAT_ENABLE, DC1_ENABLE_MASK, STATUS1_BATTERY_PRESENT};
 use crate::irq::IrqMask;
 use crate::rail::{
-    ControllableRail, DC1_ENABLE_MASK, Dc3VoltageMv, LdoVoltageMv, RailError, TsPinRegisters,
-    rail_enable_value,
+    ControllableRail, Dc3VoltageMv, LdoVoltageMv, RailError, adc_channel_without_ts,
+    rail_enable_value, ts_pin_as_external_input,
 };
 use crate::readback::BringupReadback;
 use crate::register::Register;
 use crate::{CHIP_ID, I2C_ADDR};
-
-/// Battery-voltage ADC channel enable bit in [`Register::AdcChannelCtrl`]
-/// (XPowersLib `enableBattVoltageMeasure()`).
-const ADC_VBAT_ENABLE: u8 = 1 << 0;
-
-/// `STATUS1` bit 3: battery connected.
-const STATUS1_BATTERY_PRESENT: u8 = 1 << 3;
 
 /// The three write-1-to-clear interrupt status registers: the only
 /// registers [`Axp2101::write_one_to_clear`] can address.
@@ -211,7 +205,8 @@ impl<I: I2c> Axp2101<I> {
 
     /// Disables TS-pin (NTC) measurement so the charger works without a
     /// battery thermistor. Mirrors XPowersLib `disableTSPinMeasure()`; see
-    /// [`TsPinRegisters::with_ts_measurement_disabled`] for the bit layout.
+    /// [`ts_pin_as_external_input`] and [`adc_channel_without_ts`] for the
+    /// bit layout.
     ///
     /// # Errors
     ///
@@ -219,22 +214,12 @@ impl<I: I2c> Axp2101<I> {
     pub async fn disable_ts_pin_measure(&mut self) -> Result<(), Error<I::Error>> {
         // Same order as the reference driver: TS pin function, then the ADC
         // channel. Each register keeps every bit the helper does not own.
-        self.modify(Register::TsPinCtrl, |ts_pin_ctrl| {
-            Ok(TsPinRegisters {
-                ts_pin_ctrl,
-                adc_channel_ctrl: 0,
-            }
-            .with_ts_measurement_disabled()
-            .ts_pin_ctrl)
+        self.modify(Register::TsPinCtrl, |current| {
+            Ok(ts_pin_as_external_input(current))
         })
         .await?;
-        self.modify(Register::AdcChannelCtrl, |adc_channel_ctrl| {
-            Ok(TsPinRegisters {
-                ts_pin_ctrl: 0,
-                adc_channel_ctrl,
-            }
-            .with_ts_measurement_disabled()
-            .adc_channel_ctrl)
+        self.modify(Register::AdcChannelCtrl, |current| {
+            Ok(adc_channel_without_ts(current))
         })
         .await
     }

@@ -40,7 +40,6 @@ use crate::modem::{Modem, TransitionError};
 use crate::parse;
 use crate::platform::{ModemControl, Transport};
 use crate::state::{Booted, CellularActive, Idle};
-use crate::timing;
 use crate::urc::{RegistrationStatus, Urc, parse_cereg_query};
 
 /// Longest APN accepted.
@@ -174,16 +173,11 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
     /// Whether PDP context 0 is active, per `AT+CNACT?`.
     async fn pdp_context_active(&mut self) -> Result<bool, ModemError> {
         let mut active = false;
-        self.exec(
-            b"AT+CNACT?",
-            timing::COMMAND_TIMEOUT_MS,
-            Info::Prefixed("+CNACT:"),
-            &mut |line| {
-                if let Some((0, true)) = line.strip_prefix("+CNACT:").and_then(parse_cnact) {
-                    active = true;
-                }
-            },
-        )
+        self.exec(b"AT+CNACT?", Info::Prefixed("+CNACT:"), &mut |line| {
+            if let Some((0, true)) = line.strip_prefix("+CNACT:").and_then(parse_cnact) {
+                active = true;
+            }
+        })
         .await?;
         Ok(active)
     }
@@ -200,10 +194,6 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// failed `AT+CFUN=1` ends the attach before `AT+CPIN?`: with cellular
     /// RF possibly still off, registration could only time out. The APN is
     /// validated before any byte is sent.
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
-    )]
     pub async fn attach_cellular(
         mut self,
         config: &CellularConfig<'_>,
@@ -234,16 +224,12 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
         self.set_cellular_rf(true).await?;
         self.wait_sim_ready(config.sim_ready_attempts).await?;
         self.exec_ok(b"AT+CNMP=38").await?;
-        let timeout_ms = timing::COMMAND_TIMEOUT_MS;
-        self.exec_fmt(
-            timeout_ms,
-            format_args!("AT+CMNB={}", config.mode.cmnb_code()),
-        )
-        .await?;
+        self.exec_fmt(format_args!("AT+CMNB={}", config.mode.cmnb_code()))
+            .await?;
         let registration = self.wait_registered(config).await?;
 
         if !self.pdp_context_active().await? {
-            self.exec_fmt(timeout_ms, format_args!("AT+CNCFG=0,1,\"{}\"", config.apn))
+            self.exec_fmt(format_args!("AT+CNCFG=0,1,\"{}\"", config.apn))
                 .await?;
             let urcs = self.at.urcs_mut();
             urcs.pdp_active = None;
@@ -290,12 +276,9 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
                 .await
             {
                 Ok(true) => return Ok(()),
-                Ok(false) | Err(ModemError::CmeError(_) | ModemError::CommandFailed) => {
-                    last = ModemError::SimNotReady;
-                }
-                Err(error @ (ModemError::Transport | ModemError::PoweredDown)) => {
-                    return Err(error);
-                }
+                Ok(false) => last = ModemError::SimNotReady,
+                Err(error) if error.is_refusal() => last = ModemError::SimNotReady,
+                Err(error) if error.is_link_dead() => return Err(error),
                 Err(error) => last = error,
             }
         }
@@ -316,9 +299,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
                 Ok(status) if status.is_registered() => return Ok(status),
                 Ok(RegistrationStatus::Denied) => return Err(ModemError::RegistrationDenied),
                 Ok(_) => {}
-                Err(error @ (ModemError::Transport | ModemError::PoweredDown)) => {
-                    return Err(error);
-                }
+                Err(error) if error.is_link_dead() => return Err(error),
                 // A slow or garbled poll is retried.
                 Err(_) => {}
             }
@@ -371,10 +352,6 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     /// If the PDP context cannot be confirmed inactive, the modem stays in
     /// [`CellularActive`] (GNSS remains unreachable at the type level); retry
     /// or use [`Modem::recover_to_idle`].
-    #[allow(
-        clippy::result_large_err,
-        reason = "the error hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
-    )]
     pub async fn detach_cellular(
         mut self,
     ) -> Result<Modem<T, C, Idle>, TransitionError<T, C, CellularActive>> {

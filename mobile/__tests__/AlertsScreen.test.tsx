@@ -23,7 +23,11 @@ import {
   minutesAgo,
   REX,
 } from '../test-utils/fixtures';
-import { applyToCache, renderWithServices } from '../test-utils/render';
+import {
+  applyToCache,
+  renderWithServices,
+  settleTabs,
+} from '../test-utils/render';
 import { createTestServices, TOKEN } from '../test-utils/services';
 
 const DEVICES = 'GET /api/v1/devices';
@@ -72,8 +76,12 @@ async function start(routes: Record<string, Reply | Reply[]> = {}) {
   return {
     ...context,
     user,
-    openAlerts: async () =>
-      user.press(await screen.findByRole('button', { name: /^Alerts, tab/ })),
+    openAlerts: async () => {
+      await user.press(
+        await screen.findByRole('button', { name: /^Alerts, tab/ }),
+      );
+      await settleTabs();
+    },
     receive: (frame: unknown) =>
       applyToCache(() => context.sockets.last().receive(frame)),
   };
@@ -135,7 +143,7 @@ it('the tab counts what is not acknowledged, on any screen, live', async () => {
   }
   expect(screen.queryByTestId('alerts-badge')).not.toBeOnTheScreen();
   expect(
-    screen.getByRole('button', { name: 'Alerts, tab, 2 of 4' }),
+    screen.getByRole('button', { name: 'Alerts, tab, 3 of 5' }),
   ).toBeOnTheScreen();
 });
 
@@ -208,7 +216,8 @@ it('pressing an alert shows its pet on the live map', async () => {
     mapMode: 'live',
     followMode: true,
   });
-  expect(await screen.findByTestId(`pet-card-${REX}`)).toBeSelected();
+  await settleTabs();
+  expect(screen.getByTestId(`pet-card-${REX}`)).toBeSelected();
   expect(screen.queryByTestId('alerts-list')).not.toBeOnTheScreen();
 });
 

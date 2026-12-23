@@ -12,7 +12,7 @@ export const queryKeys = {
   providers: ['auth', 'providers'] as const,
   /** `DemoAccountsResponse` (`GET /api/v1/auth/demo-accounts`). */
   demoAccounts: ['auth', 'demo-accounts'] as const,
-  /** `DevicesResponse` (`GET /api/v1/devices`), newest first. */
+  /** `DevicesResponse` (`GET /api/v1/devices`): favorites first, then newest first. */
   devices: ['devices'] as const,
   /** Every per-device query of one device. */
   deviceScope: (deviceId: Uuid) => ['devices', deviceId] as const,
@@ -51,6 +51,12 @@ export const queryKeys = {
    */
   communityPets: (filter: CommunityFilter) =>
     ['community', 'pets', filter] as const,
+};
+
+/** Keys of the mutations whose progress more than one component shows. */
+export const mutationKeys = {
+  favorite: (deviceId: Uuid) => ['favorite', deviceId] as const,
+  ring: (deviceId: Uuid) => ['ring', deviceId] as const,
 };
 
 function timestampKey(value: string | Date | undefined): string | null {

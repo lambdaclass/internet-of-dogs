@@ -1,13 +1,26 @@
 import React from 'react';
-import { ActivityIndicator, Pressable, Text } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Text } from 'react-native';
 
 import { shared, usePalette } from './theme';
 
+export interface ButtonBadge {
+  /** `2 online` */
+  text: string;
+  /** In the color of an error. */
+  urgent?: boolean;
+}
+
 export interface ButtonProps {
   label: string;
+  /** For screen readers, when the label says too little on its own. */
+  accessibilityLabel?: string;
   onPress: () => void;
   /** `danger`: a destructive action. */
   variant?: 'primary' | 'secondary' | 'danger';
+  /** Smaller, for the actions of a card. */
+  compact?: boolean;
+  /** A short status after the label. */
+  badge?: ButtonBadge;
   disabled?: boolean;
   /** Shows a spinner (and disables the button). */
   busy?: boolean;
@@ -16,8 +29,11 @@ export interface ButtonProps {
 
 export function Button({
   label,
+  accessibilityLabel,
   onPress,
   variant = 'primary',
+  compact = false,
+  badge,
   disabled = false,
   busy = false,
   testID,
@@ -34,13 +50,16 @@ export function Button({
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityLabel={label}
+      accessibilityLabel={
+        accessibilityLabel ?? (badge ? `${label}, ${badge.text}` : label)
+      }
       accessibilityState={{ disabled: inactive, busy }}
       disabled={inactive}
       onPress={onPress}
       testID={testID}
       style={({ pressed }) => [
         shared.button,
+        compact ? styles.compact : null,
         primary
           ? { backgroundColor: colors.accent }
           : {
@@ -52,7 +71,39 @@ export function Button({
       ]}
     >
       {busy ? <ActivityIndicator color={textColor} /> : null}
-      <Text style={[shared.buttonText, { color: textColor }]}>{label}</Text>
+      <Text
+        style={[
+          shared.buttonText,
+          compact ? styles.compactText : null,
+          { color: textColor },
+        ]}
+      >
+        {label}
+      </Text>
+      {badge ? (
+        <Text
+          style={[
+            shared.badge,
+            {
+              color: colors.card,
+              backgroundColor: badge.urgent ? colors.error : colors.ok,
+            },
+          ]}
+        >
+          {badge.text}
+        </Text>
+      ) : null}
     </Pressable>
   );
 }
+
+const styles = StyleSheet.create({
+  compact: {
+    minHeight: 44,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+  },
+  compactText: {
+    fontSize: 14,
+  },
+});

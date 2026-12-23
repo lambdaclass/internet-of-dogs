@@ -1,5 +1,6 @@
 /**
- * One collar: what the server knows about it, reporting its pet lost, its
+ * One collar: marking its pet as a favorite, ringing it, the way to its map
+ * and history, what the server knows about it, reporting its pet lost, its
  * tracking mode, who sees it on the community map, a new upload token, and
  * deleting it.
  */
@@ -21,13 +22,18 @@ import { ApiError, describeError } from '../../api/client';
 import { queryKeys } from '../../api/queryKeys';
 import { applyWsEvent } from '../../api/wsCacheSync';
 import { ErrorState } from '../../components/common/ErrorState';
+import { FavoriteButton } from '../../components/device/FavoriteButton';
 import { LostPetSection } from '../../components/device/LostPetSection';
+import { RingButton } from '../../components/device/RingButton';
 import { SharingSection } from '../../components/device/SharingSection';
 import { TokenReveal } from '../../components/device/TokenReveal';
-import { formatTrackingMode } from '../../domain/format';
+import { formatAgo, formatTrackingMode } from '../../domain/format';
 import type { BatteryTier, Device, TrackingMode } from '../../domain/types';
 import { useIsOnline } from '../../hooks/useConnectivity';
 import { useDevices } from '../../hooks/useDevices';
+import { useNow } from '../../hooks/useNow';
+import { useRing } from '../../hooks/useRing';
+import { showPetHistory, showPetOnMap } from '../../navigation/navigationRef';
 import type { RootStackParamList } from '../../navigation/types';
 import { useServices } from '../../services';
 import { Button } from '../../ui/Button';
@@ -129,13 +135,17 @@ export function DeviceDetailScreen({ navigation, route }: Props) {
         { paddingBottom: insets.bottom + 24 },
       ]}
     >
-      <Text
-        accessibilityRole="header"
-        style={[shared.title, { color: colors.text }]}
-        testID="collar-name"
-      >
-        {device.name}
-      </Text>
+      <View style={styles.header}>
+        <Text
+          accessibilityRole="header"
+          style={[shared.title, styles.name, { color: colors.text }]}
+          testID="collar-name"
+        >
+          {device.name}
+        </Text>
+        <FavoriteButton device={device} />
+      </View>
+      <QuickActions device={device} />
       <View style={[shared.card, { backgroundColor: colors.card }]}>
         <Fact label="Hardware ID" value={device.hardware_id} />
         <Fact
@@ -170,6 +180,60 @@ export function DeviceDetailScreen({ navigation, route }: Props) {
         testID="delete-collar"
       />
     </ScrollView>
+  );
+}
+
+function QuickActions({ device }: { device: Device }) {
+  const { mapStore } = useServices();
+  const colors = usePalette();
+  const now = useNow();
+  const { status } = useRing(device);
+  const { id, name, ring_requested_at } = device;
+
+  return (
+    <View style={[shared.card, { backgroundColor: colors.card }]}>
+      <View style={styles.actions}>
+        <View style={styles.action}>
+          <RingButton device={device} label="Ring collar" />
+        </View>
+        <View style={styles.action}>
+          <Button
+            label="View on map"
+            accessibilityLabel={`View ${name} on the map`}
+            variant="secondary"
+            compact
+            onPress={() => showPetOnMap(mapStore, id)}
+            testID="collar-view-on-map"
+          />
+        </View>
+        <View style={styles.action}>
+          <Button
+            label="History"
+            variant="secondary"
+            compact
+            onPress={() => showPetHistory(mapStore, id)}
+            testID="collar-history"
+          />
+        </View>
+      </View>
+      {status !== null ? (
+        <Text
+          accessibilityLiveRegion="polite"
+          style={{ color: colors.text }}
+          testID="ring-status"
+        >
+          {status}
+        </Text>
+      ) : ring_requested_at !== null ? (
+        <Text style={{ color: colors.text }} testID="ring-status">
+          Last ring requested {formatAgo(ring_requested_at, now)}
+        </Text>
+      ) : null}
+      <Text style={[shared.small, { color: colors.muted }]}>
+        Collars do not play a sound yet: the request is recorded until their
+        firmware supports it.
+      </Text>
+    </View>
   );
 }
 
@@ -286,6 +350,22 @@ function TokenSection({ device }: { device: Device }) {
 }
 
 const styles = StyleSheet.create({
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  name: {
+    flex: 1,
+  },
+  actions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  action: {
+    flexGrow: 1,
+  },
   fact: {
     flexDirection: 'row',
     justifyContent: 'space-between',

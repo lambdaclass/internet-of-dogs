@@ -1,0 +1,80 @@
+# Marks a pet as a favorite and rings its collar from the first screen, then
+# goes to the map and the history from its details.
+appId: ${APP_ID || "com.internetofdogs"}
+---
+- runFlow: sign_in_demo.yaml
+
+# A run that stopped halfway may have left Luna as a favorite.
+- runFlow:
+    when:
+      visible:
+        text: 'Remove Luna from favorites'
+    commands:
+      - tapOn:
+          text: 'Remove Luna from favorites'
+- extendedWaitUntil:
+    notVisible:
+      id: 'favorites-section'
+    timeout: 10000
+- scrollUntilVisible:
+    element:
+      text: 'Favorite Luna'
+- tapOn:
+    text: 'Favorite Luna'
+- extendedWaitUntil:
+    visible:
+      text: 'Remove Luna from favorites'
+    timeout: 10000
+- assertVisible:
+    text: '(?i)Favorites'
+
+# The server only queues the request, and takes the next one after 15 s.
+- tapOn:
+    text: "Request a ring on Luna's collar"
+- extendedWaitUntil:
+    visible:
+      text: 'Ring request for Luna queued'
+    timeout: 5000
+
+# Its details say the same, and lead to the map.
+- tapOn:
+    id: 'pet-tile-.*'
+    text: 'Luna.*'
+- assertVisible:
+    id: 'collar-name'
+    text: 'Luna'
+- assertVisible:
+    id: 'ring-status'
+- tapOn:
+    id: 'collar-view-on-map'
+- extendedWaitUntil:
+    visible:
+      id: 'follow-toggle'
+    timeout: 10000
+- assertVisible:
+    id: 'pet-card-.*'
+    text: 'Luna.*'
+
+- tapOn:
+    id: 'tab-pets'
+- tapOn:
+    id: 'pet-tile-.*'
+    text: 'Luna.*'
+- tapOn:
+    id: 'collar-history'
+- extendedWaitUntil:
+    visible:
+      id: 'history-sheet'
+    timeout: 10000
+- tapOn:
+    id: 'history-close'
+
+# Leave the pets as they were.
+- tapOn:
+    id: 'tab-pets'
+- tapOn:
+    text: 'Remove Luna from favorites'
+- extendedWaitUntil:
+    visible:
+      text: 'Favorite Luna'
+    timeout: 10000

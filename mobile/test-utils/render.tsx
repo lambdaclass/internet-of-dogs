@@ -20,6 +20,19 @@ export function renderWithServices(ui: ReactElement, services: AppServices) {
 }
 
 /**
+ * Wait until the tabs have settled: React Navigation ends their first render
+ * and every switch from a timer (a frame and 32 ms later), which is outside of
+ * `act` when a test is over sooner.
+ */
+export function settleTabs() {
+  return act(async () => {
+    await new Promise<void>(resolve => {
+      setTimeout(resolve, 100);
+    });
+  });
+}
+
+/**
  * Run `change` and wait until the components show it: TanStack Query tells
  * them about cache changes from a `setTimeout` batch.
  */

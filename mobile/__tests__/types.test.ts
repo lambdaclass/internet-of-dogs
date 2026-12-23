@@ -4,7 +4,9 @@
  */
 
 import type {
+  FavoritePatch,
   LiveEvent,
+  RingResponse,
   SafeZone,
   SafeZoneCreatePayload,
   SafeZonePatchPayload,
@@ -97,6 +99,17 @@ export const mixedCreate: SafeZoneCreatePayload = {
 export const mixedPatch: SafeZonePatchPayload = { radius_m: 50, vertices: [] };
 
 export const pausePatch: SafeZonePatchPayload = { active: false };
+
+export const favorite: FavoritePatch = { is_favorite: false };
+
+// @ts-expect-error is_favorite is required
+export const emptyFavorite: FavoritePatch = {};
+
+// @ts-expect-error is_favorite is never null
+export const nullFavorite: FavoritePatch = { is_favorite: null };
+
+// @ts-expect-error a ring request is only ever queued
+export const ringing: RingResponse['delivery'] = 'ringing';
 
 // @ts-expect-error unknown frame types are not LiveEvents
 export const unknownEvent: LiveEvent = { type: 'device_moved' };

@@ -98,4 +98,15 @@ export const shared = StyleSheet.create({
   small: {
     fontSize: 12,
   },
+  /** A count or short status in a filled pill. */
+  badge: {
+    minWidth: 18,
+    borderRadius: 9,
+    paddingHorizontal: 5,
+    fontSize: 11,
+    lineHeight: 18,
+    fontWeight: '700',
+    textAlign: 'center',
+    overflow: 'hidden',
+  },
 });

@@ -199,6 +199,10 @@ export interface Device {
   is_lost: boolean;
   lost_since: Rfc3339 | null;
   lost_expires_at: Rfc3339 | null;
+  /** Marked by the owner: `GET /api/v1/devices` lists favorites first. */
+  is_favorite: boolean;
+  /** When the owner last asked the collar to ring; `null` if never. */
+  ring_requested_at: Rfc3339 | null;
 }
 
 /**
@@ -243,6 +247,27 @@ export interface SharingPatch {
  */
 export interface LostReportPayload {
   ttl_hours?: number;
+}
+
+/**
+ * `PATCH /api/v1/devices/:id/favorite` (`Domain.Device.decode_favorite_patch/1`):
+ * required and non-null; any other key is `400`. Answers the device.
+ */
+export interface FavoritePatch {
+  is_favorite: boolean;
+}
+
+/**
+ * `POST /api/v1/devices/:id/ring` (`202`): the request was recorded, which
+ * says nothing about whether the collar has rung. `429` with `Retry-After`
+ * while the cooldown of the previous request runs.
+ */
+export interface RingResponse {
+  device: Device;
+  ring_requested_at: Rfc3339;
+  delivery: 'queued';
+  /** `RING_COOLDOWN_SECONDS` in `limits.ts`. */
+  cooldown_seconds: number;
 }
 
 // Telemetry ------------------------------------------------------------------
@@ -560,7 +585,7 @@ export interface DeviceCreatedEvent {
   device: Device;
 }
 
-/** A device's sharing settings or lost report changed. */
+/** A device's sharing settings, lost report, favorite flag or ring request changed. */
 export interface DeviceUpdatedEvent {
   type: 'device_updated';
   device: Device;

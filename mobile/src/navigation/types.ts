@@ -6,6 +6,7 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { Uuid } from '../domain/types';
 
 export type MainTabParamList = {
+  Pets: undefined;
   Map: undefined;
   Alerts: undefined;
   Community: undefined;

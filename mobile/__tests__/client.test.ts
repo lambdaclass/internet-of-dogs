@@ -147,6 +147,7 @@ describe('HTTP errors', () => {
     expect(error.status).toBe(404);
     expect(error.message).toBe('Device not found');
     expect(error.body).toEqual({ error: 'Device not found' });
+    expect(error.retryAfterSeconds).toBeNull();
     expect(error.method).toBe('GET');
     expect(error.path).toBe('/api/v1/devices/d1');
     expect(error.isNotFound).toBe(true);
@@ -166,6 +167,20 @@ describe('HTTP errors', () => {
       status: 400,
       message: 'radius_m must be greater than 0 and at most 100000',
     });
+  });
+
+  it.each([
+    ['9', 9],
+    [' 15 ', 15],
+    ['Wed, 23 Dec 2026 10:00:00 GMT', null],
+    ['-1', null],
+    ['', null],
+  ])('reads Retry-After: %j as %j seconds', async (header, seconds) => {
+    const { client } = setup(
+      reply(429, { error: 'Wait' }, { 'retry-after': header }),
+    );
+    const error = await rejection(client.request('POST', '/ring'));
+    expect(error.retryAfterSeconds).toBe(seconds);
   });
 
   it('falls back to "HTTP <status>" for a body without an error message', async () => {

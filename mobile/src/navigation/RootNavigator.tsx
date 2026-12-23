@@ -1,10 +1,10 @@
 /**
- * The signed-in app: the Map, Alerts, Community and Settings tabs, and the
- * collar screens stacked over them, below a banner while offline. Signing out
- * unmounts it, so the next session starts on the map again.
+ * The signed-in app: the Pets, Map, Alerts, Community and Settings tabs, and
+ * the collar screens stacked over them, below a banner while offline. Signing
+ * out unmounts it, so the next session starts on the pets again.
  */
 
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   StyleSheet,
   Text,
@@ -16,6 +16,7 @@ import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import {
   DarkTheme,
   DefaultTheme,
+  getFocusedRouteNameFromRoute,
   NavigationContainer,
   type Theme,
 } from '@react-navigation/native';
@@ -29,7 +30,9 @@ import { CommunityMapScreen } from '../screens/community/CommunityMapScreen';
 import { AddDeviceScreen } from '../screens/device/AddDeviceScreen';
 import { DeviceDetailScreen } from '../screens/device/DeviceDetailScreen';
 import { LiveMapScreen } from '../screens/map/LiveMapScreen';
+import { PetsScreen } from '../screens/pets/PetsScreen';
 import { SettingsScreen } from '../screens/settings/SettingsScreen';
+import { useServices } from '../services';
 import { shared, usePalette } from '../ui/theme';
 import { navigationRef } from './navigationRef';
 import type { MainTabParamList, RootStackParamList } from './types';
@@ -66,7 +69,11 @@ export function RootNavigator() {
             <Stack.Screen
               name="Main"
               component={MainTabs}
-              options={{ headerShown: false, title: 'Map' }}
+              options={({ route }) => ({
+                headerShown: false,
+                // The back button of the screens over it says where it goes.
+                title: getFocusedRouteNameFromRoute(route) ?? 'Pets',
+              })}
             />
             <Stack.Screen
               name="DeviceDetail"
@@ -86,9 +93,20 @@ export function RootNavigator() {
 }
 
 function MainTabs() {
+  const { mapStore } = useServices();
   const { unacknowledged } = useAlerts();
+  // A pet is selected before there are screens only when the notification
+  // that launched the app was about it (`showPetOnMap`).
+  const [initialTab] = useState<keyof MainTabParamList>(() =>
+    mapStore.getState().selectedDeviceId === null ? 'Pets' : 'Map',
+  );
   return (
-    <Tabs.Navigator screenOptions={TAB_OPTIONS}>
+    <Tabs.Navigator initialRouteName={initialTab} screenOptions={TAB_OPTIONS}>
+      <Tabs.Screen
+        name="Pets"
+        component={PetsScreen}
+        options={{ tabBarButtonTestID: 'tab-pets' }}
+      />
       <Tabs.Screen
         name="Map"
         component={LiveMapScreen}
@@ -117,24 +135,20 @@ function MainTabs() {
 }
 
 const styles = StyleSheet.create({
+  // Small, and without the icon's margins: five tabs share the width.
   tabLabel: {
-    fontSize: 13,
+    fontSize: 11,
     fontWeight: '600',
+    marginStart: 0,
+    marginEnd: 0,
+  },
+  tabItem: {
+    paddingHorizontal: 2,
   },
   badgedLabel: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-  },
-  badge: {
-    minWidth: 18,
-    borderRadius: 9,
-    paddingHorizontal: 5,
-    fontSize: 11,
-    lineHeight: 18,
-    fontWeight: '700',
-    textAlign: 'center',
-    overflow: 'hidden',
   },
 });
 
@@ -144,6 +158,7 @@ const TAB_OPTIONS = {
   tabBarIconStyle: { display: 'none' },
   tabBarLabelPosition: 'beside-icon',
   tabBarLabelStyle: styles.tabLabel,
+  tabBarItemStyle: styles.tabItem,
 } as const;
 
 /** React Navigation's own `tabBarBadge` is part of the icon, which is hidden. */
@@ -169,7 +184,7 @@ function BadgedLabel({
       <Text style={[styles.tabLabel, { color }]}>{text}</Text>
       <Text
         style={[
-          styles.badge,
+          shared.badge,
           { color: colors.card, backgroundColor: colors.error },
         ]}
         testID="alerts-badge"

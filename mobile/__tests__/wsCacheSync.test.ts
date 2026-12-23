@@ -49,6 +49,8 @@ function device(id: string, name: string, extra: Partial<Device> = {}): Device {
     is_lost: false,
     lost_since: null,
     lost_expires_at: null,
+    is_favorite: false,
+    ring_requested_at: null,
     ...extra,
   };
 }

@@ -17,7 +17,7 @@ import App from '../App';
 import { OfflineBanner } from '../src/components/common/OfflineBanner';
 import { reply, type Reply } from '../test-utils/fetch';
 import { alert, device, fix, LUNA, REX } from '../test-utils/fixtures';
-import { renderWithServices } from '../test-utils/render';
+import { renderWithServices, settleTabs } from '../test-utils/render';
 import { createTestServices, OWNER, TOKEN } from '../test-utils/services';
 
 const ME = 'GET /api/v1/auth/me';
@@ -96,13 +96,17 @@ describe('the app', () => {
       ...context,
       user,
       setOffline,
-      openTab: async (name: RegExp) =>
-        user.press(await screen.findByRole('button', { name })),
+      openTab: async (name: RegExp) => {
+        await user.press(await screen.findByRole('button', { name }));
+        await settleTabs();
+      },
     };
   }
 
   it('keeps the last data on every screen, under the banner', async () => {
     const { setOffline, openTab, user } = await start();
+    expect(await screen.findByTestId(`pet-tile-${LUNA}`)).toBeOnTheScreen();
+    await openTab(/^Map/);
     await screen.findByTestId(`marker-${LUNA}`);
     await screen.findByTestId('alerts-badge');
     await setOffline(true);
@@ -124,7 +128,7 @@ describe('the app', () => {
 
   it('back online: refetches what is stale and reconnects the socket', async () => {
     const { setOffline, fetch, sockets } = await start();
-    await screen.findByTestId(`marker-${LUNA}`);
+    await screen.findByTestId(`pet-tile-${LUNA}`);
     await act(() => sockets.last().accept());
     await setOffline(true);
     await screen.findByTestId('offline-banner');
@@ -186,8 +190,9 @@ describe('the app', () => {
   });
 
   it('says so for a route and for a pet that had not loaded', async () => {
-    const { fetch, setOffline, user } = await start();
+    const { fetch, setOffline, user, openTab } = await start();
     fetch.route(LATEST, reply(500, { error: 'Internal server error' }));
+    await openTab(/^Map/);
     await screen.findByText('Luna');
     await setOffline(true);
     await user.press(screen.getByRole('button', { name: 'History' }));

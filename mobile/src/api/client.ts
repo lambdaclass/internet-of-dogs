@@ -41,6 +41,7 @@ export interface ApiErrorInit {
   path: string;
   message: string;
   body?: unknown;
+  retryAfterSeconds?: number | null;
   cause?: unknown;
 }
 
@@ -53,6 +54,8 @@ export class ApiError extends Error {
   readonly path: string;
   /** The parsed JSON body of the response, or `null`. */
   readonly body: unknown;
+  /** Whole seconds to wait before trying again (`Retry-After`), or `null`. */
+  readonly retryAfterSeconds: number | null;
 
   constructor(init: ApiErrorInit) {
     super(init.message);
@@ -64,6 +67,7 @@ export class ApiError extends Error {
     this.method = init.method;
     this.path = init.path;
     this.body = init.body ?? null;
+    this.retryAfterSeconds = init.retryAfterSeconds ?? null;
     if (init.cause !== undefined) {
       this.cause = init.cause;
     }
@@ -132,6 +136,7 @@ export interface FetchInit {
 
 export interface FetchResponse {
   status: number;
+  headers: { get(name: string): string | null };
   text(): Promise<string>;
 }
 
@@ -208,6 +213,12 @@ function errorMessageOf(body: unknown): string | undefined {
   return undefined;
 }
 
+/** The delay of a `Retry-After: <seconds>` header (this API never sends dates). */
+function retryAfterOf(response: FetchResponse): number | null {
+  const value = response.headers.get('Retry-After')?.trim() ?? '';
+  return /^\d+$/.test(value) ? Number(value) : null;
+}
+
 const defaultFetch: FetchLike = (url, init) => fetch(url, init);
 
 export function createApiClient(options: ApiClientOptions): ApiClient {
@@ -246,7 +257,7 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
       kind: ApiErrorKind,
       status: number,
       message: string,
-      extra: { body?: unknown; cause?: unknown } = {},
+      extra: Pick<ApiErrorInit, 'body' | 'retryAfterSeconds' | 'cause'> = {},
     ) => new ApiError({ kind, status, method, path, message, ...extra });
 
     const callerSignal = requestOptions.signal;
@@ -277,10 +288,12 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     callerSignal?.addEventListener('abort', onCallerAbort);
 
     let status: number;
+    let retryAfterSeconds: number | null;
     let text: string;
     try {
       const response = await fetchImpl(url, init);
       status = response.status;
+      retryAfterSeconds = retryAfterOf(response);
       text = await response.text();
     } catch (cause) {
       const what = `${method} ${path}`;
@@ -323,7 +336,10 @@ export function createApiClient(options: ApiClientOptions): ApiClient {
     const parsed = parseJson(text);
     const errorBody = parsed.ok ? parsed.value : null;
     const message = errorMessageOf(errorBody) ?? `HTTP ${status}`;
-    const error = fail('http', status, message, { body: errorBody });
+    const error = fail('http', status, message, {
+      body: errorBody,
+      retryAfterSeconds,
+    });
     if (status === 401 && sentToken !== null && sentToken === authToken) {
       notifyUnauthorized({ method, path, error });
     }

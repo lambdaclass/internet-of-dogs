@@ -483,6 +483,7 @@ fn uploads_stamp_the_attach_signal_on_fixes_without_one() {
     let log = transcript(&sim);
     assert_eq!(log.matches("AT+CSQ").count(), 1, "{log}");
     assert!(log.find("AT+CNACT=0,1").unwrap() < log.find("AT+CSQ").unwrap());
+    assert!(log.find("AT+CSQ").unwrap() < log.find("AT+SHCONN").unwrap());
 
     // The next request on the same data session reuses the reading.
     block_on(session.uplink().upload(&[gnss_fix])).unwrap();
@@ -504,10 +505,12 @@ fn the_session_helper_only_fills_a_missing_signal() {
 }
 
 #[test]
-fn an_unknown_attach_signal_is_read_once_more_before_encoding() {
+fn an_unknown_attach_signal_is_read_again_once_the_http_session_is_open() {
     // The attach asks twice and gets `99,99` both times; the uplink asks a
-    // third time before encoding, and keeps the answer for later requests.
+    // third time after `AT+SHCONN`, stamps the answer on the body it then
+    // encodes, and keeps it for later requests.
     let sim = SimModem::new(SimConfig {
+        csq: 23,
         csq_unknown_polls: 2,
         ..SimConfig::DEFAULT
     });
@@ -516,12 +519,41 @@ fn an_unknown_attach_signal_is_read_once_more_before_encoding() {
     let gnss_fix = block_on(session.position_source().acquire_fix(30)).unwrap();
     let response = block_on(session.uplink().upload(&[gnss_fix])).unwrap();
     assert!(response.outcome.is_ack());
-    assert_eq!(sent_rssi(&sim), [Some(-73)]);
-    assert_eq!(transcript(&sim).matches("AT+CSQ").count(), 3);
-    assert_eq!(
-        session.stats().last_attach.and_then(|info| info.rssi_dbm),
-        Some(-73)
+    assert_eq!(response.fixes_sent, Some(1));
+    assert_eq!(sent_rssi(&sim), [Some(-67)]);
+    let log = transcript(&sim);
+    assert_eq!(log.matches("AT+CSQ").count(), 3, "{log}");
+    let (before_connect, connected) = log.split_once("AT+SHCONN").unwrap();
+    assert_eq!(before_connect.matches("AT+CSQ").count(), 2, "{log}");
+    assert!(
+        connected.find("AT+CSQ").unwrap() < connected.find("AT+SHBOD").unwrap(),
+        "{log}"
     );
+    assert_eq!(session.stats().last_attach.unwrap().rssi_dbm, Some(-67));
+
+    // The next request of the same attach knows it, and asks nothing.
+    block_on(session.uplink().upload(&[gnss_fix])).unwrap();
+    assert_eq!(sent_rssi(&sim), [Some(-67)]);
+    assert_eq!(transcript(&sim).matches("AT+CSQ").count(), 3);
+}
+
+#[test]
+fn a_late_signal_read_that_fails_does_not_fail_the_upload() {
+    for reply in [SimReply::Error, SimReply::Silent, SimReply::Answer("+CSQ:")] {
+        let faults: &'static [(&'static str, SimReply)] =
+            std::boxed::Box::leak(std::vec![("AT+CSQ", reply)].into_boxed_slice());
+        let sim = SimModem::new(SimConfig {
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let slot = slot(&sim);
+        let session = ModemSession::new(&slot, settings());
+        let gnss_fix = block_on(session.position_source().acquire_fix(30)).unwrap();
+        let response = block_on(session.uplink().upload(&[gnss_fix])).unwrap();
+        assert_eq!(response.outcome, UploadOutcome::Accepted, "{reply:?}");
+        assert_eq!(sent_rssi(&sim), [None], "{reply:?}");
+        assert!(!sim.snapshot().http_connected, "{reply:?}");
+    }
 }
 
 #[test]
@@ -543,7 +575,11 @@ fn an_unknown_signal_is_left_out_and_does_not_fail_the_upload() {
 
 #[test]
 fn park_idle_detaches_but_keeps_the_modem_powered_for_a_hot_start() {
-    let sim = SimModem::new(SimConfig::DEFAULT);
+    // The engine reports the stalled `+CGNSXTRA: -2`, as on the real modem.
+    let sim = SimModem::new(SimConfig {
+        xtra_stalled: true,
+        ..SimConfig::DEFAULT
+    });
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
     let config = config_json(2, "live");
@@ -594,6 +630,9 @@ fn park_idle_detaches_but_keeps_the_modem_powered_for_a_hot_start() {
     assert_eq!((sim_stats.boots, sim_stats.dc3_on_events), (1, 1));
     assert_eq!(sim_stats.dc3_off_events, 0);
     assert_eq!(sim_stats.starved_gnss_polls, 0);
+    // Only the first cycle cold-started: the second kept the ephemeris.
+    assert_eq!(sim_stats.gnss_cold_starts, 1);
+    assert!(!transcript(&sim).contains("AT+CGNSXTRA"));
 
     let report = block_on(session.power_off()).unwrap();
     assert!(report.graceful && report.rails_off);

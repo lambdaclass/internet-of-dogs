@@ -27,8 +27,15 @@ adds this file (see [Three findings](#three-findings-and-the-follow-up-fixes)):
 3. every stored fix had `signal_rssi = NULL`; the uplink now reads the
    signal once the data session is up and stamps it on the fixes it sends.
 
-None of the three fixes has been measured on hardware yet: they need a
-second walk (see [What remains open](#what-remains-open)).
+Two wired captures since, both in
+[hardware-modem-upload-log.md](hardware-modem-upload-log.md), ran these
+fixes on the modem. On 2026-12-22 the third one worked (`signal_rssi = -67`,
+stored with `201`), but the second did not hot start: a stalled
+`+CGNSXTRA: -2` made every GNSS start a cold start. On 2026-12-23, with that
+corrected, a warm cycle had its first qualifying fix after 25.4 s, and fast
+attaches got their signal too (-69 dBm). The Live cadence, the battery cost
+and the 75 s timeout still need a second untethered walk (see
+[What remains open](#what-remains-open)).
 
 No serial console was attached during the walk. Every figure below comes
 from the backend: the rows the production TimescaleDB stored in
@@ -142,16 +149,19 @@ board, untethered:
 
 These close two items that every earlier hardware log left open: a fix
 taken by the production `acquire_fix`, and a `201` upload over cellular
-through `ModemSession`. They do not close M3 as written in
-[ROADMAP.md](../ROADMAP.md): its AT transcript and HTTP exchange are still
-to be captured (no serial log was taken), and see
+through `ModemSession`. The AT transcript and the HTTP exchange that M3 of
+[ROADMAP.md](../ROADMAP.md) also asks for could not come from this walk (no
+serial log was taken). They were captured the next day, in
+[hardware-modem-upload-log.md](hardware-modem-upload-log.md). See also
 [What remains open](#what-remains-open).
 
 ## Three findings and the follow-up fixes
 
-The fixes below are on the branch that adds this file. They are covered by
-host tests and a clean Xtensa release build, and **have not been measured
-on hardware yet**: a second walk has to show each of them (see
+The fixes below are on the branch that adds this file, covered by host
+tests and a clean Xtensa release build. None of them had run on hardware
+when this file was written. What the wired captures of 2026-12-22 and
+2026-12-23 ([hardware-modem-upload-log.md](hardware-modem-upload-log.md))
+showed since is noted under each; the rest needs a second walk (see
 [What remains open](#what-remains-open)).
 
 ### Finding 1: the 45 s warm GNSS timeout is too short after a deep sleep
@@ -183,6 +193,11 @@ The migration changes only the column default. Devices that already exist
 keep their stored value and their `config_version`: the walk's collar is
 still at `config v2` with 45 s until its owner patches
 `gnss_timeout_warm_s` (which bumps it to `config v3`).
+
+**Since then:** the collar runs `config v7` with
+`gnss_timeout_warm_s = 75`. In the wired capture, a cold start took 88.3 s
+to its first fix, under the 90 s cold timeout. 75 s would not have been
+enough for that one.
 
 ### Finding 2: Live mode reported every 71 to 86 s, not every 30 s
 
@@ -216,11 +231,23 @@ boot:
   300 s RWDT wake ceiling, which only this loop feeds, between cycles
   (`Watchdogs::feed_between_live_cycles`); nothing inside a cycle can.
 
-The expectation, not yet measured, is a hot start of a few seconds with
-the modem's GNSS state kept, and fixes about every 30 s outdoors. The
-current drawn during the warm wait (the ESP32-S3 awake, the modem idle on
-`DC3`) has not been measured either, so the battery cost of Live mode
-after this change is unknown.
+**Since then:** the first wired capture shows the loop working (modem
+parked, second cycle 5 s later) but not the hot start. The modem was still
+at `+CGNSXTRA: -2`, so `start_gnss` sent `AT+CGNSCOLD` in the warm cycle too
+and discarded the GNSS state. The driver now prepares the engine once per
+modem power-on (see
+[finding 2 of the upload log](hardware-modem-upload-log.md#finding-2-cgnsxtra--2-never-cleared-so-every-start-was-a-cold-start)).
+
+With that change, on 2026-12-23, one warm cycle had its first qualifying
+fix 25.4 s after `AT+CGNSPWR=1`, against 69.0 s for the cold start before
+it. The cycle after that accepted a stale fix (see the
+[follow-up capture](hardware-modem-upload-log.md#follow-up-capture-2026-12-23-post-atshconn-rssi-and-warm-live-cycles-on-silicon)).
+
+The expectation was a hot start of a few seconds, and fixes about every
+30 s outdoors. The first was not seen, and the second has not been measured
+over a walk. The current drawn during the warm wait (the ESP32-S3 awake, the
+modem idle on `DC3`) has not been measured either, so the battery cost of
+Live mode after this change is unknown.
 
 ### Finding 3: every fix was stored with `signal_rssi = NULL`
 
@@ -247,25 +274,43 @@ attach's signal strength (or makes one more best-effort `AT+CSQ` if the
 attach had none), stamps it on every fix of the batch that has none (a fix
 that already carries one keeps it), and only then encodes and POSTs the
 batch. An empty batch is still refused before the modem is touched.
-That `AT+CSQ` answers a known value once the PDP context is up is
-expected, not yet observed: no hardware run so far has asked it at that
-point.
+
+**Since then:** in the wired capture, `AT+CSQ` answered `+CSQ: 23,99`
+right after the PDP context came up, and the backend stored
+`signal_rssi = -67` with `201`. That attach took 8.0 s to register. For a
+fast attach that still answers `99,99`, the uplink now asks once more after
+`AT+SHCONN`. On 2026-12-23 that gave -69 dBm on two such attaches out of
+two.
 
 ## What remains open
 
-- **The verbatim AT transcript and HTTP exchange (M3).** The walk ran
-  untethered, so no serial log exists. A wired bench capture of one
-  provisioned wake, redacted, is still needed: boot, attach, `AT+SHCONN`,
-  `AT+SHREQ`, the chunked `AT+SHREAD`, and the `201` answer.
-- **The HTTP/TLS AT timings and the `SimModem` calibration (M3).** Neither
-  `AT+SHCONN` nor `AT+SHREQ` nor `AT+SHREAD` has been timed on hardware, and
-  `SimModem`'s defaults still answer in zero virtual time.
-- **A second walk that measures the three fixes:** the time to a fix with
-  a 75 s warm timeout after a `DC3` cycle (and how often 75 s still runs
-  out), the interval between Live fixes and the hot-start TTFF with the
-  modem kept warm, a non-`NULL` `signal_rssi` on every stored fix, and the
-  battery drop of the same walk in the new Live mode. The collar has to be
-  patched to `gnss_timeout_warm_s = 75` first (see finding 1).
+Closed since by the wired capture of 2026-12-22
+([hardware-modem-upload-log.md](hardware-modem-upload-log.md)):
+
+- **The verbatim AT transcript and HTTP exchange (M3)** of one provisioned
+  wake, redacted, from the first `AT` to the `201` answer.
+- **The HTTP/TLS AT timings (M3):** `AT+SHCONN` 2,779 ms, `AT+SHREQ` 718 ms,
+  `AT+SHREAD` 77 ms for 657 B.
+
+Closed since by the wired capture of 2026-12-23 (same file):
+
+- **The signal on a fast attach:** `AT+CSQ` after `AT+SHCONN` answered on
+  two attaches out of two.
+- **A warm GNSS start without `AT+CGNSCOLD`:** measured once, 25.4 s to the
+  first qualifying fix.
+
+Still open:
+
+- **The `SimModem` calibration (M3).** Its defaults still answer in zero
+  virtual time.
+- **A second walk that measures the fixes:** the time to a fix with a 75 s
+  warm timeout after a `DC3` cycle (and how often 75 s still runs out), the
+  interval between Live fixes and the time to each fix with the modem kept
+  warm, a non-`NULL` `signal_rssi` on every stored fix, and the battery drop
+  of the same walk in the new Live mode.
+- **A stale fix after a quick GNSS restart,** seen once on 2026-12-23: the
+  modem repeated the previous position as a new fix, and the driver has no
+  guard against it.
 - **Current draw.** Nothing was measured on a power profiler: not the deep
   sleep, not the modem, and not the new warm wait.
 - **Everything else the earlier logs left open:** 20 physical power cuts

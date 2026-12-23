@@ -644,9 +644,10 @@ async fn xtra_status(link: &mut Link<'_, '_, '_>, when: &str) -> bool {
 }
 
 /// The automatic recovery from the stalled `+CGNSXTRA: -2`, as
-/// `Modem::start_gnss` makes it: `AT+CGNSCOLD` right after `AT+CGNSPWR=1`,
-/// which purges the engine's assistance data. Best effort: its result is
-/// logged and returned, and tracking goes ahead either way.
+/// `Modem::start_gnss` makes it on the first GNSS start of a modem
+/// power-on: `AT+CGNSCOLD` right after `AT+CGNSPWR=1`, which purges the
+/// engine's assistance data. Best effort: its result is logged and
+/// returned, and tracking goes ahead either way.
 async fn xtra_recovery(link: &mut Link<'_, '_, '_>) -> Status {
     warn!(
         "bench-modem-test: automatic recovery triggered: AT+CGNSXTRA answered the stalled -2 \
@@ -779,7 +780,7 @@ async fn gnss(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<'_>, 
     match recovery {
         Some(Status::Ok) if still_stalled => warn!(
             "bench-modem-test: automatic recovery: +CGNSXTRA: -2 survived AT+CGNSCOLD, so \
-             start_gnss will cold-start on every wake while it lasts"
+             start_gnss will cold-start once per modem power-on while it lasts"
         ),
         Some(Status::Ok) => {
             info!("bench-modem-test: automatic recovery: +CGNSXTRA: -2 is gone after AT+CGNSCOLD")

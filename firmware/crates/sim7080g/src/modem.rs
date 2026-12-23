@@ -34,6 +34,10 @@ pub struct Modem<T, C, S: ModemState> {
     pub(crate) transport: T,
     pub(crate) control: C,
     pub(crate) at: AtEngine,
+    /// The once-per-power-on GNSS set-up is done (see [`crate::gnss`]).
+    /// Survives every transition between powered states; cleared wherever
+    /// the modem reboots or loses its supply, and its GNSS state with it.
+    pub(crate) gnss_prepared: bool,
     state: PhantomData<S>,
 }
 
@@ -119,6 +123,7 @@ impl<T, C, S: ModemState> Modem<T, C, S> {
             transport: self.transport,
             control: self.control,
             at: self.at,
+            gnss_prepared: self.gnss_prepared,
             state: PhantomData,
         }
     }
@@ -140,6 +145,7 @@ impl<T, C> Modem<T, C, PoweredOff> {
             transport,
             control,
             at: AtEngine::new(),
+            gnss_prepared: false,
             state: PhantomData,
         }
     }
@@ -396,8 +402,11 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     }
 
     /// GNSS antenna off, PWRKEY released, main supply off. Every step is
-    /// attempted even if an earlier one fails.
+    /// attempted even if an earlier one fails. Every power-off and hard
+    /// reset goes through here, so the next GNSS start prepares the engine
+    /// again.
     pub(crate) async fn cut_power(&mut self) -> Result<(), ModemError> {
+        self.gnss_prepared = false;
         let antenna = self.control.set_gnss_antenna_power(false).await;
         let key = self.control.set_pwrkey(false).await;
         let supply = self.control.set_modem_power(false).await;
@@ -474,6 +483,8 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
             return Ok(RecoveryLevel::SoftAt);
         }
 
+        // From here on the modem reboots, which loses the GNSS state too.
+        self.gnss_prepared = false;
         self.at.reset();
         if self.pulse_pwrkey().await.is_ok()
             && self.sync_at(timing::BOOT_SYNC_ATTEMPTS).await

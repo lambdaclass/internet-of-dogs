@@ -482,6 +482,47 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         }
     }
 
+    /// As [`Self::http_post_json_with`], for a body that needs the signal
+    /// strength of the session that carries it: opens the session first,
+    /// asks `AT+CSQ` once, then calls `encode` with the answer (`None`: not
+    /// known, or the read failed) and POSTs the body it returns.
+    ///
+    /// `AT+SHCONN` keeps the LTE bearer busy for seconds (2.8 s for DNS, TCP
+    /// and TLS on hardware, `docs/hardware-modem-upload-log.md`), so a modem
+    /// that answered `+CSQ: 99,99` during a fast attach gets that long to
+    /// measure the signal, at no extra wait. That the answer is known by then
+    /// is expected, not yet captured on hardware.
+    ///
+    /// The outer result is the modem's, with the errors of
+    /// [`Self::http_post_json_with`]. The inner one is a failure of `encode`,
+    /// or [`ModemError::BodyTooLarge`] for its body: nothing was POSTed, and
+    /// the session is closed like any other.
+    pub(crate) async fn http_post_json_encoded_with<'b, F, B>(
+        &mut self,
+        endpoint: &HttpEndpoint<'_>,
+        path: &str,
+        encode: F,
+        sink: &mut B,
+    ) -> Result<Result<HttpResponse, ModemError>, ModemError>
+    where
+        F: FnOnce(Option<i16>) -> Result<&'b [u8], ModemError>,
+        B: BodySink + ?Sized,
+    {
+        endpoint.validate()?;
+        check_path(path)?;
+        if self.pdp_dropped() {
+            return Err(ModemError::PdpDeactivated);
+        }
+
+        let _ = self.exec_ok(b"AT+SHDISC").await;
+        let result = self.encoded_post_steps(endpoint, path, encode, sink).await;
+        let _ = self.exec_ok(b"AT+SHDISC").await;
+        match result {
+            Err(_) if self.pdp_dropped() => Err(ModemError::PdpDeactivated),
+            other => other,
+        }
+    }
+
     /// GETs `endpoint` + `path` and streams the whole response body into
     /// `sink` in [`SHREAD_CHUNK_BYTES`] blocks (`AT+SHREAD=<offset>,<len>`),
     /// as much as [`DownloadSink::begin`] asks for. A body longer than
@@ -634,6 +675,42 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     ) -> Result<HttpResponse, ModemError> {
         self.open_session(endpoint, Some("application/json"))
             .await?;
+        self.post_in_session(path, body, sink).await
+    }
+
+    async fn encoded_post_steps<'b, F, B>(
+        &mut self,
+        endpoint: &HttpEndpoint<'_>,
+        path: &str,
+        encode: F,
+        sink: &mut B,
+    ) -> Result<Result<HttpResponse, ModemError>, ModemError>
+    where
+        F: FnOnce(Option<i16>) -> Result<&'b [u8], ModemError>,
+        B: BodySink + ?Sized,
+    {
+        self.open_session(endpoint, Some("application/json"))
+            .await?;
+        // Diagnostic: a failed read never fails the request.
+        let rssi_dbm = self.signal_quality().await.ok().flatten();
+        match encode(rssi_dbm) {
+            Ok(body) if body.len() > MAX_HTTP_BODY_BYTES => Ok(Err(ModemError::BodyTooLarge {
+                len: body.len(),
+                max: MAX_HTTP_BODY_BYTES,
+            })),
+            Ok(body) => self.post_in_session(path, body, sink).await.map(Ok),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    /// Sends the body and the request over an open session, and streams the
+    /// response into `sink`.
+    async fn post_in_session<B: BodySink + ?Sized>(
+        &mut self,
+        path: &str,
+        body: &[u8],
+        sink: &mut B,
+    ) -> Result<HttpResponse, ModemError> {
         if !body.is_empty() {
             let command = CmdBuf::format(format_args!(
                 "AT+SHBOD={},{DATA_INPUT_TIMEOUT_MS}",

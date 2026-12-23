@@ -29,6 +29,9 @@
 //!
 //! Attaching touches only the GPIOs and the UART. Power reaches the modem
 //! only when the driver's `Modem::power_on` switches `DC3` on.
+//!
+//! Feature `bench-at-trace` wraps the UART in `TracedUart`, which logs the
+//! AT traffic of whatever drives the modem.
 
 use core::future::poll_fn;
 use core::pin::{Pin as FuturePin, pin};
@@ -61,7 +64,13 @@ pub type SharedPmu = Mutex<NoopRawMutex, Pmu>;
 pub const PMU_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// The modem's AT-command UART, borrowed from [`ModemPins`] for `'d`.
+#[cfg(not(feature = "bench-at-trace"))]
 pub type ModemUart<'d> = Uart<'d, Async>;
+
+/// The modem's AT-command UART, borrowed from [`ModemPins`] for `'d`, with
+/// its traffic logged.
+#[cfg(feature = "bench-at-trace")]
+pub type ModemUart<'d> = traced_uart::TracedUart<'d>;
 
 /// The ESP32-S3 side of the SIM7080G: `UART1` and the four signal pins.
 pub struct ModemPins {
@@ -112,6 +121,8 @@ impl ModemPins {
             .with_rx(self.rx.reborrow())
             .with_tx(self.tx.reborrow())
             .into_async();
+        #[cfg(feature = "bench-at-trace")]
+        let uart = ModemUart::new(uart);
         let control = BoardModemControl {
             pwrkey: Output::new(self.pwrkey.reborrow(), Level::Low, OutputConfig::default()),
             _dtr: Output::new(self.dtr.reborrow(), Level::Low, OutputConfig::default()),
@@ -260,5 +271,89 @@ impl ModemControl for BoardModemControl<'_> {
         self.watchdogs.feed();
         Timer::after(Duration::from_millis(u64::from(ms))).await;
         self.watchdogs.feed();
+    }
+}
+
+/// `bench-at-trace`: the modem UART with its traffic logged.
+#[cfg(feature = "bench-at-trace")]
+mod traced_uart {
+    use embassy_time::Instant;
+    use esp_hal::Async;
+    use esp_hal::uart::{IoError, RxError, TxError, Uart};
+    use sim7080g::embedded_io_async::{ErrorType, Read, Write};
+    use sim7080g::trace::{Direction, LineTracer};
+
+    /// Forwards to the UART and logs every line that crosses it, stamped
+    /// with the time since boot. The tracer redacts the bearer token.
+    ///
+    /// Logging blocks, and the UART receives into a 128-byte FIFO meanwhile
+    /// (11 ms at 115200 baud). A USB host that reads the log keeps up; an
+    /// overflow is logged as a receive error.
+    pub struct TracedUart<'d> {
+        uart: Uart<'d, Async>,
+        tracer: LineTracer,
+    }
+
+    impl<'d> TracedUart<'d> {
+        pub const fn new(uart: Uart<'d, Async>) -> Self {
+            Self {
+                uart,
+                tracer: LineTracer::new(),
+            }
+        }
+
+        /// As [`Uart::read_async`]. The driver reports any receive error as
+        /// `ModemError::Transport`, so its cause is logged here.
+        pub async fn read_async(&mut self, buf: &mut [u8]) -> Result<usize, RxError> {
+            let result = self.uart.read_async(buf).await;
+            match &result {
+                Ok(len) => {
+                    let received = buf.get(..*len).unwrap_or(&[]);
+                    self.tracer.feed(Direction::Rx, received, log_line);
+                }
+                Err(error) => log::warn!("AT< [{} ms] UART receive error: {error}", now_ms()),
+            }
+            result
+        }
+
+        /// As [`Uart::write_async`].
+        pub async fn write_async(&mut self, bytes: &[u8]) -> Result<usize, TxError> {
+            let len = self.uart.write_async(bytes).await?;
+            let sent = bytes.get(..len).unwrap_or(&[]);
+            self.tracer.feed(Direction::Tx, sent, log_line);
+            Ok(len)
+        }
+    }
+
+    impl ErrorType for TracedUart<'_> {
+        type Error = IoError;
+    }
+
+    impl Read for TracedUart<'_> {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+            self.read_async(buf).await.map_err(IoError::Rx)
+        }
+    }
+
+    impl Write for TracedUart<'_> {
+        async fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+            self.write_async(buf).await.map_err(IoError::Tx)
+        }
+
+        async fn flush(&mut self) -> Result<(), IoError> {
+            self.uart.flush_async().await.map_err(IoError::Tx)
+        }
+    }
+
+    fn log_line(direction: Direction, line: &str) {
+        let ms = now_ms();
+        match direction {
+            Direction::Tx => log::info!("AT> [{ms} ms] {line}"),
+            Direction::Rx => log::info!("AT< [{ms} ms] {line}"),
+        }
+    }
+
+    fn now_ms() -> u64 {
+        Instant::now().as_millis()
     }
 }

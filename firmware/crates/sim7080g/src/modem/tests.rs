@@ -945,6 +945,69 @@ fn pdp_drop_mid_request_is_detected_and_the_session_closed() {
 }
 
 #[test]
+fn a_late_encoded_body_that_fails_is_not_posted_and_the_session_is_closed() {
+    let oversized = [b' '; MAX_HTTP_BODY_BYTES + 1];
+    for (encoded, expected) in [
+        (Err(ModemError::BufferTooSmall), ModemError::BufferTooSmall),
+        (
+            Ok(&oversized[..]),
+            ModemError::BodyTooLarge {
+                len: MAX_HTTP_BODY_BYTES + 1,
+                max: MAX_HTTP_BODY_BYTES,
+            },
+        ),
+    ] {
+        let sim = SimModem::new(SimConfig::DEFAULT);
+        let mut modem = cellular(&sim);
+        sim.clear_transcript();
+        let result = block_on(modem.http_post_json_encoded_with(
+            &TLS,
+            "/api/v1/telemetry/batch",
+            |rssi_dbm| {
+                assert_eq!(rssi_dbm, Some(-73), "read before encoding");
+                encoded
+            },
+            &mut SliceSink::new(&mut []),
+        ));
+        assert_eq!(result, Ok(Err(expected)));
+        let log = transcript(&sim);
+        assert!(
+            log.contains("AT+SHCONN") && log.ends_with("AT+CSQ\nAT+SHDISC\n"),
+            "{log}"
+        );
+        assert!(!sim.snapshot().http_connected);
+        assert_eq!(sim.stats().http_requests, 0);
+        assert!(!modem.pdp_dropped());
+    }
+}
+
+#[test]
+fn a_late_encoded_post_validates_first_and_maps_a_dropped_pdp_context() {
+    let sim = SimModem::new(SimConfig {
+        drop_pdp_on_request: true,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    let commands = sim.stats().commands;
+    let mut post = |path: &str| {
+        block_on(modem.http_post_json_encoded_with(
+            &TLS,
+            path,
+            |_| Ok(BODY),
+            &mut SliceSink::new(&mut []),
+        ))
+    };
+    assert_eq!(post("no-slash"), Err(ModemError::InvalidArgument("path")),);
+    assert_eq!(sim.stats().commands, commands, "refused before any I/O");
+
+    assert_eq!(post("/api/v1/telemetry"), Err(ModemError::PdpDeactivated));
+    assert!(transcript(&sim).ends_with("AT+SHDISC\n"));
+    let commands = sim.stats().commands;
+    assert_eq!(post("/api/v1/telemetry"), Err(ModemError::PdpDeactivated));
+    assert_eq!(sim.stats().commands, commands, "already known to be gone");
+}
+
+#[test]
 fn failed_connect_still_disconnects() {
     let sim = SimModem::new(SimConfig {
         faults: &[("AT+SHCONN", SimReply::Cme(3))],

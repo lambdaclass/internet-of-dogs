@@ -3,8 +3,8 @@
 //! - `host-sim provision ...` ([`parse_provision_args`], [`build_image`]):
 //!   validates a collar's identity, backend, APN and optional CA
 //!   certificate with exactly the rules the firmware applies
-//!   (`storage::ProvisioningData`, `sim7080g::HttpEndpoint::validate` and
-//!   the modem's APN quoting), writes them through the real
+//!   (`storage::ProvisioningData` and
+//!   `collar_app::provisioning::RuntimeCredentials`), writes them through the real
 //!   `storage::ConfigStore` into a 64 KiB image of the board's `config`
 //!   partition (size and offset taken from `partitions.csv`), reads the
 //!   image back through a fresh store, and prints the `espflash write-bin`
@@ -12,8 +12,6 @@
 //! - `host-sim inspect-config <image>` ([`inspect`]): what a `config`
 //!   partition image (from `provision`, or read back with `espflash
 //!   read-flash`) holds.
-//! - [`sync_ca_cert`]: the board's CA sync step (`src/ca_sync.rs`) over any
-//!   `ModemSession`, so the host tests exercise the flash-to-modem flow.
 //!
 //! # The token never comes back out
 //!
@@ -25,26 +23,17 @@
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use collar_app::provisioning::{ProvisioningSource, RuntimeCredentials};
 use embassy_futures::block_on;
-use sim7080g::{HttpEndpoint, ModemControl, ModemError, ModemSession, SessionError, TlsConfig};
 use storage::provisioning::looks_like_token;
 use storage::sim_flash::SimNorFlash;
 use storage::{
-    CaCertMeta, CaSyncState, CaSyncStatus, ConfigStore, MAX_STORED_CA_PEM_BYTES, ProvisioningData,
-    Redacted, StorageError,
+    CaCertMeta, CaSyncState, ConfigStore, MAX_STORED_CA_PEM_BYTES, ProvisioningData, Redacted,
+    StorageError,
 };
 use tracker_core::{DeviceConfig, TrackingMode, format_uuid, parse_uuid};
 
 use crate::partitions::{self, BOARD_PARTITIONS_CSV};
-
-// The stored limits are the modem driver's, so every provisioning record can
-// be handed to the modem. The two crates do not depend on each other; the board
-// makes the same check, but CI only builds this one.
-const _: () = {
-    assert!(storage::MAX_BACKEND_URL_LEN == sim7080g::http::MAX_URL_LEN);
-    assert!(storage::provisioning::MAX_APN_TEXT_LEN == sim7080g::cellular::MAX_APN_LEN);
-    assert!(storage::MAX_CA_CERT_NAME_LEN == sim7080g::http::MAX_CERT_NAME_LEN);
-};
 
 /// Size of the board's `config` partition (checked against `partitions.csv`
 /// by [`config_partition`]).
@@ -236,7 +225,8 @@ pub fn build_image(
         &params.ca_cert_name,
     )
     .map_err(|error| error.to_string())?;
-    check_with_modem_rules(&data)?;
+    // The firmware's own last check, against the modem driver's rules.
+    RuntimeCredentials::new(data, ProvisioningSource::Flash).map_err(|error| error.to_string())?;
     if pem.is_some() && params.ca_cert_name.is_empty() {
         return Err("--ca-pem needs --ca-cert-name (the file name in the modem)".to_owned());
     }
@@ -373,28 +363,6 @@ pub fn provision_report(built: &ProvisionedImage, out: &Path) -> String {
     report
 }
 
-/// Re-checks provisioning against the modem driver's own rules, as the
-/// board does before using it.
-fn check_with_modem_rules(data: &ProvisioningData) -> Result<(), String> {
-    let endpoint = HttpEndpoint {
-        base_url: data.backend_url(),
-        tls: if data.is_https() {
-            TlsConfig::Tls12 {
-                ca_cert_name: data.ca_cert_name(),
-            }
-        } else {
-            TlsConfig::PlainHttp
-        },
-        bearer_token: Some(data.device_token()),
-    };
-    endpoint.validate().map_err(|error| match error {
-        ModemError::InvalidArgument(field) => format!("the modem driver refuses the {field}"),
-        _ => "the modem driver refuses the endpoint".to_owned(),
-    })?;
-    sim7080g::check_quoted_arg("apn", data.apn(), sim7080g::cellular::MAX_APN_LEN)
-        .map_err(|_| "the modem driver refuses the apn".to_owned())
-}
-
 fn whole_image() -> std::ops::Range<u32> {
     0..u32::try_from(CONFIG_IMAGE_SIZE).unwrap_or(u32::MAX)
 }
@@ -500,58 +468,4 @@ pub fn inspect(path: &Path) -> Result<String, String> {
         }
     }
     Ok(report)
-}
-
-/// What [`sync_ca_cert`] did (mirrors the board's `ca_sync::CaSync`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaSync {
-    /// Uploaded and recorded.
-    Synced(CaCertMeta),
-    /// The modem already holds it: no AT traffic.
-    AlreadySynced(CaCertMeta),
-    /// Nothing stored under that name.
-    MissingInFlash,
-    /// Stored under another name.
-    OtherName(CaCertMeta),
-    /// Unreadable in flash.
-    Storage(StorageError),
-    /// The upload failed.
-    Modem(CaCertMeta, SessionError),
-}
-
-/// The board's pre-wake CA sync (`boards/.../src/ca_sync.rs`) on a
-/// [`ConfigImage`]: uploads the stored certificate named `name` if the
-/// modem does not hold this version, then records it.
-pub async fn sync_ca_cert<T, C>(
-    session: &ModemSession<'_, T, C>,
-    store: &mut ConfigStore<ConfigImage>,
-    name: &str,
-) -> CaSync
-where
-    T: sim7080g::Transport,
-    C: ModemControl,
-{
-    match store.ca_sync_status(name).await {
-        Ok(CaSyncStatus::NeedsSync(_)) => {}
-        Ok(CaSyncStatus::Synced(meta)) => return CaSync::AlreadySynced(meta),
-        Ok(CaSyncStatus::NotStored) => return CaSync::MissingInFlash,
-        Ok(CaSyncStatus::OtherName(meta)) => return CaSync::OtherName(meta),
-        Err(error) => return CaSync::Storage(error),
-    }
-    let mut pem = [0_u8; MAX_STORED_CA_PEM_BYTES];
-    let (meta, len) = match store.load_ca_cert(&mut pem).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return CaSync::MissingInFlash,
-        Err(error) => return CaSync::Storage(error),
-    };
-    let Some(pem) = pem.get(..len) else {
-        return CaSync::Storage(StorageError::Internal);
-    };
-    if let Err(error) = session.provision_ca_cert(meta.name(), pem).await {
-        return CaSync::Modem(meta, error);
-    }
-    match store.save_ca_sync(&CaSyncState::from_meta(&meta)).await {
-        Ok(()) => CaSync::Synced(meta),
-        Err(error) => CaSync::Storage(error),
-    }
 }

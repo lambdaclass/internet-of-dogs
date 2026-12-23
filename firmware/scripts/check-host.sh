@@ -22,6 +22,10 @@ done
 step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
+step "cargo clippy -p collar-app --lib (as in the fleet image, without self-test)"
+# The workspace build above turns the feature on for collar-app's own tests.
+cargo clippy -p collar-app --lib --locked -- -D warnings
+
 step "cargo test --workspace"
 cargo test --workspace --locked
 

@@ -752,9 +752,9 @@ mod tests {
             "src/rtc_mem.rs",
             "src/modem_hw.rs",
             "src/flash.rs",
-            "src/self_test.rs",
+            "src/pmu.rs",
             "src/board.rs",
-            "src/provisioning.rs",
+            "src/wake.rs",
         ];
         let codes: std::collections::BTreeSet<u16> = files
             .iter()

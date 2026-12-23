@@ -323,6 +323,13 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
         &self.settings
     }
 
+    /// The state the modem was left in; `None` while an operation runs (or
+    /// after one was cancelled half-way).
+    #[must_use]
+    pub fn state(&self) -> Option<StateKind> {
+        self.slot.try_borrow().ok().and_then(|slot| slot.state())
+    }
+
     /// Counters and last results.
     #[must_use]
     pub fn stats(&self) -> SessionStats {

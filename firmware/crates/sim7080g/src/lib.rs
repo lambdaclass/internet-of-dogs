@@ -130,7 +130,7 @@ pub mod timing;
 pub mod trace;
 pub(crate) mod urc;
 
-pub use at::{FinalResult, check_quoted_arg};
+pub use at::{AtEngine, FinalResult, Info, LineOrigin, LineTap, Prompt, check_quoted_arg};
 pub use cell::{CellInfo, CellNeighbor, CellRat, CellSignal, CellSummary, MAX_CELL_NEIGHBORS};
 pub use cellular::{AttachInfo, CellularConfig, NetworkMode};
 pub use civil::MIN_VALID_UNIX_TIME;
@@ -151,4 +151,4 @@ pub use json::{
 pub use modem::{Modem, RecoveryLevel, RecoveryReport, ShutdownReport, TransitionError};
 pub use platform::{AsyncTimeout, ModemControl, TimedOut, Transport};
 pub use session::{ModemSession, ModemSlot, SessionError, SessionSettings, with_session_rssi};
-pub use urc::RegistrationStatus;
+pub use urc::{HttpResult, RegistrationStatus, Urc, UrcState};

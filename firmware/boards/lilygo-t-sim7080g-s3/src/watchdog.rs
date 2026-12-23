@@ -19,8 +19,9 @@
 //!   anywhere else stops the feeding and resets the chip within 45 s.
 //! - The **wake ceiling** bounds every provisioned wake cycle. Feeding it
 //!   needs `&mut Rwdt`, which only bench mode and the USB maintenance
-//!   window are handed ([`AttendedWatchdogs`]), plus the Live warm loop of
-//!   `main.rs` between two cycles ([`Watchdogs::feed_between_live_cycles`]).
+//!   window are handed ([`AttendedWatchdogs`]), plus the Live warm chain of
+//!   `collar_app::wake` between two cycles
+//!   ([`Watchdogs::feed_between_live_cycles`]).
 //!   No code inside `tracker_core::run_wake_cycle` (nor the modem pins,
 //!   the CA sync or the modem park) ever receives `&mut Rwdt`: a cycle
 //!   cannot feed it, by construction, so a cycle that keeps making
@@ -29,7 +30,7 @@
 //!   battery.
 //! - **Live warm loop.** In Live mode a boot may chain several wake cycles,
 //!   with the modem parked idle and the chip awake in between
-//!   (`tracker_core::policy::live_warm_decision`). `main.rs` feeds the
+//!   (`tracker_core::policy::live_warm_decision`). The chain feeds the
 //!   ceiling only at that clean top-level boundary: after a cycle has
 //!   finished, the modem is parked (`ModemSession::park_idle` succeeded) and
 //!   the decision is `StayWarm`, on each 1 s tick of the idle wait, and
@@ -55,12 +56,13 @@
 //! also disabled before every intentional software reset
 //! ([`Watchdogs::disable_before_reset`]).
 //!
-//! Feature `bench-wdt-test` ([`hang_after_release`]) proves the reset on a
+//! Feature `bench-wdt-test` (`bench::hang_after_release`) proves the reset on a
 //! bench board: in bench mode, a press-and-release of the user button hangs
 //! the firmware in a spin loop.
 
 use core::cell::RefCell;
 
+use collar_app::Progress;
 use esp_hal::peripherals::TIMG0;
 use esp_hal::rtc_cntl::{Rwdt, RwdtStage, RwdtStageAction};
 use esp_hal::time::Duration;
@@ -130,8 +132,9 @@ impl Watchdogs {
 
     /// Feeds both layers between two warm Live wake cycles of one boot.
     ///
-    /// Only `main.rs`'s warm loop calls this, at the top-level boundary
-    /// between cycles: after a cycle has finished, the modem has been parked
+    /// Only the warm chain (`collar_app::wake::run_wake`, through
+    /// `WakePlatform::feed_between_cycles`) calls this, at the top-level
+    /// boundary between cycles: after a cycle has finished, the modem has been parked
     /// idle and `tracker_core::policy::live_warm_decision` returned
     /// `StayWarm`, on every tick of the idle wait and right before the next
     /// cycle. Nothing inside a wake cycle receives `&mut Rwdt`, so every
@@ -162,6 +165,13 @@ impl Watchdogs {
     }
 }
 
+/// The portable code proves progress through the phase watchdog alone.
+impl Progress for Watchdogs {
+    fn feed(&self) {
+        Self::feed(self);
+    }
+}
+
 /// Both layers, lent to the only code allowed to feed the wake ceiling:
 /// bench mode and the USB maintenance window, which legitimately run for as
 /// long as someone is at the bench.
@@ -185,31 +195,5 @@ impl<'a> AttendedWatchdogs<'a> {
     /// See [`Watchdogs::disable_before_reset`].
     pub fn disable_before_reset(&mut self) {
         self.watchdogs.disable_before_reset(self.ceiling);
-    }
-}
-
-/// `bench-wdt-test`: once the user button is released, hangs the firmware
-/// in a spin loop that feeds nothing, so the phase watchdog resets the chip
-/// within [`PHASE_TIMEOUT`]. The next boot reports a `CoreMwdt0` reset and
-/// counts it as `WDT_RESET`.
-///
-/// Waits for the release (GPIO0 is a strapping pin: the chip must not reset
-/// while it is held low). Gives up after 10 s without hanging.
-#[cfg(feature = "bench-wdt-test")]
-pub async fn hang_after_release(button: &esp_hal::gpio::Input<'_>) {
-    use embassy_time::{Instant, Timer};
-
-    log::warn!("bench-wdt-test: user button pressed; hanging once it is released");
-    let deadline = Instant::now() + embassy_time::Duration::from_secs(10);
-    while button.is_low() {
-        if Instant::now() >= deadline {
-            log::warn!("bench-wdt-test: button still held; no hang");
-            return;
-        }
-        Timer::after(embassy_time::Duration::from_millis(20)).await;
-    }
-    log::warn!("bench-wdt-test: inducing hang to test hardware watchdog");
-    loop {
-        core::hint::spin_loop();
     }
 }

@@ -18,6 +18,9 @@ use storage::{
 };
 
 /// What [`sync_ca_cert_to_modem`] did.
+///
+/// Every outcome lets the wake carry on: at worst the modem keeps the
+/// certificate it had, and the next wake tries again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaSync {
     /// Uploaded to the modem and recorded.

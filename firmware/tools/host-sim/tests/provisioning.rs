@@ -6,7 +6,7 @@
 //!   flash, the CA certificate synced to the (simulated) modem exactly once,
 //!   then a real wake cycle authenticated with the flash token;
 //! - a complete console session on a blank partition (the same input as
-//!   the board's on-target `console_flow` self-test);
+//!   the `console_flow` self-test the board can run);
 //! - every rendering of the credentials.
 //!
 //! Zero token leakage is asserted on every output: neither the token nor
@@ -23,15 +23,17 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use collar_app::ca_sync::{CaSync, sync_ca_cert_to_modem};
+use collar_app::provisioning::{
+    BuildTimeEnv, ProvisioningSource, RuntimeCredentials, boot_config, resolve,
+};
 use embassy_futures::block_on;
 use host_sim::provision::{
-    self, CONFIG_IMAGE_SIZE, CaSync, ConfigImage, ProvisionParams, TOKEN_ENV, build_image,
-    parse_provision_args, provision_report, read_image, sync_ca_cert,
+    self, CONFIG_IMAGE_SIZE, ConfigImage, ProvisionParams, TOKEN_ENV, build_image,
+    parse_provision_args, provision_report, read_image,
 };
 use sim7080g::sim::{SimConfig, SimModem};
-use sim7080g::{
-    CellularConfig, HttpEndpoint, Modem, ModemSession, ModemSlot, SessionSettings, TlsConfig,
-};
+use sim7080g::{CellularConfig, Modem, ModemSession, ModemSlot, SessionSettings};
 use storage::console::{ConsoleAction, ProvisioningConsole};
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash};
 use storage::{
@@ -354,18 +356,6 @@ fn parsed_parameters_and_reports_redact_the_token() {
     );
 }
 
-/// The endpoint the board builds from a flash record
-/// (`RuntimeCredentials::endpoint`).
-fn endpoint(data: &ProvisioningData) -> HttpEndpoint<'_> {
-    HttpEndpoint {
-        base_url: data.backend_url(),
-        tls: TlsConfig::Tls12 {
-            ca_cert_name: data.ca_cert_name(),
-        },
-        bearer_token: Some(data.device_token()),
-    }
-}
-
 fn store_from(image: &[u8]) -> ConfigStore<ConfigImage> {
     let mut flash = ConfigImage::new();
     flash.image_mut().copy_from_slice(image);
@@ -388,20 +378,26 @@ fn a_flash_provisioned_collar_syncs_its_ca_once_and_uploads_with_the_flash_token
     let mut store = store_from(&built.image);
 
     // Boot 1: everything from flash; the certificate is not in the modem yet.
-    let data = block_on(store.load_provisioning()).unwrap().unwrap();
-    let config = block_on(store.load()).unwrap().unwrap();
+    let provisioning = block_on(resolve(Some(&mut store), &BuildTimeEnv::default()));
+    let credentials = provisioning.credentials().unwrap();
+    assert_eq!(credentials.source(), ProvisioningSource::Flash);
+    let config = boot_config(block_on(store.load()).unwrap(), credentials);
     assert_eq!(config.tracking_mode, TrackingMode::Live);
     let sim = SimModem::new(SimConfig::DEFAULT);
     let slot = RefCell::new(ModemSlot::Off(Modem::new(sim.uart(), sim.control())));
     let session = ModemSession::new(
         &slot,
         SessionSettings::new(
-            data.device_id(),
-            endpoint(&data),
-            CellularConfig::new(data.apn()),
+            credentials.device_id(),
+            credentials.endpoint(),
+            CellularConfig::new(credentials.apn()),
         ),
     );
-    let synced = block_on(sync_ca_cert(&session, &mut store, data.ca_cert_name()));
+    let synced = block_on(sync_ca_cert_to_modem(
+        &session,
+        &mut store,
+        credentials.ca_cert_name().unwrap(),
+    ));
     assert!(matches!(synced, CaSync::Synced(meta) if meta.total_len() == PEM.len()));
     assert_eq!(sim.stats().cert_bytes, PEM.len());
     assert!(sim.transcript_contains("AT+CFSWFILE=3,\"ca.pem\",0,249,10000"));
@@ -442,12 +438,12 @@ fn a_flash_provisioned_collar_syncs_its_ca_once_and_uploads_with_the_flash_token
     let session = ModemSession::new(
         &slot,
         SessionSettings::new(
-            data.device_id(),
-            endpoint(&data),
-            CellularConfig::new(data.apn()),
+            credentials.device_id(),
+            credentials.endpoint(),
+            CellularConfig::new(credentials.apn()),
         ),
     );
-    let again = block_on(sync_ca_cert(&session, &mut store, "ca.pem"));
+    let again = block_on(sync_ca_cert_to_modem(&session, &mut store, "ca.pem"));
     assert!(matches!(again, CaSync::AlreadySynced(_)), "{again:?}");
     assert_eq!(sim.stats().commands, 0);
     assert_eq!(sim.stats().boots, 0);
@@ -455,16 +451,16 @@ fn a_flash_provisioned_collar_syncs_its_ca_once_and_uploads_with_the_flash_token
     // A rotated certificate is uploaded again, once.
     let rotated = [PEM, b"# rotated\n"].concat();
     block_on(store.save_ca_cert("ca.pem", &rotated)).unwrap();
-    let synced = block_on(sync_ca_cert(&session, &mut store, "ca.pem"));
+    let synced = block_on(sync_ca_cert_to_modem(&session, &mut store, "ca.pem"));
     assert!(matches!(synced, CaSync::Synced(meta) if meta.total_len() == rotated.len()));
     assert_eq!(sim.stats().cert_bytes, rotated.len());
     assert!(matches!(
-        block_on(sync_ca_cert(&session, &mut store, "ca.pem")),
+        block_on(sync_ca_cert_to_modem(&session, &mut store, "ca.pem")),
         CaSync::AlreadySynced(_)
     ));
     // The endpoint expects another name: nothing is sent.
     assert!(matches!(
-        block_on(sync_ca_cert(&session, &mut store, "other.pem")),
+        block_on(sync_ca_cert_to_modem(&session, &mut store, "other.pem")),
         CaSync::OtherName(_)
     ));
     // inspect-config agrees.
@@ -481,8 +477,8 @@ fn a_flash_provisioned_collar_syncs_its_ca_once_and_uploads_with_the_flash_token
     assert_no_leak("inspect-config after sync", &report);
 }
 
-/// The board's on-target `console_flow` self-test input
-/// (`boards/lilygo-t-sim7080g-s3/src/self_test.rs`), with this test's token.
+/// The input of the `console_flow` self-test
+/// (`collar_app::self_test::simulated`), with this test's token.
 fn console_session() -> Vec<Vec<u8>> {
     let token = RAW_TOKEN.as_bytes().to_vec();
     let mut session: Vec<Vec<u8>> = [
@@ -589,13 +585,14 @@ fn every_rendering_of_the_credentials_redacts_the_token() {
         "ca.pem",
     )
     .unwrap();
-    let endpoint = endpoint(&data);
+    let credentials = RuntimeCredentials::new(data, ProvisioningSource::Flash).unwrap();
+    let endpoint = credentials.endpoint();
     let settings =
         SessionSettings::new(data.device_id(), endpoint, CellularConfig::new(data.apn()));
     let mut rendered = String::new();
     write!(
         rendered,
-        "{data}\n{data:?}\n{:?}\n{endpoint:?}\n{settings:?}\n",
+        "{data}\n{data:?}\n{credentials}\n{:?}\n{endpoint:?}\n{settings:?}\n",
         data.redacted_token()
     )
     .unwrap();
@@ -622,7 +619,7 @@ fn every_rendering_of_the_credentials_redacts_the_token() {
     assert_no_leak("renderings", &rendered);
     assert_eq!(
         rendered.matches("<redacted, 68 chars>").count(),
-        3,
+        4,
         "{rendered}"
     );
 

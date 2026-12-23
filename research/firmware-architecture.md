@@ -156,12 +156,13 @@ The cost is latency. An update arrives with the next successful upload and takes
 | `crates/sim7080g` | `#![no_std]` lib | AT/URC engine, the `Modem` typestate, GNSS, LTE-M/NB-IoT attach, HTTPS, the JSON encoders, the `"config"` extractor, `ModemSession`, and `SimModem` (feature `sim`) |
 | `crates/axp2101` | `#![no_std]` lib | Guarded AXP2101 driver, the board bring-up, and `SimPmu` (feature `sim`) |
 | `crates/storage` | `#![no_std]` lib | `TelemetryQueue`, `ConfigStore`, record codecs, and `SimNorFlash` |
+| `crates/collar-app` | `#![no_std]` lib | The collar application over small platform traits: one wake and the warm Live chain, provisioning, CA sync, OTA install, RTC bookkeeping, and the self-tests |
 | `tools/host-sim` | `std` bin + lib | Multi-wake fault scenario, driver runs, partition-table checks, and `e2e` against the real backend or an in-process mock |
-| `boards/lilygo-t-sim7080g-s3` | `#![no_std]` bin, separate Cargo workspace | The only crate that touches ESP32-S3 peripherals: pin map, flash partitions, modem lines, provisioning, and on-target self-tests. Xtensa only. |
+| `boards/lilygo-t-sim7080g-s3` | `#![no_std]` bin, separate Cargo workspace | The only crate that touches ESP32-S3 peripherals: pin map, power rails, flash partitions, modem lines, watchdogs, deep sleep, and the boot sequence. Xtensa only. |
 
 **Decision:**
 
-- The four portable crates and `host-sim` form the host workspace (`cargo test --workspace`).
+- The five portable crates and `host-sim` form the host workspace (`cargo test --workspace`).
 - The board crate is a separate workspace that builds only for `xtensa-esp32s3-none-elf`, inside `espressif/idf-rust:esp32s3_1.95.0.0` pinned by digest.
 - `espflash` runs on the host, and only for USB flashing.
 
@@ -408,7 +409,7 @@ It also defines the hardware gates: the M3 hardware half (boot log, PMU readback
 - **Field hardening:**
   - BLDO1 gating during sleep (§3.1), evaluated with measurements in M4.
   - Flash encryption (M6), which protects the provisioned token, queued positions, and stored configuration on a lost collar.
-  - Dual-slot OTA (`app0`/`app1`) with automatic rollback when the new image fails its self-test before being marked valid (M6).
+  - Dual-slot OTA (`app0`/`app1`) with automatic rollback when the new image fails its boot gate (self-tests, PMU, stores) before being marked valid (M6).
 
 ## Sources
 

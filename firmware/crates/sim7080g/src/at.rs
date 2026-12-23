@@ -20,6 +20,9 @@
 //! than [`LINE_BUF_LEN`] is drained up to its newline and reported as
 //! [`ModemError::LineTooLong`].
 //!
+//! A [`LineTap`] ([`AtEngine::set_tap`]) shows a diagnostic every line the
+//! modem sends, without a second AT parser next to this one.
+//!
 //! Deadlines are applied by the caller (see [`crate::platform::AsyncTimeout`]).
 //! Every command marks the engine *stale* until its final result arrives, so a
 //! command cancelled by its deadline leaves a flag behind and the modem driver
@@ -158,6 +161,23 @@ pub enum Info<'p> {
     Prefixed(&'p str),
 }
 
+/// Which part of the conversation a line shown to a [`LineTap`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LineOrigin {
+    /// Received while a command waited for its final result code: its answer
+    /// or its final result, or a URC interleaved with them.
+    Response,
+    /// Received with no command in flight.
+    Unsolicited,
+}
+
+/// A read-only view of the lines the modem sends, for diagnostics.
+///
+/// It is given every complete line as received (trimmed, so also the verbose
+/// text of a `+CME ERROR`), except blank ones and command echo. It never sees
+/// what the driver sends: one of those lines carries the bearer token.
+pub type LineTap = fn(LineOrigin, &str);
+
 /// Bytes kept in a line: printable ASCII plus `\t` and `\r`. Drops `\0`,
 /// other control characters and non-ASCII boot garbage.
 const fn is_text_byte(byte: u8) -> bool {
@@ -185,6 +205,7 @@ pub struct AtEngine {
     discarding: bool,
     stale: bool,
     urcs: UrcState,
+    tap: Option<LineTap>,
 }
 
 impl Default for AtEngine {
@@ -212,7 +233,14 @@ impl AtEngine {
                 pdp_deactivated: false,
                 http_response: None,
             },
+            tap: None,
         }
+    }
+
+    /// Shows every line received from now on to `tap` (`None`: to nobody,
+    /// the default).
+    pub const fn set_tap(&mut self, tap: Option<LineTap>) {
+        self.tap = tap;
     }
 
     /// URC-derived state.
@@ -235,7 +263,7 @@ impl AtEngine {
 
     /// Forgets any partial line and clears the stale flag, after the caller
     /// drained the input.
-    pub(crate) const fn resync(&mut self) {
+    pub const fn resync(&mut self) {
         self.line_len = 0;
         self.line_done = false;
         self.discarding = false;
@@ -243,9 +271,12 @@ impl AtEngine {
     }
 
     /// Forgets everything, including buffered bytes and URC state: the modem
-    /// was power-cycled.
+    /// was power-cycled. Only the tap stays.
     pub(crate) fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self {
+            tap: self.tap,
+            ..Self::new()
+        };
     }
 
     fn current(&self) -> &[u8] {
@@ -318,9 +349,28 @@ impl AtEngine {
         }
     }
 
+    /// Shows the line just read to the tap, if there is one.
+    fn show_line(&self) {
+        let Some(tap) = self.tap else {
+            return;
+        };
+        let line = self.current();
+        if matches!(classify(line), Line::Final(_) | Line::Text(_))
+            && let Ok(text) = core::str::from_utf8(line)
+        {
+            let origin = if self.stale {
+                LineOrigin::Response
+            } else {
+                LineOrigin::Unsolicited
+            };
+            tap(origin, text.trim());
+        }
+    }
+
     /// Routes the line just read. Returns the final result code, if it is one.
     fn dispatch(&mut self, info: Info<'_>, on_info: &mut dyn FnMut(&str)) -> Option<FinalResult> {
-        let line = self.line.get(..self.line_len).unwrap_or(&[]);
+        self.show_line();
+        let line = self.current();
         match classify(line) {
             Line::Empty | Line::Echo => None,
             Line::Final(result) => Some(result),
@@ -348,8 +398,12 @@ impl AtEngine {
     }
 
     /// Writes `command` and `\r`, marking the engine stale until a final
-    /// result is read.
-    pub(crate) async fn send_command<T: Write>(
+    /// result is read ([`Self::await_final`]). [`Self::command`] does both.
+    ///
+    /// # Errors
+    ///
+    /// [`ModemError::Transport`].
+    pub async fn send_command<T: Write>(
         &mut self,
         transport: &mut T,
         command: &[u8],
@@ -359,7 +413,14 @@ impl AtEngine {
         self.send(transport, b"\r").await
     }
 
-    async fn await_final<T: Read>(
+    /// Waits for the final result code of the command in flight, as
+    /// [`Self::command`] does once it is sent. After an error of the receive
+    /// path the command may still be answered: call this again to go on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::command`].
+    pub async fn await_final<T: Read>(
         &mut self,
         transport: &mut T,
         info: Info<'_>,
@@ -437,8 +498,8 @@ impl AtEngine {
     ) -> Result<Urc, ModemError> {
         loop {
             self.read_event(transport, None).await?;
-            let line = self.line.get(..self.line_len).unwrap_or(&[]);
-            if let Line::Text(text) = classify(line)
+            self.show_line();
+            if let Line::Text(text) = classify(self.current())
                 && let Some(urc) = Urc::parse(text)
             {
                 self.urcs.record(urc);
@@ -508,8 +569,8 @@ impl AtEngine {
             self.read_event(transport, None).await?;
             let mut data_len = None;
             let mut malformed = false;
-            let line = self.line.get(..self.line_len).unwrap_or(&[]);
-            match classify(line) {
+            self.show_line();
+            match classify(self.current()) {
                 Line::Final(FinalResult::Ok) => ok = true,
                 Line::Final(error) => {
                     self.stale = false;

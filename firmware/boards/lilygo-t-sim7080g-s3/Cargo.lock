@@ -120,6 +120,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "collar-app"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "axp2101",
+ "embedded-storage-async",
+ "log",
+ "sim7080g",
+ "storage",
+ "tracker-core",
+]
+
+[[package]]
 name = "const-default"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1137,6 +1150,7 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "axp2101",
+ "collar-app",
  "embassy-executor",
  "embassy-sync 0.8.0",
  "embassy-time",

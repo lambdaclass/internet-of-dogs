@@ -11,9 +11,9 @@
 set -euo pipefail
 
 # Sizes of the default image on `main`, bytes. Update all three together.
-baseline_commit=358b731
-baseline_app_bin=736864
-baseline_text=605709
+baseline_commit=eade291
+baseline_app_bin=720064
+baseline_text=588909
 
 board="$1"
 out="$2"

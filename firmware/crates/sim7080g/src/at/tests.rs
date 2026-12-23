@@ -446,3 +446,144 @@ proptest! {
         let _ = block_on(engine.command_with_payload(&mut script, b"AT+SHBOD=1,1", Prompt::Data, b"x"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// The line tap
+// ---------------------------------------------------------------------------
+
+std::thread_local! {
+    /// What [`record_line`] saw: a tap is a plain `fn`, so it cannot capture.
+    static TAPPED: std::cell::RefCell<Vec<(LineOrigin, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_line(origin: LineOrigin, line: &str) {
+    TAPPED.with_borrow_mut(|lines| lines.push((origin, line.to_string())));
+}
+
+fn tapped() -> Vec<(LineOrigin, String)> {
+    TAPPED.with_borrow_mut(std::mem::take)
+}
+
+fn tapped_engine() -> AtEngine {
+    let mut engine = AtEngine::new();
+    engine.set_tap(Some(record_line));
+    engine
+}
+
+fn response(line: &str) -> (LineOrigin, String) {
+    (LineOrigin::Response, line.to_string())
+}
+
+fn unsolicited(line: &str) -> (LineOrigin, String) {
+    (LineOrigin::Unsolicited, line.to_string())
+}
+
+#[test]
+fn the_tap_sees_every_received_line_and_nothing_sent() {
+    let mut engine = tapped_engine();
+    let mut script = Script::new(
+        b"AT+CSQ\r\r\n+CPIN: READY\r\n\r\n+CSQ: 20,99\r\nnot a known line\r\nOK\r\n",
+        5,
+    );
+    let (result, lines) = run(&mut engine, &mut script, "AT+CSQ", Info::Prefixed("+CSQ:"));
+    assert_eq!(result, Ok(()));
+    // The caller's view is the usual one.
+    assert_eq!(lines, ["+CSQ: 20,99"]);
+    // No echo, no blank line; the URC and the dropped line included.
+    assert_eq!(
+        tapped(),
+        [
+            response("+CPIN: READY"),
+            response("+CSQ: 20,99"),
+            response("not a known line"),
+            response("OK"),
+        ]
+    );
+}
+
+#[test]
+fn the_tap_keeps_the_verbose_error_text_the_result_drops() {
+    let mut engine = tapped_engine();
+    let mut script = Script::new(b"\r\n+CME ERROR: SIM not inserted\r\n", 64);
+    let (result, _) = run(&mut engine, &mut script, "AT+CPIN?", Info::Ignore);
+    assert_eq!(result, Err(ModemError::CmeError(FinalResult::NON_NUMERIC)));
+    assert_eq!(tapped(), [response("+CME ERROR: SIM not inserted")]);
+}
+
+#[test]
+fn the_tap_tells_unsolicited_lines_from_late_answers() {
+    let mut engine = tapped_engine();
+    let mut script = Script::new(b"\r\n+APP PDP: 0,ACTIVE\r\n", 64);
+    let urc = block_on(engine.wait_urc(&mut script, &mut |_| true));
+    assert_eq!(urc, Ok(Urc::PdpActive { context: 0 }));
+    assert_eq!(tapped(), [unsolicited("+APP PDP: 0,ACTIVE")]);
+
+    // A command cut short (here by the end of the script) leaves the engine
+    // stale: what arrives next is its answer, until the caller resyncs.
+    let mut script = Script::new(b"", 64);
+    let (result, _) = run(&mut engine, &mut script, "AT+CGMM", Info::Ignore);
+    assert_eq!(result, Err(ModemError::Transport));
+    let mut script = Script::new(b"SIMCOM_SIM7080G\r\nOK\r\nRDY\r\n", 64);
+    block_on(engine.drain_line(&mut script)).unwrap();
+    block_on(engine.drain_line(&mut script)).unwrap();
+    engine.resync();
+    block_on(engine.drain_line(&mut script)).unwrap();
+    assert_eq!(
+        tapped(),
+        [
+            response("SIMCOM_SIM7080G"),
+            response("OK"),
+            unsolicited("RDY"),
+        ]
+    );
+}
+
+#[test]
+fn the_tap_sees_the_body_header_but_not_the_body() {
+    let mut engine = tapped_engine();
+    let mut script = Script::new(b"\r\nOK\r\n\r\n+SHREAD: 6\r\nab\r\ncd\r\n", 3);
+    let mut body = Vec::new();
+    let read = block_on(
+        engine.read_http_body_with(&mut script, b"AT+SHREAD=0,6", &mut |data| {
+            body.extend_from_slice(data);
+        }),
+    );
+    assert_eq!((read, body.as_slice()), (Ok(6), &b"ab\r\ncd"[..]));
+    assert_eq!(tapped(), [response("OK"), response("+SHREAD: 6")]);
+}
+
+#[test]
+fn a_power_cycle_keeps_the_tap_and_none_removes_it() {
+    let mut engine = tapped_engine();
+    engine.reset();
+    let mut script = Script::new(b"OK\r\nOK\r\n", 64);
+    assert_eq!(run(&mut engine, &mut script, "AT", Info::Ignore).0, Ok(()));
+    assert_eq!(tapped(), [response("OK")]);
+    engine.set_tap(None);
+    assert_eq!(run(&mut engine, &mut script, "AT", Info::Ignore).0, Ok(()));
+    assert_eq!(tapped(), []);
+}
+
+#[test]
+fn a_command_is_resumed_after_a_receive_error() {
+    let mut engine = AtEngine::new();
+    let mut script = Script::new(b"", 64);
+    block_on(engine.send_command(&mut script, b"AT+CSQ")).unwrap();
+    let mut lines = Vec::new();
+    let mut on_info = |line: &str| lines.push(line.to_string());
+    let info = Info::Prefixed("+CSQ:");
+    assert_eq!(
+        block_on(engine.await_final(&mut script, info, &mut on_info)),
+        Err(ModemError::Transport)
+    );
+    assert!(engine.is_stale());
+    script.rx.extend(b"\r\n+CSQ: 9,99\r\nOK\r\n");
+    assert_eq!(
+        block_on(engine.await_final(&mut script, info, &mut on_info)),
+        Ok(())
+    );
+    assert_eq!(lines, ["+CSQ: 9,99"]);
+    assert!(!engine.is_stale());
+    assert_eq!(script.written(), "AT+CSQ\r", "sent once");
+}

@@ -26,13 +26,13 @@ doctest = false
 bench = false
 
 [dependencies]
-# `sim`: the in-memory ports, NOR flash, SIM7080G and AXP2101 used by the
-# on-target self-tests. The real modem and PMU go through the same drivers
-# (`modem_hw`, `init_t_sim7080g_s3`).
-tracker-core = { path = "../../crates/tracker-core", features = ["sim"] }
-sim7080g = { path = "../../crates/sim7080g", features = ["sim"] }
-axp2101 = { path = "../../crates/axp2101", features = ["sim"] }
-storage = { path = "../../crates/storage", features = ["sim"] }
+# The application: everything that needs no `esp-hal`. Feature `self-test`
+# (below) adds the drivers' simulators; without it none is linked.
+collar-app = { path = "../../crates/collar-app" }
+tracker-core = { path = "../../crates/tracker-core" }
+sim7080g = { path = "../../crates/sim7080g" }
+axp2101 = { path = "../../crates/axp2101" }
+storage = { path = "../../crates/storage" }
 # Fixed-capacity text for logs and AT commands (the version `storage` uses).
 arrayvec = { version = "0.7", default-features = false }
 # The async NOR flash traits `storage` is generic over; `flash` implements
@@ -63,6 +63,11 @@ log = "0.4.27"
 portable-atomic = { version = "1.15.0", default-features = false }
 
 [features]
+# The self-tests that run the drivers, the console, the OTA lifecycle and a
+# wake cycle over their simulators, on every full boot
+# (`collar_app::self_test::simulated`). OFF in the fleet image, where only the
+# pure self-tests run and gate an OTA image. Every bench feature turns it on.
+self-test = ["collar-app/self-test"]
 # Unprovisioned bench builds only (all three are ignored by provisioned builds):
 # - `bench-deep-sleep`: instead of the heartbeat, read the battery once and
 #   deep sleep for 5 s, forever (RTC-memory persistence and wake-source soak).
@@ -72,24 +77,24 @@ portable-atomic = { version = "1.15.0", default-features = false }
 # - `bench-wdt-test`: a press-and-release of the user button hangs the main
 #   task in a busy loop, to show the phase watchdog resetting the chip within
 #   45 s (`RtcState` reports `WDT_RESET` on the next boot).
-bench-deep-sleep = []
-bench-panic-test = []
-bench-wdt-test = []
+bench-deep-sleep = ["self-test"]
+bench-panic-test = ["self-test"]
+bench-wdt-test = ["self-test"]
 # Any build, provisioned or not: the OTA boot gate always fails, marks the
 # running image `Invalid` and resets into the previous slot, to demonstrate
 # automatic rollback on hardware. Never ship it: it rolls back every image.
-bench-ota-rollback-test = []
+bench-ota-rollback-test = ["self-test"]
 # Any build, provisioned or not: once per boot, a live diagnostic of the real
 # hardware (`src/modem_diag.rs`): AXP2101 register readback, SIM7080G
 # power-on, SIM / LTE-M registration / PDP with the provisioned APN, then
 # (cellular RF off first) a GNSS fix attempt, and a graceful modem power-off.
 # The board then stays in bench mode (heartbeat + USB console, no wake, no
 # deep sleep). Logs no token, IMEI, ICCID or IMSI. Never ship it.
-bench-modem-test = []
+bench-modem-test = ["self-test"]
 # Any build: logs timestamped AT> / AT< lines on the real ModemSession UART
 # (`src/modem_hw.rs`), redacting Authorization / Bearer / ptk_ tokens.
 # Never ship it.
-bench-at-trace = []
+bench-at-trace = ["self-test"]
 
 [profile.dev]
 # Unoptimised Xtensa code is too slow and too large to be useful on target.

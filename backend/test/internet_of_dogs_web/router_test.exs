@@ -16,6 +16,8 @@ defmodule InternetOfDogsWeb.RouterTest do
   @device "0f8fad5b-d9cb-469f-a165-70867728950e"
   @other "7c9e6679-7425-40de-944b-e07fc1f90ae7"
   @base "/api/v1/devices/" <> @device
+  @reports "/api/v1/community/reports"
+  @report @reports <> "/" <> @device
   @session_cookie {"cookie", "pt_session=pts_" <> String.duplicate("a", 64)}
   @json "application/json; charset=utf-8"
 
@@ -79,6 +81,7 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:post, @base <> "/rotate-token"},
       {:get, @base <> "/latest"},
       {:get, @base <> "/history"},
+      {:get, @base <> "/cells"},
       {:get, @base <> "/alerts"},
       {:post, @base <> "/alerts/" <> @other <> "/ack"},
       # A malformed id is not even validated before authentication.
@@ -88,12 +91,8 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:get, "/api/v1/community/pets"},
       # Neither are query parameters.
       {:get, "/api/v1/community/pets?limit=nope"},
-      {:get, "/api/v1/community/reports"},
-      {:get, "/api/v1/community/reports?kind=nope"},
-      {:post, "/api/v1/community/reports"},
-      {:post, "/api/v1/community/reports/" <> @other <> "/resolve"},
-      {:post, "/api/v1/community/reports/not-a-uuid/resolve"},
       {:get, @base <> "/history?limit=0"},
+      {:get, @base <> "/cells?limit=0"},
       {:post, "/api/v1/auth/logout"},
       {:get, "/api/v1/auth/me"},
       {:patch, "/api/v1/auth/me"}
@@ -145,6 +144,12 @@ defmodule InternetOfDogsWeb.RouterTest do
           {"/admin", [:post, :put, :patch, :delete, :options], "GET"},
           {"/static/app.js", [:post, :put, :patch, :delete], "GET"},
           {"/health", [:post, :put, :patch, :delete, :options], "GET"},
+          {@reports, [:put, :patch, :delete, :options], "GET, POST"},
+          {@report, [:post, :put, :delete, :options], "GET, PATCH"},
+          {@report <> "/photos/" <> @other, [:post, :put, :patch, :delete, :options], "GET"},
+          {@report <> "/resolve", [:get, :put, :patch, :delete, :options, :head], "POST"},
+          {@report <> "/updates", [:get, :put, :patch, :delete, :options, :head], "POST"},
+          {@report <> "/flag", [:get, :put, :patch, :delete, :options, :head], "POST"},
           {"/api/v1/telemetry", [:get, :put, :patch, :delete, :head], "POST"},
           {"/api/v1/telemetry/batch", [:get, :put, :patch, :delete, :head], "POST"}
         ],
@@ -163,6 +168,10 @@ defmodule InternetOfDogsWeb.RouterTest do
           "/api",
           "/api/v1",
           "/api/v1/telemetry/batch/extra",
+          "/api/v1/community",
+          @report <> "/photos",
+          @report <> "/nope",
+          @report <> "/updates/" <> @other,
           "/healthz",
           "/app/nope",
           "/application",
@@ -223,10 +232,6 @@ defmodule InternetOfDogsWeb.RouterTest do
           {"/api/v1/auth/demo-login", [:get, :put, :patch, :delete, :head], "POST"},
           {"/api/v1/auth/dev-session", [:get, :put, :patch, :delete, :head], "POST"},
           {"/api/v1/community/pets", [:post, :put, :patch, :delete], "GET"},
-          {"/api/v1/community/reports", [:put, :patch, :delete, :options], "GET, POST"},
-          {"/api/v1/community/reports/" <> @other <> "/resolve",
-           [:get, :put, :patch, :delete, :options, :head], "POST"},
-          {"/api/v1/community/reports/not-a-uuid/resolve", [:get, :delete], "POST"},
           {"/api/v1/devices", [:put, :patch, :delete], "GET, POST"},
           {@base, [:post, :put, :patch], "DELETE, GET"},
           {"/api/v1/devices/not-a-uuid", [:post], "DELETE, GET"},
@@ -243,6 +248,7 @@ defmodule InternetOfDogsWeb.RouterTest do
           {@base <> "/rotate-token", [:get, :put, :patch, :delete], "POST"},
           {@base <> "/latest", [:post, :put, :patch, :delete], "GET"},
           {@base <> "/history", [:post, :put, :patch, :delete], "GET"},
+          {@base <> "/cells", [:post, :put, :patch, :delete], "GET"},
           {@base <> "/alerts", [:post, :put, :patch, :delete], "GET"},
           {@base <> "/alerts/" <> @other <> "/ack", [:get, :put, :patch, :delete], "POST"}
         ],
@@ -254,6 +260,12 @@ defmodule InternetOfDogsWeb.RouterTest do
       assert get_resp_header(conn, "allow") == [allow], label
       if method != :head, do: assert(error_message(conn) == "Method not allowed", label)
     end
+  end
+
+  test "the cells of a device are never cacheable, not even their 401" do
+    conn = send_request(:get, @base <> "/cells")
+    assert conn.status == 401
+    assert get_resp_header(conn, "cache-control") == ["no-store"]
   end
 
   test "the delivery routes answer 405 with their allow header for other methods" do
@@ -300,9 +312,6 @@ defmodule InternetOfDogsWeb.RouterTest do
           "/api/v1/devices/" <> @device <> "/alerts/" <> @other,
           "/api/v1/devices/" <> @device <> "/favorite/nope",
           "/api/v1/devices/" <> @device <> "/ring/nope",
-          "/api/v1/community",
-          # A report is read from the list alone.
-          "/api/v1/community/reports/" <> @other,
           "/api/v1/auth",
           "/api/v1/push",
           "/api/v1/push/subscriptions/" <> @other <> "/keys",
@@ -528,8 +537,10 @@ defmodule InternetOfDogsWeb.RouterTest do
 
   # Live-update WebSockets: the checks before the upgrade --------------------------
 
+  @public_ws "/api/v1/community/ws"
+
   test "WebSocket routes accept only GET, before any other check" do
-    for path <- ["/api/v1/ws", @base <> "/ws", "/api/v1/devices/not-a-uuid/ws"],
+    for path <- ["/api/v1/ws", @base <> "/ws", "/api/v1/devices/not-a-uuid/ws", @public_ws],
         method <- [:post, :put, :patch, :delete, :options, :head] do
       label = "#{method} #{path}"
       # A cross-origin request without a session: the method still comes first.
@@ -541,7 +552,7 @@ defmodule InternetOfDogsWeb.RouterTest do
   end
 
   test "WebSocket handshakes must be same-origin" do
-    for path <- ["/api/v1/ws", @base <> "/ws", "/api/v1/devices/not-a-uuid/ws"],
+    for path <- ["/api/v1/ws", @base <> "/ws", "/api/v1/devices/not-a-uuid/ws", @public_ws],
         origin <- ["https://evil.example", "null", "http://localhost:3000"] do
       # Checked before the session, so a valid-looking cookie changes nothing.
       conn =
@@ -554,6 +565,15 @@ defmodule InternetOfDogsWeb.RouterTest do
 
       assert conn.status == 403, "#{path} #{origin}"
       assert error_message(conn) == "Cross-origin WebSocket connections are not allowed"
+    end
+  end
+
+  test "the public WebSocket takes anyone, but only as a WebSocket" do
+    for headers <- [[], [@session_cookie]] do
+      conn = send_request(:get, @public_ws, headers)
+      assert conn.status == 426
+      assert get_resp_header(conn, "upgrade") == ["websocket"]
+      assert error_message(conn) == "Expected a WebSocket upgrade request"
     end
   end
 
@@ -579,7 +599,7 @@ defmodule InternetOfDogsWeb.RouterTest do
 
   @admin "/api/v1/admin"
 
-  # The 11 admin routes: method, path and the allow header of the path.
+  # The 14 admin routes: method, path and the allow header of the path.
   defp admin_routes do
     [
       {:get, @admin <> "/overview", "GET"},
@@ -589,9 +609,12 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:post, @admin <> "/owners/" <> @other <> "/revoke-sessions", "POST"},
       {:get, @admin <> "/devices", "GET"},
       {:get, @admin <> "/devices/" <> @device, "GET"},
+      {:get, @admin <> "/devices/" <> @device <> "/cells", "GET"},
       {:delete, @admin <> "/devices/" <> @device <> "/lost", "DELETE"},
       {:get, @admin <> "/deliveries", "GET"},
       {:post, @admin <> "/deliveries/" <> @other <> "/retry", "POST"},
+      {:get, @admin <> "/community-reports", "GET"},
+      {:post, @admin <> "/community-reports/" <> @other <> "/remove", "POST"},
       {:get, @admin <> "/audit-logs", "GET"}
     ]
   end
@@ -602,9 +625,13 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:get, @admin <> "/owners/not-a-uuid"},
       {:patch, @admin <> "/owners/not-a-uuid/role"},
       {:delete, @admin <> "/devices/not-a-uuid/lost"},
+      {:get, @admin <> "/devices/not-a-uuid/cells"},
+      {:get, @admin <> "/devices/" <> @device <> "/cells?limit=0"},
       {:get, @admin <> "/owners?limit=0&role=root"},
       {:get, @admin <> "/devices?status=lost&owner_id=nope"},
       {:get, @admin <> "/deliveries?channel=email"},
+      {:get, @admin <> "/community-reports?status=nope"},
+      {:post, @admin <> "/community-reports/not-a-uuid/remove"},
       {:get, @admin <> "/audit-logs?action=nope"}
     ]
   end
@@ -914,16 +941,17 @@ defmodule InternetOfDogsWeb.RouterTest do
     end
   end
 
-  test "the web app is pet-first: My Pets, then the map and alerts" do
+  test "the web app is pet-first: My Pets, then the map, Lost & Found and alerts" do
     page = get(build_conn(), "/app").resp_body
     assert page =~ "<title>Internet of Dogs · My Pets</title>"
 
-    # My Pets is the view the page starts on; the map and alerts are one tap away.
+    # My Pets is the view the page starts on; the others are one tap away.
     assert page =~ ~r/<section id="pets-view"(?![^>]*\bhidden\b)[^>]*>/
     assert page =~ ~r/<section id="map-area"[^>]*\bhidden\b[^>]*>/
     assert page =~ ~r/<section id="alerts-view"[^>]*\bhidden\b[^>]*>/
+    assert page =~ ~r/<section id="lostfound-view"[^>]*\bhidden\b[^>]*>/
 
-    for view <- ~w(pets map alerts) do
+    for view <- ~w(pets map community alerts) do
       assert page =~ ~s(data-nav="#{view}"), view
     end
 
@@ -939,6 +967,38 @@ defmodule InternetOfDogsWeb.RouterTest do
     for gone <- ["Add device", "Delete device", ~s(data-mode="normal"), ">Normal<"] do
       refute page =~ gone, "index.html still has #{gone}"
     end
+  end
+
+  test "visitors get the public Lost & Found, not a sign-in wall" do
+    page = get(build_conn(), "/app").resp_body
+
+    # Both screens start hidden: app.js shows the sign-in one only on request.
+    assert page =~ ~r/<div id="auth-screen"[^>]*\bhidden\b[^>]*>/
+    assert page =~ ~r/<button id="sign-in"[^>]*>Sign in</
+    assert page =~ ~r/<button id="auth-close"[^>]*aria-label="Continue without signing in"/
+
+    assert page =~ ~r/<button id="report-found"[^>]*>\s*I found a lost dog\s*</
+    assert page =~ ~r/<button id="report-lost"[^>]*>\s*My dog is lost\s*</
+
+    for filter <- ~w(all lost found collar) do
+      assert page =~ ~s(data-lf-filter="#{filter}"), filter
+    end
+
+    # Nobody posts without being told what becomes public.
+    assert page =~ "Everything here is public"
+    assert page =~ "nearby corner instead of your door"
+    assert page =~ "This link is shown only once."
+
+    admin = get(build_conn(), "/admin").resp_body
+    assert admin =~ ~s(data-tab="reports")
+    assert admin =~ ~s(<option value="community_report_removed">)
+  end
+
+  test "the app says that a lost pet's position is public" do
+    app = get(build_conn(), "/static/app.js").resp_body
+    assert app =~ "anyone will see ${name}'s exact location on the public Lost & Found map"
+    refute app =~ "other users see its exact location"
+    refute app =~ "other users can see its exact location"
   end
 
   test "ring copy says the request is queued, never that the collar is sounding" do
@@ -959,7 +1019,8 @@ defmodule InternetOfDogsWeb.RouterTest do
     names = Enum.map(files, &Path.basename/1)
 
     assert Enum.all?(
-             ~w(api.js app.js auth.js admin.js admin-api.js dom.js nearby.js pet-status.js pets-view.js),
+             ~w(api.js app.js auth.js admin.js admin-api.js dom.js lost-found.js nearby.js pet-status.js) ++
+               ~w(pets-view.js report-form.js),
              &(&1 in names)
            )
 

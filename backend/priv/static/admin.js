@@ -5,8 +5,9 @@
 // without a session it shows a sign-in card (Sign in with Google / Apple,
 // coming back to `/admin`, plus one-click demo admin logins in DEMO_MODE), and
 // a signed-in owner who is not a platform admin gets a 403 card. Admins get the console: platform KPIs, a fleet map, members, pets and
-// collars, the delivery outbox and the audit log, with a slide-over drawer
-// for member and device details and the four audited support actions.
+// collars, the delivery outbox, the public lost and found reports and the
+// audit log, with a slide-over drawer for member and device details and the
+// five audited support actions.
 //
 // Every request goes to `/api/v1/admin/*`, which checks the admin role on
 // the server; this page only decides what to show. A 401 at any point (the
@@ -34,7 +35,7 @@ const AUTO_REFRESH_MS = 15_000;
 const STATUS_TICK_MS = 5_000;
 const SEARCH_DEBOUNCE_MS = 300;
 const FOCUS_ZOOM = 16;
-const TABS = ["map", "members", "pets", "deliveries", "audit"];
+const TABS = ["map", "members", "pets", "deliveries", "reports", "audit"];
 
 const COLORS = {
   lost: "#dc2626",
@@ -57,17 +58,22 @@ const ALERT_LABEL = {
   low_battery: "Low battery",
   critical_battery: "Critical battery",
 };
+const REPORT_KIND_LABEL = { lost: "Lost dog", found: "Found dog" };
+const REPORT_STATUS_LABEL = { active: "Active", reunited: "Reunited", expired: "Expired", removed: "Removed" };
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ACTION_LABEL = {
   owner_role_changed: "Role changed",
   owner_sessions_revoked: "Sessions revoked",
   device_lost_cleared: "Lost report cleared",
   delivery_retried: "Delivery retried",
+  community_report_removed: "Community report removed",
 };
 const ACTION_TONE = {
   owner_role_changed: "admin",
   owner_sessions_revoked: "warning",
   device_lost_cleared: "online",
   delivery_retried: "info",
+  community_report_removed: "warning",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -134,6 +140,11 @@ const ui = {
   deliveriesChannel: $("deliveries-channel"),
   deliveriesTable: $("deliveries-table"),
   deliveriesPager: $("deliveries-pager"),
+  // Community reports
+  reportsStatus: $("reports-status"),
+  reportsFlagged: $("reports-flagged"),
+  reportsTable: $("reports-table"),
+  reportsPager: $("reports-pager"),
   // Audit
   auditForm: $("audit-filters"),
   auditAction: $("audit-action"),
@@ -186,6 +197,7 @@ const state = {
   members: { q: "", role: "", offset: 0, data: null, request: 0 },
   pets: { q: "", status: "", battery: "", lost: false, offset: 0, data: null, request: 0 },
   deliveries: { status: "dead_letter", channel: "", offset: 0, data: null, request: 0 },
+  reports: { status: "active", flagged: false, offset: 0, data: null, request: 0 },
   audit: { action: "", offset: 0, data: null, request: 0 },
   fleet: { filter: "all", devices: [], total: 0, loaded: false, fitted: false, request: 0 },
   /** Drawer views, newest last: `{type: "owner" | "device", id}`. */
@@ -834,6 +846,8 @@ function loadTab(tab, options) {
       return loadPets(options);
     case "deliveries":
       return loadDeliveries(options);
+    case "reports":
+      return loadReports(options);
     case "audit":
       return loadAudit(options);
     default:
@@ -960,7 +974,7 @@ function renderPager(nav, page, onOffset) {
 
 /**
  * Load one page of a listing into `section` (one of state.members, pets,
- * deliveries, audit). Stale answers (a newer request was sent) are dropped;
+ * deliveries, reports, audit). Stale answers (a newer request was sent) are dropped;
  * a page past the end (rows deleted meanwhile) steps back to the last page.
  * Resolves true on success, or with the error.
  */
@@ -1352,6 +1366,142 @@ for (const [control, key] of [
   });
 }
 
+// Community reports ----------------------------------------------------------------------------
+
+function loadReports() {
+  const s = state.reports;
+  return loadPage(s, {
+    fetchPage: () =>
+      api.communityReports({ status: s.status, flagged_only: s.flagged, limit: PAGE_SIZE, offset: s.offset }),
+    key: "reports",
+    wrap: ui.reportsTable,
+    pager: ui.reportsPager,
+    render: renderReports,
+  });
+}
+
+const reportName = (report) => report.pet_name || `${REPORT_KIND_LABEL[report.kind] ?? "Report"}, ${report.colors}`;
+
+/** The report's photos, to judge it by; a removed report has none to show. */
+function reportPhotos(report) {
+  if (report.status === "removed" || !UUID.test(report.id)) return null;
+  const photos = (report.photos ?? []).filter((photo) => UUID.test(photo?.id));
+  if (photos.length === 0) return null;
+  return h(
+    "div",
+    { className: "report-photos" },
+    photos.map((photo, index) => {
+      const url = `/api/v1/community/reports/${report.id}/photos/${photo.id}`;
+      return h(
+        "a",
+        { href: url, target: "_blank", rel: "noopener" },
+        h("img", { src: url, alt: `${reportName(report)}, photo ${index + 1}`, loading: "lazy" }),
+      );
+    }),
+  );
+}
+
+async function removeReport(report, button) {
+  const confirmed = await confirmAction({
+    title: "Remove this report?",
+    message: `"${reportName(report)}" disappears from the public map, with its photos and comments. This cannot be undone.`,
+    confirmLabel: "Remove report",
+  });
+  if (!confirmed) return;
+  button.disabled = true;
+  try {
+    const { changed } = await api.removeCommunityReport(report.id);
+    showToast(changed ? "Report removed." : "That report had already been removed.", { tone: "success" });
+  } catch (error) {
+    if (handleAccessError(error)) return;
+    showToast(`Could not remove the report: ${describeError(error)}`, { tone: "danger" });
+  }
+  await loadReports();
+  if (button.isConnected) button.disabled = false;
+}
+
+function renderReports(reports) {
+  if (reports.length === 0) {
+    const s = state.reports;
+    ui.reportsTable.replaceChildren(
+      s.flagged
+        ? emptyState("No flagged reports", "Reports that visitors flag as spam or abuse appear here.")
+        : emptyState(s.status ? "No reports with this status" : "No community reports yet", null),
+    );
+    return;
+  }
+  ui.reportsTable.replaceChildren(
+    dataTable({
+      caption: "Community reports",
+      rows: reports,
+      rowClass: (r) => (r.flag_count > 0 && r.status === "active" ? "is-failed" : ""),
+      columns: [
+        {
+          label: "Flags",
+          className: "col-num",
+          render: (r) => (r.flag_count > 0 ? pill(count(r.flag_count), "lost") : "0"),
+        },
+        {
+          label: "Report",
+          className: "col-wide",
+          render: (r) =>
+            h(
+              "div",
+              { className: "cell-stack" },
+              h("span", { className: "cell-stack__main" }, reportName(r)),
+              h("span", { className: "report-text" }, r.description),
+              reportPhotos(r),
+            ),
+        },
+        {
+          label: "Kind",
+          render: (r) => pill(REPORT_KIND_LABEL[r.kind] ?? r.kind, r.kind === "found" ? "online" : "critical"),
+        },
+        { label: "Status", render: (r) => pill(REPORT_STATUS_LABEL[r.status] ?? r.status) },
+        { label: "Contact", render: (r) => stack(r.contact_name ?? "—", r.contact_info) },
+        {
+          label: "Posted by",
+          render: (r) =>
+            r.owner_id ? linkButton(r.owner_email ?? shortId(r.owner_id), () => openOwner(r.owner_id)) : "No account",
+        },
+        { label: "Posted", className: "col-time", render: (r) => timeCell(r.created_at) },
+        {
+          label: h("span", { className: "visually-hidden" }, "Actions"),
+          className: "col-actions",
+          render: (r) =>
+            r.status === "removed"
+              ? null
+              : h(
+                  "div",
+                  { className: "report-actions" },
+                  h("a", { className: "btn btn--sm", href: `/app?report=${encodeURIComponent(r.id)}` }, "View"),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "btn btn--danger-ghost btn--sm",
+                      onclick: (event) => removeReport(r, event.currentTarget),
+                    },
+                    "Remove report",
+                  ),
+                ),
+        },
+      ],
+    }),
+  );
+}
+
+for (const [control, key, read] of [
+  [ui.reportsStatus, "status", () => ui.reportsStatus.value],
+  [ui.reportsFlagged, "flagged", () => ui.reportsFlagged.checked],
+]) {
+  control.addEventListener("change", () => {
+    state.reports[key] = read();
+    state.reports.offset = 0;
+    loadReports();
+  });
+}
+
 // Audit log ------------------------------------------------------------------------------------
 
 function loadAudit() {
@@ -1381,6 +1531,8 @@ function auditSummary(entry) {
     }
     case "delivery_retried":
       return `Requeued a ${CHANNEL_LABEL[m.channel] ?? m.channel ?? ""} delivery after ${plural(Number(m.previous_attempts) || 0, "attempt")}`;
+    case "community_report_removed":
+      return `Removed ${m.kind === "found" ? "a found dog" : "a lost dog"} report${m.pet_name ? ` (${m.pet_name})` : ""} with ${plural(Number(m.flag_count) || 0, "flag")}`;
     default:
       return Object.entries(m)
         .map(([key, value]) => `${key}: ${typeof value === "object" ? JSON.stringify(value) : String(value)}`)
@@ -1389,7 +1541,7 @@ function auditSummary(entry) {
 }
 
 function auditTarget(entry) {
-  const label = `${entry.target_type} ${shortId(entry.target_id)}`;
+  const label = `${String(entry.target_type).replaceAll("_", " ")} ${shortId(entry.target_id)}`;
   if (entry.target_type === "owner")
     return linkButton(label, () => openOwner(entry.target_id), { title: entry.target_id });
   if (entry.target_type === "device")
@@ -1402,7 +1554,7 @@ function renderAudit(entries) {
     ui.auditTable.replaceChildren(
       emptyState(
         state.audit.action ? "No entries for this action" : "No support actions yet",
-        "Role changes, session revocations, cleared lost reports and delivery retries appear here.",
+        "Role changes, session revocations, cleared lost reports, delivery retries and removed community reports appear here.",
       ),
     );
     return;

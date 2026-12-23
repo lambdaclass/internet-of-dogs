@@ -4,6 +4,7 @@
  */
 
 import type {
+  CommunityReportCreatePayload,
   FavoritePatch,
   LiveEvent,
   RingResponse,
@@ -66,6 +67,10 @@ function eventDeviceId(event: LiveEvent): string | null {
       return event.device_id;
     case 'community_pet_updated':
     case 'community_pet_removed':
+    case 'community_report_created':
+    case 'community_report_updated':
+    case 'community_report_resolved':
+    case 'community_report_update_added':
     case 'connected':
     case 'pong':
       return null;
@@ -107,6 +112,14 @@ export const emptyFavorite: FavoritePatch = {};
 
 // @ts-expect-error is_favorite is never null
 export const nullFavorite: FavoritePatch = { is_favorite: null };
+
+// @ts-expect-error size, colors and observed_at are required
+export const vagueReport: CommunityReportCreatePayload = {
+  kind: 'found',
+  description: 'Friendly',
+  latitude: -34.6,
+  longitude: -58.4,
+};
 
 // @ts-expect-error a ring request is only ever queued
 export const ringing: RingResponse['delivery'] = 'ringing';

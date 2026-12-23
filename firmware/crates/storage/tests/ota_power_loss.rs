@@ -18,12 +18,15 @@
     reason = "test-only crate: helpers outside #[test] fns must fail loudly too"
 )]
 
+mod common;
+
 use std::ops::Range;
 
+use common::replay_cuts;
 use embassy_futures::block_on;
 use storage::ota::{
     BootSelection, BootVerdict, DigestCheck, ESP_IMAGE_MAGIC, OTADATA_LEN, OtaDataStore, OtaError,
-    OtaImageState, OtaSelectEntry, OtaSlot, OtaStatus, OtaWriter,
+    OtaImageState, OtaSelectEntry, OtaSlot, OtaStatus, OtaWriter, OtaWrittenImage,
 };
 use storage::sha256::sha256;
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash, Tear};
@@ -72,6 +75,24 @@ fn entry(seq: u32, state: OtaImageState) -> Option<OtaSelectEntry> {
     Some(OtaSelectEntry::new(seq, state))
 }
 
+/// Writes `image` into slot `target` and verifies it against `digest`, while
+/// the collar runs from `running`.
+fn write_image(
+    apps: &mut Apps,
+    running: OtaSlot,
+    target: OtaSlot,
+    image: &[u8],
+    digest: &[u8; 32],
+) -> Result<OtaWrittenImage, OtaError> {
+    let mut writer = OtaWriter::new(apps, slot_range(target), running, target)?;
+    block_on(async {
+        for piece in image.chunks(512) {
+            writer.write_chunk(piece).await?;
+        }
+        writer.finish_and_verify(digest).await
+    })
+}
+
 /// The collar's flash: `otadata`, both slots, and which slots hold a
 /// complete image verified against its SHA-256.
 struct Device<const R: usize> {
@@ -103,15 +124,8 @@ impl<const R: usize> Device<R> {
     /// Writes and verifies `image` into `target` while running `running`.
     fn install(&mut self, running: OtaSlot, target: OtaSlot, image: &[u8]) {
         self.verified[usize::from(target.index())] = false;
-        let mut writer =
-            OtaWriter::new(&mut self.apps, slot_range(target), running, target).unwrap();
-        block_on(async {
-            for piece in image.chunks(512) {
-                writer.write_chunk(piece).await.unwrap();
-            }
-            let written = writer.finish_and_verify(&sha256(image)).await.unwrap();
-            assert_eq!(written.slot, target);
-        });
+        let written = write_image(&mut self.apps, running, target, image, &sha256(image)).unwrap();
+        assert_eq!(written.slot, target);
         self.verified[usize::from(target.index())] = true;
     }
 
@@ -287,7 +301,7 @@ fn rejected_images_leave_otadata_untouched() {
 #[test]
 fn the_running_slot_is_never_written() {
     let mut apps = Apps::new();
-    for slot in OtaSlot::ALL {
+    for slot in [OtaSlot::App0, OtaSlot::App1] {
         assert_eq!(
             OtaWriter::new(&mut apps, slot_range(slot), slot, slot).err(),
             Some(OtaError::TargetIsRunning(slot))
@@ -323,40 +337,27 @@ fn run<const R: usize>(flash: &mut Otadata<R>, op: Op) -> Result<(), OtaError> {
 }
 
 /// Replays `op` from `start` with the power cut at each of its writes and
-/// erases, under each tear mode; after each cut, boots `device` (whose
-/// `otadata` is the torn one) and hands the boot to `check`. Returns the
-/// number of replays.
+/// erases, under each tear mode; after each cut, boots a device with the torn
+/// `otadata` and a verified image in both slots, and hands the boot to
+/// `check`. Returns the number of replays.
 fn replay<const R: usize>(
     start: &Otadata<R>,
-    verified: [bool; 2],
     op: Op,
     mut check: impl FnMut(&mut Device<R>, BootSelection, &str),
 ) -> usize {
-    let mut clean = start.clone();
-    let before = clean.mutating_ops();
-    run(&mut clean, op).unwrap();
-    let ops = clean.mutating_ops() - before;
-    assert!(ops > 0, "{op:?} wrote nothing");
-
-    let mut replays = 0;
-    for n in 1..=ops {
-        for tear in Tear::ALL {
-            let mut otadata = start.clone();
-            otadata.fail_after_ops(n, tear);
-            assert!(run(&mut otadata, op).is_err(), "{op:?} ignored the cut");
-            otadata.restore_power();
+    replay_cuts(
+        start,
+        |otadata| run(otadata, op),
+        |otadata, cut| {
             let mut device = Device {
                 otadata,
                 apps: Apps::new(),
-                verified,
+                verified: [true; 2],
             };
-            let context = format!("{op:?}, cut at op {n}/{ops}, {tear:?}, reads of {R} B");
             let boot = device.boot();
-            check(&mut device, boot, &context);
-            replays += 1;
-        }
-    }
-    replays
+            check(&mut device, boot, &format!("{op:?}, {cut}"));
+        },
+    )
 }
 
 #[test]
@@ -368,7 +369,6 @@ fn power_cuts_never_brick_the_collar() {
 }
 
 fn power_cuts<const R: usize>() -> usize {
-    let both = [true, true];
     let mut replays = 0;
 
     // Activation of app1 next to the bootloader's seq 1: the old selection
@@ -376,7 +376,6 @@ fn power_cuts<const R: usize>() -> usize {
     let start = otadata_with::<R>(entry(1, OtaImageState::Valid), None);
     replays += replay(
         &start,
-        both,
         Op::Select(OtaSlot::App1),
         |device, boot, context| {
             match boot.slot {
@@ -406,18 +405,13 @@ fn power_cuts<const R: usize>() -> usize {
         entry(3, OtaImageState::Valid),
         entry(2, OtaImageState::Valid),
     );
-    replays += replay(
-        &start,
-        both,
-        Op::Select(OtaSlot::App1),
-        |_, boot, context| {
-            let expected = match boot.slot {
-                OtaSlot::App0 => entry(3, OtaImageState::Valid),
-                OtaSlot::App1 => entry(4, OtaImageState::PendingVerify),
-            };
-            assert_eq!(boot.entry, expected, "{context}");
-        },
-    );
+    replays += replay(&start, Op::Select(OtaSlot::App1), |_, boot, context| {
+        let expected = match boot.slot {
+            OtaSlot::App0 => entry(3, OtaImageState::Valid),
+            OtaSlot::App1 => entry(4, OtaImageState::PendingVerify),
+        };
+        assert_eq!(boot.entry, expected, "{context}");
+    });
 
     // Confirmation of the pending app1: confirmed, or (cut before the new
     // copy landed) rolled back to app0, which still boots.
@@ -427,7 +421,6 @@ fn power_cuts<const R: usize>() -> usize {
     );
     replays += replay(
         &start,
-        both,
         Op::MarkValid(OtaSlot::App1),
         |device, boot, context| {
             match boot.slot {
@@ -453,7 +446,6 @@ fn power_cuts<const R: usize>() -> usize {
     );
     replays += replay(
         &start,
-        both,
         Op::Rollback(OtaSlot::App0),
         |device, boot, context| {
             assert_eq!(boot.slot, OtaSlot::App1, "{context}");
@@ -468,7 +460,6 @@ fn power_cuts<const R: usize>() -> usize {
     let start = otadata_with::<R>(None, entry(2, OtaImageState::PendingVerify));
     replays += replay(
         &start,
-        both,
         Op::Rollback(OtaSlot::App1),
         |device, boot, context| {
             assert_eq!(boot.slot, OtaSlot::App0, "{context}");
@@ -479,7 +470,7 @@ fn power_cuts<const R: usize>() -> usize {
     // The bootloader's own promotion of a new image, cut half-way: the
     // next boot still picks a verified slot.
     let start = otadata_with::<R>(entry(1, OtaImageState::Valid), entry(2, OtaImageState::New));
-    replays += replay(&start, both, Op::Boot, |device, boot, context| {
+    replays += replay(&start, Op::Boot, |device, boot, context| {
         // Cut before the promotion: this boot promotes it. Cut after it: the
         // image never ran, so this boot aborts it. Torn: the copy is gone.
         let expected = match boot.slot {
@@ -494,7 +485,7 @@ fn power_cuts<const R: usize>() -> usize {
         entry(1, OtaImageState::Valid),
         entry(2, OtaImageState::PendingVerify),
     );
-    replays += replay(&start, both, Op::Boot, |_, boot, context| {
+    replays += replay(&start, Op::Boot, |_, boot, context| {
         // The abort was cut: it is redone, it landed, or the copy is gone;
         // app0 in every case.
         assert_eq!(
@@ -515,52 +506,19 @@ fn a_cut_while_writing_the_image_keeps_the_running_selection() {
     let digest = sha256(&new);
     let otadata_before = device.otadata.clone();
 
-    let mut clean = device.apps.clone();
-    let mut writer = OtaWriter::new(
-        &mut clean,
-        slot_range(OtaSlot::App1),
-        OtaSlot::App0,
-        OtaSlot::App1,
-    )
-    .unwrap();
-    block_on(async {
-        for piece in new.chunks(512) {
-            writer.write_chunk(piece).await.unwrap();
-        }
-        writer.finish_and_verify(&digest).await.unwrap();
+    let download =
+        |apps: &mut Apps| write_image(apps, OtaSlot::App0, OtaSlot::App1, &new, &digest).map(drop);
+    replay_cuts(&device.apps, download, |apps, cut| {
+        // Never activated: the bootloader still boots app0, and the
+        // download can simply start over.
+        let mut probe = Device::<1> {
+            otadata: otadata_before.clone(),
+            apps,
+            verified: [true, false],
+        };
+        assert_eq!(probe.boot().slot, OtaSlot::App0, "{cut}");
+        probe.install(OtaSlot::App0, OtaSlot::App1, &new);
     });
-    let ops = clean.mutating_ops() - device.apps.mutating_ops();
-
-    for n in 1..=ops {
-        for tear in Tear::ALL {
-            let mut apps = device.apps.clone();
-            apps.fail_after_ops(n, tear);
-            let mut writer = OtaWriter::new(
-                &mut apps,
-                slot_range(OtaSlot::App1),
-                OtaSlot::App0,
-                OtaSlot::App1,
-            )
-            .unwrap();
-            let result = block_on(async {
-                for piece in new.chunks(512) {
-                    writer.write_chunk(piece).await?;
-                }
-                writer.finish_and_verify(&digest).await
-            });
-            assert!(result.is_err(), "cut {n} {tear:?} not reported");
-            apps.restore_power();
-            // Never activated: the bootloader still boots app0, and the
-            // download can simply start over.
-            let mut probe = Device::<1> {
-                otadata: otadata_before.clone(),
-                apps,
-                verified: [true, false],
-            };
-            assert_eq!(probe.boot().slot, OtaSlot::App0);
-            probe.install(OtaSlot::App0, OtaSlot::App1, &new);
-        }
-    }
 }
 
 #[test]

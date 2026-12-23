@@ -47,9 +47,19 @@ T7   No duplicate frames. Five consecutive fixes spread inside one 150 m
      that of the first fix. Positive control: a fix in the next cell
      produces exactly one more frame.
 
+T8   The serving cell stays private. V uploads a single fix and two batches
+     with a marker "cell" (synthetic, random) and two neighbors. No upload
+     response (201 or 409), community response (pets and Lost & Found
+     reports, before and while V's pet is lost), WebSocket frame (A's, and
+     V's own) or other device endpoint may contain a cell key or a marker
+     value. Positive control: V reads the markers back from
+     GET /api/v1/devices/:id/cells, one observation per stored upload; A gets
+     404 and an anonymous caller 401.
+
 Throughout, every community pet A receives must carry only the public
 fields, and no community response may contain V's or S's email or display
-name. A, which owns no devices, must never receive a private event.
+name, nor any key of a cell. A, which owns no devices, must never receive a
+private event.
 
 Run it against a quiescent stack (as CI does): the "anywhere" probes cover
 the whole map, so another client uploading meanwhile can change them.
@@ -71,6 +81,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 import urllib.error
@@ -105,6 +116,25 @@ COMMUNITY_PET_KEYS = {
     "is_approximate",
     "approximate_radius_m",
     "recorded_at",
+}
+# Every key of the "cell" of a telemetry request (protocol/README.md, section
+# 3.3), and of the endpoint that reads it back.
+CELL_KEYS = {
+    "cell",
+    "cells",
+    "rat",
+    "mcc",
+    "mnc",
+    "tac",
+    "cell_id",
+    "pci",
+    "earfcn",
+    "rsrp",
+    "rsrq",
+    "rssi",
+    "sinr",
+    "neighbors",
+    "observations",
 }
 COMMUNITY_EVENTS = ("community_pet_updated", "community_pet_removed")
 # Wait this long after the last request before bounding the WebSocket stream
@@ -310,6 +340,7 @@ class Probe:
         self.clock = utc_now() - timedelta(minutes=45)
         self.listener = None
         self.secrets = []  # strings that must never appear in community data
+        self.cell_markers = set()  # numbers only the cells endpoint may return
         self.victim = self.sybil = self.attacker = None
 
     # Setup ------------------------------------------------------------------
@@ -418,7 +449,25 @@ class Probe:
             check(secret not in text, f"a community response contains an owner's private detail {secret!r}")
         for pet in pets_of(raw):
             check_public(pet, "GET /api/v1/community/pets")
+        self.check_no_cell(json.loads(raw), "GET /api/v1/community/pets")
         return raw
+
+    def check_no_cell(self, value, where):
+        """No key of a cell and no marker value, at any depth. Markers are
+        compared as JSON numbers, and as whole numbers inside strings."""
+        if isinstance(value, dict):
+            leaked = CELL_KEYS & set(value)
+            check(not leaked, f"{where}: contains the cell keys {sorted(leaked)}: {value}")
+            for item in value.values():
+                self.check_no_cell(item, where)
+        elif isinstance(value, list):
+            for item in value:
+                self.check_no_cell(item, where)
+        elif isinstance(value, str):
+            numbers = {int(number) for number in re.findall(r"(?<![0-9a-fA-F.-])[0-9]+(?![0-9a-fA-F.-])", value)}
+            check(not numbers & self.cell_markers, f"{where}: contains a marker cell value in {value!r}")
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            check(value not in self.cell_markers, f"{where}: contains the marker cell value {value}")
 
     def find_pet(self, device, site):
         """A's view of `device` (None while hidden): the whole map, a box
@@ -452,6 +501,7 @@ class Probe:
             if kind == "community_pet_updated":
                 check_public(message["pet"], "community_pet_updated frame")
             text = json.dumps(message)
+            self.check_no_cell(message, f"{kind} frame")
             for secret in self.secrets:
                 check(secret not in text, f"a community frame contains an owner's private detail {secret!r}")
         return messages
@@ -941,6 +991,117 @@ def t7_no_duplicate_frames(probe):
     log("    ok  T7 positive control: a fix in the next cell -> exactly 1 more frame")
 
 
+def marker_cell(probe, rng):
+    """A synthetic cell whose values cannot be mistaken for anything else in a
+    response: MCC 999 is not assigned to a country, and every marker is larger
+    than any configuration value. Registers the markers."""
+    cell = {
+        "rat": "lte_cat_m",
+        "mcc": 999,
+        "mnc": 99,
+        "tac": rng.randrange(20_000, 65_536),
+        "cell_id": rng.randrange(100_000_000, 268_435_456),
+        "pci": 301,
+        "earfcn": rng.randrange(100_000, 262_144),
+        "rsrp": -103,
+        "rsrq": -20,
+        "rssi": -67,
+        "sinr": -11,
+        "neighbors": [
+            {"earfcn": rng.randrange(100_000, 262_144), "pci": 302, "rsrp": -108, "rsrq": -22, "rssi": -72, "sinr": -14},
+            {"earfcn": rng.randrange(100_000, 262_144), "pci": 303},
+        ],
+    }
+    probe.cell_markers |= {cell["tac"], cell["cell_id"], cell["earfcn"]}
+    probe.cell_markers |= {neighbor["earfcn"] for neighbor in cell["neighbors"]}
+    return cell
+
+
+def t8_cell_stays_private(probe):
+    site = probe.site(4)
+    rng = random.Random(probe.seed + 8)
+    pet = probe.create_device(probe.victim, "V", "Probe T8 cell", map_visibility="community")
+    own = open_listener(probe.base_url, "/api/v1/ws", probe.victim.session_token)
+    token = {"Authorization": f"Bearer {pet.token}"}
+    single_cell, batch_cell, late_cell = (marker_cell(probe, rng) for _ in range(3))
+
+    def send(status, path, body, what):
+        probe.check_no_cell(probe.anon.call(status, "POST", path, body=body, headers=token), what)
+
+    def batch(fixes, cell):
+        points = [{key: value for key, value in fix.items() if key != "device_id"} for fix in fixes]
+        return {"device_id": pet.id, "points": points, "cell": cell}
+
+    def no_leak_to_community(phase):
+        """Every community read of the pet, its device endpoints and both
+        WebSocket feeds. Returns the community frames of the pet."""
+        check(probe.find_pet(pet, site) is not None, f"{phase}: A must see {pet.name} (the probe is vacuous otherwise)")
+        probe.community_raw(circle_query(site.point(75, 75), 500))
+        for client, reader in ((probe.anon, "anonymous"), (probe.attacker, "A")):
+            reports = client.call(200, "GET", "/api/v1/community/reports", query=circle_query(site.point(75, 75), 500))
+            probe.check_no_cell(reports, f"{phase}: GET /api/v1/community/reports ({reader})")
+        for suffix in ("", "/latest", "/history", "/alerts", "/config"):
+            path = f"/api/v1/devices/{pet.id}{suffix}"
+            probe.check_no_cell(probe.victim.call(200, "GET", path), f"{phase}: GET {path}")
+        frames = frames_for(probe.drain(), pet)
+        own.send_text("ping")
+        own_frames = own.collect_until(lambda message: message.get("type") == "pong")[:-1]
+        for message in own_frames:
+            probe.check_no_cell(message, f"{phase}: V's own {message.get('type')} frame")
+        return frames, [message.get("type") for message in own_frames]
+
+    try:
+        first = probe.fix(pet, site.point(60, 60))
+        send(201, "/api/v1/telemetry", {**first, "cell": single_cell}, "POST /api/v1/telemetry (201)")
+        send(409, "/api/v1/telemetry", {**first, "cell": single_cell}, "POST /api/v1/telemetry (409)")
+        fixes = [probe.fix(pet, point) for point in (site.point(70, 70), site.point(80, 80))]
+        send(201, "/api/v1/telemetry/batch", batch(fixes, batch_cell), "POST /api/v1/telemetry/batch (201)")
+        send(409, "/api/v1/telemetry/batch", batch(fixes, batch_cell), "POST /api/v1/telemetry/batch (409)")
+        frames, own_kinds = no_leak_to_community("not lost")
+        check(len(frames) == 1, f"{pet.name}: 3 fixes in one cell must send A 1 frame, got {summary(frames)}")
+        check(own_kinds.count("telemetry") == 3, f"V must receive its 3 telemetry frames, got {own_kinds}")
+
+        # The most A ever sees of a pet: its exact position while it is lost.
+        probe.victim.call(200, "POST", f"/api/v1/devices/{pet.id}/lost")
+        last = probe.fix(pet, site.point(85, 90))
+        send(201, "/api/v1/telemetry/batch", batch([last], late_cell), "POST /api/v1/telemetry/batch (201, lost)")
+        frames, _ = no_leak_to_community("lost")
+        check(bool(frames), f"{pet.name}: a lost pet must send A frames (the probe is vacuous otherwise)")
+        check_exact(frames[-1]["pet"], last, True, f"{pet.name} lost")
+        log(f"    ok  T8: 4 stored fixes with 3 marker cells: no key or value in {len(probe.cell_markers)} markers leaked")
+    finally:
+        own.close()
+
+    # Positive control: the cells were stored (newest first, one per upload
+    # that stored something), and only their owner can read them.
+    path = f"/api/v1/devices/{pet.id}/cells"
+    read = probe.victim.call(200, "GET", path)
+    expected = [
+        (last["recorded_at"], late_cell),
+        (fixes[-1]["recorded_at"], batch_cell),
+        (first["recorded_at"], single_cell),
+    ]
+    empty = {"rsrp": None, "rsrq": None, "rssi": None, "sinr": None}
+    stored = [
+        (row["observed_at"], {key: value for key, value in row.items() if key in CELL_KEYS})
+        for row in read["observations"]
+    ]
+    want = [
+        (at, {**cell, "neighbors": [{**empty, **neighbor} for neighbor in cell["neighbors"]]}) for at, cell in expected
+    ]
+    check(read["count"] == 3 and stored == want, f"GET {path}: expected {want}, got {read}")
+    limited = probe.victim.call(200, "GET", path, query=[("to", fixes[-1]["recorded_at"]), ("limit", "1")])
+    check(
+        [row["observed_at"] for row in limited["observations"]] == [fixes[-1]["recorded_at"]],
+        f"GET {path}?to=&limit=1: {limited}",
+    )
+    probe.attacker.call(404, "GET", path)
+    probe.anon.call(401, "GET", path)
+    collar_read = Client(probe.base_url, pet.token)
+    collar_read.call(401, "GET", path)
+    log("    ok  T8 positive control: V reads its 3 observations; A -> 404, anonymous and the collar token -> 401")
+
+
 # Main ------------------------------------------------------------------------------
 
 PROBES = [
@@ -948,6 +1109,7 @@ PROBES = [
     ("T5", "tracking_mode=live is decoupled from Lost", t5_live_decoupling),
     ("T6", "new devices default to lost_only", t6_default_visibility),
     ("T7", "no duplicate frames while resting in one cell", t7_no_duplicate_frames),
+    ("T8", "the serving cell of an upload stays private", t8_cell_stays_private),
 ]
 
 

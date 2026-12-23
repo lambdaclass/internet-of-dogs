@@ -30,10 +30,6 @@ pub struct TimedOut;
 /// synchronously, so a future that is still pending after being polled is
 /// waiting for bytes that will never come, and times out at once while the
 /// virtual clock advances by `timeout_ms`.
-#[allow(
-    async_fn_in_trait,
-    reason = "single-core Embassy executor: futures never cross threads, so no Send bound is needed"
-)]
 pub trait AsyncTimeout {
     /// Polls `future` until it completes or `timeout_ms` elapses. A future
     /// that times out is dropped (cancelled).
@@ -53,10 +49,6 @@ pub trait AsyncTimeout {
 /// On the T-SIM7080G-S3 this is GPIO 41 (PWRKEY, through an inverting
 /// transistor: *asserting* PWRKEY drives GPIO 41 **high**), AXP2101 `DC3`
 /// (modem main supply) and AXP2101 `BLDO2` (active GNSS antenna).
-#[allow(
-    async_fn_in_trait,
-    reason = "single-core Embassy executor: futures never cross threads, so no Send bound is needed"
-)]
 pub trait ModemControl: AsyncTimeout {
     /// Failure of a control line (GPIO or PMU I2C).
     type Error: core::fmt::Debug;

@@ -7,10 +7,13 @@
 
 import { boxContains } from './geo';
 import type {
+  CollarAnswer,
   CommunityBoundingBox,
   CommunityPet,
   CommunityReport,
   CommunityReportKind,
+  CustodyState,
+  DogSize,
 } from './types';
 
 export interface CommunityFilter {
@@ -61,7 +64,7 @@ export function matchesReportsFilter(
   filter: CommunityReportsFilter,
 ): boolean {
   return (
-    report.status === 'open' &&
+    report.status === 'active' &&
     (filter.kind === null || filter.kind === report.kind) &&
     filter.areas.some(area => boxContains(area, report))
   );
@@ -84,4 +87,41 @@ const REPORT_KIND_LABELS: Record<CommunityReportKind, string> = {
 
 export function formatReportKind(kind: CommunityReportKind): string {
   return REPORT_KIND_LABELS[kind];
+}
+
+/** The wording of these three follows the web app's `lost-found.js`. */
+const DOG_SIZE_LABELS: Record<DogSize, string> = {
+  small: 'Small',
+  medium: 'Medium',
+  large: 'Large',
+  unknown: 'Size unknown',
+};
+
+const COLLAR_LABELS: Record<CollarAnswer, string> = {
+  yes: 'Wearing a collar',
+  no: 'No collar',
+  unknown: 'Not sure about a collar',
+};
+
+const CUSTODY_LABELS: Record<CustodyState, string> = {
+  with_finder: 'Safe with the person who found it',
+  roaming: 'Still loose in the area',
+};
+
+/** What the dog looks like: `Medium · Beagle · Brown and white · No collar` */
+export function describeDog(
+  report: Pick<CommunityReport, 'size' | 'breed' | 'colors' | 'has_collar'>,
+): string {
+  return [
+    DOG_SIZE_LABELS[report.size],
+    report.breed,
+    report.colors,
+    COLLAR_LABELS[report.has_collar],
+  ]
+    .filter(part => part !== null)
+    .join(' · ');
+}
+
+export function formatCustody(state: CustodyState): string {
+  return CUSTODY_LABELS[state];
 }

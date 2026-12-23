@@ -81,6 +81,11 @@ pub enum BatteryTier {
     Critical,
 }
 
+impl BatteryTier {
+    /// Every tier, from the fullest battery to the emptiest.
+    pub const ALL: [Self; 3] = [Self::Normal, Self::Low, Self::Critical];
+}
+
 /// Classifies the battery into a power-saving tier.
 ///
 /// While charging, the collar runs on external power and never throttles.
@@ -212,8 +217,6 @@ mod tests {
         }
     }
 
-    const TIERS: [BatteryTier; 3] = [BatteryTier::Normal, BatteryTier::Low, BatteryTier::Critical];
-
     fn hysteresis(level: u8, previous: BatteryTier) -> BatteryTier {
         classify_battery_tier_with_hysteresis(pct(level), false, previous)
     }
@@ -246,7 +249,7 @@ mod tests {
 
     #[test]
     fn hysteresis_charging_always_normal() {
-        for previous in TIERS {
+        for previous in BatteryTier::ALL {
             for value in 0..=100 {
                 assert_eq!(
                     classify_battery_tier_with_hysteresis(pct(value), true, previous),

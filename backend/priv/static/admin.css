@@ -1261,3 +1261,37 @@ body.admin-page.has-drawer {
     animation: none !important;
   }
 }
+
+/* Community reports ------------------------------------------------------------------------------ */
+
+.report-text {
+  display: -webkit-box;
+  overflow: hidden;
+  max-width: 46ch;
+  color: var(--text-2);
+  font-size: 0.8rem;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.report-photos {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.report-photos img {
+  display: block;
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  background: var(--neutral-bg);
+  object-fit: cover;
+}
+
+.report-actions {
+  display: inline-flex;
+  gap: 6px;
+}

@@ -1,5 +1,7 @@
-/** Reports of lost and found dogs that wear no collar, and changing one's own. */
+/** Reports of lost and found dogs (`/api/v1/community/reports`), and changing one's own. */
 
+import { useCallback } from 'react';
+import { useFocusEffect } from '@react-navigation/native';
 import {
   keepPreviousData,
   skipToken,
@@ -8,23 +10,21 @@ import {
   useQueryClient,
   type QueryClient,
 } from '@tanstack/react-query';
+import { useStore } from 'zustand';
 
-import { communityReportsQuery } from '../api/queries';
+import { communityReportQuery, communityReportsQuery } from '../api/queries';
 import { queryKeys } from '../api/queryKeys';
-import {
-  matchesReportsFilter,
-  type CommunityReportsFilter,
-} from '../domain/community';
+import { setCommunityReport, syncReportsCache } from '../api/wsCacheSync';
 import type {
   CommunityBoundingBox,
-  CommunityReport,
   CommunityReportCreatePayload,
-  CommunityReportsResponse,
+  CommunityReportDetail,
+  Uuid,
 } from '../domain/types';
 import { useServices } from '../services';
 import { alertFailure } from '../ui/alertFailure';
 
-/** The open reports in the visible part of the map, like `useCommunityPets`. */
+/** The active reports in the visible part of the map, like `useCommunityPets`. */
 export function useCommunityReports(
   areas: CommunityBoundingBox[] | null,
   lostOnly: boolean,
@@ -41,29 +41,45 @@ export function useCommunityReports(
   });
 }
 
+/** One report, with its contact details and updates. */
+export function useCommunityReport(reportId: Uuid) {
+  const { api } = useServices();
+  return useQuery(communityReportQuery(api, reportId));
+}
+
 /**
- * Put `report` in the lists it belongs to and take it out of the others, at
- * once. The live socket says nothing about reports, so the lists on screen are
- * then asked for again.
+ * Keeps the loaded reports current while the screen is focused. The account's
+ * own socket says nothing about them: they have a public feed.
  */
-function applyReport(queryClient: QueryClient, report: CommunityReport): void {
-  const scope = { queryKey: queryKeys.communityReportsScope };
-  const lists = queryClient.getQueriesData<CommunityReportsResponse>(scope);
-  for (const [queryKey, data] of lists) {
-    if (data === undefined) {
-      continue;
-    }
-    // See `queryKeys.communityReports`.
-    const filter = queryKey[2] as CommunityReportsFilter;
-    const others = data.reports.filter(({ id }) => id !== report.id);
-    queryClient.setQueryData<CommunityReportsResponse>(queryKey, {
-      ...data,
-      reports: matchesReportsFilter(report, filter)
-        ? [report, ...others]
-        : others,
-    });
-  }
-  queryClient.invalidateQueries(scope);
+export function useReportsFeed(): void {
+  const { authStore, reportsSocket } = useServices();
+  const queryClient = useQueryClient();
+  const token = useStore(authStore, state => state.token);
+  useFocusEffect(
+    useCallback(() => {
+      if (token === null) {
+        return undefined;
+      }
+      const unsubscribe = syncReportsCache(reportsSocket, queryClient);
+      reportsSocket.connect(token);
+      return () => {
+        unsubscribe();
+        reportsSocket.disconnect();
+      };
+    }, [token, reportsSocket, queryClient]),
+  );
+}
+
+/** Show at once what the server answered; the feed would say it too, if connected. */
+function applyReport(
+  queryClient: QueryClient,
+  report: CommunityReportDetail,
+): void {
+  setCommunityReport(queryClient, report);
+  queryClient.setQueryData<CommunityReportDetail>(
+    queryKeys.communityReport(report.id),
+    report,
+  );
 }
 
 export function useCreateCommunityReport() {
@@ -72,17 +88,17 @@ export function useCreateCommunityReport() {
   return useMutation({
     mutationFn: (payload: CommunityReportCreatePayload) =>
       api.createCommunityReport(payload),
-    onSuccess: report => applyReport(queryClient, report),
+    onSuccess: ({ report }) => applyReport(queryClient, report),
   });
 }
 
-/** Take one's own report off the map: the dog is home, or with its owner. */
-export function useResolveCommunityReport({ id }: CommunityReport) {
+/** Take one's own report off the map: the dog is back home. */
+export function useResolveCommunityReport(reportId: Uuid) {
   const { api } = useServices();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => api.resolveCommunityReport(id),
-    onSuccess: report => applyReport(queryClient, report),
-    onError: error => alertFailure('Could not resolve the report', error),
+    mutationFn: () => api.resolveCommunityReport(reportId),
+    onSuccess: ({ report }) => applyReport(queryClient, report),
+    onError: error => alertFailure('Could not mark the dog as reunited', error),
   });
 }

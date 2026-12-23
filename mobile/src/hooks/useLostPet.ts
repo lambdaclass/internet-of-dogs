@@ -32,8 +32,8 @@ export interface LostPet {
 }
 
 /**
- * Reporting a pet lost, which shows its exact location on the community map
- * (unless its sharing is private), and marking it as found: the same on every
+ * Reporting a pet lost, which shows its exact location to anyone, on the public
+ * Lost & Found map (unless its sharing is private), and marking it as found: the same on every
  * screen that shows the pet. A failure is said in a dialog, unless the caller
  * has room to show `error` itself (`inlineErrors`).
  */
@@ -82,8 +82,8 @@ export function useLostPet(
   const confirmReportLost = (ttlHours: number = LOST_TTL_DEFAULT_HOURS) => {
     const audience =
       device.map_visibility === 'private'
-        ? `${name}'s sharing is Private, so it will not appear on the community map, not even while reported lost.`
-        : `For the next ${ttlHours} hours, other users will see ${name}'s exact location on the community map, so they can help find it.`;
+        ? `${name}'s sharing is Private, so it will not appear on any public map, not even while reported lost.`
+        : `For the next ${ttlHours} hours, anyone will see ${name}'s exact location on the public Lost & Found map, even without an account, so they can help find it.`;
     Alert.alert(
       `Report ${name} as lost?`,
       `${audience} Its collar switches to Live tracking. You can mark ${name} as found at any time.`,

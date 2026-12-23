@@ -85,7 +85,7 @@ it('asks first, then reports the pet lost for 24 hours', async () => {
   await act(() => tile().confirmReportLost());
   expect(alerts.alert).toHaveBeenCalledWith(
     'Report Luna as lost?',
-    "For the next 24 hours, other users will see Luna's exact location on the community map, so they can help find it. Its collar switches to Live tracking. You can mark Luna as found at any time.",
+    "For the next 24 hours, anyone will see Luna's exact location on the public Lost & Found map, even without an account, so they can help find it. Its collar switches to Live tracking. You can mark Luna as found at any time.",
     expect.anything(),
   );
   expect(alerts.button('Cancel')).toEqual({ text: 'Cancel', style: 'cancel' });
@@ -111,7 +111,7 @@ it('warns that a private pet stays hidden', async () => {
   const { tile, alerts } = await start({ ...luna, map_visibility: 'private' });
   await act(() => tile().confirmReportLost());
   expect(alerts.alert.mock.lastCall?.[1]).toMatch(
-    /^Luna's sharing is Private, so it will not appear on the community map/,
+    /^Luna's sharing is Private, so it will not appear on any public map/,
   );
 });
 

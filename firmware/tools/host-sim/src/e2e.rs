@@ -51,11 +51,11 @@ use sim7080g::{
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash, Tear};
 use storage::{ConfigStore, StorageError, TelemetryQueue};
 use tracker_core::cycle::{FlushStatus, GnssOutcome, QueueWrite};
-use tracker_core::ports::{BatteryReader, TelemetryUplink, UplinkResponse, WakeClock};
+use tracker_core::ports::{TelemetryUplink, UplinkResponse, WakeClock};
+use tracker_core::sim::FixedBattery;
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, BatteryTier, DeviceConfig, MicroDegrees, RtcState,
-    TelemetryFix, TrackingMode, UnixTime, UploadOutcome, WakePorts, WakeSummary, parse_uuid,
-    run_wake_cycle,
+    BatteryPercent, BatteryTier, DeviceConfig, MicroDegrees, RtcState, TelemetryFix, TrackingMode,
+    UnixTime, UploadOutcome, WakePorts, WakeSummary, parse_uuid, run_wake_cycle,
 };
 
 use crate::backend_api::{AlertRecord, ApiError, BackendApi, DeviceToken, HistoryPoint};
@@ -881,7 +881,7 @@ impl Device {
             &slot,
             SessionSettings::new(config.device_id, endpoint, CellularConfig::new(APN)),
         );
-        let mut gnss = session.position_source();
+        let mut gnss = &session;
         let mut uplink = BridgedUplink {
             session: &session,
             sim: &sim,
@@ -892,14 +892,9 @@ impl Device {
             exchanges: Vec::new(),
             fatal: None,
         };
-        let mut battery = PlanBattery(BatterySnapshot {
-            level: BatteryPercent::saturating(step.battery_pct),
-            charging: step.charging,
-        });
-        let mut clock = SimClock {
-            sim: &sim,
-            last: Cell::new(0),
-        };
+        let mut battery =
+            FixedBattery::new(BatteryPercent::saturating(step.battery_pct), step.charging);
+        let mut clock = ModemClock::new(&sim);
         let summary = block_on(run_wake_cycle(
             &mut rtc,
             &config,
@@ -985,27 +980,16 @@ pub(crate) fn cgnsinf(north_m: i32, utc: u32) -> String {
     )
 }
 
-/// A battery reader that reports a fixed snapshot.
-pub(crate) struct PlanBattery(pub(crate) BatterySnapshot);
-
-impl BatteryReader for PlanBattery {
-    type Error = std::convert::Infallible;
-
-    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, Self::Error> {
-        Ok(Some(self.0))
-    }
-}
-
 /// Wake clock on the simulated modem's virtual time (every AT command,
 /// registration poll and GNSS poll advances it).
-pub(crate) struct SimClock<'a> {
-    sim: &'a SimModem,
+pub(crate) struct ModemClock<'a> {
+    sim: &'a SimModem<'a>,
     last: Cell<u32>,
 }
 
-impl<'a> SimClock<'a> {
+impl<'a> ModemClock<'a> {
     /// A clock reading `sim`'s virtual time from 0.
-    pub(crate) const fn new(sim: &'a SimModem) -> Self {
+    pub(crate) const fn new(sim: &'a SimModem<'a>) -> Self {
         Self {
             sim,
             last: Cell::new(0),
@@ -1013,7 +997,7 @@ impl<'a> SimClock<'a> {
     }
 }
 
-impl WakeClock for SimClock<'_> {
+impl WakeClock for ModemClock<'_> {
     fn elapsed_s(&mut self) -> u32 {
         let now = u32::try_from(self.sim.snapshot().now_ms / 1000).unwrap_or(u32::MAX);
         let now = now.max(self.last.get());
@@ -1035,7 +1019,7 @@ enum BridgeError {
 /// the real backend (see the module docs).
 struct BridgedUplink<'s, 'a> {
     session: &'s ModemSession<'a, SimUart<'a>, SimControl<'a>>,
-    sim: &'a SimModem,
+    sim: &'a SimModem<'a>,
     api: &'a BackendApi,
     token: &'a DeviceToken,
     device_id: [u8; 16],
@@ -1045,11 +1029,11 @@ struct BridgedUplink<'s, 'a> {
 }
 
 /// The signal strength the simulated modem reports (`+CSQ` code
-/// `SimConfig::DEFAULT.csq`), which `ModemUplink` stamps on every fix
+/// `SimConfig::DEFAULT.csq`), which `ModemSession` stamps on every fix
 /// without one once it has attached.
 pub const SIM_SESSION_RSSI_DBM: Option<i16> = csq_to_dbm(SimConfig::DEFAULT.csq);
 
-/// `batch` as `ModemUplink` sends it over the simulated modem: the session's
+/// `batch` as `ModemSession` sends it over the simulated modem: the session's
 /// signal strength on every fix without one ([`with_session_rssi`]).
 pub fn stamp_like_the_uplink(batch: &[TelemetryFix]) -> Vec<TelemetryFix> {
     batch
@@ -1108,7 +1092,7 @@ impl TelemetryUplink for BridgedUplink<'_, '_> {
             }
         };
 
-        let result = self.session.uplink().upload(batch).await;
+        let result = self.session.upload(batch).await;
 
         if backend_status.is_some() {
             let mut sent = [0_u8; MAX_HTTP_BODY_BYTES];

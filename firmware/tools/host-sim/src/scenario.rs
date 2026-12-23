@@ -22,13 +22,12 @@ use embassy_futures::block_on;
 use storage::sim_flash::{FlashStats, SECTOR_SIZE, SimNorFlash, Tear};
 use storage::{ConfigStore, StorageError, TelemetryQueue};
 use tracker_core::cycle::{FlushStatus, GnssOutcome, QueueWrite, SkipReason};
-use tracker_core::ports::{
-    BatteryReader, PositionSource, QueuePushOutcome, TelemetryUplink, UplinkResponse, WakeClock,
-};
+use tracker_core::ports::{QueuePushOutcome, UplinkResponse};
 use tracker_core::rtc_state::{BOOT_LOOP_PANIC_THRESHOLD, BOOT_LOOP_WINDOW_S};
+use tracker_core::sim::{FixedBattery, ScriptedGnss, ScriptedUplink, SimClock};
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, Coordinates, DeviceConfig, MicroDegrees, RtcState,
-    RtcStateError, TelemetryFix, UnixTime, UploadOutcome, WakePorts, WakeSummary, run_wake_cycle,
+    BatteryPercent, Coordinates, DeviceConfig, RtcState, RtcStateError, TelemetryFix, UnixTime,
+    UploadOutcome, WakePorts, WakeSummary, run_wake_cycle,
 };
 
 /// Size of the simulated telemetry partition: four 4 KiB sectors.
@@ -104,11 +103,7 @@ impl FixPlan {
     fn fix(self, utc: u32) -> Option<TelemetryFix> {
         let latitude =
             BASE_LAT_MICRODEG.saturating_add(self.north_m.saturating_mul(MICRODEG_PER_METRE));
-        let coordinates = Coordinates::new(
-            MicroDegrees::new(latitude),
-            MicroDegrees::new(BASE_LON_MICRODEG),
-        )
-        .ok()?;
+        let coordinates = Coordinates::from_microdegrees(latitude, BASE_LON_MICRODEG).ok()?;
         let recorded_at = if self.bogus_date {
             utc.saturating_sub(GPS_WEEK_ROLLOVER_S)
         } else {
@@ -319,26 +314,21 @@ struct Clock {
     /// Seconds since [`START_UTC`] at the start of the current wake.
     real_s: Cell<u32>,
     /// Seconds into the current wake.
-    elapsed_s: Cell<u32>,
+    wake: SimClock,
 }
 
 impl Clock {
-    fn spend(&self, seconds: u32) {
-        self.elapsed_s
-            .set(self.elapsed_s.get().saturating_add(seconds));
-    }
-
     fn utc(&self) -> u32 {
         START_UTC
             .saturating_add(self.real_s.get())
-            .saturating_add(self.elapsed_s.get())
+            .saturating_add(self.wake.now_s())
     }
 
     /// Ends the current wake; the next one starts `then_s` later.
     fn finish_wake(&self, then_s: u32) {
-        let end = self.real_s.get().saturating_add(self.elapsed_s.get());
+        let end = self.real_s.get().saturating_add(self.wake.now_s());
         self.real_s.set(end.saturating_add(then_s));
-        self.elapsed_s.set(0);
+        self.wake.restart();
     }
 }
 
@@ -375,72 +365,6 @@ impl Backend {
 /// Error of the scripted GNSS: no fix within the timeout.
 #[derive(Debug)]
 struct NoFix;
-
-struct SimGnss<'a> {
-    clock: &'a Clock,
-    plan: Option<FixPlan>,
-    calls: u32,
-}
-
-impl PositionSource for SimGnss<'_> {
-    type Error = NoFix;
-
-    async fn acquire_fix(&mut self, timeout_s: u32) -> Result<TelemetryFix, NoFix> {
-        self.calls += 1;
-        match self.plan.take() {
-            Some(plan) => {
-                // Time to fix: a third of the granted window (warm or cold).
-                self.clock.spend(timeout_s / 3);
-                plan.fix(self.clock.utc()).ok_or(NoFix)
-            }
-            None => {
-                self.clock.spend(timeout_s);
-                Err(NoFix)
-            }
-        }
-    }
-}
-
-struct SimBattery {
-    reading: BatterySnapshot,
-    reads: u32,
-}
-
-impl BatteryReader for SimBattery {
-    type Error = Infallible;
-
-    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, Infallible> {
-        self.reads += 1;
-        Ok(Some(self.reading))
-    }
-}
-
-struct SimUplink<'a> {
-    clock: &'a Clock,
-    backend: &'a mut Backend,
-    mode: BackendMode,
-    statuses: Vec<u16>,
-}
-
-impl TelemetryUplink for SimUplink<'_> {
-    type Error = Infallible;
-    const MAX_BATCH_FIXES: usize = BATCH_FIXES;
-
-    async fn upload(&mut self, batch: &[TelemetryFix]) -> Result<UplinkResponse, Infallible> {
-        self.clock.spend(REQUEST_S);
-        let status = self.backend.handle(self.mode, batch, self.clock.utc());
-        self.statuses.push(status);
-        Ok(UplinkResponse::new(UploadOutcome::from_http_status(status)))
-    }
-}
-
-struct SimWakeClock<'a>(&'a Clock);
-
-impl WakeClock for SimWakeClock<'_> {
-    fn elapsed_s(&mut self) -> u32 {
-        self.0.elapsed_s.get()
-    }
-}
 
 /// Everything that survives between wakes.
 struct Device {
@@ -495,24 +419,28 @@ impl Device {
         }
         let ops_before = flash_ops(flash.stats());
         let mut queue = TelemetryQueue::new(flash, QUEUE_REGION)?;
-        let mut gnss = SimGnss {
-            clock: &self.clock,
-            plan: plan.fix,
-            calls: 0,
-        };
-        let mut battery = SimBattery {
-            reading: BatterySnapshot {
-                level: BatteryPercent::saturating(plan.battery_pct),
-                charging: plan.charging,
-            },
-            reads: 0,
-        };
-        let mut uplink = SimUplink {
-            clock: &self.clock,
-            backend,
-            mode: plan.backend,
-            statuses: Vec::new(),
-        };
+        let clock = &self.clock;
+        let (mut fix_plan, mut gnss_calls) = (plan.fix, 0);
+        let mut gnss = ScriptedGnss::new(|timeout_s| {
+            gnss_calls += 1;
+            let Some(plan) = fix_plan.take() else {
+                clock.wake.spend(timeout_s);
+                return Err(NoFix);
+            };
+            // Time to fix: a third of the granted window (warm or cold).
+            clock.wake.spend(timeout_s / 3);
+            plan.fix(clock.utc()).ok_or(NoFix)
+        });
+        let mut battery =
+            FixedBattery::new(BatteryPercent::saturating(plan.battery_pct), plan.charging);
+        let mut statuses = Vec::new();
+        let mut uplink = ScriptedUplink::<_, BATCH_FIXES>::with_batch_limit(|batch| {
+            clock.wake.spend(REQUEST_S);
+            let status = backend.handle(plan.backend, batch, clock.utc());
+            statuses.push(status);
+            let outcome = UploadOutcome::from_http_status(status);
+            Ok::<_, Infallible>(UplinkResponse::new(outcome))
+        });
         let summary = block_on(run_wake_cycle(
             &mut rtc,
             &config,
@@ -521,7 +449,7 @@ impl Device {
                 uplink: &mut uplink,
                 queue: &mut queue,
                 battery: &mut battery,
-                clock: &mut SimWakeClock(&self.clock),
+                clock: &mut &clock.wake,
             },
         ));
         let mut flash = queue.into_flash();
@@ -551,8 +479,8 @@ impl Device {
             plan: *plan,
             summary,
             rtc_reset,
-            statuses: uplink.statuses,
-            gnss_calls: gnss.calls,
+            statuses,
+            gnss_calls,
             battery_reads: battery.reads,
             flash_ops,
             committed,

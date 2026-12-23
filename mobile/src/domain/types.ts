@@ -510,60 +510,168 @@ export interface CommunityPetsQuery {
   area?: CommunityBoundingBox | CommunityCircle;
 }
 
-/** `Domain.CommunityReport.kind/0`: its reporter misses the dog, or came across it. */
+/**
+ * `Domain.CommunityReport.kind/0`: its reporter misses the dog, or came across
+ * it.
+ */
 export type CommunityReportKind = 'lost' | 'found';
 
-/** `Domain.CommunityReport.status/0`. */
-export type CommunityReportStatus = 'open' | 'resolved';
+/** `Domain.CommunityReport.status/0`. Lists only have the first two. */
+export type CommunityReportStatus =
+  | 'active'
+  | 'reunited'
+  | 'expired'
+  | 'removed';
 
-/** `Domain.CommunityReport.to_json/2`: a dog without a collar that somebody lost or found. */
-export interface CommunityReport {
+/** `Domain.CommunityReport` `@sizes`. */
+export type DogSize = 'small' | 'medium' | 'large' | 'unknown';
+
+/** `Domain.CommunityReport` `@collar_answers`: whether the dog wears a collar. */
+export type CollarAnswer = 'yes' | 'no' | 'unknown';
+
+/** `Domain.CommunityReport` `@custody_states`: where a found dog is now. */
+export type CustodyState = 'with_finder' | 'roaming';
+
+/** `Domain.CommunityReport.photo_to_json/2`. */
+export interface CommunityReportPhoto {
   id: Uuid;
-  kind: CommunityReportKind;
-  pet_name: string | null;
-  description: string;
-  contact_note: string | null;
-  latitude: number;
-  longitude: number;
-  status: CommunityReportStatus;
-  /** The reporter's community handle, if they have one; nothing else says who they are. */
-  reporter_handle: string | null;
-  /** Reported by the caller, who alone can resolve it. */
-  is_mine: boolean;
-  expires_at: Rfc3339;
-  created_at: Rfc3339;
-  resolved_at: Rfc3339 | null;
-}
-
-/** `GET /api/v1/community/reports`: open ones only, the caller's own included. */
-export interface CommunityReportsResponse {
-  reports: CommunityReport[];
-  /** More reports match than `limit` lets through. */
-  truncated: boolean;
-}
-
-/** Query of `GET /api/v1/community/reports`. */
-export interface CommunityReportsQuery {
-  /** Both kinds without it. */
-  kind?: CommunityReportKind;
-  /** 1 to 200 (default 200). */
-  limit?: number;
-  area?: CommunityBoundingBox;
+  content_type: 'image/jpeg' | 'image/png' | 'image/webp';
+  /** Public, and relative to the API's origin. */
+  url: string;
 }
 
 /**
- * `POST /api/v1/community/reports` (`201`). The bounds are in `limits.ts`;
- * blank optional texts are stored as `null`.
+ * `Domain.CommunityReport.summary_to_json/1`: a dog somebody lost or found, as
+ * the list and the live events show it. Only `CommunityReportDetail` says how
+ * to reach who reported it.
+ */
+export interface CommunityReport {
+  id: Uuid;
+  kind: CommunityReportKind;
+  status: CommunityReportStatus;
+  pet_name: string | null;
+  size: DogSize;
+  colors: string;
+  breed: string | null;
+  has_collar: CollarAnswer;
+  /** `null` when unsaid, and for every lost dog. */
+  custody_state: CustodyState | null;
+  description: string;
+  latitude: number;
+  longitude: number;
+  location_note: string | null;
+  /** When the dog was last seen, or found. */
+  observed_at: Rfc3339;
+  created_at: Rfc3339;
+  updated_at: Rfc3339;
+  expires_at: Rfc3339;
+  /** The pet of a linked collar, while that pet is itself public. */
+  linked_pet_id: Uuid | null;
+  photos: CommunityReportPhoto[];
+  update_count: number;
+}
+
+/** `Domain.CommunityReport.update_kind/0`. */
+export type CommunityReportUpdateKind = 'comment' | 'sighting' | 'match_link';
+
+/** `Domain.CommunityReport.update_to_json/1`: what somebody added to a report. */
+export interface CommunityReportUpdate {
+  id: Uuid;
+  kind: CommunityReportUpdateKind;
+  author_name: string;
+  body: string;
+  /** The place and time of a `sighting`; `null` for the other kinds. */
+  latitude: number | null;
+  longitude: number | null;
+  observed_at: Rfc3339 | null;
+  created_at: Rfc3339;
+  /** The other report of a `match_link`. */
+  linked_report: Pick<
+    CommunityReport,
+    'id' | 'kind' | 'status' | 'pet_name'
+  > | null;
+}
+
+/** `Domain.CommunityReport.detail_to_json/3`. */
+export interface CommunityReportDetail extends CommunityReport {
+  /** `null` too once the report has ended, except for who manages it. */
+  contact_name: string | null;
+  contact_info: string | null;
+  /** Posted by the caller, who alone can mark the dog as reunited. */
+  can_manage: boolean;
+  /** Oldest first. */
+  updates: CommunityReportUpdate[];
+}
+
+/**
+ * `Domain.CommunityReport.lost_pet_to_json/1`: a pet reported lost with its
+ * collar, as anyone can see it.
+ */
+export type PublicLostPet = Pick<
+  CommunityPet,
+  | 'pet_id'
+  | 'name'
+  | 'latitude'
+  | 'longitude'
+  | 'is_approximate'
+  | 'approximate_radius_m'
+  | 'recorded_at'
+>;
+
+/** `GET /api/v1/community/reports`, newest first. */
+export interface CommunityReportsResponse {
+  reports: CommunityReport[];
+  /** Empty when only found or reunited dogs were asked for. */
+  lost_pets: PublicLostPet[];
+}
+
+/** `GET /api/v1/community/reports/:id` and `POST .../resolve`. */
+export interface CommunityReportResponse {
+  report: CommunityReportDetail;
+}
+
+/** `POST /api/v1/community/reports` (`201`). */
+export interface CommunityReportCreatedResponse
+  extends CommunityReportResponse {
+  /** `crt_...`, only without a session: the app always has one. */
+  management_token?: string;
+}
+
+/** Query of `GET /api/v1/community/reports`: at most one spatial filter. */
+export interface CommunityReportsQuery {
+  /** Both kinds without it. */
+  kind?: CommunityReportKind;
+  /** `active` without it. */
+  status?: 'active' | 'reunited';
+  /** 1 to 500 (default 200). */
+  limit?: number;
+  area?: CommunityBoundingBox | CommunityCircle;
+}
+
+/**
+ * `POST /api/v1/community/reports` with a session. The bounds are in
+ * `limits.ts`; optional fields may be `null`. Not offered by the app yet:
+ * `photos` and `linked_device_id`.
  */
 export interface CommunityReportCreatePayload {
   kind: CommunityReportKind;
+  /** Required for a lost dog. */
   pet_name?: string | null;
+  size: DogSize;
+  colors: string;
+  breed?: string | null;
+  /** `unknown` without it. */
+  has_collar?: CollarAnswer | null;
+  /** Only for a found dog. */
+  custody_state?: CustodyState | null;
   description: string;
-  contact_note?: string | null;
   latitude: number;
   longitude: number;
-  /** 1 to 336 (default 168). */
-  ttl_hours?: number;
+  location_note?: string | null;
+  /** Within the last year, and not in the future. */
+  observed_at: Rfc3339;
+  contact_name?: string | null;
+  contact_info?: string | null;
 }
 
 // Native push ----------------------------------------------------------------
@@ -703,10 +811,38 @@ export interface CommunityPetRemovedEvent {
   pet_id: Uuid;
 }
 
+/** A Lost & Found report was posted (`/api/v1/community/ws` only). */
+export interface CommunityReportCreatedEvent {
+  type: 'community_report_created';
+  report: CommunityReport;
+}
+
+/** A Lost & Found report was edited (`/api/v1/community/ws` only). */
+export interface CommunityReportUpdatedEvent {
+  type: 'community_report_updated';
+  report: CommunityReport;
+}
+
+/** A Lost & Found report left the map (`/api/v1/community/ws` only). */
+export interface CommunityReportResolvedEvent {
+  type: 'community_report_resolved';
+  report_id: Uuid;
+  /** `removed`: by a platform admin. */
+  status: 'reunited' | 'removed';
+}
+
+/** Somebody added to a Lost & Found report (`/api/v1/community/ws` only). */
+export interface CommunityReportUpdateAddedEvent {
+  type: 'community_report_update_added';
+  report_id: Uuid;
+  update: CommunityReportUpdate;
+}
+
 /**
- * Every JSON frame the server sends on `GET /api/v1/ws` (all of the owner's
- * devices plus community events about other owners' pets) and on
- * `GET /api/v1/devices/:id/ws` (only that device; no community events).
+ * Every JSON frame the server sends: on `GET /api/v1/ws`, about all of the
+ * owner's devices and other owners' pets; on `GET /api/v1/devices/:id/ws`,
+ * about that device only; and on `GET /api/v1/community/ws`, which is public,
+ * about Lost & Found reports only.
  */
 export type LiveEvent =
   | ConnectedEvent
@@ -721,6 +857,10 @@ export type LiveEvent =
   | TelemetryEvent
   | AlertAcknowledgedEvent
   | CommunityPetUpdatedEvent
-  | CommunityPetRemovedEvent;
+  | CommunityPetRemovedEvent
+  | CommunityReportCreatedEvent
+  | CommunityReportUpdatedEvent
+  | CommunityReportResolvedEvent
+  | CommunityReportUpdateAddedEvent;
 
 export type LiveEventType = LiveEvent['type'];

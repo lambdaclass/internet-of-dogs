@@ -105,15 +105,21 @@ Pressing an alert shows its pet on the live map.
   antimeridian is asked for in two requests, and their pets are merged.
 - Live events add, move and remove pets in the areas already loaded, without
   another request.
-- **Reports** (`/api/v1/community/reports`) are dogs without a collar that
-  somebody lost (orange) or found (blue), in square pins. They are asked for
-  like the pets, with the same areas. No live event says that they changed: they
-  are asked for again with a new area, after a reconnection and after one's
-  own changes. Pressing one shows its details and, on one's own, **Mark as
-  resolved**.
+- **Reports** (`/api/v1/community/reports`) are dogs that somebody lost
+  (orange) or found (blue), in square pins where they said it was. They are
+  asked for like the pets, with the same areas. The account's own WebSocket says
+  nothing about them: a second one to their public feed
+  (`/api/v1/community/ws`) keeps them current while the map is on screen.
+- Pressing one shows its details. The list has no contact details, so the card
+  asks for the report on its own (`GET .../reports/:id`), which also has its
+  comments and sightings and says whether it is one's own: then it can be
+  **marked as reunited**.
 - **Report dog** opens a form with a map to pick the place, at first the center
-  of the community map. Everyone who uses the community map can see the report
-  for 7 days, or until it is resolved.
+  of the community map. Reports are public: anyone can see them, even without
+  an account, for 30 days or until the dog is marked as reunited.
+- Only in the [web app](../backend/README.md#community-lost--found) so far:
+  adding photos, commenting, reporting a sighting, linking two reports, and
+  editing or flagging one.
 - The dashed outline of an approximate position is drawn on iOS only: Google
   Maps on Android shows the same circle with a solid one.
 

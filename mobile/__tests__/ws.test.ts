@@ -4,6 +4,7 @@ import {
   isUnauthorizedHandshake,
   LiveSocketClient,
   parseWsEvent,
+  reportsFeedUrl,
   type ConnectionStatus,
   type LiveSocketOptions,
   type WsEvent,
@@ -50,6 +51,14 @@ describe('parseWsEvent', () => {
       { type: 'device_deleted', device_id: DEVICE },
       { type: 'safe_zone_deleted', device_id: DEVICE, safe_zone_id: 'z' },
       { type: 'community_pet_removed', pet_id: 'p' },
+      { type: 'community_report_created', report: { id: 'r' } },
+      { type: 'community_report_updated', report: { id: 'r' } },
+      {
+        type: 'community_report_resolved',
+        report_id: 'r',
+        status: 'reunited',
+      },
+      { type: 'community_report_update_added', report_id: 'r', update: {} },
     ];
     for (const frame of frames) {
       expect(parseWsEvent(JSON.stringify(frame))).toEqual(frame);
@@ -99,6 +108,9 @@ describe('helpers', () => {
       'wss://api.example.com/api/v1/ws',
     );
     expect(accountFeedUrl('ws://10.0.2.2:8080')).toBe(URL);
+    expect(reportsFeedUrl('wss://api.example.com/')).toBe(
+      'wss://api.example.com/api/v1/community/ws',
+    );
   });
 
   it('recognises a 401 handshake from OkHttp and SocketRocket', () => {

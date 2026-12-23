@@ -1,4 +1,6 @@
 import {
+  describeDog,
+  formatCustody,
   formatReportKind,
   matchesReportsFilter,
   mergeCommunityReports,
@@ -31,12 +33,17 @@ describe('matchesReportsFilter', () => {
     expect(matchesReportsFilter(lost, { kind: null, areas: [] })).toBe(false);
   });
 
-  it('takes only open ones', () => {
-    const resolved = communityReport('done', { status: 'resolved' });
-    expect(matchesReportsFilter(resolved, { kind: null, areas: [HERE] })).toBe(
-      false,
-    );
-  });
+  it.each(['reunited', 'expired', 'removed'] as const)(
+    'takes only active ones, not %s',
+    status => {
+      expect(
+        matchesReportsFilter(communityReport('done', { status }), {
+          kind: null,
+          areas: [HERE],
+        }),
+      ).toBe(false);
+    },
+  );
 });
 
 it('merges replies, with each report once and in order', () => {
@@ -51,4 +58,23 @@ it('merges replies, with each report once and in order', () => {
 it('names the kinds', () => {
   expect(formatReportKind('lost')).toBe('Lost dog');
   expect(formatReportKind('found')).toBe('Found dog');
+});
+
+it('describes a dog, without what nobody said', () => {
+  expect(describeDog(lost)).toBe('Medium · Brown · Not sure about a collar');
+  expect(
+    describeDog({
+      size: 'small',
+      breed: 'Beagle',
+      colors: 'Brown and white',
+      has_collar: 'yes',
+    }),
+  ).toBe('Small · Beagle · Brown and white · Wearing a collar');
+});
+
+it('says where a found dog is', () => {
+  expect(formatCustody('with_finder')).toBe(
+    'Safe with the person who found it',
+  );
+  expect(formatCustody('roaming')).toBe('Still loose in the area');
 });

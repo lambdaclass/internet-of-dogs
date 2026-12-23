@@ -595,16 +595,7 @@ fn bringup_readback_after_board_init_is_read_only_and_decodes_the_baseline() {
     }
     assert_eq!(
         readback,
-        BringupReadback {
-            adc_channel_ctrl: 0x01,
-            ts_pin_ctrl: 0xB0,
-            dcdc_enable: 0x01,
-            dc3_voltage: 0x80 | 102,
-            ldo_enable0: 0x10,
-            aldo3_voltage: 0xBC,
-            bldo1_voltage: 0x0D,
-            bldo2_voltage: 0xE0 | 28,
-        }
+        BringupReadback::from_values([0x01, 0xB0, 0x01, 0x80 | 102, 0x10, 0xBC, 0x0D, 0xE0 | 28])
     );
 
     // Decoded: the documented bring-up state.
@@ -690,25 +681,14 @@ fn bringup_readback_follows_rail_switching() {
 }
 
 #[test]
-fn read_register_reads_without_writing() {
+fn read_bringup_registers_reads_without_writing() {
     let mut pmu = pmu();
-    for register in BringupReadback::REGISTERS {
-        let expected = SimPmu::new().register(register.addr());
-        assert_eq!(block_on(pmu.read_register(register)), Ok(expected));
-    }
-    assert_eq!(
-        block_on(pmu.read_register(Register::ChipId)),
-        Ok(crate::CHIP_ID)
-    );
+    assert!(block_on(pmu.read_bringup_registers()).is_ok());
     let mut bus = pmu.release();
     assert_eq!(bus.write_count(), 0);
 
     bus.set_bus_failure(true);
     let mut pmu = Axp2101::new(bus);
-    assert_eq!(
-        block_on(pmu.read_register(Register::DcdcEnable)),
-        Err(Error::Bus(ErrorKind::Other))
-    );
     assert_eq!(
         block_on(pmu.read_bringup_registers()),
         Err(Error::Bus(ErrorKind::Other))

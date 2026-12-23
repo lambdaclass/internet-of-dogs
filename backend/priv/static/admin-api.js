@@ -121,6 +121,11 @@ export const adminApi = {
   deviceDetail: (id) => request("GET", device(id)),
   /** `{deliveries, total, limit, offset}`. Filters: `status`, `channel`, `limit`, `offset`. */
   deliveries: (query = {}) => request("GET", `${ADMIN}/deliveries`, { query }),
+  /**
+   * Lost and found reports, the most flagged first: `{reports, total, limit,
+   * offset}`. Filters: `status`, `flagged_only`, `limit`, `offset`.
+   */
+  communityReports: (query = {}) => request("GET", `${ADMIN}/community-reports`, { query }),
   /** `{audit_logs, total, limit, offset}`, newest first. Filters: `action`, `limit`, `offset`. */
   auditLogs: (query = {}) => request("GET", `${ADMIN}/audit-logs`, { query }),
 
@@ -133,4 +138,6 @@ export const adminApi = {
   clearDeviceLost: (id) => request("DELETE", `${device(id)}/lost`),
   /** `{delivery}`. 409 unless the delivery is `dead_letter`. */
   retryDelivery: (id) => request("POST", `${delivery(id)}/retry`),
+  /** `{report, changed}`; `changed` is false when it was already removed. */
+  removeCommunityReport: (id) => request("POST", `${ADMIN}/community-reports/${encodeURIComponent(id)}/remove`),
 };

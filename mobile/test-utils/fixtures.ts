@@ -4,6 +4,7 @@ import type {
   Alert,
   CommunityPet,
   CommunityReport,
+  CommunityReportDetail,
   Device,
   DeviceConfig,
   TelemetryPoint,
@@ -120,25 +121,50 @@ export function communityPet(
   };
 }
 
-/** Another person's open report of a lost dog, unless overridden. */
+/** An active report of a lost dog, as lists and events show it, unless overridden. */
 export function communityReport(
   id: string,
   overrides: Partial<CommunityReport> = {},
 ): CommunityReport {
+  const createdAt = overrides.created_at ?? new Date().toISOString();
   return {
     id,
     kind: 'lost',
-    pet_name: null,
-    description: 'Brown, medium sized, red scarf',
-    contact_note: null,
+    status: 'active',
+    pet_name: overrides.kind === 'found' ? null : 'Bobby',
+    size: 'medium',
+    colors: 'Brown',
+    breed: null,
+    has_collar: 'unknown',
+    custody_state: null,
+    description: 'Shy, with a red scarf',
     latitude: -34.6,
     longitude: -58.38,
-    status: 'open',
-    reporter_handle: null,
-    is_mine: false,
-    expires_at: new Date(Date.now() + 168 * 3600_000).toISOString(),
-    created_at: new Date().toISOString(),
-    resolved_at: null,
+    location_note: null,
+    observed_at: createdAt,
+    created_at: createdAt,
+    updated_at: createdAt,
+    expires_at: new Date(
+      Date.parse(createdAt) + 30 * 24 * 3600_000,
+    ).toISOString(),
+    linked_pet_id: null,
+    photos: [],
+    update_count: 0,
+    ...overrides,
+  };
+}
+
+/** The same report asked for on its own: another person's, unless overridden. */
+export function reportDetail(
+  report: CommunityReport,
+  overrides: Partial<CommunityReportDetail> = {},
+): CommunityReportDetail {
+  return {
+    ...report,
+    contact_name: null,
+    contact_info: null,
+    can_manage: false,
+    updates: [],
     ...overrides,
   };
 }

@@ -156,12 +156,13 @@ The cost is latency. An update arrives with the next successful upload and takes
 | `crates/sim7080g` | `#![no_std]` lib | AT/URC engine, the `Modem` typestate, GNSS, LTE-M/NB-IoT attach, HTTPS, the JSON encoders, the `"config"` extractor, `ModemSession`, and `SimModem` (feature `sim`) |
 | `crates/axp2101` | `#![no_std]` lib | Guarded AXP2101 driver, the board bring-up, and `SimPmu` (feature `sim`) |
 | `crates/storage` | `#![no_std]` lib | `TelemetryQueue`, `ConfigStore`, record codecs, and `SimNorFlash` |
+| `crates/collar-app` | `#![no_std]` lib | The collar application over small platform traits: one wake and the warm Live chain, provisioning, CA sync, OTA install, RTC bookkeeping, and the self-tests |
 | `tools/host-sim` | `std` bin + lib | Multi-wake fault scenario, driver runs, partition-table checks, and `e2e` against the real backend or an in-process mock |
-| `boards/lilygo-t-sim7080g-s3` | `#![no_std]` bin, separate Cargo workspace | The only crate that touches ESP32-S3 peripherals: pin map, flash partitions, modem lines, provisioning, and on-target self-tests. Xtensa only. |
+| `boards/lilygo-t-sim7080g-s3` | `#![no_std]` bin, separate Cargo workspace | The only crate that touches ESP32-S3 peripherals: pin map, power rails, flash partitions, modem lines, watchdogs, deep sleep, and the boot sequence. Xtensa only. |
 
 **Decision:**
 
-- The four portable crates and `host-sim` form the host workspace (`cargo test --workspace`).
+- The five portable crates and `host-sim` form the host workspace (`cargo test --workspace`).
 - The board crate is a separate workspace that builds only for `xtensa-esp32s3-none-elf`, inside `espressif/idf-rust:esp32s3_1.95.0.0` pinned by digest.
 - `espflash` runs on the host, and only for USB flashing.
 
@@ -367,7 +368,7 @@ Status legend:
 | 7 | **Low or critical battery, deep discharge** | AXP2101 fuel-gauge percentage with tier hysteresis. A failed read keeps the previous tier. | Three tiers with hysteresis (§4.2). On entering Critical: one last-gasp fix, at most one upload, then 3600 s sleeps until the level recovers to 15 % or external power is connected (external power always means the Normal tier). The backend raises `low_battery` and `critical_battery`. | **Host-verified:** the `host-sim` scenario, and `host-sim e2e` checks both alerts with `GET /alerts`. Fuel-gauge accuracy on a real cell: unverified (needs hardware). Brownout behavior: M6. |
 | 8 | **Software hang or panic in the field** | Panic count in the CRC32 `RtcState`. | The boot-loop breaker sleeps 900 s, touching nothing, after 3 or more panics within 120 s. | **Host-verified** (controller logic). Panic-reason capture in RTC memory: **planned (M4)**. Watchdogs (ESP32-S3 TWDT/RWDT) and brownout handling: **planned (M6)**. |
 | 9 | **Parasitic current during sleep** | n/a until measured. | After every wake the modem is powered off (`AT+CPOWD=1`; rails are cut even without `NORMAL POWER DOWN`), with a direct DC3 and BLDO2 cut as a fallback. ALDO3 is off from boot. | **Implemented (M3)** for the awake loop. Real deep sleep, cutting BLDO2, DC3, and ALDO3 and isolating the UART and control GPIOs before esp-hal's `Rtc::sleep_deep`, evaluating BLDO1 gating (§3.1), and the current measurement: **planned (M4)**. |
-| 10 | **A request exceeds the 1024 B `AT+SHBOD` limit** | The batch encoder counts bytes exactly. `check_batch_body_len` rejects anything over 960 B before any I/O. | Batches are capped at `SAFE_BATCH_BODY_BYTES = 960` (a `const` assertion keeps it below 1024). The encoder reports how many fixes it packed, and the rest go in the next request. | **Host-verified:** `proptest` (`batches_are_valid_maximal_and_within_budget`) checks size, validity, and maximality. Real modem acceptance of 960 B bodies: M3 hardware. |
+| 10 | **A request exceeds the 1024 B `AT+SHBOD` limit** | The batch encoder counts bytes exactly and never writes past 960 B. `http_post_json_with` rejects anything over `MAX_HTTP_BODY_BYTES` (1024 B) before any I/O. | Batches are capped at `SAFE_BATCH_BODY_BYTES = 960` (a `const` assertion keeps it below 1024). The encoder reports how many fixes it packed, and the rest go in the next request. | **Host-verified:** `proptest` (`batches_are_valid_maximal_and_within_budget`) checks size, validity, and maximality. Real modem acceptance of 960 B bodies: M3 hardware. |
 
 ## 6. Four-tier verification strategy and remaining hardware gates
 
@@ -408,7 +409,7 @@ It also defines the hardware gates: the M3 hardware half (boot log, PMU readback
 - **Field hardening:**
   - BLDO1 gating during sleep (§3.1), evaluated with measurements in M4.
   - Flash encryption (M6), which protects the provisioned token, queued positions, and stored configuration on a lost collar.
-  - Dual-slot OTA (`app0`/`app1`) with automatic rollback when the new image fails its self-test before being marked valid (M6).
+  - Dual-slot OTA (`app0`/`app1`) with automatic rollback when the new image fails its boot gate (self-tests, PMU, stores) before being marked valid (M6).
 
 ## Sources
 

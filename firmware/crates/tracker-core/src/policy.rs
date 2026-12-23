@@ -25,6 +25,7 @@
 //! got a fix and nothing argues for the safe path; every other outcome is
 //! [`LiveWarmDecision::DeepSleep`], the behaviour of every other mode.
 
+use crate::backoff::capped_doubling;
 use crate::battery::BatteryTier;
 use crate::config::DeviceConfig;
 use crate::cycle::{GnssOutcome, TrackingMode, WakeSummary, effective_mode};
@@ -226,11 +227,7 @@ pub fn live_warm_decision(
     warm_cycles_completed: u16,
     had_modem_hard_reset: bool,
 ) -> LiveWarmDecision {
-    let config = if active_config.validate().is_ok() {
-        active_config
-    } else {
-        &DeviceConfig::DEFAULT
-    };
+    let config = active_config.validated_or_default();
     let stay_warm = !summary.boot_loop
         && !summary.battery_read_failed
         && !had_modem_hard_reset
@@ -253,22 +250,17 @@ fn stretched_interval(normal_s: u32, streak: u16, max_s: u32) -> u32 {
     if streak < STATIONARY_STRETCH_MIN_STREAK {
         return normal_s;
     }
-    // streak >= 2, so the exponent is >= 1; >= 32 doublings saturate anyway.
-    let exponent = u32::from(streak - 1).min(32);
-    let stretched = u64::from(normal_s) << exponent;
     // A cap below `normal` (invalid config) must not shrink the interval.
-    let cap = u64::from(max_s.max(normal_s));
-    u32::try_from(stretched.min(cap)).unwrap_or(u32::MAX)
+    capped_doubling(normal_s, streak - 1, max_s.max(normal_s))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cycle::{FlushReport, FlushStatus, QueueWrite, SkipReason};
-    use crate::telemetry::MicroDegrees;
 
     fn at(lat: i32, lon: i32) -> Coordinates {
-        Coordinates::new(MicroDegrees::new(lat), MicroDegrees::new(lon)).unwrap()
+        Coordinates::from_microdegrees(lat, lon).unwrap()
     }
 
     #[test]
@@ -381,7 +373,7 @@ mod tests {
     #[test]
     fn critical_sleeps_long_and_respects_backoff() {
         let config = DeviceConfig::DEFAULT;
-        for mode in [TrackingMode::Normal, TrackingMode::Live, TrackingMode::Eco] {
+        for mode in TrackingMode::ALL {
             assert_eq!(
                 compute_sleep_seconds(mode, &config, 0, BatteryTier::Critical, 0),
                 CRITICAL_SLEEP_S

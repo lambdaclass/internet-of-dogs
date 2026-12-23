@@ -23,7 +23,9 @@ defmodule InternetOfDogs.Context do
     :public_base_url,
     :google_oauth,
     :apple_oauth,
-    :dev_auth_enabled
+    :dev_auth_enabled,
+    :community_rate_limits,
+    :trusted_proxy_count
   ]
   defstruct @enforce_keys
 
@@ -41,7 +43,9 @@ defmodule InternetOfDogs.Context do
   platform admins. `public_base_url` is the origin OAuth `redirect_uri`s are built
   on; `google_oauth` and `apple_oauth` are the configured sign-in
   providers (`nil` when off); `dev_auth_enabled` mirrors
-  `DEV_AUTH_ENABLED`.
+  `DEV_AUTH_ENABLED`. `community_rate_limits` are the hourly limits of
+  public Lost & Found writes and `trusted_proxy_count` how many reverse
+  proxies stand in front of the API.
   """
   @type t :: %__MODULE__{
           static_dir: String.t(),
@@ -57,7 +61,9 @@ defmodule InternetOfDogs.Context do
           public_base_url: String.t() | nil,
           google_oauth: Config.google_oauth() | nil,
           apple_oauth: Config.apple_oauth() | nil,
-          dev_auth_enabled: boolean()
+          dev_auth_enabled: boolean(),
+          community_rate_limits: Config.community_rate_limits(),
+          trusted_proxy_count: non_neg_integer()
         }
 
   @spec new(Config.t(), String.t(), Vapid.keypair() | nil) :: t()
@@ -76,7 +82,9 @@ defmodule InternetOfDogs.Context do
       public_base_url: config.public_base_url,
       google_oauth: config.google_oauth,
       apple_oauth: config.apple_oauth,
-      dev_auth_enabled: config.dev_auth_enabled
+      dev_auth_enabled: config.dev_auth_enabled,
+      community_rate_limits: config.community_rate_limits,
+      trusted_proxy_count: config.trusted_proxy_count
     }
   end
 

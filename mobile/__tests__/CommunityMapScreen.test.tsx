@@ -15,7 +15,11 @@ import { onlineManager } from '@tanstack/react-query';
 import type { FetchResponse } from '../src/api/client';
 import { syncQueryCache } from '../src/api/wsCacheSync';
 import type { MapRegion } from '../src/domain/geo';
-import type { CommunityPet, CommunityReport } from '../src/domain/types';
+import type {
+  CommunityPet,
+  CommunityReport,
+  CommunityReportDetail,
+} from '../src/domain/types';
 import { REGION_DEBOUNCE_MS } from '../src/hooks/useVisibleAreas';
 import type { RootStackParamList } from '../src/navigation/types';
 import { CommunityMapScreen } from '../src/screens/community/CommunityMapScreen';
@@ -28,11 +32,12 @@ import {
   fix,
   LUNA,
   minutesAgo,
+  reportDetail,
   REX,
 } from '../test-utils/fixtures';
 import { spyOnAlert } from '../test-utils/navigation';
 import { applyToCache, renderWithServices } from '../test-utils/render';
-import { createTestServices, TOKEN } from '../test-utils/services';
+import { BASE_URL, createTestServices, TOKEN } from '../test-utils/services';
 
 const PETS = 'GET /api/v1/community/pets';
 const REPORTS = 'GET /api/v1/community/reports';
@@ -59,20 +64,26 @@ const KIRA = communityPet('kira', 'Kira', {
 const pets = (...list: CommunityPet[]) => reply(200, { pets: list });
 
 const BOBBY = communityReport('bobby', {
-  pet_name: 'Bobby',
-  contact_note: 'Call 555-0100',
-  reporter_handle: 'leo_ba',
   created_at: minutesAgo(12),
+  observed_at: minutesAgo(180),
 });
 const STRAY = communityReport('stray', {
   kind: 'found',
-  description: 'Small and white, no collar',
+  size: 'small',
+  colors: 'White',
+  has_collar: 'no',
+  custody_state: 'with_finder',
+  description: 'Friendly, limping',
   latitude: -34.62,
-  is_mine: true,
   created_at: minutesAgo(3),
 });
+/** `STRAY`, as whoever posted it sees it. */
+const MINE = reportDetail(STRAY, { can_manage: true });
+const GET_BOBBY = `${REPORTS}/bobby`;
+const GET_STRAY = `${REPORTS}/stray`;
 const reports = (...list: CommunityReport[]) =>
-  reply(200, { reports: list, truncated: false });
+  reply(200, { reports: list, lost_pets: [] });
+const detail = (report: CommunityReportDetail) => reply(200, { report });
 
 const BUENOS_AIRES: MapRegion = {
   latitude: -34.6,
@@ -87,10 +98,13 @@ async function start(routes: Record<string, Reply | Reply[]> = {}) {
       [DEVICES]: reply(200, { devices: [] }),
       [PETS]: pets(TOBY, KIRA),
       [REPORTS]: reports(),
+      [GET_BOBBY]: detail(reportDetail(BOBBY)),
+      [GET_STRAY]: detail(MINE),
       ...routes,
     },
   });
-  const { queryClient, liveSocket } = context.services;
+  const { authStore, queryClient, liveSocket } = context.services;
+  authStore.setState({ token: TOKEN });
   syncQueryCache(liveSocket, queryClient);
   liveSocket.connect(TOKEN);
   await renderWithServices(
@@ -108,6 +122,9 @@ async function start(routes: Record<string, Reply | Reply[]> = {}) {
     user: userEvent.setup(),
     receive: (frame: unknown) =>
       applyToCache(() => context.sockets.last().receive(frame)),
+    /** From the public feed of the reports. */
+    receiveReport: (frame: unknown) =>
+      applyToCache(() => context.reportsSockets.last().receive(frame)),
     /** The query parameters of every request so far for pets, or `route`. */
     queries: (route = PETS) =>
       context.fetch
@@ -403,14 +420,11 @@ describe('the first view', () => {
   });
 });
 
-describe('reports of dogs without a collar', () => {
+describe('reports of lost and found dogs', () => {
   const RESOLVE = 'POST /api/v1/community/reports/stray/resolve';
-  const resolved: CommunityReport = {
-    ...STRAY,
-    status: 'resolved',
-    resolved_at: minutesAgo(0),
-  };
+  const REUNITED = detail({ ...MINE, status: 'reunited' });
   const summary = () => screen.getByTestId('reports-summary');
+  const card = () => screen.getByTestId('report-card');
 
   it('are asked for with the visible area, and marked by kind', async () => {
     const { queries } = await start({ [REPORTS]: reports(BOBBY, STRAY) });
@@ -439,25 +453,44 @@ describe('reports of dogs without a collar', () => {
     ]);
   });
 
-  it('say who reported them, when, and how to reach them', async () => {
-    const { user } = await start({ [REPORTS]: reports(BOBBY, STRAY) });
+  it('show what was reported, then how to reach who did it', async () => {
+    const answer = pending();
+    const { user } = await start({
+      [REPORTS]: reports({ ...BOBBY, location_note: 'By the lake' }, STRAY),
+      [GET_BOBBY]: answer.route,
+    });
     await moveMap(BUENOS_AIRES);
     await fireEvent.press(await screen.findByTestId('report-bobby'));
 
-    const card = screen.getByTestId('report-card');
-    expect(card).toHaveTextContent(/Lost dog: Bobby/);
-    expect(card).toHaveTextContent(/Reported by leo_ba 12 min ago/);
-    expect(card).toHaveTextContent(/Brown, medium sized, red scarf/);
-    expect(card).toHaveTextContent(/Contact: Call 555-0100/);
+    // The list has no contact details.
+    expect(card()).toHaveTextContent(/Lost dog: Bobby/);
+    expect(card()).toHaveTextContent(/Last seen 3 h ago · By the lake/);
+    expect(card()).toHaveTextContent(
+      /Medium · Brown · Not sure about a collar/,
+    );
+    expect(card()).toHaveTextContent(/Shy, with a red scarf/);
+    expect(card()).toHaveTextContent(/Reported 12 min ago/);
+    expect(card()).not.toHaveTextContent(/Contact/);
+    expect(
+      screen.getByLabelText('Loading the contact details'),
+    ).toBeOnTheScreen();
+
+    await answer.respond(
+      detail(
+        reportDetail(BOBBY, { contact_name: 'Leo', contact_info: '555-0100' }),
+      ),
+    );
+    expect(await screen.findByText('Contact: Leo, 555-0100')).toBeOnTheScreen();
     expect(screen.getByTestId('report-bobby')).toBeSelected();
-    // Somebody else's: only they can resolve it.
+    // Somebody else's: only they can say that the dog is back.
     expect(screen.queryByTestId('resolve-report')).not.toBeOnTheScreen();
 
     await fireEvent.press(screen.getByTestId('report-stray'));
-    expect(screen.getByTestId('report-card')).toHaveTextContent(
-      /Found dog.*Reported by you 3 min ago.*Small and white, no collar/,
+    expect(await screen.findByText(/^Reported by you/)).toBeOnTheScreen();
+    expect(card()).toHaveTextContent(
+      /Found dog.*Small · White · No collar.*Safe with the person who found it.*Friendly, limping/,
     );
-    expect(screen.getByTestId('report-card')).not.toHaveTextContent(/Contact/);
+    expect(card()).not.toHaveTextContent(/Contact/);
     expect(screen.getByTestId('report-bobby')).not.toBeSelected();
 
     await user.press(screen.getByRole('button', { name: 'Close the report' }));
@@ -465,26 +498,90 @@ describe('reports of dogs without a collar', () => {
     expect(summary()).toBeOnTheScreen();
   });
 
-  it('leave the reporter out when they have no handle', async () => {
-    await start({ [REPORTS]: reports({ ...BOBBY, reporter_handle: null }) });
+  it('show their photos and what others added', async () => {
+    const url = '/api/v1/community/reports/bobby/photos/p1';
+    const withPhoto: CommunityReport = {
+      ...BOBBY,
+      photos: [{ id: 'p1', content_type: 'image/jpeg', url }],
+      update_count: 2,
+    };
+    await start({
+      [REPORTS]: reports(withPhoto),
+      [GET_BOBBY]: detail(
+        reportDetail(withPhoto, {
+          updates: [
+            {
+              id: 'u1',
+              kind: 'comment',
+              author_name: 'Ana',
+              body: 'Shared it with my neighbors',
+              latitude: null,
+              longitude: null,
+              observed_at: null,
+              created_at: minutesAgo(9),
+              linked_report: null,
+            },
+            {
+              id: 'u2',
+              kind: 'sighting',
+              author_name: 'Member',
+              body: 'Running north',
+              latitude: -34.61,
+              longitude: -58.39,
+              observed_at: minutesAgo(7),
+              created_at: minutesAgo(2),
+              linked_report: null,
+            },
+          ],
+        }),
+      ),
+    });
     await moveMap(BUENOS_AIRES);
     await fireEvent.press(await screen.findByTestId('report-bobby'));
-    expect(screen.getByText('Reported 12 min ago')).toBeOnTheScreen();
+    expect(screen.getByLabelText('Photo 1 of the dog')).toHaveProp('source', {
+      uri: `${BASE_URL}${url}`,
+    });
+    expect(await screen.findByTestId('report-update-u1')).toHaveTextContent(
+      /Ana commented 9 min ago.*Shared it with my neighbors/,
+    );
+    expect(screen.getByTestId('report-update-u2')).toHaveTextContent(
+      /Member saw the dog 7 min ago.*Running north/,
+    );
   });
 
-  it('can be resolved by who made them', async () => {
+  it('say when the contact details could not be loaded, and retry', async () => {
+    const { user, fetch } = await start({
+      [REPORTS]: reports(BOBBY),
+      [GET_BOBBY]: reply(500, { error: 'Internal server error' }),
+    });
+    await moveMap(BUENOS_AIRES);
+    await fireEvent.press(await screen.findByTestId('report-bobby'));
+    expect(await screen.findByTestId('report-error')).toHaveTextContent(
+      'Could not load the contact details: Internal server error',
+    );
+    fetch.route(
+      GET_BOBBY,
+      detail(reportDetail(BOBBY, { contact_info: '555-0100' })),
+    );
+    await user.press(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Contact: 555-0100')).toBeOnTheScreen();
+  });
+
+  it('leave the map once whoever made them says the dog is back', async () => {
     const answer = pending();
     const { user, fetch } = await start({
-      [REPORTS]: [reports(STRAY, BOBBY), reports(BOBBY)],
+      [REPORTS]: reports(STRAY, BOBBY),
       [RESOLVE]: answer.route,
     });
     await moveMap(BUENOS_AIRES);
     await fireEvent.press(await screen.findByTestId('report-stray'));
-    const resolve = screen.getByRole('button', { name: 'Mark as resolved' });
+    const resolve = await screen.findByRole('button', {
+      name: 'Mark as reunited',
+    });
     await user.press(resolve);
     expect(resolve).toBeDisabled();
 
-    await answer.respond(reply(200, resolved));
+    await answer.respond(REUNITED);
     await waitFor(() =>
       expect(screen.queryByTestId('report-stray')).not.toBeOnTheScreen(),
     );
@@ -492,21 +589,19 @@ describe('reports of dogs without a collar', () => {
     expect(screen.getByTestId('report-bobby')).toBeOnTheScreen();
     expect(summary()).toHaveTextContent('1 lost dog reported in this area');
     expect(fetch.requests(RESOLVE)).toHaveLength(1);
-    // The rest of the list is brought up to date.
-    await waitFor(() => expect(fetch.requests(REPORTS)).toHaveLength(2));
   });
 
-  it('stay when they could not be resolved, and says why', async () => {
+  it('stay when that could not be saved, and say why', async () => {
     const { user, alerts } = await start({
       [REPORTS]: reports(STRAY),
       [RESOLVE]: reply(500, { error: 'Internal server error' }),
     });
     await moveMap(BUENOS_AIRES);
     await fireEvent.press(await screen.findByTestId('report-stray'));
-    await user.press(screen.getByTestId('resolve-report'));
+    await user.press(await screen.findByTestId('resolve-report'));
     await waitFor(() =>
       expect(alerts.alert).toHaveBeenCalledWith(
-        'Could not resolve the report',
+        'Could not mark the dog as reunited',
         'Internal server error',
       ),
     );
@@ -554,9 +649,10 @@ describe('reports of dogs without a collar', () => {
   });
 
   it('say when the area has more than were sent', async () => {
-    await start({
-      [REPORTS]: reply(200, { reports: [BOBBY], truncated: true }),
-    });
+    const many = Array.from({ length: 200 }, (_, index) =>
+      communityReport(`r${index}`),
+    );
+    await start({ [REPORTS]: reports(...many) });
     await moveMap(BUENOS_AIRES);
     expect(
       await screen.findByText(/Zoom in to see the rest/),
@@ -591,18 +687,47 @@ describe('reports of dogs without a collar', () => {
       ),
     ).toBeOnTheScreen();
   });
+
+  it('follow their public feed without asking for the list again', async () => {
+    const { receiveReport, fetch, reportsSockets } = await start({
+      [REPORTS]: reports(BOBBY),
+      [GET_BOBBY]: [
+        detail(reportDetail(BOBBY)),
+        detail(reportDetail(BOBBY, { contact_info: '555-0199' })),
+      ],
+    });
+    await moveMap(BUENOS_AIRES);
+    await fireEvent.press(await screen.findByTestId('report-bobby'));
+    await waitFor(() => expect(fetch.requests(GET_BOBBY)).toHaveLength(1));
+    expect(reportsSockets.last().url).toMatch(/\/api\/v1\/community\/ws$/);
+
+    await receiveReport({ type: 'community_report_created', report: STRAY });
+    expect(screen.getByTestId('report-stray')).toBeOnTheScreen();
+
+    // Edited: the event has no contact details, so they are asked for again.
+    await receiveReport({
+      type: 'community_report_updated',
+      report: { ...BOBBY, colors: 'Black' },
+    });
+    expect(card()).toHaveTextContent(/Medium · Black/);
+    expect(await screen.findByText('Contact: 555-0199')).toBeOnTheScreen();
+
+    await receiveReport({
+      type: 'community_report_resolved',
+      report_id: 'bobby',
+      status: 'reunited',
+    });
+    expect(screen.queryByTestId('report-bobby')).not.toBeOnTheScreen();
+    expect(screen.queryByTestId('report-card')).not.toBeOnTheScreen();
+    expect(fetch.requests(REPORTS)).toHaveLength(1);
+  });
 });
 
 describe('reporting a dog', () => {
-  const created = (overrides: Partial<CommunityReport> = {}) =>
-    reply(
-      201,
-      communityReport('new', {
-        description: 'Black, limping',
-        is_mine: true,
-        ...overrides,
-      }),
-    );
+  const NEW = communityReport('new');
+  const created = reply(201, {
+    report: reportDetail(NEW, { can_manage: true }),
+  });
 
   /** From the map of Buenos Aires to the form. */
   async function openForm(routes: Record<string, Reply | Reply[]> = {}) {
@@ -617,21 +742,22 @@ describe('reporting a dog', () => {
   }
 
   const send = () => screen.getByRole('button', { name: 'Send report' });
-  const describeDog = (text: string) =>
-    fireEvent.changeText(screen.getByTestId('report-description'), text);
+  const write = (field: string, text: string) =>
+    fireEvent.changeText(screen.getByTestId(`report-${field}`), text);
+  /** What a lost dog's report needs, beyond its place. */
+  async function describeDog() {
+    await write('pet-name', 'Toto');
+    await write('colors', 'Black');
+    await write('description', 'Limping');
+  }
   const tapMap = (latitude: number, longitude: number) =>
     fireEvent(screen.getByTestId('report-map'), 'press', {
       nativeEvent: { coordinate: { latitude, longitude } },
     });
+  const minutesSince = (iso: string) => (Date.now() - Date.parse(iso)) / 60_000;
 
-  it('a lost one at the center of the map, with only a description', async () => {
-    const { user, fetch } = await openForm({
-      [REPORTS]: [
-        reports(),
-        reports(communityReport('new', { is_mine: true })),
-      ],
-      [SEND_REPORT]: created(),
-    });
+  it('a lost one at the center of the map, with only what is required', async () => {
+    const { user, fetch } = await openForm({ [SEND_REPORT]: created });
     expect(screen.getByTestId('report-map')).toHaveProp(
       'initialRegion',
       BUENOS_AIRES,
@@ -640,33 +766,47 @@ describe('reporting a dog', () => {
       latitude: -34.6,
       longitude: -58.4,
     });
+    expect(screen.getByText(/anyone can see it.*30 days/)).toBeOnTheScreen();
 
-    // The description is required.
     expect(send()).toBeDisabled();
-    await describeDog('   ');
+    await write('description', ' Limping ');
+    await write('colors', ' Black ');
     expect(send()).toBeDisabled();
-    await describeDog(' Black, limping ');
+    await write('pet-name', '   ');
+    expect(send()).toBeDisabled();
+    await write('pet-name', 'Toto');
     await user.press(send());
 
     // Back on the map, with the new report on it.
     expect(await screen.findByTestId('report-new')).toBeOnTheScreen();
     expect(screen.queryByTestId('report-map')).not.toBeOnTheScreen();
-    expect(fetch.requests(SEND_REPORT).map(({ json }) => json)).toEqual([
+    const sent = fetch.requests(SEND_REPORT).map(({ json }) => json);
+    expect(sent).toEqual([
       {
         kind: 'lost',
-        pet_name: null,
-        description: 'Black, limping',
-        contact_note: null,
+        pet_name: 'Toto',
+        size: 'unknown',
+        colors: 'Black',
+        breed: null,
+        has_collar: 'unknown',
+        custody_state: null,
+        description: 'Limping',
         latitude: -34.6,
         longitude: -58.4,
+        location_note: null,
+        observed_at: expect.any(String),
+        contact_name: null,
+        contact_info: null,
       },
     ]);
-    await waitFor(() => expect(fetch.requests(REPORTS)).toHaveLength(2));
+    const { observed_at } = sent[0] as { observed_at: string };
+    expect(minutesSince(observed_at)).toBeLessThan(1);
   });
 
   it('a found one where the map is tapped, with every detail', async () => {
-    const { user, fetch } = await openForm({ [SEND_REPORT]: created() });
+    const { user, fetch } = await openForm({ [SEND_REPORT]: created });
     expect(screen.getByText(/where the dog was last seen/)).toBeOnTheScreen();
+    expect(screen.queryByTestId('report-custody-roaming')).toBeNull();
     await user.press(screen.getByTestId('report-kind-found'));
     expect(screen.getByText(/where you found the dog/)).toBeOnTheScreen();
 
@@ -675,31 +815,72 @@ describe('reporting a dog', () => {
       latitude: -34.61234567,
       longitude: -418.41,
     });
-    await user.type(screen.getByLabelText('Pet name, optional'), 'Toto');
-    await user.type(screen.getByLabelText('Description'), 'Black, limping');
     await user.type(
-      screen.getByLabelText('Contact note, optional'),
-      'At the vet',
+      screen.getByLabelText('About the place, optional'),
+      'By the lake',
+    );
+    await user.press(screen.getByRole('radio', { name: 'How long ago: 6 h' }));
+    await user.press(screen.getByRole('radio', { name: 'Size: Small' }));
+    await user.type(screen.getByLabelText('Colors'), 'Black');
+    // Nobody knows its name: not required.
+    expect(send()).toBeDisabled();
+    await user.type(screen.getByLabelText('Description'), 'Limping');
+    expect(send()).toBeEnabled();
+    await user.type(screen.getByLabelText('Pet name, optional'), 'Toto');
+    await user.type(screen.getByLabelText('Breed, optional'), 'Beagle');
+    await user.press(screen.getByTestId('report-collar-yes'));
+    await user.press(screen.getByTestId('report-custody-with_finder'));
+    await user.type(screen.getByLabelText('Your name, optional'), 'Ana');
+    await user.type(
+      screen.getByLabelText('Phone or email, optional'),
+      '555-0100',
     );
     await user.press(send());
 
     await waitFor(() =>
       expect(screen.queryByTestId('report-map')).not.toBeOnTheScreen(),
     );
-    expect(fetch.requests(SEND_REPORT)[0]?.json).toEqual({
+    const sent = fetch.requests(SEND_REPORT)[0]?.json as {
+      observed_at: string;
+    };
+    expect(sent).toEqual({
       kind: 'found',
       pet_name: 'Toto',
-      description: 'Black, limping',
-      contact_note: 'At the vet',
+      size: 'small',
+      colors: 'Black',
+      breed: 'Beagle',
+      has_collar: 'yes',
+      custody_state: 'with_finder',
+      description: 'Limping',
       latitude: -34.612346,
       longitude: -58.41,
+      location_note: 'By the lake',
+      observed_at: expect.any(String),
+      contact_name: 'Ana',
+      contact_info: '555-0100',
     });
+    expect(Math.round(minutesSince(sent.observed_at))).toBe(360);
+  });
+
+  it('forgets where a found dog is when it was a lost one after all', async () => {
+    const { user, fetch } = await openForm({ [SEND_REPORT]: created });
+    await user.press(screen.getByTestId('report-kind-found'));
+    await user.press(screen.getByTestId('report-custody-roaming'));
+    await user.press(screen.getByTestId('report-kind-lost'));
+    await describeDog();
+    await user.press(send());
+    await waitFor(() =>
+      expect(fetch.requests(SEND_REPORT)[0]?.json).toMatchObject({
+        kind: 'lost',
+        custody_state: null,
+      }),
+    );
   });
 
   it('needs a place while the map has none', async () => {
-    const { user, fetch } = await start({ [SEND_REPORT]: created() });
+    const { user, fetch } = await start({ [SEND_REPORT]: created });
     await user.press(screen.getByRole('button', { name: 'Report dog' }));
-    await describeDog('Black, limping');
+    await describeDog();
     expect(screen.queryByTestId('report-place')).not.toBeOnTheScreen();
     expect(send()).toBeDisabled();
 
@@ -716,7 +897,7 @@ describe('reporting a dog', () => {
   it('is sent once, and cannot be changed on its way', async () => {
     const answer = pending();
     const { user, fetch } = await openForm({ [SEND_REPORT]: answer.route });
-    await describeDog('Black, limping');
+    await describeDog();
     await user.press(send());
     expect(send()).toBeBusy();
     await user.press(send());
@@ -729,7 +910,7 @@ describe('reporting a dog', () => {
       'editable',
       false,
     );
-    await answer.respond(created());
+    await answer.respond(created);
     await waitFor(() =>
       expect(screen.queryByTestId('report-map')).not.toBeOnTheScreen(),
     );
@@ -739,23 +920,45 @@ describe('reporting a dog', () => {
   it('keeps what was written when it fails, and can be repeated', async () => {
     const { user, fetch } = await openForm({
       [SEND_REPORT]: [
-        reply(400, { error: 'description is too long' }),
-        created(),
+        reply(400, {
+          error: 'contact_info must be 3 to 160 characters long',
+        }),
+        created,
       ],
     });
-    await describeDog('Black, limping');
+    await describeDog();
+    await write('contact-info', '55');
     await user.press(send());
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Could not send the report: description is too long',
+      'Could not send the report: contact_info must be 3 to 160 characters long',
     );
     expect(screen.getByTestId('report-description')).toHaveProp(
       'value',
-      'Black, limping',
+      'Limping',
     );
+    await write('contact-info', '555-0100');
     await user.press(send());
     await waitFor(() =>
       expect(screen.queryByTestId('report-map')).not.toBeOnTheScreen(),
     );
     expect(fetch.requests(SEND_REPORT)).toHaveLength(2);
+  });
+
+  it('pauses the feed of the reports, and catches up on the way back', async () => {
+    const { user, fetch, reportsSockets } = await openForm({
+      [SEND_REPORT]: created,
+      [REPORTS]: [reports(), reports(NEW, BOBBY)],
+    });
+    expect(reportsSockets.sockets).toHaveLength(1);
+    expect(reportsSockets.last().closedByClient).toBe(true);
+
+    await describeDog();
+    await user.press(send());
+    expect(await screen.findByTestId('report-new')).toBeOnTheScreen();
+    expect(reportsSockets.sockets).toHaveLength(2);
+    await applyToCache(() => reportsSockets.last().accept());
+    // Reported by somebody else in the meantime.
+    expect(await screen.findByTestId('report-bobby')).toBeOnTheScreen();
+    expect(fetch.requests(REPORTS)).toHaveLength(2);
   });
 });

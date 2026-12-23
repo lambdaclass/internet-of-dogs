@@ -90,7 +90,7 @@ fn whitespace_key_order_unknown_keys_and_upper_case_uuid_are_accepted() {
 #[test]
 fn every_field_is_required() {
     let full: Map<String, Value> = serde_json::from_str(BACKEND_CONFIG).unwrap();
-    for name in FIELDS {
+    for (name, _) in FIELDS {
         let mut object = full.clone();
         object.remove(name);
         let text = serde_json::to_string(&object).unwrap();
@@ -512,11 +512,7 @@ fn config_json(config: &DeviceConfig) -> Value {
     json!({
         "device_id": format_uuid(&config.device_id).as_str(),
         "config_version": config.config_version,
-        "tracking_mode": match config.tracking_mode {
-            TrackingMode::Normal => "normal",
-            TrackingMode::Live => "live",
-            TrackingMode::Eco => "eco",
-        },
+        "tracking_mode": config.tracking_mode.as_str(),
         "normal_interval_s": config.normal_interval_s,
         "live_interval_s": config.live_interval_s,
         "eco_interval_s": config.eco_interval_s,

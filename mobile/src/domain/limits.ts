@@ -58,15 +58,23 @@ export const COMMUNITY_LIMIT_DEFAULT = 200;
 export const COMMUNITY_LIMIT_MAX = 500;
 export const COMMUNITY_MAX_RADIUS_M = 100_000;
 
-/** `Domain.CommunityReport`: lengths in Unicode code points, after trimming. */
+/**
+ * `Domain.CommunityReport` `@text_limits`: lengths in Unicode code points,
+ * after trimming.
+ */
 export const REPORT_PET_NAME_MAX_LENGTH = 80;
-export const REPORT_DESCRIPTION_MAX_LENGTH = 500;
-export const REPORT_CONTACT_NOTE_MAX_LENGTH = 160;
-/** `Domain.CommunityReport`: how long a report stays on the map, in hours. */
-export const REPORT_TTL_DEFAULT_HOURS = 168;
-export const REPORT_TTL_MAX_HOURS = 336;
-/** `Domain.QueryParams`: both the default and the maximum `limit`. */
-export const COMMUNITY_REPORTS_LIMIT_MAX = 200;
+export const REPORT_COLORS_MAX_LENGTH = 120;
+export const REPORT_BREED_MAX_LENGTH = 80;
+export const REPORT_DESCRIPTION_MAX_LENGTH = 1000;
+export const REPORT_LOCATION_NOTE_MAX_LENGTH = 200;
+export const REPORT_CONTACT_NAME_MAX_LENGTH = 80;
+export const REPORT_CONTACT_INFO_MIN_LENGTH = 3;
+export const REPORT_CONTACT_INFO_MAX_LENGTH = 160;
+/** `Domain.CommunityReport` `@ttl_minutes`: how long a report stays on the map. */
+export const REPORT_TTL_DAYS = 30;
+/** `Domain.CommunityReport`: `limit` of the list. */
+export const COMMUNITY_REPORTS_LIMIT_DEFAULT = 200;
+export const COMMUNITY_REPORTS_LIMIT_MAX = 500;
 
 /** `Domain.MobilePushToken`. */
 export const PUSH_TOKEN_MAX_LENGTH = 512;

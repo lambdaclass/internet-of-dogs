@@ -192,7 +192,7 @@ on and off) therefore left the PMU in its bring-up state.
 - **SIM7080G power-on.** The diagnostic switched DC3 on (preset 3000 mV,
   read back enabled). Two warm `AT` probes went unanswered, as expected with
   the modem off. It then pulsed PWRKEY with the production driver's timing
-  (`ModemConfig::DEFAULT`: 100 ms released, then 1000 ms asserted). `AT`
+  (`sim7080g::timing`: 100 ms released, then 1000 ms asserted). `AT`
   answered `OK` on the 4th probe after the pulse: 2,183 ms after the PWRKEY
   release, 4,631 ms after DC3 on.
 - **AT exchange and identity.** The modem answered `ATE0`, `AT+CMEE=2`,
@@ -269,11 +269,11 @@ The columns of the table below:
 - **Measured.** The elapsed time the diagnostic logged for each step, from
   the command write to its final result, or to the URC where stated.
 - **Production driver.** The budget the `sim7080g` driver gives the same
-  step, from `ModemConfig::DEFAULT` (`sim7080g/src/modem.rs`),
+  step, from `sim7080g::timing` (`sim7080g/src/timing.rs`),
   `CellularConfig::new` (`cellular.rs`), and `GnssCriteria::DEFAULT`
   (`gnss.rs`).
 - **`SimModem` default.** What the simulator does with `SimConfig::DEFAULT`
-  (`sim.rs`). It answers every command as soon as it is written. On its
+  (`sim/mod.rs`). It answers every command as soon as it is written. On its
   virtual clock an answered command therefore takes 0 ms: virtual time
   passes only in the driver's own delays and timeouts. Commands it does not
   model get `ERROR`.
@@ -339,7 +339,8 @@ What the comparison shows:
   are updated once against a complete set.
 - **The diagnostic is not the production driver.** It reuses the driver's
   timings, the board's modem power control (`BoardModemControl`), and the
-  driver's `+CSQ` and `+CGNSINF` parsers. Its AT loop, however, is its own.
+  driver's `+CSQ` and `+CGNSINF` parsers. Its AT loop, however, was its own
+  when these runs were made (it now uses the driver's `AtEngine`).
   The `sim7080g::Modem` typestate and `ModemSession` had not driven the
   real modem by these runs (they have since, on the
   [field walk](hardware-field-walk.md), without a serial log).
@@ -969,7 +970,7 @@ switched off.
   USB-C and battery together, so this run does not show the modem running
   from the battery alone.
 - **SIM7080G power-on.** Two warm `AT` probes went unanswered, PWRKEY was
-  pulsed with `ModemConfig::DEFAULT`'s timing, and `AT` answered on the
+  pulsed with the driver's timing (`sim7080g::timing`), and `AT` answered on the
   4th probe: 2,186 ms after the PWRKEY release, 4,636 ms after DC3 on
   (Run 1: 2,183 ms and 4,631 ms).
 - **Identity and SIM.** `SIMCOM_SIM7080`, `Revision:1951B17SIM7080`;
@@ -1432,19 +1433,23 @@ provisioned image of `b87e796` untethered on battery, with no serial log:
   the provisioned wake loop drove the real modem for every wake of the
   walk.
 
+Closed since by the wired capture of 2026-12-22
+([hardware-modem-upload-log.md](hardware-modem-upload-log.md)):
+
+- **The transcript of an upload.** The AT transcript and the HTTP exchange
+  of one provisioned wake, redacted, up to its `201` answer.
+- **The HTTP AT timings.** `AT+SHCONN` took 2,779 ms, `AT+SHREQ` 718 ms, and
+  `AT+SHREAD` 77 ms for 657 B.
+
 These stay open in M3 through M6 of [ROADMAP.md](../ROADMAP.md):
 
-- **The transcript of an upload.** The walk ran untethered, so no AT
-  transcript or HTTP exchange of a `201` upload has been captured. A wired
-  bench capture of one provisioned wake is still to do.
 - **TTFF as a figure.** One outdoor start here is a single sample, and the
   walk logged no TTFF (its 71 to 86 s between fixes only bound it). Cold,
   warm, and assisted distributions are ROADMAP H1.
-- **The HTTP AT timings and `SimModem`.** Still to do:
-  - timing `AT+SHCONN`, `AT+SHREQ`, and `AT+SHREAD` on hardware;
-  - updating the `SimModem` defaults against all of the measurements,
-    including registration times from 1.7 s to 36.6 s and 18-field
-    `+CGNSINF` reports.
+- **The `SimModem` defaults.** Still to be updated against all of the
+  measurements, including registration times from 1.7 s to 36.6 s and the
+  HTTP/TLS timings of the upload log. Its `+CGNSINF` reports already have
+  the 18 fields captured here.
 - **Current draw.** Nothing was measured on a power profiler. Run 1 ran on
   USB-C only, and Run 2 on USB-C with a battery, so neither battery drain
   nor modem peak current is known.

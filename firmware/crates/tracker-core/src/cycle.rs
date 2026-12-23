@@ -14,7 +14,7 @@ use crate::ports::{
     BatteryReader, PositionSource, QueuePushOutcome, TelemetryQueuePort, TelemetryUplink, WakeClock,
 };
 use crate::rtc_state::{BOOT_LOOP_SLEEP_S, RtcState};
-use crate::telemetry::{Coordinates, TelemetryFix, UnixTime};
+use crate::telemetry::TelemetryFix;
 
 /// User-selected tracking mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -26,6 +26,27 @@ pub enum TrackingMode {
     Live,
     /// Maximum battery life: sparse fixes and infrequent uploads.
     Eco,
+}
+
+impl TrackingMode {
+    /// Every mode.
+    pub const ALL: [Self; 3] = [Self::Normal, Self::Live, Self::Eco];
+
+    /// The mode's name in the backend protocol (`tracking_mode`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Live => "live",
+            Self::Eco => "eco",
+        }
+    }
+
+    /// The mode named `name` ([`Self::as_str`]; case-sensitive).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == name)
+    }
 }
 
 /// Applies battery protection on top of the user-selected mode.
@@ -47,23 +68,6 @@ pub const fn effective_mode(requested: TrackingMode, tier: BatteryTier) -> Track
     }
 }
 
-/// One step of the collar's wake cycle.
-///
-/// The scheduler decides the sequence of actions; the board executes them
-/// through the [`crate::ports`] traits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CycleAction {
-    /// Power the GNSS engine and acquire a position fix.
-    AcquireFix,
-    /// Attach to the cellular network and upload queued telemetry.
-    UploadBatch,
-    /// Deep-sleep for the given number of seconds.
-    Sleep {
-        /// Sleep duration in seconds.
-        seconds: u32,
-    },
-}
-
 /// Largest upload batch the wake cycle can buffer (the effective batch size
 /// is `min(TelemetryUplink::MAX_BATCH_FIXES, MAX_BATCH_FIXES)`).
 pub const MAX_BATCH_FIXES: usize = 8;
@@ -73,10 +77,6 @@ pub const MAX_BATCH_FIXES: usize = 8;
 /// the wake, so a wake with no request left for it would send the same batch
 /// again on the next one, forever.
 const MAX_EXTRA_ISOLATION_REQUESTS: usize = MAX_BATCH_FIXES;
-
-/// Inert value used to fill batch buffers before they are overwritten.
-const PLACEHOLDER_FIX: TelemetryFix =
-    TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(0));
 
 /// The ports one wake cycle needs, borrowed for its duration.
 #[derive(Debug)]
@@ -234,14 +234,6 @@ pub struct WakeSummary {
 }
 
 impl WakeSummary {
-    /// The action that ends this wake.
-    #[must_use]
-    pub const fn next_action(&self) -> CycleAction {
-        CycleAction::Sleep {
-            seconds: self.next_sleep_s,
-        }
-    }
-
     const fn new(
         boot_count: u32,
         started_at_s: u32,
@@ -373,12 +365,8 @@ where
         return summary;
     }
 
-    let config = if config.validate().is_ok() {
-        config
-    } else {
-        summary.config_fallback = true;
-        &DeviceConfig::DEFAULT
-    };
+    summary.config_fallback = config.validate().is_err();
+    let config = config.validated_or_default();
 
     // 3. Battery tier with hysteresis.
     let previous_tier = rtc.last_battery_tier;
@@ -417,7 +405,7 @@ where
     summary.stationary_streak = rtc.stationary_streak;
 
     // 5b. Upload, strictly after GNSS.
-    flush_queue(
+    summary.flush.status = flush_queue(
         rtc,
         uplink,
         queue,
@@ -510,6 +498,9 @@ async fn acquire_and_queue<G, Q>(
     };
 }
 
+/// Uploads queued fixes until the queue is empty, `max_requests` is reached
+/// or something fails. Counts what it did in [`WakeSummary::flush`] and
+/// returns how it ended, for [`FlushReport::status`].
 async fn flush_queue<U, Q, C>(
     rtc: &mut RtcState,
     uplink: &mut U,
@@ -518,20 +509,18 @@ async fn flush_queue<U, Q, C>(
     max_requests: u8,
     config: &DeviceConfig,
     summary: &mut WakeSummary,
-) where
+) -> FlushStatus
+where
     U: TelemetryUplink,
     Q: TelemetryQueuePort,
     C: WakeClock,
 {
     let report = &mut summary.flush;
-    *report = FlushReport::new(FlushStatus::QueueEmpty);
-
     let start = now.get();
     if !rtc.backoff.is_due(start) {
-        report.status = FlushStatus::BackoffActive {
+        return FlushStatus::BackoffActive {
             remaining_s: rtc.backoff.remaining_s(start),
         };
-        return;
     }
 
     let full_batch = U::MAX_BATCH_FIXES.clamp(1, MAX_BATCH_FIXES);
@@ -541,33 +530,28 @@ async fn flush_queue<U, Q, C>(
     // that still do not.
     let mut counted: u8 = 0;
     let mut extra_left = MAX_EXTRA_ISOLATION_REQUESTS;
-    let mut buffer = [PLACEHOLDER_FIX; MAX_BATCH_FIXES];
+    let mut buffer = [TelemetryFix::PLACEHOLDER; MAX_BATCH_FIXES];
 
     loop {
         let limit = if isolating > 0 { 1 } else { full_batch };
         let window = buffer.get_mut(..limit).unwrap_or_default();
         let count = match queue.peek_batch(window).await {
             Ok(count) => count.min(limit),
-            Err(_) => {
-                report.status = FlushStatus::QueueError;
-                return;
-            }
+            Err(_) => return FlushStatus::QueueError,
         };
         if count == 0 {
-            report.status = if report.requests == 0 {
+            return if report.requests == 0 {
                 FlushStatus::QueueEmpty
             } else {
                 FlushStatus::Drained
             };
-            return;
         }
         if isolating > 0 && extra_left > 0 {
             extra_left -= 1;
         } else if counted < max_requests {
             counted += 1;
         } else {
-            report.status = FlushStatus::BatchLimit;
-            return;
+            return FlushStatus::BatchLimit;
         }
         let batch = buffer.get(..count).unwrap_or_default();
 
@@ -586,8 +570,7 @@ async fn flush_queue<U, Q, C>(
         let Some((response, count)) = sent else {
             // No status, or nothing was sent: keep the data, back off.
             rtc.backoff.record_transient_failure(at, rtc.boot_count);
-            report.status = FlushStatus::TransportError;
-            return;
+            return FlushStatus::TransportError;
         };
 
         if let Some(candidate) = response.config_update {
@@ -609,8 +592,7 @@ async fn flush_queue<U, Q, C>(
                 if queue.pop_batch(count).await.is_err() {
                     // Acknowledged but still queued: the next wake re-sends
                     // it and the backend answers 409, which is harmless.
-                    report.status = FlushStatus::QueueError;
-                    return;
+                    return FlushStatus::QueueError;
                 }
                 rtc.backoff.reset();
                 let count = u32::try_from(count).unwrap_or(u32::MAX);
@@ -627,8 +609,7 @@ async fn flush_queue<U, Q, C>(
             }
             UploadOutcome::MalformedRejected => {
                 if queue.pop_batch(1).await.is_err() {
-                    report.status = FlushStatus::QueueError;
-                    return;
+                    return FlushStatus::QueueError;
                 }
                 rtc.dropped_malformed = rtc.dropped_malformed.saturating_add(1);
                 report.dropped_malformed = report.dropped_malformed.saturating_add(1);
@@ -636,13 +617,11 @@ async fn flush_queue<U, Q, C>(
             }
             UploadOutcome::AuthOrDeviceRejected => {
                 rtc.backoff.record_auth_failure(at, rtc.boot_count);
-                report.status = FlushStatus::AuthRejected;
-                return;
+                return FlushStatus::AuthRejected;
             }
             UploadOutcome::TransientFailure => {
                 rtc.backoff.record_transient_failure(at, rtc.boot_count);
-                report.status = FlushStatus::TransientFailure;
-                return;
+                return FlushStatus::TransientFailure;
             }
         }
     }
@@ -651,9 +630,6 @@ async fn flush_queue<U, Q, C>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const MODES: [TrackingMode; 3] = [TrackingMode::Normal, TrackingMode::Live, TrackingMode::Eco];
-    const TIERS: [BatteryTier; 3] = [BatteryTier::Normal, BatteryTier::Low, BatteryTier::Critical];
 
     /// Relative energy cost of a mode; higher is hungrier.
     fn cost(mode: TrackingMode) -> u8 {
@@ -670,8 +646,18 @@ mod tests {
     }
 
     #[test]
+    fn mode_names_round_trip_and_match_exactly() {
+        for mode in TrackingMode::ALL {
+            assert_eq!(TrackingMode::from_name(mode.as_str()), Some(mode));
+        }
+        for name in ["", "Normal", "LIVE", "eco ", "turbo"] {
+            assert_eq!(TrackingMode::from_name(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
     fn healthy_battery_honours_request() {
-        for mode in MODES {
+        for mode in TrackingMode::ALL {
             assert_eq!(effective_mode(mode, BatteryTier::Normal), mode);
         }
     }
@@ -694,7 +680,7 @@ mod tests {
 
     #[test]
     fn critical_battery_forces_eco() {
-        for mode in MODES {
+        for mode in TrackingMode::ALL {
             assert_eq!(
                 effective_mode(mode, BatteryTier::Critical),
                 TrackingMode::Eco
@@ -704,8 +690,8 @@ mod tests {
 
     #[test]
     fn protection_never_raises_energy_budget() {
-        for mode in MODES {
-            for tier in TIERS {
+        for mode in TrackingMode::ALL {
+            for tier in BatteryTier::ALL {
                 assert!(cost(effective_mode(mode, tier)) <= cost(mode));
             }
         }

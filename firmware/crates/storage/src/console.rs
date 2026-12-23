@@ -48,13 +48,14 @@
 
 use core::fmt;
 
+use arrayvec::ArrayString;
 use embedded_storage_async::nor_flash::MultiwriteNorFlash;
 use tracker_core::{format_uuid, parse_uuid};
 
 use crate::ca_cert::{Hex, MAX_STORED_CA_PEM_BYTES, PEM_BEGIN, PEM_END, validate_pem};
 use crate::provisioning::{
     DEVICE_TOKEN_LEN, MAX_APN_LEN, MAX_BACKEND_URL_LEN, MAX_CA_CERT_NAME_LEN, ProvisioningData,
-    ProvisioningError, ProvisioningField, Redacted, is_device_token, validate_apn,
+    ProvisioningError, ProvisioningField, Redacted, fixed, is_device_token, validate_apn,
     validate_backend_url, validate_ca_cert_name,
 };
 use crate::sha256::sha256;
@@ -89,42 +90,15 @@ const HELP: [&str; 12] = [
     "  reboot               restart the collar (applies saved values)",
 ];
 
-/// A staged text value in a fixed buffer.
-#[derive(Clone, Copy)]
-struct StrBuf<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StrBuf<N> {
-    fn new(text: &str) -> Option<Self> {
-        let mut bytes = [0_u8; N];
-        bytes
-            .get_mut(..text.len())?
-            .copy_from_slice(text.as_bytes());
-        Some(Self {
-            bytes,
-            len: text.len(),
-        })
-    }
-
-    fn as_str(&self) -> &str {
-        self.bytes
-            .get(..self.len)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or_default()
-    }
-}
-
 /// Values entered but not saved yet. `Some("")` for the APN and the CA
 /// name means "explicitly cleared".
 #[derive(Clone, Copy)]
 struct Staged {
     device_id: Option<[u8; 16]>,
     token: Option<[u8; DEVICE_TOKEN_LEN]>,
-    url: Option<StrBuf<MAX_BACKEND_URL_LEN>>,
-    apn: Option<StrBuf<MAX_APN_LEN>>,
-    ca_name: Option<StrBuf<MAX_CA_CERT_NAME_LEN>>,
+    url: Option<ArrayString<MAX_BACKEND_URL_LEN>>,
+    apn: Option<ArrayString<MAX_APN_LEN>>,
+    ca_name: Option<ArrayString<MAX_CA_CERT_NAME_LEN>>,
 }
 
 impl Staged {
@@ -465,82 +439,49 @@ impl<'b> ProvisioningConsole<'b> {
     }
 
     fn set_url<W: fmt::Write>(&mut self, args: &str, out: &mut W) {
-        let Some(url) = one_arg(args) else {
-            return reject(
-                out,
-                ProvisioningError::Invalid(ProvisioningField::BackendUrl),
-            );
+        let field = ProvisioningField::BackendUrl;
+        let Some(url) = text_arg(args, field, validate_backend_url, out) else {
+            return;
         };
-        match validate_backend_url(url).map(|()| StrBuf::new(url)) {
-            Ok(Some(buf)) => {
-                self.staged.url = Some(buf);
-                line(out, format_args!("OK: backend_url staged ({url})"));
-                if url.starts_with("http://") {
-                    line(
-                        out,
-                        format_args!("  note: plain HTTP is for development only"),
-                    );
-                }
-            }
-            Ok(None) => reject(
+        line(out, format_args!("OK: backend_url staged ({url})"));
+        if url.starts_with("http://") {
+            line(
                 out,
-                ProvisioningError::Invalid(ProvisioningField::BackendUrl),
-            ),
-            Err(error) => reject(out, error),
+                format_args!("  note: plain HTTP is for development only"),
+            );
         }
+        self.staged.url = Some(url);
     }
 
     fn set_apn<W: fmt::Write>(&mut self, args: &str, out: &mut W) {
-        let apn = match one_arg(args) {
-            Some("-") => "",
-            Some(apn) => apn,
-            None => return reject(out, ProvisioningError::Invalid(ProvisioningField::Apn)),
+        let Some(apn) = text_arg(args, ProvisioningField::Apn, validate_apn, out) else {
+            return;
         };
-        match validate_apn(apn).map(|()| StrBuf::new(apn)) {
-            Ok(Some(buf)) => {
-                self.staged.apn = Some(buf);
-                if apn.is_empty() {
-                    line(out, format_args!("OK: apn staged (network-assigned)"));
-                } else {
-                    line(out, format_args!("OK: apn staged ({apn})"));
-                }
-            }
-            Ok(None) => reject(out, ProvisioningError::Invalid(ProvisioningField::Apn)),
-            Err(error) => reject(out, error),
+        if apn.is_empty() {
+            line(out, format_args!("OK: apn staged (network-assigned)"));
+        } else {
+            line(out, format_args!("OK: apn staged ({apn})"));
         }
+        self.staged.apn = Some(apn);
     }
 
     fn set_ca_name<W: fmt::Write>(&mut self, args: &str, out: &mut W) {
-        let name = match one_arg(args) {
-            Some("-") => "",
-            Some(name) => name,
-            None => {
-                return reject(
-                    out,
-                    ProvisioningError::Invalid(ProvisioningField::CaCertName),
-                );
+        let check = |name: &str| {
+            if name.is_empty() {
+                Ok(())
+            } else {
+                validate_ca_cert_name(name)
             }
         };
-        let checked = if name.is_empty() {
-            Ok(())
+        let Some(name) = text_arg(args, ProvisioningField::CaCertName, check, out) else {
+            return;
+        };
+        if name.is_empty() {
+            line(out, format_args!("OK: ca_cert_name cleared (http:// only)"));
         } else {
-            validate_ca_cert_name(name)
-        };
-        match checked.map(|()| StrBuf::new(name)) {
-            Ok(Some(buf)) => {
-                self.staged.ca_name = Some(buf);
-                if name.is_empty() {
-                    line(out, format_args!("OK: ca_cert_name cleared (http:// only)"));
-                } else {
-                    line(out, format_args!("OK: ca_cert_name staged ({name})"));
-                }
-            }
-            Ok(None) => reject(
-                out,
-                ProvisioningError::Invalid(ProvisioningField::CaCertName),
-            ),
-            Err(error) => reject(out, error),
+            line(out, format_args!("OK: ca_cert_name staged ({name})"));
         }
+        self.staged.ca_name = Some(name);
     }
 
     /// One line of a `begin-ca` capture.
@@ -669,14 +610,14 @@ impl<'b> ProvisioningConsole<'b> {
         };
         line(out, format_args!(""));
         let apn = staged.apn.as_ref().map_or("-", |apn| {
-            if apn.len == 0 {
+            if apn.is_empty() {
                 "(network-assigned)"
             } else {
                 apn.as_str()
             }
         });
         let ca_name = staged.ca_name.as_ref().map_or("-", |name| {
-            if name.len == 0 {
+            if name.is_empty() {
                 "(cleared)"
             } else {
                 name.as_str()
@@ -686,7 +627,7 @@ impl<'b> ProvisioningConsole<'b> {
             out,
             format_args!(
                 "           backend_url {}, apn {apn}, ca_cert_name {ca_name}",
-                staged.url.as_ref().map_or("-", StrBuf::as_str),
+                staged.url.as_ref().map_or("-", ArrayString::as_str),
             ),
         );
         match self.pem_state {
@@ -742,18 +683,18 @@ impl<'b> ProvisioningConsole<'b> {
         let url = staged
             .url
             .as_ref()
-            .map(StrBuf::as_str)
+            .map(ArrayString::as_str)
             .or(stored.as_ref().map(ProvisioningData::backend_url));
         let apn = staged
             .apn
             .as_ref()
-            .map(StrBuf::as_str)
+            .map(ArrayString::as_str)
             .or(stored.as_ref().map(ProvisioningData::apn))
             .unwrap_or("");
         let ca_name = staged
             .ca_name
             .as_ref()
-            .map(StrBuf::as_str)
+            .map(ArrayString::as_str)
             .or(stored.as_ref().map(ProvisioningData::ca_cert_name))
             .unwrap_or("");
 
@@ -850,6 +791,29 @@ impl<'b> ProvisioningConsole<'b> {
             Err(error) => line(out, format_args!("ERR: wipe failed ({error})")),
         }
     }
+}
+
+/// The argument of a command that stages the text `field`: `-` stands for the
+/// empty value, and `check` holds the field's rules (an empty URL breaks
+/// them). `None` once a refused value has been reported.
+fn text_arg<const N: usize, W: fmt::Write>(
+    args: &str,
+    field: ProvisioningField,
+    check: impl FnOnce(&str) -> Result<(), ProvisioningError>,
+    out: &mut W,
+) -> Option<ArrayString<N>> {
+    let value = match one_arg(args) {
+        Some("-") => Ok(""),
+        Some(value) => Ok(value),
+        None => Err(ProvisioningError::Invalid(field)),
+    };
+    value
+        .and_then(|value| {
+            check(value)?;
+            fixed(value, field)
+        })
+        .map_err(|error| reject(out, error))
+        .ok()
 }
 
 /// Reports a refused value without repeating it.

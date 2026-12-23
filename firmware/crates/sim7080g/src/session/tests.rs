@@ -1,19 +1,19 @@
 //! Port-adapter tests: the adapters over the simulated SIM7080G, alone and
 //! driven by the real `tracker_core::run_wake_cycle`.
 
-use std::collections::VecDeque;
-use std::string::String;
+use std::string::{String, ToString};
 use std::vec::Vec;
 
 use embassy_futures::block_on;
 use tracker_core::cycle::{FlushStatus, GnssOutcome};
-use tracker_core::ports::{BatteryReader, QueuePushOutcome, TelemetryQueuePort, WakeClock};
+use tracker_core::sim::{FixedBattery, RamQueue, SimClock};
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, Coordinates, DeviceConfig, MicroDegrees, RtcState,
-    TrackingMode, UnixTime, WakePorts, run_wake_cycle,
+    BatteryPercent, Coordinates, DeviceConfig, RtcState, TrackingMode, UnixTime, WakePorts,
+    run_wake_cycle,
 };
 
 use super::*;
+use crate::encode_telemetry_batch_json;
 use crate::http::{MAX_HTTP_BODY_BYTES, SHREAD_CHUNK_BYTES, TlsConfig};
 use crate::sim::{
     Hang, NO_FIX_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimBody, SimConfig, SimControl, SimModem,
@@ -39,7 +39,7 @@ fn settings() -> SessionSettings<'static> {
     SessionSettings::new(DEVICE, ENDPOINT, CellularConfig::new("iot.test"))
 }
 
-fn slot(sim: &SimModem) -> Slot<'_> {
+fn slot<'a>(sim: &'a SimModem<'a>) -> Slot<'a> {
     RefCell::new(ModemSlot::Off(Modem::new(sim.uart(), sim.control())))
 }
 
@@ -74,11 +74,7 @@ fn created(rows: usize, config: &str) -> String {
 
 fn fix(secs: u32) -> TelemetryFix {
     TelemetryFix::new(
-        Coordinates::new(
-            MicroDegrees::new(-34_603_700),
-            MicroDegrees::new(-58_381_600),
-        )
-        .unwrap(),
+        Coordinates::from_microdegrees(-34_603_700, -58_381_600).unwrap(),
         UnixTime::from_secs(secs),
     )
     .with_altitude_m(25.5)
@@ -96,7 +92,7 @@ fn fix_then_upload_then_graceful_power_off() {
     let sim = SimModem::new(SimConfig::DEFAULT);
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    let (mut gnss, mut uplink) = (session.position_source(), session.uplink());
+    let (mut gnss, mut uplink) = (&session, &session);
     let config = config_json(2, "live");
     assert!(sim.set_http_response(201, created(1, &config).as_bytes()));
 
@@ -165,7 +161,7 @@ fn gnss_then_upload_hands_the_rf_front_end_over_with_cfun() {
     });
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    let (mut gnss, mut uplink) = (session.position_source(), session.uplink());
+    let (mut gnss, mut uplink) = (&session, &session);
     assert!(sim.set_http_response(201, created(1, &config_json(2, "live")).as_bytes()));
 
     let fix = block_on(gnss.acquire_fix(30)).unwrap();
@@ -224,7 +220,7 @@ fn multi_kilobyte_responses_are_read_in_chunks() {
     assert!(body.len() > 4 * SHREAD_CHUNK, "{}", body.len());
     assert!(sim.set_http_response(201, body.as_bytes()));
 
-    let response = block_on(session.uplink().upload(&[fix(1_797_258_600)])).unwrap();
+    let response = block_on((&session).upload(&[fix(1_797_258_600)])).unwrap();
     assert_eq!(response.config_update.map(|c| c.config_version), Some(3));
     let stats = session.stats();
     assert_eq!(
@@ -249,7 +245,7 @@ fn reading_stops_once_the_root_object_closes() {
     let mut body = std::format!(r#"{{"config":{}}}"#, config_json(4, "normal")).into_bytes();
     body.extend(core::iter::repeat_n(b' ', 3 * SHREAD_CHUNK));
     assert!(sim.set_http_response(201, &body));
-    let response = block_on(session.uplink().upload(&[fix(1_797_258_600)])).unwrap();
+    let response = block_on((&session).upload(&[fix(1_797_258_600)])).unwrap();
     assert_eq!(response.config_update.map(|c| c.config_version), Some(4));
     assert_eq!(
         session.stats().last_reads,
@@ -268,7 +264,7 @@ fn conflict_answers_are_duplicates_with_a_config() {
         config_json(2, "live")
     );
     assert!(sim.set_http_response(409, body.as_bytes()));
-    let response = block_on(session.uplink().upload(&[fix(1), fix(2)])).unwrap();
+    let response = block_on((&session).upload(&[fix(1), fix(2)])).unwrap();
     assert_eq!(response.outcome, UploadOutcome::DuplicateAccepted);
     assert_eq!(response.fixes_sent, Some(2));
     assert_eq!(response.config_update.map(|c| c.config_version), Some(2));
@@ -286,7 +282,7 @@ fn rejections_skip_the_body() {
         let slot = slot(&sim);
         let session = ModemSession::new(&slot, settings());
         assert!(sim.set_http_response(status, br#"{"error":"Invalid device token"}"#));
-        let response = block_on(session.uplink().upload(&[fix(1)])).unwrap();
+        let response = block_on((&session).upload(&[fix(1)])).unwrap();
         assert_eq!(response.outcome, outcome, "{status}");
         assert_eq!(response.config_update, None);
         assert!(!sim.transcript_contains("AT+SHREAD"), "{status}");
@@ -300,7 +296,7 @@ fn an_unusable_config_is_recorded_but_not_fatal() {
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
     assert!(sim.set_http_response(201, br#"{"accepted":1,"duplicates":0}"#));
-    let response = block_on(session.uplink().upload(&[fix(1)])).unwrap();
+    let response = block_on((&session).upload(&[fix(1)])).unwrap();
     assert_eq!(response.outcome, UploadOutcome::Accepted);
     assert_eq!(response.config_update, None);
     assert_eq!(
@@ -315,7 +311,7 @@ fn batches_are_packed_by_bytes() {
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
     let fixes: Vec<_> = (0..8).map(|i| fix(1_797_258_600 + i)).collect();
-    let response = block_on(session.uplink().upload(&fixes)).unwrap();
+    let response = block_on((&session).upload(&fixes)).unwrap();
     assert_eq!(
         response.fixes_sent,
         Some(5),
@@ -325,7 +321,7 @@ fn batches_are_packed_by_bytes() {
     let len = sim.last_body(&mut sent);
     assert!(len <= SAFE_BATCH_BODY_BYTES);
     assert_eq!(
-        <ModemUplink<'_, '_, SimUart<'_>, SimControl<'_>> as TelemetryUplink>::MAX_BATCH_FIXES,
+        <&ModemSession<'_, SimUart<'_>, SimControl<'_>> as TelemetryUplink>::MAX_BATCH_FIXES,
         tracker_core::cycle::MAX_BATCH_FIXES
     );
 }
@@ -338,7 +334,7 @@ fn a_dropped_pdp_context_is_reestablished_on_the_next_upload() {
     });
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    let mut uplink = session.uplink();
+    let mut uplink = &session;
     assert_eq!(
         block_on(uplink.upload(&[fix(1)])),
         Err(SessionError::Modem(ModemError::PdpDeactivated))
@@ -357,7 +353,7 @@ fn no_fix_leaves_the_modem_idle_with_the_antenna_off() {
     assert!(sim.set_gnss_report(NO_FIX_CGNSINF));
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    let result = block_on(session.position_source().acquire_fix(10));
+    let result = block_on((&session).acquire_fix(10));
     assert!(matches!(
         result,
         Err(SessionError::Modem(ModemError::NoFix { .. }))
@@ -372,9 +368,9 @@ fn a_dead_modem_is_parked_powered_off() {
     sim.set_hang(Hang::Forever);
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    assert!(block_on(session.position_source().acquire_fix(10)).is_err());
+    assert!(block_on((&session).acquire_fix(10)).is_err());
     assert_eq!(state(&slot), Some(StateKind::PoweredOff));
-    assert!(block_on(session.uplink().upload(&[fix(1)])).is_err());
+    assert!(block_on((&session).upload(&[fix(1)])).is_err());
     assert_eq!(state(&slot), Some(StateKind::PoweredOff));
     assert!(!sim.snapshot().dc3, "rails cut");
     let report = block_on(session.power_off()).unwrap();
@@ -395,7 +391,7 @@ fn power_off_from_gnss_or_cellular() {
     let sim = SimModem::new(SimConfig::DEFAULT);
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    block_on(session.uplink().upload(&[fix(1)])).unwrap();
+    block_on((&session).upload(&[fix(1)])).unwrap();
     let report = block_on(session.power_off()).unwrap();
     assert!(report.graceful && report.rails_off);
     assert!(!sim.snapshot().pdp_active);
@@ -407,11 +403,11 @@ fn an_unavailable_slot_is_an_error_not_a_panic() {
     let lost: Slot<'_> = RefCell::new(ModemSlot::InUse);
     let session = ModemSession::new(&lost, settings());
     assert_eq!(
-        block_on(session.position_source().acquire_fix(10)),
+        block_on((&session).acquire_fix(10)),
         Err(SessionError::Unavailable)
     );
     assert_eq!(
-        block_on(session.uplink().upload(&[fix(1)])),
+        block_on((&session).upload(&[fix(1)])),
         Err(SessionError::Unavailable)
     );
     assert_eq!(
@@ -423,7 +419,7 @@ fn an_unavailable_slot_is_an_error_not_a_panic() {
     let session = ModemSession::new(&slot, settings());
     let borrowed = slot.borrow();
     assert_eq!(
-        block_on(session.uplink().upload(&[fix(1)])),
+        block_on((&session).upload(&[fix(1)])),
         Err(SessionError::Unavailable)
     );
     drop(borrowed);
@@ -437,7 +433,7 @@ fn an_empty_batch_is_refused_before_any_io() {
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
     assert_eq!(
-        block_on(session.uplink().upload(&[])),
+        block_on((&session).upload(&[])),
         Err(SessionError::Encode(ModemError::InvalidArgument("fixes")))
     );
     assert_eq!(sim.stats().commands, 0);
@@ -453,6 +449,8 @@ fn sent_rssi(sim: &SimModem) -> Vec<Option<i16>> {
     let len = sim.last_body(&mut sent);
     let body = core::str::from_utf8(&sent[..len]).unwrap();
     let points = body.split_once("\"points\":[").unwrap().1;
+    // Without the envelope's `cell`, whose neighbors are objects too.
+    let points = points.split_once("}]").unwrap().0;
     points
         .split("},{")
         .map(|point| {
@@ -469,13 +467,13 @@ fn uploads_stamp_the_attach_signal_on_fixes_without_one() {
     let sim = SimModem::new(SimConfig::DEFAULT);
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    let gnss_fix = block_on(session.position_source().acquire_fix(30)).unwrap();
+    let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
     assert_eq!(gnss_fix.signal_rssi_dbm(), None);
     // An older fix queued with its own reading keeps it.
     let batch = [fix(1_797_258_600), gnss_fix];
     assert_eq!(batch[0].signal_rssi_dbm(), Some(-85));
 
-    let response = block_on(session.uplink().upload(&batch)).unwrap();
+    let response = block_on((&session).upload(&batch)).unwrap();
     assert_eq!(response.fixes_sent, Some(2));
     assert_eq!(sent_rssi(&sim), [Some(-85), Some(-73)]);
     let mut expected = [0_u8; SAFE_BATCH_BODY_BYTES];
@@ -488,9 +486,10 @@ fn uploads_stamp_the_attach_signal_on_fixes_without_one() {
     let log = transcript(&sim);
     assert_eq!(log.matches("AT+CSQ").count(), 1, "{log}");
     assert!(log.find("AT+CNACT=0,1").unwrap() < log.find("AT+CSQ").unwrap());
+    assert!(log.find("AT+CSQ").unwrap() < log.find("AT+SHCONN").unwrap());
 
     // The next request on the same data session reuses the reading.
-    block_on(session.uplink().upload(&[gnss_fix])).unwrap();
+    block_on((&session).upload(&[gnss_fix])).unwrap();
     assert_eq!(sent_rssi(&sim), [Some(-73)]);
     assert_eq!(transcript(&sim).matches("AT+CSQ").count(), 1);
 }
@@ -509,24 +508,54 @@ fn the_session_helper_only_fills_a_missing_signal() {
 }
 
 #[test]
-fn an_unknown_attach_signal_is_read_once_more_before_encoding() {
+fn an_unknown_attach_signal_is_read_again_once_the_http_session_is_open() {
     // The attach asks twice and gets `99,99` both times; the uplink asks a
-    // third time before encoding, and keeps the answer for later requests.
+    // third time after `AT+SHCONN`, stamps the answer on the body it then
+    // encodes, and keeps it for later requests.
     let sim = SimModem::new(SimConfig {
+        csq: 23,
         csq_unknown_polls: 2,
         ..SimConfig::DEFAULT
     });
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    let gnss_fix = block_on(session.position_source().acquire_fix(30)).unwrap();
-    let response = block_on(session.uplink().upload(&[gnss_fix])).unwrap();
+    let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
+    let response = block_on((&session).upload(&[gnss_fix])).unwrap();
     assert!(response.outcome.is_ack());
-    assert_eq!(sent_rssi(&sim), [Some(-73)]);
-    assert_eq!(transcript(&sim).matches("AT+CSQ").count(), 3);
-    assert_eq!(
-        session.stats().last_attach.and_then(|info| info.rssi_dbm),
-        Some(-73)
+    assert_eq!(response.fixes_sent, Some(1));
+    assert_eq!(sent_rssi(&sim), [Some(-67)]);
+    let log = transcript(&sim);
+    assert_eq!(log.matches("AT+CSQ").count(), 3, "{log}");
+    let (before_connect, connected) = log.split_once("AT+SHCONN").unwrap();
+    assert_eq!(before_connect.matches("AT+CSQ").count(), 2, "{log}");
+    assert!(
+        connected.find("AT+CSQ").unwrap() < connected.find("AT+SHBOD").unwrap(),
+        "{log}"
     );
+    assert_eq!(session.stats().last_attach.unwrap().rssi_dbm, Some(-67));
+
+    // The next request of the same attach knows it, and asks nothing.
+    block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert_eq!(sent_rssi(&sim), [Some(-67)]);
+    assert_eq!(transcript(&sim).matches("AT+CSQ").count(), 3);
+}
+
+#[test]
+fn a_late_signal_read_that_fails_does_not_fail_the_upload() {
+    for reply in [SimReply::Error, SimReply::Silent, SimReply::Answer("+CSQ:")] {
+        let faults = [("AT+CSQ", reply)];
+        let sim = SimModem::new(SimConfig {
+            faults: &faults,
+            ..SimConfig::DEFAULT
+        });
+        let slot = slot(&sim);
+        let session = ModemSession::new(&slot, settings());
+        let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
+        let response = block_on((&session).upload(&[gnss_fix])).unwrap();
+        assert_eq!(response.outcome, UploadOutcome::Accepted, "{reply:?}");
+        assert_eq!(sent_rssi(&sim), [None], "{reply:?}");
+        assert!(!sim.snapshot().http_connected, "{reply:?}");
+    }
 }
 
 #[test]
@@ -537,23 +566,247 @@ fn an_unknown_signal_is_left_out_and_does_not_fail_the_upload() {
     });
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    let gnss_fix = block_on(session.position_source().acquire_fix(30)).unwrap();
+    let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
     let older = fix(1_797_258_600);
-    let response = block_on(session.uplink().upload(&[older, gnss_fix])).unwrap();
+    let response = block_on((&session).upload(&[older, gnss_fix])).unwrap();
     assert_eq!(response.outcome, UploadOutcome::Accepted);
     assert_eq!(response.fixes_sent, Some(2));
     assert_eq!(sent_rssi(&sim), [Some(-85), None]);
     assert_eq!(session.stats().last_attach.unwrap().rssi_dbm, None);
 }
 
+// Serving cell ---------------------------------------------------------------------
+
+/// `AT+CENG?` with two neighbors; the identity is synthetic.
+const CENG_TWO_NEIGHBORS: &[&str] = &[
+    "1,1,3,LTE CAT-M1",
+    r#"0,"9260,69,-103,-67,-20,-11,12345,1000001,722,07,255""#,
+    r#"1,"9260,70,-108,-72,-22,-14""#,
+    r#"2,"2175,301,255,255,255,255""#,
+];
+/// `AT+CPSI?` of the same serving cell.
+const CPSI: &str =
+    "LTE CAT-M1,Online,722-07,0x3039,1000001,69,EUTRAN-BAND28,9260,3,3,-20,-103,-67,-11";
+/// `"cell"` of that serving cell, up to where `neighbors` would follow.
+const SERVING_MEMBER: &str = "],\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\
+     \"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\
+     \"rssi\":-67,\"sinr\":-11";
+
+/// The last request body the modem sent.
+fn sent_body(sim: &SimModem) -> String {
+    let mut sent = [0_u8; MAX_HTTP_BODY_BYTES];
+    let len = sim.last_body(&mut sent);
+    String::from_utf8(sent[..len].to_vec()).unwrap()
+}
+
+#[test]
+fn uploads_carry_the_serving_cell_and_its_neighbors() {
+    let sim = SimModem::new(SimConfig {
+        cell_ceng: Some(CENG_TWO_NEIGHBORS),
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
+    assert_eq!(session.stats().last_cell, None);
+    let response = block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert_eq!(response.outcome, UploadOutcome::Accepted);
+    assert_eq!(response.fixes_sent, Some(1));
+
+    let member = std::format!(
+        "{SERVING_MEMBER},\"neighbors\":[{{\"earfcn\":9260,\"pci\":70,\"rsrp\":-108,\
+         \"rsrq\":-22,\"rssi\":-72,\"sinr\":-14}},{{\"earfcn\":2175,\"pci\":301}}]}}}}"
+    );
+    let body = sent_body(&sim);
+    assert!(body.ends_with(&member), "{body}");
+    assert_eq!(sent_rssi(&sim), [Some(-73)], "AT+CSQ, not the cell's RSSI");
+    assert!(!sim.snapshot().engineering_mode, "off again");
+
+    // Read once, after the attach and before the HTTP session, and used for
+    // every request of that attach.
+    block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert!(sent_body(&sim).ends_with(&member));
+    let log = transcript(&sim);
+    assert_eq!(log.matches("AT+CENG?").count(), 1, "{log}");
+    assert!(!log.contains("AT+CPSI?"), "{log}");
+    let at = |command: &str| log.find(command).unwrap();
+    assert!(at("AT+CNACT=0,1") < at("AT+CENG=1,1"), "{log}");
+    assert!(at("AT+CENG=0") < at("AT+SHCONN"), "{log}");
+
+    // The statistics are for logs: no identity in them, nor in `Debug`.
+    let cell = session.stats().last_cell.unwrap();
+    assert_eq!(cell.to_string(), "lte_cat_m rsrp=-103 neighbors=2");
+    let debug = std::format!("{session:?}");
+    assert!(
+        !debug.contains("12345") && !debug.contains("1000001"),
+        "{debug}"
+    );
+}
+
+#[test]
+fn the_cell_comes_from_cpsi_when_engineering_mode_has_none() {
+    // `ERROR` to every `AT+CENG`, and a report without service.
+    let faults: [&'static [(&'static str, SimReply)]; 2] = [&[("AT+CENG", SimReply::Error)], &[]];
+    for faults in faults {
+        let sim = SimModem::new(SimConfig {
+            cell_cpsi: Some(CPSI),
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let slot = slot(&sim);
+        let session = ModemSession::new(&slot, settings());
+        let response = block_on((&session).upload(&[fix(1_797_258_600)])).unwrap();
+        assert_eq!(response.outcome, UploadOutcome::Accepted);
+        let body = sent_body(&sim);
+        assert!(
+            body.ends_with(&std::format!("{SERVING_MEMBER}}}}}")),
+            "{body}"
+        );
+        assert_eq!(transcript(&sim).matches("AT+CPSI?").count(), 1);
+    }
+}
+
+#[test]
+fn without_a_cell_the_body_is_the_plain_batch() {
+    let sim = SimModem::new(SimConfig::DEFAULT);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let fix = fix(1_797_258_600);
+    let response = block_on((&session).upload(&[fix])).unwrap();
+    assert_eq!(response.outcome, UploadOutcome::Accepted);
+    let mut expected = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let (len, _) = encode_telemetry_batch_json(&DEVICE, &[fix], &mut expected).unwrap();
+    assert_eq!(sent_body(&sim).as_bytes(), &expected[..len]);
+    assert_eq!(session.stats().last_cell, None);
+    // Known signal: only the cell is asked again.
+    let log = transcript(&sim);
+    assert_eq!(log.matches("AT+CSQ").count(), 1, "{log}");
+    assert_eq!(log.matches("AT+CENG?").count(), 2, "{log}");
+}
+
+#[test]
+fn an_unknown_cell_is_read_again_once_the_http_session_is_open() {
+    let sim = SimModem::new(SimConfig {
+        cell_ceng: Some(CENG_TWO_NEIGHBORS),
+        cell_unknown_polls: 1,
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    for _ in 0..2 {
+        block_on((&session).upload(&[fix(1_797_258_600)])).unwrap();
+        assert!(sent_body(&sim).contains(SERVING_MEMBER));
+    }
+    let log = transcript(&sim);
+    assert_eq!(log.matches("AT+CENG?").count(), 2, "kept afterwards: {log}");
+    let (before_connect, connected) = log.split_once("AT+SHCONN").unwrap();
+    assert_eq!(before_connect.matches("AT+CENG?").count(), 1, "{log}");
+    assert!(
+        connected.find("AT+CENG=0").unwrap() < connected.find("AT+SHBOD").unwrap(),
+        "{log}"
+    );
+    assert!(session.stats().last_cell.is_some());
+}
+
+#[test]
+fn the_cell_rssi_stands_in_for_a_signal_that_stays_unknown() {
+    // `+CSQ: 99,99` throughout, `+CENG` right from the start: the bench.
+    let sim = SimModem::new(SimConfig {
+        csq_unknown_polls: u32::MAX,
+        cell_ceng: Some(CENG_TWO_NEIGHBORS),
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
+    // One fix keeps its own reading.
+    block_on((&session).upload(&[fix(1_797_258_600), gnss_fix])).unwrap();
+    assert_eq!(sent_rssi(&sim), [Some(-85), Some(-67)]);
+    // `AT+CSQ` had its late chance, and is still reported as unknown.
+    let log = transcript(&sim);
+    let (_, connected) = log.split_once("AT+SHCONN").unwrap();
+    assert_eq!(connected.matches("AT+CSQ").count(), 1, "{log}");
+    assert_eq!(session.stats().last_attach.unwrap().rssi_dbm, None);
+
+    // A late `AT+CSQ` answer wins over the cell.
+    let sim = SimModem::new(SimConfig {
+        csq: 18,
+        csq_unknown_polls: 2,
+        cell_ceng: Some(CENG_TWO_NEIGHBORS),
+        ..SimConfig::DEFAULT
+    });
+    let slot = self::slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
+    block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert_eq!(sent_rssi(&sim), [Some(-77)]);
+}
+
+#[test]
+fn a_cell_is_forgotten_when_the_modem_detaches() {
+    let sim = SimModem::new(SimConfig {
+        cell_ceng: Some(CENG_TWO_NEIGHBORS),
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    let upload = || block_on((&session).upload(&[fix(1_797_258_600)])).unwrap();
+
+    upload();
+    assert!(session.cell.get().is_some());
+    block_on(session.park_idle()).unwrap();
+    assert_eq!(session.cell.get(), None, "parked");
+    upload();
+    assert_eq!(
+        transcript(&sim).matches("AT+CENG?").count(),
+        2,
+        "read again"
+    );
+    block_on(session.power_off()).unwrap();
+    assert_eq!(session.cell.get(), None, "powered off");
+    assert!(session.stats().last_cell.is_some(), "for the wake's log");
+
+    // A download detaches by itself.
+    let mut sink = Download::default();
+    block_on(session.http_get_stream(FIRMWARE_PATH, 4_096, &mut sink)).unwrap();
+    assert_eq!(session.cell.get(), None, "after a download");
+}
+
+#[test]
+fn a_failing_cell_read_never_fails_the_upload() {
+    for reply in [
+        SimReply::Error,
+        SimReply::Silent,
+        SimReply::Answer("+CENG: garbage"),
+    ] {
+        let faults: &'static [(&'static str, SimReply)] = std::boxed::Box::leak(
+            std::vec![("AT+CENG", reply), ("AT+CPSI", reply)].into_boxed_slice(),
+        );
+        let sim = SimModem::new(SimConfig {
+            faults,
+            ..SimConfig::DEFAULT
+        });
+        let slot = slot(&sim);
+        let session = ModemSession::new(&slot, settings());
+        let response = block_on((&session).upload(&[fix(1_797_258_600)])).unwrap();
+        assert_eq!(response.outcome, UploadOutcome::Accepted, "{reply:?}");
+        assert!(!sent_body(&sim).contains("cell"), "{reply:?}");
+        assert_eq!(session.stats().hard_resets, 0, "{reply:?}");
+    }
+}
+
 #[test]
 fn park_idle_detaches_but_keeps_the_modem_powered_for_a_hot_start() {
-    let sim = SimModem::new(SimConfig::DEFAULT);
+    // The engine reports the stalled `+CGNSXTRA: -2`, as on the real modem.
+    let sim = SimModem::new(SimConfig {
+        xtra_stalled: true,
+        ..SimConfig::DEFAULT
+    });
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
     let config = config_json(2, "live");
     assert!(sim.set_http_response(201, created(1, &config).as_bytes()));
-    let (mut gnss, mut uplink) = (session.position_source(), session.uplink());
+    let (mut gnss, mut uplink) = (&session, &session);
 
     let fix = block_on(gnss.acquire_fix(30)).unwrap();
     block_on(uplink.upload(&[fix])).unwrap();
@@ -599,6 +852,9 @@ fn park_idle_detaches_but_keeps_the_modem_powered_for_a_hot_start() {
     assert_eq!((sim_stats.boots, sim_stats.dc3_on_events), (1, 1));
     assert_eq!(sim_stats.dc3_off_events, 0);
     assert_eq!(sim_stats.starved_gnss_polls, 0);
+    // Only the first cycle cold-started: the second kept the ephemeris.
+    assert_eq!(sim_stats.gnss_cold_starts, 1);
+    assert!(!transcript(&sim).contains("AT+CGNSXTRA"));
 
     let report = block_on(session.power_off()).unwrap();
     assert!(report.graceful && report.rails_off);
@@ -621,7 +877,7 @@ fn park_idle_recovers_a_modem_that_will_not_detach() {
     let sim = SimModem::new(SimConfig::DEFAULT);
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    block_on(session.uplink().upload(&[fix(1)])).unwrap();
+    block_on((&session).upload(&[fix(1)])).unwrap();
     // The modem refuses to deactivate the context: the soft level of the
     // recovery ladder answers, so the modem is parked Idle with no power
     // cycle (its best-effort `AT+CNACT=0,0` is refused again, so the
@@ -636,10 +892,10 @@ fn park_idle_recovers_a_modem_that_will_not_detach() {
 
     // The next cycle's GNSS start turns cellular RF off (dropping any
     // context), and its upload attaches afresh: still no power cycle.
-    let fix = block_on(session.position_source().acquire_fix(30)).unwrap();
+    let fix = block_on((&session).acquire_fix(30)).unwrap();
     assert!(!sim.snapshot().pdp_active);
     assert!(
-        block_on(session.uplink().upload(&[fix]))
+        block_on((&session).upload(&[fix]))
             .unwrap()
             .outcome
             .is_ack()
@@ -690,7 +946,7 @@ fn a_ca_certificate_is_provisioned_and_the_modem_left_idle() {
     }
 
     // The wake cycle then runs on the same, already powered, modem.
-    let response = block_on(session.uplink().upload(&[fix(1)])).unwrap();
+    let response = block_on((&session).upload(&[fix(1)])).unwrap();
     assert!(response.outcome.is_ack());
     assert_eq!(session.stats().power_ons, 1);
 }
@@ -700,7 +956,7 @@ fn a_ca_upload_detaches_an_active_data_session_first() {
     let sim = SimModem::new(SimConfig::DEFAULT);
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    block_on(session.uplink().upload(&[fix(1)])).unwrap();
+    block_on((&session).upload(&[fix(1)])).unwrap();
     assert_eq!(state(&slot), Some(StateKind::CellularActive));
     sim.clear_transcript();
     assert_eq!(
@@ -810,7 +1066,7 @@ fn a_modem_hung_during_the_ca_upload_is_power_cycled() {
     let sim = SimModem::new(SimConfig::DEFAULT);
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    assert!(block_on(session.position_source().acquire_fix(10)).is_ok());
+    assert!(block_on((&session).acquire_fix(10)).is_ok());
     assert_eq!(state(&slot), Some(StateKind::Idle));
 
     sim.set_hang(Hang::UntilPowerCycle);
@@ -847,66 +1103,16 @@ fn debug_output_redacts_the_token() {
 // The real wake cycle over the adapters.
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct RamQueue(VecDeque<TelemetryFix>);
-
-impl TelemetryQueuePort for RamQueue {
-    type Error = ();
-
-    async fn push(&mut self, fix: &TelemetryFix) -> Result<QueuePushOutcome, ()> {
-        self.0.push_back(*fix);
-        Ok(QueuePushOutcome::Stored)
-    }
-
-    async fn peek(&mut self) -> Result<Option<TelemetryFix>, ()> {
-        Ok(self.0.front().copied())
-    }
-
-    async fn pop(&mut self) -> Result<Option<TelemetryFix>, ()> {
-        Ok(self.0.pop_front())
-    }
-
-    async fn peek_batch(&mut self, out: &mut [TelemetryFix]) -> Result<usize, ()> {
-        let mut copied = 0;
-        for (slot, fix) in out.iter_mut().zip(&self.0) {
-            *slot = *fix;
-            copied += 1;
-        }
-        Ok(copied)
-    }
-}
-
-struct Battery(u8);
-
-impl BatteryReader for Battery {
-    type Error = ();
-
-    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, ()> {
-        Ok(Some(BatterySnapshot {
-            level: BatteryPercent::new(self.0).unwrap(),
-            charging: false,
-        }))
-    }
-}
-
-struct Clock;
-
-impl WakeClock for Clock {
-    fn elapsed_s(&mut self) -> u32 {
-        0
-    }
-}
-
 #[test]
 fn run_wake_cycle_drives_the_modem_end_to_end() {
     let sim = SimModem::new(SimConfig::DEFAULT);
     assert!(sim.set_http_response(201, created(7, &config_json(2, "live")).as_bytes()));
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    let mut queue = RamQueue::default();
+    let mut queue = RamQueue::<8>::new();
     // Six fixes buffered while offline, plus the one this wake acquires.
     for i in 0..6 {
-        queue.0.push_back(fix(1_797_250_000 + i));
+        queue.insert(fix(1_797_250_000 + i));
     }
     let config = DeviceConfig {
         device_id: DEVICE,
@@ -918,18 +1124,18 @@ fn run_wake_cycle_drives_the_modem_end_to_end() {
         &mut rtc,
         &config,
         WakePorts {
-            gnss: &mut session.position_source(),
-            uplink: &mut session.uplink(),
+            gnss: &mut &session,
+            uplink: &mut &session,
             queue: &mut queue,
-            battery: &mut Battery(64),
-            clock: &mut Clock,
+            battery: &mut FixedBattery::new(BatteryPercent::new(64).unwrap(), false),
+            clock: &mut &SimClock::new(),
         },
     ));
     assert!(matches!(summary.gnss, GnssOutcome::Fixed { .. }));
     assert_eq!(summary.flush.status, FlushStatus::Drained);
     assert_eq!(summary.flush.accepted, 7);
     assert_eq!(summary.flush.requests, 2, "5 fixes, then 2");
-    assert!(queue.0.is_empty());
+    assert!(queue.fixes().is_empty());
     let update = summary.config_update.unwrap();
     assert_eq!(
         (update.config_version, update.tracking_mode),
@@ -949,7 +1155,7 @@ fn run_wake_cycle_drives_the_modem_end_to_end() {
 #[derive(Default)]
 struct Download<'s> {
     bytes: Vec<u8>,
-    hang_after_block: Option<(&'s SimModem, usize, Hang)>,
+    hang_after_block: Option<(&'s SimModem<'s>, usize, Hang)>,
 }
 
 impl DownloadSink for Download<'_> {
@@ -968,7 +1174,7 @@ impl DownloadSink for Download<'_> {
     }
 }
 
-fn image_sim(len: u32, seed: u32) -> SimModem {
+fn image_sim<'a>(len: u32, seed: u32) -> SimModem<'a> {
     SimModem::new(SimConfig {
         http_get_body: SimBody::Image { len, seed },
         ..SimConfig::DEFAULT

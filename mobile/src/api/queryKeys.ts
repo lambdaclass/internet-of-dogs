@@ -56,11 +56,19 @@ export const queryKeys = {
    */
   communityPets: (filter: CommunityFilter) =>
     ['community', 'pets', filter] as const,
-  /** Every query of community reports (prefix). */
+  /** Every list of community reports (prefix). */
   communityReportsScope: ['community', 'reports'] as const,
-  /** `CommunityReportsResponse` (`GET /api/v1/community/reports` of each area). */
+  /**
+   * `CommunityReportsResult` (`GET /api/v1/community/reports` of each area).
+   * Its filter is read back from the key, as for `communityPets`.
+   */
   communityReports: (filter: CommunityReportsFilter) =>
     ['community', 'reports', filter] as const,
+  /** Every report asked for on its own (prefix). */
+  communityReportScope: ['community', 'report'] as const,
+  /** `CommunityReportDetail` (`GET /api/v1/community/reports/:id`). */
+  communityReport: (reportId: Uuid) =>
+    ['community', 'report', reportId] as const,
 };
 
 /** Keys of the mutations whose progress more than one component shows. */

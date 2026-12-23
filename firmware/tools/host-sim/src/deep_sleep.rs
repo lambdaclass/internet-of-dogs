@@ -5,17 +5,17 @@
 //! RTC slow-memory images, byte for byte as the board stores them (the
 //! encoded [`RtcState`] and [`SleepMeta`]), the RTC timer (seconds since
 //! power-up; it keeps counting through deep sleep and every reset except a
-//! power-on), and the reset cause the next boot reads. Its methods repeat the
-//! board crate's steps with the same `tracker-core` calls:
+//! power-on), and the reset cause the next boot reads. The bookkeeping is the
+//! board's own, `collar_app::rtc_image`, over these images:
 //!
-//! | `SimChip`                     | board (`boards/lilygo-t-sim7080g-s3`)         |
-//! | ----------------------------- | --------------------------------------------- |
-//! | [`SimChip::boot`]             | `sleep::inspect_boot`                         |
-//! | [`SimChip::panic`]            | `panic.rs` + `rtc_mem::record_panic_in_rtc`   |
-//! | [`SimChip::deep_sleep`]       | `sleep::enter_deep_sleep` (`sleep_now`)       |
-//! | [`SimChip::boot_loop_sleep`]  | `sleep::enter_boot_loop_sleep`                |
-//! | [`SimChip::hang_until_watchdog`] | `watchdog.rs` (MWDT / RWDT reset)          |
-//! | [`SimChip::brownout`]         | `sleep::reset_cause` (`SysBrownOut`)          |
+//! | `SimChip`                     | `collar_app::rtc_image` | board (`boards/lilygo-t-sim7080g-s3`)    |
+//! | ----------------------------- | ----------------------- | ---------------------------------------- |
+//! | [`SimChip::boot`]             | [`inspect_boot`]        | `sleep::inspect_boot`                    |
+//! | [`SimChip::panic`]            | [`record_panic`]        | `panic.rs`                               |
+//! | [`SimChip::deep_sleep`]       | [`save_before_sleep`]   | `sleep::enter_deep_sleep` (`sleep_now`)  |
+//! | [`SimChip::boot_loop_sleep`]  | [`save_before_sleep`]   | `sleep::enter_boot_loop_sleep`           |
+//! | [`SimChip::hang_until_watchdog`] | nothing recorded     | `watchdog.rs` (MWDT / RWDT reset)        |
+//! | [`SimChip::brownout`]         | nothing recorded        | `sleep::reset_cause` (`SysBrownOut`)     |
 //!
 //! [`Collar`] adds the flash queue and runs the real [`run_wake_cycle`] on
 //! each wake. [`run`] plays a timeline: an early (button) wake during an
@@ -24,27 +24,26 @@
 //! records the controller's clock next to the RTC timer; both start at zero
 //! on power-on, so the reconciliation is correct exactly when they agree.
 
-use std::cell::Cell;
 use std::convert::Infallible;
 use std::fmt;
 use std::mem;
 use std::ops::Range;
 
+use collar_app::rtc_image::{
+    MetaImage, RtcImages, StateImage, inspect_boot, record_panic, save_before_sleep,
+};
 use embassy_futures::block_on;
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash};
 use storage::{StorageError, TelemetryQueue};
 use tracker_core::cycle::FlushStatus;
-use tracker_core::ports::{
-    BatteryReader, PositionSource, TelemetryUplink, UplinkResponse, WakeClock,
-};
+use tracker_core::ports::UplinkResponse;
+use tracker_core::sim::{FixedBattery, ScriptedGnss, ScriptedUplink, SimClock};
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, BootEffects, Coordinates, DeviceConfig, FixError,
-    MicroDegrees, ResetCause, RtcState, RtcStateError, SleepMeta, TelemetryFix, UnixTime,
-    UploadOutcome, WakePorts, WakeSummary, panic_location_code, run_wake_cycle,
+    BatteryPercent, BootEffects, Coordinates, DeviceConfig, ResetCause, RtcState, RtcStateError,
+    SleepMeta, TelemetryFix, UnixTime, UploadOutcome, WakePorts, WakeSummary, panic_location_code,
+    run_wake_cycle,
 };
 
-/// The board's shortest armed sleep (`sleep::MIN_SLEEP_S`).
-pub const MIN_SLEEP_S: u32 = 1;
 /// RTC memory content after a power-on: noise that never decodes.
 const POWER_ON_NOISE: u8 = 0xA5;
 /// UTC at the first power-on, for the fixes' timestamps.
@@ -73,7 +72,7 @@ pub enum WakeSource {
     },
 }
 
-/// What [`SimChip::boot`] found and did (the board's `BootReport`).
+/// What [`SimChip::boot`] found and did (see [`collar_app::rtc_image::BootRecord`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boot {
     /// The reset cause.
@@ -100,11 +99,35 @@ impl Boot {
     }
 }
 
+/// RTC slow memory: the two images, as plain bytes.
+#[derive(Clone, Debug)]
+struct RtcMemory {
+    state: StateImage,
+    meta: MetaImage,
+}
+
+impl RtcImages for RtcMemory {
+    fn read_state(&self) -> StateImage {
+        self.state
+    }
+
+    fn write_state(&mut self, image: &StateImage) {
+        self.state = *image;
+    }
+
+    fn read_meta(&self) -> MetaImage {
+        self.meta
+    }
+
+    fn write_meta(&mut self, image: &MetaImage) {
+        self.meta = *image;
+    }
+}
+
 /// The ESP32-S3's persistent parts (see the module docs).
 #[derive(Clone, Debug)]
 pub struct SimChip {
-    state_image: [u8; RtcState::ENCODED_LEN],
-    meta_image: [u8; SleepMeta::ENCODED_LEN],
+    memory: RtcMemory,
     rtc_timer_s: u32,
     next_reset: ResetCause,
 }
@@ -120,8 +143,10 @@ impl SimChip {
     #[must_use]
     pub const fn power_on() -> Self {
         Self {
-            state_image: [POWER_ON_NOISE; RtcState::ENCODED_LEN],
-            meta_image: [POWER_ON_NOISE; SleepMeta::ENCODED_LEN],
+            memory: RtcMemory {
+                state: [POWER_ON_NOISE; RtcState::ENCODED_LEN],
+                meta: [POWER_ON_NOISE; SleepMeta::ENCODED_LEN],
+            },
             rtc_timer_s: 0,
             next_reset: ResetCause::PowerOn,
         }
@@ -142,36 +167,27 @@ impl SimChip {
     /// The state image as the next boot would decode it.
     #[must_use]
     pub fn stored_state(&self) -> (RtcState, Option<RtcStateError>) {
-        RtcState::decode_or_default(&self.state_image)
+        RtcState::decode_or_default(&self.memory.state)
     }
 
     /// Flips one bit of the state image (a torn write, a cosmic ray).
     pub fn corrupt_state_image(&mut self, byte: usize) {
-        if let Some(slot) = self.state_image.get_mut(byte % RtcState::ENCODED_LEN) {
+        if let Some(slot) = self.memory.state.get_mut(byte % RtcState::ENCODED_LEN) {
             *slot ^= 0x10;
         }
     }
 
-    /// `sleep::inspect_boot`: decodes both images, writes the sleep record
-    /// back with its flags cleared, applies the boot and writes the state
-    /// back.
+    /// A boot, after whatever reset came last ([`inspect_boot`]).
     pub fn boot(&mut self) -> Boot {
-        let cause = self.next_reset;
-        let (mut state, error) = RtcState::decode_or_default(&self.state_image);
-        let restored = error.is_none();
-        let meta = SleepMeta::decode(&self.meta_image).ok();
-        self.meta_image = meta.map_or(SleepMeta::EMPTY, SleepMeta::cleared).encode();
-        let effects = state.apply_boot(restored, meta, cause, self.rtc_timer_s);
-        let boot_looping = state.is_boot_looping(state.monotonic_secs);
-        self.state_image = state.encode();
+        let (state, record) = inspect_boot(&mut self.memory, self.next_reset, self.rtc_timer_s);
         Boot {
-            cause,
+            cause: record.cause,
             state,
-            restored,
-            meta,
-            effects,
-            boot_looping,
-            rtc_timer_s: self.rtc_timer_s,
+            restored: record.rtc_load.restored(),
+            meta: record.sleep_meta.ok(),
+            effects: record.effects,
+            boot_looping: record.boot_looping,
+            rtc_timer_s: record.rtc_now_s,
         }
     }
 
@@ -180,23 +196,12 @@ impl SimChip {
         self.rtc_timer_s = self.rtc_timer_s.saturating_add(seconds);
     }
 
-    /// A panic `uptime_s` into the boot: the board's panic handler records
-    /// it in RTC memory (`rtc_mem::record_panic_in_rtc`) and resets.
-    /// Returns the panics in the open window.
+    /// A panic `uptime_s` into the boot: the panic handler records it
+    /// ([`record_panic`]) and resets. Returns the panics in the open window.
     pub fn panic(&mut self, uptime_s: u32, code: u16) -> u8 {
         self.run_for(uptime_s);
-        let (mut state, _) = RtcState::decode_or_default(&self.state_image);
-        let count = state.record_panic_at_uptime(uptime_s, code);
-        self.state_image = state.encode();
-        let meta = SleepMeta::decode(&self.meta_image).unwrap_or(SleepMeta::EMPTY);
-        self.meta_image = SleepMeta {
-            panic_recorded: true,
-            deep_sleep_entered: false,
-            ..meta
-        }
-        .encode();
         self.next_reset = ResetCause::Software;
-        count
+        record_panic(&mut self.memory, uptime_s, code)
     }
 
     /// The firmware hangs `uptime_s` into the boot until a hardware
@@ -217,13 +222,10 @@ impl SimChip {
         self.next_reset = ResetCause::Brownout;
     }
 
-    /// `sleep_now`: saves `state` and a [`SleepMeta::before_sleep`] record,
-    /// arms `max(sleep_s, 1)` s and sleeps until `wake`. Returns the seconds
-    /// slept.
+    /// Saves `state` and the sleep record ([`save_before_sleep`]), arms the
+    /// timer and sleeps until `wake`. Returns the seconds slept.
     pub fn deep_sleep(&mut self, state: &RtcState, sleep_s: u32, wake: WakeSource) -> u32 {
-        self.state_image = state.encode();
-        self.meta_image = SleepMeta::before_sleep(sleep_s, self.rtc_timer_s).encode();
-        let armed = sleep_s.max(MIN_SLEEP_S);
+        let armed = save_before_sleep(&mut self.memory, state, sleep_s, self.rtc_timer_s);
         let slept = match wake {
             WakeSource::Timer => armed,
             WakeSource::Pin { after_s } => after_s.min(armed),
@@ -297,8 +299,8 @@ impl Collar {
         len
     }
 
-    /// The provisioned wake (`main.rs` `run_wake`): reopens the queue and
-    /// runs [`run_wake_cycle`] on `boot`'s state with a canned GNSS fix, a
+    /// One provisioned wake cycle: reopens the queue and runs
+    /// [`run_wake_cycle`] on `boot`'s state with a canned GNSS fix, a
     /// battery at 80 % and `backend`, then advances the chip by the time the
     /// wake took.
     ///
@@ -307,100 +309,45 @@ impl Collar {
     /// A storage error from the simulated flash (a harness bug).
     pub fn wake(&mut self, boot: &Boot, backend: Backend) -> Result<WakeRun, StorageError> {
         let mut state = boot.state;
-        let spent = Cell::new(0_u32);
+        let clock = SimClock::new();
+        let utc_at_start = START_UTC.saturating_add(self.chip.rtc_timer_s);
+        let mut requests = 0_u32;
         let mut queue = TelemetryQueue::new(mem::take(&mut self.queue_flash), QUEUE_REGION)?;
-        let mut uplink = SimUplink {
-            spent: &spent,
-            backend,
-            requests: 0,
-        };
         let summary = block_on(run_wake_cycle(
             &mut state,
             &DeviceConfig::DEFAULT,
             WakePorts {
-                gnss: &mut CannedGnss {
-                    spent: &spent,
-                    utc_at_start: START_UTC.saturating_add(self.chip.rtc_timer_s),
-                },
-                uplink: &mut uplink,
+                // A fix after `GNSS_S` seconds, always at one spot.
+                gnss: &mut ScriptedGnss::new(|_| {
+                    clock.spend(GNSS_S);
+                    let at = UnixTime::from_secs(utc_at_start.saturating_add(clock.now_s()));
+                    Coordinates::from_microdegrees(-34_603_700, -58_381_600)
+                        .map(|coordinates| TelemetryFix::new(coordinates, at))
+                }),
+                uplink: &mut ScriptedUplink::new(|_| {
+                    clock.spend(REQUEST_S);
+                    requests = requests.saturating_add(1);
+                    let status = match backend {
+                        Backend::Up => 201,
+                        Backend::Down => 503,
+                    };
+                    let outcome = UploadOutcome::from_http_status(status);
+                    Ok::<_, Infallible>(UplinkResponse::new(outcome))
+                }),
                 queue: &mut queue,
-                battery: &mut FixedBattery,
-                clock: &mut SpentClock(&spent),
+                battery: &mut FixedBattery::new(BatteryPercent::saturating(80), false),
+                clock: &mut &clock,
             },
         ));
         self.queue_flash = queue.into_flash();
-        let elapsed_s = spent.get();
+        let elapsed_s = clock.now_s();
         self.chip.run_for(elapsed_s);
         Ok(WakeRun {
             summary,
-            requests: uplink.requests,
+            requests,
             elapsed_s,
             state,
         })
-    }
-}
-
-/// GNSS stand-in: a fix after [`GNSS_S`] seconds, always at one spot.
-struct CannedGnss<'a> {
-    spent: &'a Cell<u32>,
-    utc_at_start: u32,
-}
-
-impl PositionSource for CannedGnss<'_> {
-    type Error = FixError;
-
-    async fn acquire_fix(&mut self, _timeout_s: u32) -> Result<TelemetryFix, FixError> {
-        self.spent.set(self.spent.get().saturating_add(GNSS_S));
-        let coordinates = Coordinates::new(
-            MicroDegrees::new(-34_603_700),
-            MicroDegrees::new(-58_381_600),
-        )?;
-        let at = UnixTime::from_secs(self.utc_at_start.saturating_add(self.spent.get()));
-        Ok(TelemetryFix::new(coordinates, at))
-    }
-}
-
-/// Uplink stand-in: answers per [`Backend`] after [`REQUEST_S`] seconds.
-struct SimUplink<'a> {
-    spent: &'a Cell<u32>,
-    backend: Backend,
-    requests: u32,
-}
-
-impl TelemetryUplink for SimUplink<'_> {
-    type Error = Infallible;
-
-    async fn upload(&mut self, _batch: &[TelemetryFix]) -> Result<UplinkResponse, Infallible> {
-        self.spent.set(self.spent.get().saturating_add(REQUEST_S));
-        self.requests = self.requests.saturating_add(1);
-        let status = match self.backend {
-            Backend::Up => 201,
-            Backend::Down => 503,
-        };
-        Ok(UplinkResponse::new(UploadOutcome::from_http_status(status)))
-    }
-}
-
-/// Battery stand-in: 80 %, not charging.
-struct FixedBattery;
-
-impl BatteryReader for FixedBattery {
-    type Error = Infallible;
-
-    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, Infallible> {
-        Ok(Some(BatterySnapshot {
-            level: BatteryPercent::saturating(80),
-            charging: false,
-        }))
-    }
-}
-
-/// Wake clock: the seconds the stand-ins spent.
-struct SpentClock<'a>(&'a Cell<u32>);
-
-impl WakeClock for SpentClock<'_> {
-    fn elapsed_s(&mut self) -> u32 {
-        self.0.get()
     }
 }
 

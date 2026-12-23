@@ -20,9 +20,9 @@ import { shared, usePalette } from '../../ui/theme';
 const formatHours = (hours: number) => `${hours} h`;
 
 /**
- * Reporting the pet lost, which shows its exact location on the community
- * map (unless its sharing is private) and switches the collar to `live`,
- * until the report expires or the pet is marked as found.
+ * Reporting the pet lost, which makes its exact location public (unless its
+ * sharing is private) and switches the collar to `live`, until the report
+ * expires or the pet is marked as found.
  */
 export function LostPetSection({ device }: { device: Device }) {
   const colors = usePalette();
@@ -67,8 +67,8 @@ export function LostPetSection({ device }: { device: Device }) {
                   Date.parse(lost_expires_at) - now,
                 )}. `}
             {isPrivate
-              ? 'Private: not shown on the community map.'
-              : 'Its exact location is shown on the community map.'}
+              ? 'Private: not shown on any public map.'
+              : 'Its exact location is shown on the public Lost & Found map.'}
           </Text>
         </View>
       ) : (

@@ -10,7 +10,7 @@
 //! 1. **PMU readback:** the registers `init_t_sim7080g_s3` configures, raw
 //!    (hex) and decoded, checked against the bring-up baseline.
 //! 2. **Modem power-on:** `BLDO2` kept off, `DC3` on, a warm `AT` probe,
-//!    then the driver's PWRKEY pulse (`sim7080g::ModemConfig::DEFAULT`)
+//!    then the driver's PWRKEY pulse (`sim7080g::timing`)
 //!    and `AT` probes until `OK` (at most [`BOOT_SYNC_WINDOW`]).
 //! 3. **Cellular and SIM:** identity of the modem (model and firmware, never
 //!    IMEI, ICCID or IMSI), `AT+CPIN?`, LTE-M + NB-IoT (`AT+CNMP=38`,
@@ -50,15 +50,19 @@
 //! before GNSS. Any other answer (no file, a valid, expired or undated
 //! file) sends no `AT+CGNSCOLD`.
 //!
-//! Every AT exchange is logged: `AT> <command>`, one `AT< <line>` per
-//! response line, then `AT> <command> (<ms> ms): <result>`. Lines that
-//! arrive between commands are logged as `URC< <line>`.
+//! The commands go through the driver's own AT engine
+//! ([`sim7080g::AtEngine`]), so the diagnostic reads the modem exactly as
+//! the collar does. Every exchange is logged: `AT> <command>`, one
+//! `AT< <line>` per response line (the engine's line tap), then
+//! `AT> <command> (<ms> ms): <result>`. Lines that arrive between commands
+//! are logged as `URC< <line>`.
 //!
 //! # Rules
 //!
-//! - **Watchdogs:** both layers ([`AttendedWatchdogs`]) are fed at least
-//!   every [`READ_SLICE`] during every wait, so neither the phase watchdog
-//!   nor the 300 s wake ceiling cuts the diagnostic short.
+//! - **Watchdogs:** both layers ([`AttendedWatchdogs`]) are fed before every
+//!   wait, and no single wait is longer than [`PDP_WINDOW`] (15 s), so
+//!   neither the phase watchdog nor the 300 s wake ceiling cuts the
+//!   diagnostic short.
 //! - **No identifiers:** `AT+GSN`, `AT+CCID` and `AT+CIMI` are never sent,
 //!   the bearer token is never touched, and any line that still looks like
 //!   an IMEI, ICCID or IMSI is redacted before it is logged.
@@ -67,34 +71,25 @@
 
 use core::fmt::{self, Write as _};
 
+use arrayvec::ArrayString;
 use axp2101::{BringupReadback, ControllableRail};
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use collar_app::provisioning::{Provisioning, ProvisioningSource};
+use embassy_time::{Duration, Instant, Timer};
 use log::{error, info, warn};
-use sim7080g::at::{FinalResult, check_quoted_arg};
 use sim7080g::cellular::{MAX_APN_LEN, parse_csq};
 use sim7080g::gnss::{
-    GnssConstellations, XtraStatus, is_cgnsxtra_stalled, parse_cgnsmod, parse_cgnsxtra,
+    CGNSINF_PREFIX, CGNSMOD_PREFIX, CGNSXTRA_PREFIX, GnssConstellations, XtraStatus,
+    is_cgnsxtra_stalled, parse_cgnsmod, parse_cgnsxtra,
 };
-use sim7080g::{ModemConfig, ModemControl, RegistrationStatus, parse_cgnsinf};
+use sim7080g::{
+    AsyncTimeout, AtEngine, FinalResult, Info, LineOrigin, ModemControl, ModemError,
+    RegistrationStatus, Urc, check_quoted_arg, parse_cgnsinf, timing,
+};
 
-use crate::RailName;
 use crate::board;
-use crate::modem_hw::{BoardModemControl, ModemPins, ModemUart, PMU_TIMEOUT, SharedPmu};
-use crate::provisioning::{Provisioning, ProvisioningSource};
+use crate::modem_hw::{BoardModemControl, ModemPins, ModemUart};
+use crate::pmu::{PMU_TIMEOUT, SharedPmu, pmu_call};
 use crate::watchdog::{AttendedWatchdogs, Watchdogs};
-
-/// The production driver's timings: the diagnostic powers the modem the
-/// same way the collar does.
-const DRIVER: ModemConfig = ModemConfig::DEFAULT;
-
-/// Longest response line kept; longer lines are logged truncated.
-const LINE_LEN: usize = 256;
-
-/// Bytes taken from the UART per read.
-const RX_CHUNK: usize = 64;
-
-/// Longest single wait on the UART: the watchdogs are fed between slices.
-const READ_SLICE: Duration = Duration::from_millis(500);
 
 /// Pause after a UART receive error (keeps a noisy line from spinning).
 const RX_ERROR_BACKOFF: Duration = Duration::from_millis(10);
@@ -105,17 +100,20 @@ const DRAIN_QUIET: Duration = Duration::from_millis(20);
 /// Upper bound for the eight-register PMU readback.
 const READBACK_TIMEOUT: Duration = Duration::from_millis(250);
 
+// The production driver's timings (`timing::*`): the diagnostic powers the
+// modem the same way the collar does.
+
 /// Deadline of an ordinary AT command.
-const COMMAND_TIMEOUT: Duration = millis(DRIVER.command_timeout_ms);
+const COMMAND_TIMEOUT: Duration = millis(timing::COMMAND_TIMEOUT_MS);
 
 /// Deadline of one `AT` probe while the modem boots.
-const PROBE_TIMEOUT: Duration = millis(DRIVER.probe_timeout_ms);
+const PROBE_TIMEOUT: Duration = millis(timing::PROBE_TIMEOUT_MS);
 
 /// Pause between two failed `AT` probes.
-const PROBE_RETRY: Duration = millis(DRIVER.probe_retry_delay_ms);
+const PROBE_RETRY: Duration = millis(timing::PROBE_RETRY_DELAY_MS);
 
 /// Settle time after switching `DC3` on.
-const SUPPLY_SETTLE: Duration = millis(DRIVER.supply_settle_ms);
+const SUPPLY_SETTLE: Duration = millis(timing::SUPPLY_SETTLE_MS);
 
 /// `AT` probes before the PWRKEY pulse: a modem that already runs would be
 /// switched *off* by a pulse.
@@ -125,10 +123,10 @@ const WARM_PROBES: u8 = 2;
 const WARM_PROBE_WINDOW: Duration = Duration::from_secs(5);
 
 /// PWRKEY released before the pulse.
-const PWRKEY_RELEASE: Duration = millis(DRIVER.pwrkey_release_ms);
+const PWRKEY_RELEASE: Duration = millis(timing::PWRKEY_RELEASE_MS);
 
 /// PWRKEY asserted (the SIM7080G needs at least 1 s).
-const PWRKEY_PULSE: Duration = millis(DRIVER.pwrkey_pulse_ms);
+const PWRKEY_PULSE: Duration = millis(timing::PWRKEY_PULSE_MS);
 
 /// How long the modem may take to answer `AT` after the PWRKEY pulse.
 const BOOT_SYNC_WINDOW: Duration = Duration::from_secs(15);
@@ -166,10 +164,10 @@ const GNSS_POLL: Duration = Duration::from_secs(2);
 const GNSS_CONFIRM_SAMPLES: u8 = 5;
 
 /// Wait for `NORMAL POWER DOWN` after `AT+CPOWD=1`.
-const POWER_DOWN_TIMEOUT: Duration = millis(DRIVER.power_down_timeout_ms);
+const POWER_DOWN_TIMEOUT: Duration = millis(timing::POWER_DOWN_TIMEOUT_MS);
 
 /// Grace period between `NORMAL POWER DOWN` and cutting `DC3`.
-const POWER_DOWN_SETTLE: Duration = millis(DRIVER.power_down_settle_ms);
+const POWER_DOWN_SETTLE: Duration = millis(timing::POWER_DOWN_SETTLE_MS);
 
 /// Longest AT command formatted here (`AT+CNCFG` with a 63-byte APN).
 const COMMAND_LEN: usize = 96;
@@ -259,7 +257,7 @@ pub async fn run(diag: Diag<'_, '_>) {
         error!("bench-modem-test: the AXP2101 bring-up failed: the modem stays off");
         return;
     }
-    let (uart, mut control) = match modem_pins.attach(pmu, watchdogs) {
+    let (uart, control) = match modem_pins.attach(pmu, watchdogs) {
         Ok(pair) => pair,
         Err(error) => {
             error!(
@@ -268,17 +266,17 @@ pub async fn run(diag: Diag<'_, '_>) {
             return;
         }
     };
-    let mut link = Link::new(uart, attended);
+    let mut link = Link::new(uart, control, attended);
 
-    if power_on(&mut link, &mut control, pmu).await {
+    if power_on(&mut link, pmu).await {
         cellular(&mut link, &apn).await;
         if rf_handover(&mut link).await {
-            gnss(&mut link, &mut control, pmu).await;
+            gnss(&mut link, pmu).await;
         }
-        power_off(&mut link, &mut control).await;
+        power_off(&mut link).await;
     } else {
         section("modem power-off (no AT answer)");
-        cut_rails(&mut control).await;
+        cut_rails(&mut link).await;
     }
     log_pmu_readback(pmu, "after power-off", true).await;
     if link.rx_errors > 0 {
@@ -299,18 +297,14 @@ pub async fn run(diag: Diag<'_, '_>) {
 
 /// `DC3` on, a warm probe, the PWRKEY pulse, `AT` until `OK`. Returns
 /// whether the modem answers.
-async fn power_on(
-    link: &mut Link<'_, '_, '_>,
-    control: &mut BoardModemControl<'_>,
-    pmu: &SharedPmu,
-) -> bool {
+async fn power_on(link: &mut Link<'_, '_, '_>, pmu: &SharedPmu) -> bool {
     section("modem power-on");
     // The GNSS antenna stays off until the RF handover.
-    if control.set_gnss_antenna_power(false).await.is_err() {
+    if link.control.set_gnss_antenna_power(false).await.is_err() {
         error!("bench-modem-test: BLDO2 off failed: the modem stays off");
         return false;
     }
-    if control.set_modem_power(true).await.is_err() {
+    if link.control.set_modem_power(true).await.is_err() {
         error!("bench-modem-test: DC3 on failed: the modem stays off");
         return false;
     }
@@ -329,7 +323,7 @@ async fn power_on(
         );
         return true;
     }
-    if !pulse_pwrkey(link, control).await {
+    if !pulse_pwrkey(link).await {
         return false;
     }
     let released = Instant::now();
@@ -352,13 +346,13 @@ async fn power_on(
 
 /// PWRKEY released, asserted for the driver's pulse, released (GPIO41
 /// drives the key through an inverting transistor).
-async fn pulse_pwrkey(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<'_>) -> bool {
+async fn pulse_pwrkey(link: &mut Link<'_, '_, '_>) -> bool {
     let pulse = async {
-        control.set_pwrkey(false).await?;
+        link.control.set_pwrkey(false).await?;
         link.pause(PWRKEY_RELEASE).await;
-        control.set_pwrkey(true).await?;
+        link.control.set_pwrkey(true).await?;
         link.pause(PWRKEY_PULSE).await;
-        control.set_pwrkey(false).await
+        link.control.set_pwrkey(false).await
     };
     match pulse.await {
         Ok(()) => {
@@ -370,7 +364,7 @@ async fn pulse_pwrkey(link: &mut Link<'_, '_, '_>, control: &mut BoardModemContr
             true
         }
         Err(error) => {
-            let _ = control.set_pwrkey(false).await;
+            let _ = link.control.set_pwrkey(false).await;
             error!("bench-modem-test: PWRKEY pulse failed: {error}");
             false
         }
@@ -381,36 +375,32 @@ async fn pulse_pwrkey(link: &mut Link<'_, '_, '_>, control: &mut BoardModemContr
 /// registered, a PDP activation round trip.
 async fn cellular(link: &mut Link<'_, '_, '_>, apn: &DiagApn<'_>) {
     section("cellular / SIM");
-    link.exec("ATE0", COMMAND_TIMEOUT).await;
+    let _ = link.exec("ATE0", COMMAND_TIMEOUT).await;
     // Verbose `+CME ERROR` text (e.g. `SIM not inserted`).
-    link.exec("AT+CMEE=2", COMMAND_TIMEOUT).await;
-    link.exec("AT+CGMM", COMMAND_TIMEOUT).await;
-    link.exec("AT+CGMR", COMMAND_TIMEOUT).await;
-    let mut cfun = None;
-    link.exec_with("AT+CFUN?", COMMAND_TIMEOUT, &mut |line| {
-        if let Some(value) = first_field(line, "+CFUN:") {
-            cfun = Some(value);
-        }
-    })
-    .await;
+    let _ = link.exec("AT+CMEE=2", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+CGMM", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+CGMR", COMMAND_TIMEOUT).await;
+    let cfun = link
+        .query("AT+CFUN?", "+CFUN:", |line| first_field(line, "+CFUN:"))
+        .await;
     if cfun == Some(0) {
         warn!("bench-modem-test: cellular RF is off at boot (CFUN=0): switching it on");
-        link.exec("AT+CFUN=1", CFUN_TIMEOUT).await;
+        let _ = link.exec("AT+CFUN=1", CFUN_TIMEOUT).await;
     }
 
     let sim_ready = wait_sim_ready(link).await;
-    link.exec("AT+CNMP=38", COMMAND_TIMEOUT).await;
-    link.exec("AT+CMNB=3", COMMAND_TIMEOUT).await;
-    link.exec("AT+CEREG=2", COMMAND_TIMEOUT).await;
-    link.exec("AT+CBANDCFG?", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+CNMP=38", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+CMNB=3", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+CEREG=2", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+CBANDCFG?", COMMAND_TIMEOUT).await;
     if !sim_ready {
         error!("bench-modem-test: SIM not ready: registration and PDP test skipped");
         return;
     }
 
     let registered = wait_registered(link).await;
-    link.exec("AT+COPS?", COMMAND_TIMEOUT).await;
-    link.exec("AT+CGNAPN", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+COPS?", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+CGNAPN", COMMAND_TIMEOUT).await;
     if registered {
         pdp_round_trip(link, apn).await;
     } else {
@@ -421,13 +411,10 @@ async fn cellular(link: &mut Link<'_, '_, '_>, apn: &DiagApn<'_>) {
 /// Polls `AT+CPIN?` until `READY`, logging whatever it answers.
 async fn wait_sim_ready(link: &mut Link<'_, '_, '_>) -> bool {
     for attempt in 1..=SIM_READY_ATTEMPTS {
-        let mut ready = false;
-        link.exec_with("AT+CPIN?", COMMAND_TIMEOUT, &mut |line| {
-            if let Some(state) = line.trim().strip_prefix("+CPIN:") {
-                ready = state.trim() == "READY";
-            }
-        })
-        .await;
+        let ready = link
+            .query("AT+CPIN?", "+CPIN:", |line| Some(line == "+CPIN: READY"))
+            .await
+            .unwrap_or(false);
         if ready {
             info!("bench-modem-test: SIM ready (attempt {attempt}/{SIM_READY_ATTEMPTS})");
             return true;
@@ -448,34 +435,30 @@ async fn wait_registered(link: &mut Link<'_, '_, '_>) -> bool {
     let started = Instant::now();
     let deadline = started + REGISTRATION_WINDOW;
     let mut next_poll = started;
-    let mut stat: Option<u8> = None;
+    let mut stat: Option<RegistrationStatus> = None;
     let mut poll: u32 = 0;
     loop {
         poll = poll.saturating_add(1);
-        link.exec_with("AT+CEREG?", COMMAND_TIMEOUT, &mut |line| {
-            if let Some(code) = cereg_stat(line) {
-                stat = Some(code);
-            }
-        })
-        .await;
-        let mut rssi = None;
-        link.exec_with("AT+CSQ", COMMAND_TIMEOUT, &mut |line| {
-            if let Some(rest) = line.trim().strip_prefix("+CSQ:") {
-                rssi = parse_csq(rest.trim()).flatten();
-            }
-        })
-        .await;
-        link.exec("AT+CPSI?", COMMAND_TIMEOUT).await;
+        stat = link
+            .query("AT+CEREG?", "+CEREG:", |line| {
+                Urc::parse(line).as_ref().and_then(registration)
+            })
+            .await
+            .or(stat);
+        let rssi = link
+            .query("AT+CSQ", "+CSQ:", |line| {
+                parse_csq(line.strip_prefix("+CSQ:")?.trim()).flatten()
+            })
+            .await;
+        let _ = link.exec("AT+CPSI?", COMMAND_TIMEOUT).await;
         info!(
-            "bench-modem-test: registration poll #{poll} t={}s: CEREG stat={} rssi={}",
+            "bench-modem-test: registration poll #{poll} t={}s: CEREG stat={stat:?} rssi={}",
             ms_since(started) / 1000,
-            StatDisplay(stat),
             Dbm(rssi)
         );
-        if stat.is_some_and(is_registered) {
+        if stat.is_some_and(RegistrationStatus::is_registered) {
             info!(
-                "bench-modem-test: REGISTERED ({}) after {} ms",
-                StatDisplay(stat),
+                "bench-modem-test: REGISTERED ({stat:?}) after {} ms",
                 ms_since(started)
             );
             return true;
@@ -484,19 +467,16 @@ async fn wait_registered(link: &mut Link<'_, '_, '_>) -> bool {
         if next_poll >= deadline {
             break;
         }
-        link.listen_until(next_poll, &mut |line| {
-            let code = cereg_stat(line);
-            if code.is_some() {
-                stat = code;
-            }
-            code.is_some_and(is_registered)
+        link.listen_until(next_poll, &mut |urc| {
+            let reported = registration(urc);
+            stat = reported.or(stat);
+            reported.is_some_and(RegistrationStatus::is_registered)
         })
         .await;
     }
     warn!(
-        "bench-modem-test: not registered within {} s (last CEREG stat={})",
-        REGISTRATION_WINDOW.as_secs(),
-        StatDisplay(stat)
+        "bench-modem-test: not registered within {} s (last CEREG stat={stat:?})",
+        REGISTRATION_WINDOW.as_secs()
     );
     false
 }
@@ -510,20 +490,20 @@ async fn pdp_round_trip(link: &mut Link<'_, '_, '_>, apn: &DiagApn<'_>) {
         error!("bench-modem-test: the APN cannot be quoted in an AT command: PDP test skipped");
         return;
     }
-    let mut command = CommandBuf::new();
+    let mut command = ArrayString::<COMMAND_LEN>::new();
     if write!(command, "AT+CNCFG=0,1,\"{}\"", apn.apn).is_err() {
         error!("bench-modem-test: AT+CNCFG does not fit its buffer: PDP test skipped");
         return;
     }
-    if link.exec(command.as_str(), COMMAND_TIMEOUT).await != Status::Ok {
+    if link.exec(command.as_str(), COMMAND_TIMEOUT).await.is_err() {
         warn!("bench-modem-test: AT+CNCFG refused: PDP test skipped");
         return;
     }
     let requested = Instant::now();
-    if link.exec("AT+CNACT=0,1", COMMAND_TIMEOUT).await == Status::Ok {
+    if link.exec("AT+CNACT=0,1", COMMAND_TIMEOUT).await.is_ok() {
         let mut outcome = None;
-        link.listen_until(requested + PDP_WINDOW, &mut |line| {
-            outcome = pdp_urc(line).or(outcome);
+        link.listen_until(requested + PDP_WINDOW, &mut |urc| {
+            outcome = pdp_state(urc);
             outcome.is_some()
         })
         .await;
@@ -559,16 +539,10 @@ async fn pdp_round_trip(link: &mut Link<'_, '_, '_>, apn: &DiagApn<'_>) {
 /// set. Read-only: network time sync is reported but never switched on
 /// (`AT+CLTS=1` would change a modem setting).
 async fn modem_clock(link: &mut Link<'_, '_, '_>) {
-    let mut year = None;
-    link.exec_with("AT+CCLK?", COMMAND_TIMEOUT, &mut |line| {
-        year = year.or_else(|| cclk_year(line));
-    })
-    .await;
-    let mut clts = None;
-    link.exec_with("AT+CLTS?", COMMAND_TIMEOUT, &mut |line| {
-        clts = clts.or_else(|| first_field(line, "+CLTS:"));
-    })
-    .await;
+    let year = link.query("AT+CCLK?", "+CCLK:", cclk_year).await;
+    let clts = link
+        .query("AT+CLTS?", "+CLTS:", |line| first_field(line, "+CLTS:"))
+        .await;
     // Two-digit years: `80` and later are the 1980s and 1990s (the GPS
     // epoch is a common power-on default).
     let year = year.map(|yy| u16::from(yy) + if yy >= 80 { 1900 } else { 2000 });
@@ -601,22 +575,23 @@ async fn xtra_status(link: &mut Link<'_, '_, '_>, when: &str) -> bool {
     // (`1951B17SIM7080` answered `+CGNSXTRA: -2` after `AT+CGNSCPY`).
     let mut lone = None;
     let mut stalled = false;
-    let status = link
-        .exec_with("AT+CGNSXTRA", COMMAND_TIMEOUT, &mut |line| {
+    let info = Info::Prefixed(CGNSXTRA_PREFIX);
+    let result = link
+        .exec_with("AT+CGNSXTRA", COMMAND_TIMEOUT, info, &mut |line| {
             if parsed.is_none() && lone.is_none() {
                 parsed = parse_cgnsxtra(line);
                 if parsed.is_none() {
-                    lone = signed_first_field(line, "+CGNSXTRA:");
+                    lone = signed_first_field(line, CGNSXTRA_PREFIX);
                     stalled = is_cgnsxtra_stalled(line);
                 }
             }
         })
         .await;
-    let stalled = stalled && status == Status::Ok;
-    let xtra = match status {
-        Status::Ok => parsed,
-        Status::Error | Status::CmeError => Some(XtraStatus::Missing),
-        Status::CmsError | Status::Timeout | Status::Transport => None,
+    let stalled = stalled && result.is_ok();
+    let xtra = match result {
+        Ok(()) => parsed,
+        Err(error) if error.is_refusal() => Some(XtraStatus::Missing),
+        Err(_) => None,
     };
     match (xtra, lone) {
         (Some(XtraStatus::AgeUnknown { validity_hours }), _) => warn!(
@@ -635,40 +610,39 @@ async fn xtra_status(link: &mut Link<'_, '_, '_>, when: &str) -> bool {
         ),
         (None, Some(value)) => warn!(
             "bench-modem-test: XTRA file {when}: unrecognised answer +CGNSXTRA: {value} \
-             ({status})"
+             ({})",
+            Outcome(result)
         ),
-        (None, None) => warn!("bench-modem-test: XTRA file {when}: unreadable ({status})"),
+        (None, None) => warn!(
+            "bench-modem-test: XTRA file {when}: unreadable ({})",
+            Outcome(result)
+        ),
     }
     stalled
 }
 
 /// The automatic recovery from the stalled `+CGNSXTRA: -2`, as
-/// `Modem::start_gnss` makes it: `AT+CGNSCOLD` right after `AT+CGNSPWR=1`,
-/// which purges the engine's assistance data. Best effort: its result is
-/// logged and returned, and tracking goes ahead either way.
-async fn xtra_recovery(link: &mut Link<'_, '_, '_>) -> Status {
+/// `Modem::start_gnss` makes it on the first GNSS start of a modem
+/// power-on: `AT+CGNSCOLD` right after `AT+CGNSPWR=1`, which purges the
+/// engine's assistance data. Best effort: its result is logged and
+/// returned, and tracking goes ahead either way.
+async fn xtra_recovery(link: &mut Link<'_, '_, '_>) -> Result<(), ModemError> {
     warn!(
         "bench-modem-test: automatic recovery triggered: AT+CGNSXTRA answered the stalled -2 \
          before GNSS, so AT+CGNSCOLD now (as start_gnss does) to purge the engine's assistance \
          data; the TTFF below includes the cold start"
     );
-    let status = link.exec("AT+CGNSCOLD", COMMAND_TIMEOUT).await;
-    if status != Status::Ok {
-        warn!("bench-modem-test: AT+CGNSCOLD {status}: tracking goes ahead without the cold start");
+    let result = link.exec("AT+CGNSCOLD", COMMAND_TIMEOUT).await;
+    if let Err(error) = result {
+        warn!("bench-modem-test: AT+CGNSCOLD: {error}: tracking goes ahead without the cold start");
     }
-    status
+    result
 }
 
 /// `AT+CGNSMOD?`, logged and parsed.
 async fn constellations(link: &mut Link<'_, '_, '_>) -> Option<GnssConstellations> {
-    let mut mode = None;
-    link.exec_with("AT+CGNSMOD?", COMMAND_TIMEOUT, &mut |line| {
-        if mode.is_none() {
-            mode = parse_cgnsmod(line);
-        }
-    })
-    .await;
-    mode
+    link.query("AT+CGNSMOD?", CGNSMOD_PREFIX, parse_cgnsmod)
+        .await
 }
 
 /// Before `AT+CGNSPWR=1`: the modem clock, what the engine supports and is
@@ -681,26 +655,23 @@ async fn constellations(link: &mut Link<'_, '_, '_>) -> Option<GnssConstellation
 async fn gnss_engine_setup(link: &mut Link<'_, '_, '_>) -> bool {
     section("GNSS engine status (read-only) and constellations");
     modem_clock(link).await;
-    link.exec("AT+CGNSMOD=?", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+CGNSMOD=?", COMMAND_TIMEOUT).await;
     let before = constellations(link).await;
-    link.exec("AT+CGNSXTRA?", COMMAND_TIMEOUT).await;
+    let _ = link.exec("AT+CGNSXTRA?", COMMAND_TIMEOUT).await;
     let xtra_stalled = xtra_status(link, "before GNSS").await;
+    let wanted = GnssConstellations::PREFERRED;
     let mut accepted = None;
-    for wanted in GnssConstellations::PREFERENCE {
-        if let Some(current) = before.filter(|current| current.count() >= wanted.count()) {
-            info!(
-                "bench-modem-test: AT+CGNSMOD {current} already tracks {} constellation(s): no \
-                 write",
-                current.count()
-            );
-            break;
-        }
-        let mut command = CommandBuf::new();
+    if let Some(current) = before.filter(|current| current.count() >= wanted.count()) {
+        info!(
+            "bench-modem-test: AT+CGNSMOD {current} already tracks {} constellation(s): no write",
+            current.count()
+        );
+    } else {
+        let mut command = ArrayString::<COMMAND_LEN>::new();
         if write!(command, "AT+CGNSMOD={wanted}").is_ok()
-            && link.exec(command.as_str(), COMMAND_TIMEOUT).await == Status::Ok
+            && link.exec(command.as_str(), COMMAND_TIMEOUT).await.is_ok()
         {
             accepted = Some(wanted);
-            break;
         }
     }
     let after = constellations(link).await;
@@ -723,14 +694,10 @@ async fn rf_handover(link: &mut Link<'_, '_, '_>) -> bool {
     if pdp_active(link).await {
         close_pdp(link).await;
     }
-    let off = link.exec("AT+CFUN=0", CFUN_TIMEOUT).await == Status::Ok;
-    let mut cfun = None;
-    link.exec_with("AT+CFUN?", COMMAND_TIMEOUT, &mut |line| {
-        if let Some(value) = first_field(line, "+CFUN:") {
-            cfun = Some(value);
-        }
-    })
-    .await;
+    let off = link.exec("AT+CFUN=0", CFUN_TIMEOUT).await.is_ok();
+    let cfun = link
+        .query("AT+CFUN?", "+CFUN:", |line| first_field(line, "+CFUN:"))
+        .await;
     if off && cfun == Some(0) {
         info!("bench-modem-test: cellular RF off (CFUN=0): the RF front end is free for GNSS");
         true
@@ -748,10 +715,10 @@ async fn rf_handover(link: &mut Link<'_, '_, '_>) -> bool {
 /// The engine status and constellations, `BLDO2` on, `AT+CGNSPWR=1`,
 /// `AT+CGNSCOLD` if the XTRA status was stalled, the `AT+CGNSINF` polls,
 /// `AT+CGNSPWR=0`, `BLDO2` off, and the XTRA status again.
-async fn gnss(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<'_>, pmu: &SharedPmu) {
+async fn gnss(link: &mut Link<'_, '_, '_>, pmu: &SharedPmu) {
     let xtra_stalled = gnss_engine_setup(link).await;
     section("GNSS");
-    if control.set_gnss_antenna_power(true).await.is_err() {
+    if link.control.set_gnss_antenna_power(true).await.is_err() {
         error!("bench-modem-test: BLDO2 (GNSS antenna) on failed: GNSS skipped");
         return;
     }
@@ -762,7 +729,7 @@ async fn gnss(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<'_>, 
     log_rail(pmu, board::power::GNSS_ANTENNA_RAIL).await;
     // The result of the automatic `AT+CGNSCOLD`, when one was sent.
     let mut recovery = None;
-    if link.exec("AT+CGNSPWR=1", COMMAND_TIMEOUT).await == Status::Ok {
+    if link.exec("AT+CGNSPWR=1", COMMAND_TIMEOUT).await.is_ok() {
         // TTFF counts from `AT+CGNSPWR=1`, the cold start included.
         let engine_on = Instant::now();
         if xtra_stalled {
@@ -772,22 +739,22 @@ async fn gnss(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<'_>, 
     } else {
         error!("bench-modem-test: the GNSS engine did not start");
     }
-    link.exec("AT+CGNSPWR=0", COMMAND_TIMEOUT).await;
-    if control.set_gnss_antenna_power(false).await.is_ok() {
+    let _ = link.exec("AT+CGNSPWR=0", COMMAND_TIMEOUT).await;
+    if link.control.set_gnss_antenna_power(false).await.is_ok() {
         info!("bench-modem-test: BLDO2 (GNSS antenna) disabled");
     }
     log_rail(pmu, board::power::GNSS_ANTENNA_RAIL).await;
     let still_stalled = xtra_status(link, "after GNSS").await;
     match recovery {
-        Some(Status::Ok) if still_stalled => warn!(
+        Some(Ok(())) if still_stalled => warn!(
             "bench-modem-test: automatic recovery: +CGNSXTRA: -2 survived AT+CGNSCOLD, so \
-             start_gnss will cold-start on every wake while it lasts"
+             start_gnss will cold-start once per modem power-on while it lasts"
         ),
-        Some(Status::Ok) => {
+        Some(Ok(())) => {
             info!("bench-modem-test: automatic recovery: +CGNSXTRA: -2 is gone after AT+CGNSCOLD")
         }
-        Some(status) => warn!(
-            "bench-modem-test: automatic recovery: AT+CGNSCOLD {status}; XTRA still stalled: \
+        Some(Err(error)) => warn!(
+            "bench-modem-test: automatic recovery: AT+CGNSCOLD: {error}; XTRA still stalled: \
              {still_stalled}"
         ),
         None => {}
@@ -813,23 +780,20 @@ async fn track(link: &mut Link<'_, '_, '_>, started: Instant) {
     loop {
         let t = ms_since(started) / 1000;
         let mut fix = false;
-        let status = link
-            .exec_quiet("AT+CGNSINF", COMMAND_TIMEOUT, &mut |line| {
-                if line.trim_start().starts_with("+CGNSINF:") {
-                    let summary = GnssSummary::of(line);
-                    fix = summary.fix;
-                    max_in_view = max_in_view.max(summary.in_view.unwrap_or(0));
-                    if let Some(hpa) = summary.hpa.filter(|_| summary.fix) {
-                        best_hpa = Some(best_hpa.map_or(hpa, |best| best.min(hpa)));
-                    }
-                    info!("gnss t={t}s: {} [{summary}]", Shown::new(line, false));
-                } else {
-                    info!("AT< {}", Shown::new(line, false));
+        let info = Info::Prefixed(CGNSINF_PREFIX);
+        let result = link
+            .poll("AT+CGNSINF", COMMAND_TIMEOUT, info, &mut |line| {
+                let summary = GnssSummary::of(line);
+                fix = summary.fix;
+                max_in_view = max_in_view.max(summary.in_view.unwrap_or(0));
+                if let Some(hpa) = summary.hpa.filter(|_| summary.fix) {
+                    best_hpa = Some(best_hpa.map_or(hpa, |best| best.min(hpa)));
                 }
+                info!("gnss t={t}s: {} [{summary}]", Shown(line));
             })
             .await;
-        if status != Status::Ok {
-            warn!("gnss t={t}s: AT+CGNSINF {status}");
+        if let Err(error) = result {
+            warn!("gnss t={t}s: AT+CGNSINF: {error}");
         }
         match first_fix_ms {
             None if fix => {
@@ -875,15 +839,15 @@ async fn track(link: &mut Link<'_, '_, '_>, started: Instant) {
 
 /// `AT+CPOWD=1`, a bounded wait for `NORMAL POWER DOWN`, then every rail
 /// off.
-async fn power_off(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<'_>) {
+async fn power_off(link: &mut Link<'_, '_, '_>) {
     section("modem power-off");
     let requested = Instant::now();
     let mut acknowledged = false;
     // `AT+CPOWD=1` answers `NORMAL POWER DOWN` instead of `OK`.
-    if link.send_logged("AT+CPOWD=1").await {
+    if link.send("AT+CPOWD=1").await.is_ok() {
         acknowledged = link
-            .listen_until(requested + POWER_DOWN_TIMEOUT, &mut |line| {
-                line.contains("NORMAL POWER DOWN")
+            .listen_until(requested + POWER_DOWN_TIMEOUT, &mut |urc| {
+                *urc == Urc::NormalPowerDown
             })
             .await;
     }
@@ -900,15 +864,15 @@ async fn power_off(link: &mut Link<'_, '_, '_>, control: &mut BoardModemControl<
             POWER_DOWN_TIMEOUT.as_secs()
         );
     }
-    cut_rails(control).await;
+    cut_rails(link).await;
 }
 
 /// `BLDO2` off, PWRKEY released, `DC3` off; every step attempted (a PMU
 /// failure is logged by the control end).
-async fn cut_rails(control: &mut BoardModemControl<'_>) {
-    let antenna = control.set_gnss_antenna_power(false).await.is_ok();
-    let key = control.set_pwrkey(false).await.is_ok();
-    let supply = control.set_modem_power(false).await.is_ok();
+async fn cut_rails(link: &mut Link<'_, '_, '_>) {
+    let antenna = link.control.set_gnss_antenna_power(false).await.is_ok();
+    let key = link.control.set_pwrkey(false).await.is_ok();
+    let supply = link.control.set_modem_power(false).await.is_ok();
     if antenna && key && supply {
         info!("bench-modem-test: BLDO2 off, PWRKEY released, DC3 off");
     } else {
@@ -927,26 +891,22 @@ async fn cut_rails(control: &mut BoardModemControl<'_>) {
 
 /// Whether `AT+CNACT?` reports context 0 active.
 async fn pdp_active(link: &mut Link<'_, '_, '_>) -> bool {
-    let mut active = false;
-    link.exec_with("AT+CNACT?", COMMAND_TIMEOUT, &mut |line| {
-        if let Some(rest) = line.trim().strip_prefix("+CNACT:") {
-            let mut fields = rest.split(',').map(str::trim);
-            if fields.next() == Some("0") && fields.next() == Some("1") {
-                active = true;
-            }
-        }
+    link.query("AT+CNACT?", "+CNACT:", |line| {
+        let mut fields = line.strip_prefix("+CNACT:")?.split(',').map(str::trim);
+        // One line per context: only context 0 matters.
+        (fields.next()? == "0").then(|| fields.next() == Some("1"))
     })
-    .await;
-    active
+    .await
+    .unwrap_or(false)
 }
 
 /// `AT+CNACT=0,0` and the deactivation URC.
 async fn close_pdp(link: &mut Link<'_, '_, '_>) {
     let requested = Instant::now();
-    if link.exec("AT+CNACT=0,0", COMMAND_TIMEOUT).await == Status::Ok {
+    if link.exec("AT+CNACT=0,0", COMMAND_TIMEOUT).await.is_ok() {
         let closed = link
-            .listen_until(requested + PDP_DEACTIVATION_WINDOW, &mut |line| {
-                pdp_urc(line) == Some(false)
+            .listen_until(requested + PDP_DEACTIVATION_WINDOW, &mut |urc| {
+                pdp_state(urc) == Some(false)
             })
             .await;
         if closed {
@@ -967,16 +927,12 @@ async fn close_pdp(link: &mut Link<'_, '_, '_>) {
 async fn log_pmu_readback(pmu: &SharedPmu, when: &str, check: bool) {
     let result = {
         let mut pmu = pmu.lock().await;
-        with_timeout(READBACK_TIMEOUT, pmu.read_bringup_registers()).await
+        pmu_call!(READBACK_TIMEOUT, pmu.read_bringup_registers())
     };
     let readback = match result {
-        Ok(Ok(readback)) => readback,
-        Ok(Err(error)) => {
+        Ok(readback) => readback,
+        Err(error) => {
             error!("bench-modem-test: AXP2101 readback {when} failed: {error}");
-            return;
-        }
-        Err(_) => {
-            error!("bench-modem-test: AXP2101 readback {when} timed out");
             return;
         }
     };
@@ -1008,211 +964,172 @@ async fn log_pmu_readback(pmu: &SharedPmu, when: &str, check: bool) {
 async fn log_rail(pmu: &SharedPmu, rail: ControllableRail) {
     let result = {
         let mut pmu = pmu.lock().await;
-        with_timeout(PMU_TIMEOUT, pmu.rail_enabled(rail)).await
+        pmu_call!(PMU_TIMEOUT, pmu.rail_enabled(rail))
     };
     match result {
-        Ok(Ok(enabled)) => info!(
-            "bench-modem-test: {} readback: {}",
-            RailName(rail),
+        Ok(enabled) => info!(
+            "bench-modem-test: {rail} readback: {}",
             if enabled { "enabled" } else { "disabled" }
         ),
-        Ok(Err(error)) => warn!(
-            "bench-modem-test: {} readback failed: {error}",
-            RailName(rail)
-        ),
-        Err(_) => warn!("bench-modem-test: {} readback timed out", RailName(rail)),
+        Err(error) => warn!("bench-modem-test: {rail} readback failed: {error}"),
     }
 }
 
 // ---------------------------------------------------------------------------
-// The raw AT link
+// The AT link
 // ---------------------------------------------------------------------------
 
-/// How an AT command ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Status {
-    /// `OK`.
-    Ok,
-    /// `ERROR`.
-    Error,
-    /// `+CME ERROR: ...` (the text is in the logged line).
-    CmeError,
-    /// `+CMS ERROR: ...`.
-    CmsError,
-    /// No final result before the deadline.
-    Timeout,
-    /// The UART refused to send.
-    Transport,
-}
-
-impl From<FinalResult> for Status {
-    fn from(result: FinalResult) -> Self {
-        match result {
-            FinalResult::Ok => Self::Ok,
-            FinalResult::Error => Self::Error,
-            FinalResult::CmeError(_) => Self::CmeError,
-            FinalResult::CmsError(_) => Self::CmsError,
-        }
-    }
-}
-
-impl fmt::Display for Status {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Ok => "OK",
-            Self::Error => "ERROR",
-            Self::CmeError => "+CME ERROR",
-            Self::CmsError => "+CMS ERROR",
-            Self::Timeout => "timeout",
-            Self::Transport => "UART error",
-        })
-    }
-}
-
-/// The modem UART as a line-oriented AT link with fixed buffers. Every wait
-/// is cut into [`READ_SLICE`]s, and both watchdog layers are fed between
-/// them.
+/// The modem behind the driver's own AT engine, one command at a time, with
+/// every line it sends logged ([`show_line`]).
+///
+/// The driver's `Modem` is not used: its typestate would refuse half of what
+/// a diagnostic does, and it hides the answers this one is here to show.
 struct Link<'u, 'w, 'a> {
     uart: ModemUart<'u>,
+    control: BoardModemControl<'u>,
+    at: AtEngine,
     watchdogs: &'w mut AttendedWatchdogs<'a>,
-    rx: [u8; RX_CHUNK],
-    rx_len: usize,
-    rx_pos: usize,
-    line: [u8; LINE_LEN],
-    line_len: usize,
-    truncated: bool,
     rx_errors: u32,
 }
 
 impl<'u, 'w, 'a> Link<'u, 'w, 'a> {
-    fn new(uart: ModemUart<'u>, watchdogs: &'w mut AttendedWatchdogs<'a>) -> Self {
+    fn new(
+        uart: ModemUart<'u>,
+        control: BoardModemControl<'u>,
+        watchdogs: &'w mut AttendedWatchdogs<'a>,
+    ) -> Self {
+        let mut at = AtEngine::new();
+        at.set_tap(Some(show_line));
         Self {
             uart,
+            control,
+            at,
             watchdogs,
-            rx: [0; RX_CHUNK],
-            rx_len: 0,
-            rx_pos: 0,
-            line: [0; LINE_LEN],
-            line_len: 0,
-            truncated: false,
             rx_errors: 0,
         }
     }
 
-    /// Sends `command` and logs every response line until its final result
-    /// code or `timeout`.
-    async fn exec(&mut self, command: &str, timeout: Duration) -> Status {
-        self.transact(command, timeout, true, &mut |_| {}).await
+    /// Runs `command`, logging it, every line it answers and its result.
+    async fn exec(&mut self, command: &str, timeout: Duration) -> Result<(), ModemError> {
+        self.exec_with(command, timeout, Info::Ignore, &mut |_| {})
+            .await
     }
 
-    /// [`Self::exec`], also handing every information line to `on_line`.
+    /// [`Self::exec`], also handing the lines `info` selects to `on_info`.
     async fn exec_with(
         &mut self,
         command: &str,
         timeout: Duration,
-        on_line: &mut dyn FnMut(&str),
-    ) -> Status {
-        self.transact(command, timeout, true, on_line).await
+        info: Info<'_>,
+        on_info: &mut dyn FnMut(&str),
+    ) -> Result<(), ModemError> {
+        self.drain().await;
+        info!("AT> {command}");
+        let started = Instant::now();
+        let result = self.transact(command, timeout, info, on_info).await;
+        info!(
+            "AT> {command} ({} ms): {}",
+            ms_since(started),
+            Outcome(result)
+        );
+        result
     }
 
-    /// Sends `command` and hands every information line to `on_line`,
-    /// logging nothing itself (for polls the caller summarises).
-    async fn exec_quiet(
+    /// Runs the query `command` and returns the last line starting with
+    /// `prefix` that `parse` understands.
+    async fn query<T>(
+        &mut self,
+        command: &str,
+        prefix: &str,
+        mut parse: impl FnMut(&str) -> Option<T>,
+    ) -> Option<T> {
+        let mut value = None;
+        // The outcome is logged; without an answer there is no value.
+        let _ = self
+            .exec_with(
+                command,
+                COMMAND_TIMEOUT,
+                Info::Prefixed(prefix),
+                &mut |line| {
+                    if let Some(parsed) = parse(line) {
+                        value = Some(parsed);
+                    }
+                },
+            )
+            .await;
+        value
+    }
+
+    /// Runs a command that is repeated often: the caller logs the lines
+    /// `info` selects and the result, and only unexpected lines are logged
+    /// here ([`show_unexpected_line`]).
+    async fn poll(
         &mut self,
         command: &str,
         timeout: Duration,
-        on_line: &mut dyn FnMut(&str),
-    ) -> Status {
-        self.transact(command, timeout, false, on_line).await
+        info: Info<'_>,
+        on_info: &mut dyn FnMut(&str),
+    ) -> Result<(), ModemError> {
+        self.drain().await;
+        self.at.set_tap(Some(show_unexpected_line));
+        let result = self.transact(command, timeout, info, on_info).await;
+        self.at.set_tap(Some(show_line));
+        result
+    }
+
+    /// Late output of an earlier command, or a URC, must not be taken for
+    /// the next command's answer.
+    async fn drain(&mut self) {
+        self.pause(DRAIN_QUIET).await;
+        self.at.resync();
     }
 
     async fn transact(
         &mut self,
         command: &str,
         timeout: Duration,
-        verbose: bool,
-        on_line: &mut dyn FnMut(&str),
-    ) -> Status {
-        // Late output of an earlier command or a URC must not be taken for
-        // this command's answer.
-        self.listen_until(Instant::now() + DRAIN_QUIET, &mut |_| false)
-            .await;
-        if verbose {
-            info!("AT> {command}");
-        }
-        let started = Instant::now();
-        let deadline = started + timeout;
-        let status = match self.send(command, deadline).await {
-            Err(status) => status,
-            Ok(()) => loop {
-                if !self.next_line(deadline).await {
-                    break Status::Timeout;
-                }
-                let line = self.line();
-                // Command echo (before `ATE0`).
-                if line == command {
-                    self.clear_line();
-                    continue;
-                }
-                let status = FinalResult::parse(line).map(Status::from);
-                if verbose {
-                    info!("AT< {}", Shown::new(line, self.truncated));
-                }
-                if status.is_none() {
-                    on_line(line);
-                }
-                self.clear_line();
-                if let Some(status) = status {
-                    break status;
-                }
-            },
-        };
-        if verbose {
-            info!("AT> {command} ({} ms): {status}", ms_since(started));
-        }
-        status
-    }
-
-    /// Sends `command` without waiting for a result, logging it.
-    async fn send_logged(&mut self, command: &str) -> bool {
-        self.listen_until(Instant::now() + DRAIN_QUIET, &mut |_| false)
-            .await;
-        info!("AT> {command}");
-        match self.send(command, Instant::now() + COMMAND_TIMEOUT).await {
-            Ok(()) => true,
-            Err(status) => {
-                warn!("AT> {command}: {status}");
-                false
-            }
-        }
-    }
-
-    /// Writes `command` and the terminating `\r` before `deadline`.
-    async fn send(&mut self, command: &str, deadline: Instant) -> Result<(), Status> {
-        // A partial line (no terminator yet) is boot noise or a URC
-        // fragment: it must not prefix the answer.
-        self.clear_line();
+        info: Info<'_>,
+        on_info: &mut dyn FnMut(&str),
+    ) -> Result<(), ModemError> {
         self.watchdogs.feed();
-        for part in [command.as_bytes(), b"\r"] {
-            let mut rest = part;
-            while !rest.is_empty() {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(Status::Timeout);
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                match with_timeout(remaining, self.uart.write_async(rest)).await {
-                    Ok(Ok(0)) => Timer::after(Duration::from_millis(1)).await,
-                    Ok(Ok(written)) => rest = rest.get(written..).unwrap_or(&[]),
-                    Ok(Err(error)) => {
-                        warn!("bench-modem-test: UART transmit error: {error:?}");
-                        return Err(Status::Transport);
+        let Self {
+            uart,
+            control,
+            at,
+            rx_errors,
+            ..
+        } = self;
+        let exchange = async {
+            at.send_command(uart, command.as_bytes()).await?;
+            loop {
+                match at.await_final(uart, info, on_info).await {
+                    Err(error @ (ModemError::Transport | ModemError::LineTooLong)) => {
+                        count_rx_error(rx_errors, error).await;
                     }
-                    Err(_) => return Err(Status::Timeout),
+                    result => return result,
                 }
             }
+        };
+        control
+            .with_timeout(whole_ms(timeout), exchange)
+            .await
+            .unwrap_or(Err(ModemError::Timeout))
+    }
+
+    /// Sends `command`, logging it, without waiting for a result.
+    async fn send(&mut self, command: &str) -> Result<(), ModemError> {
+        self.drain().await;
+        info!("AT> {command}");
+        let send = self.at.send_command(&mut self.uart, command.as_bytes());
+        let result = self
+            .control
+            .with_timeout(whole_ms(COMMAND_TIMEOUT), send)
+            .await
+            .unwrap_or(Err(ModemError::Timeout));
+        if let Err(error) = result {
+            warn!("AT> {command}: {error}");
         }
-        Ok(())
+        result
     }
 
     /// `AT` until `OK`: at most `attempts` probes, none started after
@@ -1223,12 +1140,10 @@ impl<'u, 'w, 'a> Link<'u, 'w, 'a> {
         let mut attempt: u8 = 0;
         loop {
             attempt = attempt.saturating_add(1);
-            let status = self
-                .exec_quiet("AT", PROBE_TIMEOUT, &mut |line| {
-                    info!("AT< {}", Shown::new(line, false));
-                })
+            let answer = self
+                .poll("AT", PROBE_TIMEOUT, Info::Ignore, &mut |_| {})
                 .await;
-            if status == Status::Ok {
+            if answer.is_ok() {
                 info!("bench-modem-test: AT answered OK (probe {attempt})");
                 return true;
             }
@@ -1246,131 +1161,60 @@ impl<'u, 'w, 'a> Link<'u, 'w, 'a> {
             .await;
     }
 
-    /// Logs whatever the modem sends until `deadline` (`URC< `), handing
-    /// each line to `stop`; returns `true` as soon as `stop` does.
+    /// Logs whatever the modem sends until `deadline`, handing each URC to
+    /// `wanted`; returns `true` as soon as `wanted` does.
     async fn listen_until(
         &mut self,
         deadline: Instant,
-        stop: &mut dyn FnMut(&str) -> bool,
+        wanted: &mut dyn FnMut(&Urc) -> bool,
     ) -> bool {
-        while self.next_line(deadline).await {
-            let line = self.line();
-            info!("URC< {}", Shown::new(line, self.truncated));
-            let done = stop(line);
-            self.clear_line();
-            if done {
-                return true;
+        self.watchdogs.feed();
+        let Self {
+            uart,
+            control,
+            at,
+            rx_errors,
+            ..
+        } = self;
+        let listen = async {
+            while let Err(error) = at.wait_urc(uart, wanted).await {
+                count_rx_error(rx_errors, error).await;
             }
-        }
-        false
-    }
-
-    /// Waits for the next non-empty line until `deadline`; `true` once one
-    /// is in [`Self::line`].
-    async fn next_line(&mut self, deadline: Instant) -> bool {
-        loop {
-            if self.take_buffered_line() {
-                return true;
-            }
-            self.watchdogs.feed();
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let slice = deadline.saturating_duration_since(now).min(READ_SLICE);
-            match with_timeout(slice, self.uart.read_async(&mut self.rx)).await {
-                // Not expected (the read waits for a byte); never spin on it.
-                Ok(Ok(0)) => Timer::after(Duration::from_millis(1)).await,
-                Ok(Ok(len)) => {
-                    self.rx_len = len.min(RX_CHUNK);
-                    self.rx_pos = 0;
-                }
-                Ok(Err(error)) => {
-                    self.rx_errors = self.rx_errors.saturating_add(1);
-                    // Logged at 1, 2, 4, 8, ... so a noisy line stays readable.
-                    if self.rx_errors.is_power_of_two() {
-                        warn!(
-                            "bench-modem-test: UART receive error #{}: {error:?}",
-                            self.rx_errors
-                        );
-                    }
-                    self.clear_line();
-                    Timer::after(RX_ERROR_BACKOFF).await;
-                }
-                Err(_) => {}
-            }
-        }
-    }
-
-    /// Moves buffered bytes into the line until a terminator ends a
-    /// non-empty line (`true`). Keeps printable ASCII only: boot garbage
-    /// and NUL bytes are dropped, so the line is always valid UTF-8.
-    fn take_buffered_line(&mut self) -> bool {
-        while self.rx_pos < self.rx_len {
-            let Some(&byte) = self.rx.get(self.rx_pos) else {
-                break;
-            };
-            self.rx_pos += 1;
-            match byte {
-                // A terminator ends a non-empty line; blank lines are skipped.
-                b'\r' | b'\n' if self.line_len > 0 => return true,
-                0x20..=0x7E => match self.line.get_mut(self.line_len) {
-                    Some(slot) => {
-                        *slot = byte;
-                        self.line_len += 1;
-                    }
-                    None => self.truncated = true,
-                },
-                _ => {}
-            }
-        }
-        self.rx_pos = 0;
-        self.rx_len = 0;
-        false
-    }
-
-    fn line(&self) -> &str {
-        self.line
-            .get(..self.line_len)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or("")
-    }
-
-    fn clear_line(&mut self) {
-        self.line_len = 0;
-        self.truncated = false;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        control
+            .with_timeout(whole_ms(remaining), listen)
+            .await
+            .is_ok()
     }
 }
 
-/// A fixed-size AT command line.
-struct CommandBuf {
-    bytes: [u8; COMMAND_LEN],
-    len: usize,
+/// Counts a receive error and pauses, so a noisy line does not spin. The
+/// command goes on: its answer may still come. `bench-at-trace` logs the
+/// cause of each.
+async fn count_rx_error(count: &mut u32, error: ModemError) {
+    *count = count.saturating_add(1);
+    // Logged at 1, 2, 4, 8, ... so a noisy line stays readable.
+    if count.is_power_of_two() {
+        warn!("bench-modem-test: receive error #{count}: {error}");
+    }
+    Timer::after(RX_ERROR_BACKOFF).await;
 }
 
-impl CommandBuf {
-    const fn new() -> Self {
-        Self {
-            bytes: [0; COMMAND_LEN],
-            len: 0,
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        self.bytes
-            .get(..self.len)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or("")
+/// The [`sim7080g::LineTap`] of every logged command: each line, redacted
+/// ([`Shown`]).
+fn show_line(origin: LineOrigin, line: &str) {
+    match origin {
+        LineOrigin::Response => info!("AT< {}", Shown(line)),
+        LineOrigin::Unsolicited => info!("URC< {}", Shown(line)),
     }
 }
 
-impl fmt::Write for CommandBuf {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        let end = self.len.checked_add(s.len()).ok_or(fmt::Error)?;
-        let slot = self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?;
-        slot.copy_from_slice(s.as_bytes());
-        self.len = end;
-        Ok(())
+/// The [`sim7080g::LineTap`] of a poll the caller reports on: everything but
+/// its final result and the GNSS samples.
+fn show_unexpected_line(origin: LineOrigin, line: &str) {
+    if FinalResult::parse(line).is_none() && !line.starts_with(CGNSINF_PREFIX) {
+        show_line(origin, line);
     }
 }
 
@@ -1378,36 +1222,19 @@ impl fmt::Write for CommandBuf {
 // Parsing
 // ---------------------------------------------------------------------------
 
-/// The registration `<stat>` of a `+CEREG` line: the second field of the
-/// `AT+CEREG?` answer (`<n>,<stat>[,...]`), or the first field of a URC
-/// (`<stat>[,"<tac>",...]`).
-fn cereg_stat(line: &str) -> Option<u8> {
-    let rest = line.trim().strip_prefix("+CEREG:")?;
-    let mut fields = rest.split(',').map(str::trim);
-    let first = fields.next()?;
-    match fields.next() {
-        Some(second) if !second.is_empty() && second.bytes().all(|b| b.is_ascii_digit()) => {
-            second.parse().ok()
-        }
-        _ => first.parse().ok(),
+/// The registration status in a `+CEREG:` line, a URC or an answer.
+const fn registration(urc: &Urc) -> Option<RegistrationStatus> {
+    match urc {
+        Urc::Registration(status) => Some(*status),
+        _ => None,
     }
 }
 
-/// Home (`1`) or roaming (`5`).
-fn is_registered(stat: u8) -> bool {
-    RegistrationStatus::from_code(stat).is_registered()
-}
-
-/// `+APP PDP: 0,ACTIVE` (`true`) or `+APP PDP: 0,DEACTIVE` (`false`).
-fn pdp_urc(line: &str) -> Option<bool> {
-    let rest = line.trim().strip_prefix("+APP PDP:")?;
-    let (context, state) = rest.split_once(',')?;
-    if context.trim() != "0" {
-        return None;
-    }
-    match state.trim() {
-        "ACTIVE" => Some(true),
-        "DEACTIVE" => Some(false),
+/// Context 0 came up (`true`) or went down (`false`).
+const fn pdp_state(urc: &Urc) -> Option<bool> {
+    match urc {
+        Urc::PdpActive { context: 0 } => Some(true),
+        Urc::PdpDeactive { context: 0 } => Some(false),
         _ => None,
     }
 }
@@ -1443,28 +1270,36 @@ fn ms_since(start: Instant) -> u64 {
     Instant::now().saturating_duration_since(start).as_millis()
 }
 
+/// For `BoardModemControl::with_timeout`; no wait here is near the limit.
+fn whole_ms(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
+
 const fn ok_or_failed(ok: bool) -> &'static str {
     if ok { "ok" } else { "FAILED" }
+}
+
+/// How a command ended.
+struct Outcome(Result<(), ModemError>);
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Ok(()) => f.write_str("OK"),
+            Err(error) => error.fmt(f),
+        }
+    }
 }
 
 /// A modem line for the log, redacted if it looks like a permanent
 /// identifier (a run of 14+ digits, bare or after `+CCID:`, `+ICCID:`,
 /// `+CIMI:`, `+GSN:` or `+CGSN:`), never expected from the commands sent
 /// here.
-struct Shown<'a> {
-    line: &'a str,
-    truncated: bool,
-}
-
-impl<'a> Shown<'a> {
-    const fn new(line: &'a str, truncated: bool) -> Self {
-        Self { line, truncated }
-    }
-}
+struct Shown<'a>(&'a str);
 
 impl fmt::Display for Shown<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let line = self.line.trim();
+        let line = self.0.trim();
         let value = ["+CCID:", "+ICCID:", "+CIMI:", "+GSN:", "+CGSN:"]
             .into_iter()
             .find_map(|prefix| line.strip_prefix(prefix))
@@ -1475,11 +1310,7 @@ impl fmt::Display for Shown<'_> {
         if digits >= IDENTIFIER_MIN_DIGITS && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return write!(f, "<redacted: {digits}-digit identifier>");
         }
-        f.write_str(self.line)?;
-        if self.truncated {
-            f.write_str(" [truncated]")?;
-        }
-        Ok(())
+        f.write_str(self.0)
     }
 }
 
@@ -1488,7 +1319,7 @@ struct RawRegisters<'a>(&'a BringupReadback);
 
 impl fmt::Display for RawRegisters<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, (register, value)) in self.0.values().into_iter().enumerate() {
+        for (index, (register, value)) in self.0.values().enumerate() {
             if index > 0 {
                 f.write_str(" ")?;
             }
@@ -1521,7 +1352,7 @@ impl fmt::Display for DecodedRegisters<'_> {
             mv(ControllableRail::Aldo3),
             u8::from(r.ts_measurement_enabled()),
             u8::from(r.battery_voltage_measurement_enabled()),
-            r.ts_pin_ctrl,
+            r.ts_pin_ctrl(),
         )
     }
 }
@@ -1534,18 +1365,6 @@ impl fmt::Display for Millivolts {
         match self.0 {
             Some(mv) => write!(f, "{mv}mV"),
             None => f.write_str("reserved"),
-        }
-    }
-}
-
-/// A `+CEREG` stat with its meaning.
-struct StatDisplay(Option<u8>);
-
-impl fmt::Display for StatDisplay {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Some(code) => write!(f, "{code} ({:?})", RegistrationStatus::from_code(code)),
-            None => f.write_str("-"),
         }
     }
 }

@@ -42,6 +42,15 @@ const _: () = assert!(keys::CA_CHUNK_BASE as usize + MAX_CA_CHUNKS <= u8::MAX as
 
 type ConfigCache = Cache<Uncached, Uncached, Uncached, u8>;
 
+/// The record `encode` writes into `out`.
+fn encoded(
+    out: &mut [u8],
+    encode: impl FnOnce(&mut [u8]) -> Result<usize, StorageError>,
+) -> Result<&[u8], StorageError> {
+    let len = encode(out)?;
+    out.get(..len).ok_or(StorageError::Internal)
+}
+
 /// Where the CA certificate an endpoint expects stands, see
 /// [`ConfigStore::ca_sync_status`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,10 +152,8 @@ impl<F: NorFlash> ConfigStore<F> {
     ///
     /// [`StorageError::InvalidConfig`] or the flash driver error.
     pub async fn save(&mut self, config: &DeviceConfig) -> Result<(), StorageError> {
-        let mut record = [0_u8; CONFIG_RECORD_LEN];
-        let len = encode_config(config, &mut record)?;
-        let record = record.get(..len).ok_or(StorageError::Internal)?;
-        self.store_record(keys::CONFIG, record).await
+        self.store_encoded::<CONFIG_RECORD_LEN>(keys::CONFIG, |out| encode_config(config, out))
+            .await
     }
 
     /// Loads the provisioning record; `Ok(None)` if the collar was never
@@ -169,10 +176,10 @@ impl<F: NorFlash> ConfigStore<F> {
     ///
     /// The flash driver error.
     pub async fn save_provisioning(&mut self, data: &ProvisioningData) -> Result<(), StorageError> {
-        let mut record = [0_u8; PROVISIONING_RECORD_MAX_LEN];
-        let len = encode_provisioning(data, &mut record)?;
-        let record = record.get(..len).ok_or(StorageError::Internal)?;
-        self.store_record(keys::PROVISIONING, record).await
+        self.store_encoded::<PROVISIONING_RECORD_MAX_LEN>(keys::PROVISIONING, |out| {
+            encode_provisioning(data, out)
+        })
+        .await
     }
 
     /// Loads the metadata of the stored CA certificate; `Ok(None)` if none
@@ -219,10 +226,8 @@ impl<F: NorFlash> ConfigStore<F> {
     ///
     /// The flash driver error.
     pub async fn save_ca_sync(&mut self, sync: &CaSyncState) -> Result<(), StorageError> {
-        let mut record = [0_u8; CA_SYNC_RECORD_MAX_LEN];
-        let len = encode_ca_sync(sync, &mut record)?;
-        let record = record.get(..len).ok_or(StorageError::Internal)?;
-        self.store_record(keys::CA_SYNC, record).await
+        self.store_encoded::<CA_SYNC_RECORD_MAX_LEN>(keys::CA_SYNC, |out| encode_ca_sync(sync, out))
+            .await
     }
 
     /// Compares the stored certificate with the one an endpoint expects
@@ -248,23 +253,6 @@ impl<F: NorFlash> ConfigStore<F> {
             CaSyncStatus::Synced(meta)
         } else {
             CaSyncStatus::NeedsSync(meta)
-        })
-    }
-
-    /// `Some(meta)` if a certificate named `expected_name` is stored and the
-    /// modem does not hold this version of it yet
-    /// ([`CaSyncStatus::NeedsSync`]); `None` otherwise.
-    ///
-    /// # Errors
-    ///
-    /// The error of [`Self::load_ca_cert_meta`].
-    pub async fn ca_needs_modem_sync(
-        &mut self,
-        expected_name: &str,
-    ) -> Result<Option<CaCertMeta>, StorageError> {
-        Ok(match self.ca_sync_status(expected_name).await? {
-            CaSyncStatus::NeedsSync(meta) => Some(meta),
-            _ => None,
         })
     }
 
@@ -330,25 +318,20 @@ impl<F: NorFlash> ConfigStore<F> {
     /// `meta`. [`StorageError::Corrupted`], with nothing committed, if a
     /// format on the way erased some of them.
     async fn write_ca_cert(&mut self, meta: &CaCertMeta, pem: &[u8]) -> Result<(), StorageError> {
-        let mut record = [0_u8; CA_CHUNK_RECORD_MAX_LEN];
         for (index, chunk) in (0..meta.chunk_count()).zip(pem.chunks(CA_CHUNK_BYTES)) {
-            let len = encode_ca_chunk(index, chunk, &mut record)?;
-            let bytes = record.get(..len).ok_or(StorageError::Internal)?;
-            self.store_record(keys::CA_CHUNK_BASE.saturating_add(index), bytes)
-                .await?;
+            let key = keys::CA_CHUNK_BASE.saturating_add(index);
+            self.store_encoded::<CA_CHUNK_RECORD_MAX_LEN>(key, |out| {
+                encode_ca_chunk(index, chunk, out)
+            })
+            .await?;
         }
         self.read_ca_chunks(meta, None).await?;
 
         let mut record = [0_u8; CA_META_RECORD_MAX_LEN];
-        let len = encode_ca_meta(meta, &mut record)?;
-        let bytes = record.get(..len).ok_or(StorageError::Internal)?;
+        let record = encoded(&mut record, |out| encode_ca_meta(meta, out))?;
         // Not `store_record`: after a format it would commit metadata whose
         // chunks are gone.
-        match self
-            .storage
-            .store_item(&mut self.buf.0, &keys::CA_META, &bytes)
-            .await
-        {
+        match self.append(keys::CA_META, record).await {
             Err(error) if needs_format(&error) => {
                 self.reformat(keys::CA_META).await?;
                 Err(StorageError::Corrupted)
@@ -357,24 +340,41 @@ impl<F: NorFlash> ConfigStore<F> {
         }
     }
 
+    /// [`Self::store_record`] for the record `encode` writes, of at most `N`
+    /// bytes.
+    async fn store_encoded<const N: usize>(
+        &mut self,
+        key: u8,
+        encode: impl FnOnce(&mut [u8]) -> Result<usize, StorageError>,
+    ) -> Result<(), StorageError> {
+        let mut record = [0_u8; N];
+        let record = encoded(&mut record, encode)?;
+        self.store_record(key, record).await
+    }
+
     /// Stores `record` under `key`, formatting the region (and carrying the
     /// other small records over) if it is beyond repair.
     async fn store_record(&mut self, key: u8, record: &[u8]) -> Result<(), StorageError> {
-        match self
-            .storage
-            .store_item(&mut self.buf.0, &key, &record)
-            .await
-        {
+        match self.append(key, record).await {
             Err(error) if needs_format(&error) => {
                 let salvage = self.salvage(key).await;
                 self.format().await?;
-                self.storage
-                    .store_item(&mut self.buf.0, &key, &record)
-                    .await?;
+                self.append(key, record).await?;
                 self.restore(&salvage).await
             }
             result => result.map_err(StorageError::from),
         }
+    }
+
+    /// Appends `record` under `key`, with no recovery.
+    async fn append(
+        &mut self,
+        key: u8,
+        record: &[u8],
+    ) -> Result<(), sequential_storage::Error<F::Error>> {
+        self.storage
+            .store_item(&mut self.buf.0, &key, &record)
+            .await
     }
 
     /// Erases the region after unrepairable corruption.
@@ -415,25 +415,16 @@ impl<F: NorFlash> ConfigStore<F> {
     async fn restore(&mut self, salvage: &Salvage) -> Result<(), StorageError> {
         let mut record = [0_u8; PROVISIONING_RECORD_MAX_LEN];
         if let Some(config) = &salvage.config {
-            let len = encode_config(config, &mut record)?;
-            let bytes = record.get(..len).ok_or(StorageError::Internal)?;
-            self.storage
-                .store_item(&mut self.buf.0, &keys::CONFIG, &bytes)
-                .await?;
+            let record = encoded(&mut record, |out| encode_config(config, out))?;
+            self.append(keys::CONFIG, record).await?;
         }
         if let Some(data) = &salvage.provisioning {
-            let len = encode_provisioning(data, &mut record)?;
-            let bytes = record.get(..len).ok_or(StorageError::Internal)?;
-            self.storage
-                .store_item(&mut self.buf.0, &keys::PROVISIONING, &bytes)
-                .await?;
+            let record = encoded(&mut record, |out| encode_provisioning(data, out))?;
+            self.append(keys::PROVISIONING, record).await?;
         }
         if let Some(sync) = &salvage.sync {
-            let len = encode_ca_sync(sync, &mut record)?;
-            let bytes = record.get(..len).ok_or(StorageError::Internal)?;
-            self.storage
-                .store_item(&mut self.buf.0, &keys::CA_SYNC, &bytes)
-                .await?;
+            let record = encoded(&mut record, |out| encode_ca_sync(sync, out))?;
+            self.append(keys::CA_SYNC, record).await?;
         }
         Ok(())
     }
@@ -500,44 +491,6 @@ impl<F: MultiwriteNorFlash> ConfigStore<F> {
             }
         }
         Ok(meta)
-    }
-
-    /// Removes the provisioning record (the collar falls back to build-time
-    /// credentials, or bench mode).
-    ///
-    /// # Errors
-    ///
-    /// The flash driver error.
-    pub async fn clear_provisioning(&mut self) -> Result<(), StorageError> {
-        self.remove_record(keys::PROVISIONING).await
-    }
-
-    /// Removes the stored CA certificate: its metadata first (so a power cut
-    /// leaves no half-removed certificate that loads), then every chunk. The
-    /// [`CaSyncState`] is kept: it describes the modem, which still holds
-    /// the file.
-    ///
-    /// # Errors
-    ///
-    /// The flash driver error.
-    pub async fn clear_ca_cert(&mut self) -> Result<(), StorageError> {
-        self.remove_record(keys::CA_META).await?;
-        for index in 0..MAX_CA_CHUNKS {
-            let index = u8::try_from(index).unwrap_or(u8::MAX);
-            self.remove_record(keys::CA_CHUNK_BASE.saturating_add(index))
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Forgets which certificate the modem holds, so the next wake
-    /// provisions it again.
-    ///
-    /// # Errors
-    ///
-    /// The flash driver error.
-    pub async fn clear_ca_sync(&mut self) -> Result<(), StorageError> {
-        self.remove_record(keys::CA_SYNC).await
     }
 
     /// Removes `key`, formatting (and carrying the other small records over)
@@ -855,55 +808,54 @@ mod tests {
     fn modem_sync_follows_the_certificate() {
         let mut store = ConfigStore::new(Partition::new(), PARTITION_RANGE).unwrap();
         block_on(async {
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(None));
+            assert_eq!(
+                store.ca_sync_status("ca.pem").await,
+                Ok(CaSyncStatus::NotStored)
+            );
             let first = store.save_ca_cert("ca.pem", &pem(900, b'D')).await.unwrap();
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(Some(first)));
+            assert_eq!(
+                store.ca_sync_status("ca.pem").await,
+                Ok(CaSyncStatus::NeedsSync(first))
+            );
             assert_eq!(
                 store.ca_sync_status("other.pem").await,
                 Ok(CaSyncStatus::OtherName(first))
             );
-            assert_eq!(store.ca_needs_modem_sync("other.pem").await, Ok(None));
 
             store
                 .save_ca_sync(&CaSyncState::from_meta(&first))
                 .await
                 .unwrap();
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(None));
             assert_eq!(
                 store.ca_sync_status("ca.pem").await,
                 Ok(CaSyncStatus::Synced(first))
             );
 
             // Saving the same certificate again writes nothing.
-            let before = store.storage_ops();
+            let before = store.storage.flash().mutating_ops();
             assert_eq!(
                 store.save_ca_cert("ca.pem", &pem(900, b'D')).await,
                 Ok(first)
             );
-            assert_eq!(store.storage_ops(), before);
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(None));
+            assert_eq!(store.storage.flash().mutating_ops(), before);
+            assert_eq!(
+                store.ca_sync_status("ca.pem").await,
+                Ok(CaSyncStatus::Synced(first))
+            );
 
             // A rotated certificate clears the sync record and needs a sync.
             let second = store.save_ca_cert("ca.pem", &pem(500, b'E')).await.unwrap();
             assert_ne!(second.sha256(), first.sha256());
             assert_eq!(store.load_ca_sync().await, Ok(None));
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(Some(second)));
+            assert_eq!(
+                store.ca_sync_status("ca.pem").await,
+                Ok(CaSyncStatus::NeedsSync(second))
+            );
             // The chunks of the longer first certificate are gone.
             for index in second.chunk_count()..first.chunk_count() {
                 let key = keys::CA_CHUNK_BASE + index;
                 assert_eq!(store.fetch(key, |bytes| Ok(bytes.len())).await, Ok(None));
             }
-
-            // Clearing keeps the sync record (the modem still has the file).
-            store
-                .save_ca_sync(&CaSyncState::from_meta(&second))
-                .await
-                .unwrap();
-            store.clear_ca_cert().await.unwrap();
-            assert_eq!(store.load_ca_cert_meta().await, Ok(None));
-            assert!(store.load_ca_sync().await.unwrap().is_some());
-            store.clear_ca_sync().await.unwrap();
-            assert_eq!(store.load_ca_sync().await, Ok(None));
         });
     }
 
@@ -939,15 +891,10 @@ mod tests {
     }
 
     #[test]
-    fn clearing_and_wiping() {
+    fn wiping_erases_every_record() {
         let mut store = ConfigStore::new(Partition::new(), PARTITION_RANGE).unwrap();
         block_on(async {
             store.save(&config(4)).await.unwrap();
-            store.save_provisioning(&provisioning("a")).await.unwrap();
-            store.clear_provisioning().await.unwrap();
-            assert_eq!(store.load_provisioning().await, Ok(None));
-            assert_eq!(store.load().await, Ok(Some(config(4))));
-
             store.save_provisioning(&provisioning("b")).await.unwrap();
             store.save_ca_cert("ca.pem", &pem(700, b'G')).await.unwrap();
             store.wipe_all().await.unwrap();
@@ -956,24 +903,5 @@ mod tests {
             assert_eq!(store.load_ca_cert_meta().await, Ok(None));
             assert_eq!(store.formats(), 0, "a wipe is not a recovery format");
         });
-    }
-
-    impl<const N: usize> ConfigStore<SimNorFlash<N>> {
-        /// Writes plus erases so far, without closing the store.
-        fn storage_ops(&mut self) -> u32 {
-            // `MapStorage` has no flash accessor; round-trip through destroy.
-            let storage = core::mem::replace(
-                &mut self.storage,
-                MapStorage::new(
-                    SimNorFlash::new(),
-                    MapConfig::try_new(0..N as u32).unwrap(),
-                    Cache::new_uncached(),
-                ),
-            );
-            let (flash, cache) = storage.destroy();
-            let ops = flash.mutating_ops();
-            self.storage = MapStorage::new(flash, MapConfig::try_new(0..N as u32).unwrap(), cache);
-            ops
-        }
     }
 }

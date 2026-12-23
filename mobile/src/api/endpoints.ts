@@ -8,7 +8,8 @@
  * Not covered on purpose: the collar uploads (`/api/v1/telemetry*`, collar
  * tokens only), the browser OAuth redirects (`/api/v1/auth/oauth/:provider/start`
  * and the callbacks, which run in the system browser: see `./oauth.ts`),
- * Web Push, webhooks and deliveries (web dashboard), and `/api/v1/admin/*`.
+ * Web Push, webhooks and deliveries (web dashboard), editing, answering and
+ * flagging Lost & Found reports (web app), and `/api/v1/admin/*`.
  */
 
 import {
@@ -24,8 +25,9 @@ import type {
   AuthProviders,
   CommunityPetsQuery,
   CommunityPetsResponse,
-  CommunityReport,
+  CommunityReportCreatedResponse,
   CommunityReportCreatePayload,
+  CommunityReportResponse,
   CommunityReportsQuery,
   CommunityReportsResponse,
   DemoAccountsResponse,
@@ -93,11 +95,15 @@ function communityQuery(query: CommunityPetsQuery): Query {
   };
 }
 
+const communityReportPath = (reportId: Uuid) =>
+  `/api/v1/community/reports/${segment(reportId)}`;
+
 const communityReportsQuery = ({
   kind,
+  status,
   limit,
   area,
-}: CommunityReportsQuery): Query => ({ kind, limit, ...area });
+}: CommunityReportsQuery): Query => ({ kind, status, limit, ...area });
 
 export function createApi(client: ApiClient) {
   const { request } = client;
@@ -280,7 +286,10 @@ export function createApi(client: ApiClient) {
         },
       ),
 
-    /** `GET /api/v1/community/reports`: open reports, optionally of one kind or area. */
+    /**
+     * `GET /api/v1/community/reports`: active reports, optionally of one kind
+     * or area, without contact details.
+     */
     listCommunityReports: (query: CommunityReportsQuery = {}) =>
       request<CommunityReportsResponse>(
         'GET',
@@ -289,18 +298,32 @@ export function createApi(client: ApiClient) {
         { query: communityReportsQuery(query) },
       ),
 
-    /** `POST /api/v1/community/reports` (`201`): a dog without a collar, lost or found. */
-    createCommunityReport: (payload: CommunityReportCreatePayload) =>
-      request<CommunityReport>('POST', '/api/v1/community/reports', payload),
+    /**
+     * `GET /api/v1/community/reports/:id`: one report with its contact details
+     * and updates, and whether the caller manages it.
+     */
+    getCommunityReport: (reportId: Uuid) =>
+      request<CommunityReportResponse>('GET', communityReportPath(reportId)),
 
     /**
-     * `POST /api/v1/community/reports/:id/resolve`: idempotent. `404` unless
-     * the report is the caller's own.
+     * `POST /api/v1/community/reports` (`201`): a dog somebody lost or found.
+     * Rejects with a `429` `ApiError` after too many in an hour.
+     */
+    createCommunityReport: (payload: CommunityReportCreatePayload) =>
+      request<CommunityReportCreatedResponse>(
+        'POST',
+        '/api/v1/community/reports',
+        payload,
+      ),
+
+    /**
+     * `POST /api/v1/community/reports/:id/resolve`: the dog is back home.
+     * Idempotent. `403` unless the caller manages the report.
      */
     resolveCommunityReport: (reportId: Uuid) =>
-      request<CommunityReport>(
+      request<CommunityReportResponse>(
         'POST',
-        `/api/v1/community/reports/${segment(reportId)}/resolve`,
+        `${communityReportPath(reportId)}/resolve`,
       ),
 
     // Native push ----------------------------------------------------------

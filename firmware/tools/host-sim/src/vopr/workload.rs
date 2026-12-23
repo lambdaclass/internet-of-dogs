@@ -16,6 +16,7 @@ use std::fmt;
 
 use serde_json::{Map, Value};
 use storage::sim_flash::Tear;
+use tracker_core::TrackingMode;
 
 use super::prng::Rng;
 
@@ -436,11 +437,8 @@ pub fn random_patch(rng: &mut Rng) -> ConfigPatch {
     }
     let [mode, intervals, radius, gnss, batches] = groups;
     if mode {
-        let value = rng
-            .choose(&["normal", "live", "eco"])
-            .copied()
-            .unwrap_or("normal");
-        fields.push(("tracking_mode", PatchValue::Mode(value)));
+        let value = rng.choose(&TrackingMode::ALL).copied().unwrap_or_default();
+        fields.push(("tracking_mode", PatchValue::Mode(value.as_str())));
     }
     if intervals {
         let live = rng.choose(&[15, 30, 60, 120]).copied().unwrap_or(30);

@@ -1,9 +1,8 @@
 /**
  * The community map: other owners' pets in the visible area, as much of them
- * as their owners share, and the reports of lost and found dogs that wear no
- * collar. It opens around the owner's own pets and asks for whatever area is
- * then on screen. In between, the live WebSocket keeps the pets current; it
- * says nothing about reports.
+ * as their owners share, and the lost and found dogs that people reported by
+ * hand. It opens around the owner's own pets and asks for whatever area is
+ * then on screen. In between, live events keep both current.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -33,7 +32,10 @@ import type {
   Uuid,
 } from '../../domain/types';
 import { useCommunityPets } from '../../hooks/useCommunityPets';
-import { useCommunityReports } from '../../hooks/useCommunityReports';
+import {
+  useCommunityReports,
+  useReportsFeed,
+} from '../../hooks/useCommunityReports';
 import { useIsOnline } from '../../hooks/useConnectivity';
 import { useDevices, useLatestFixes } from '../../hooks/useDevices';
 import { useNow } from '../../hooks/useNow';
@@ -74,6 +76,7 @@ export function CommunityMapScreen() {
     }
   }, [ready, home]);
 
+  useReportsFeed();
   const areas = useVisibleAreas(region);
   const petsQuery = useCommunityPets(areas, lostOnly);
   const reportsQuery = useCommunityReports(areas, lostOnly);

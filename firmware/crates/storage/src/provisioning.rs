@@ -38,9 +38,11 @@
 
 use core::fmt;
 
+use arrayvec::ArrayString;
 use tracker_core::format_uuid;
+use tracker_core::wire::ByteReader;
 
-use crate::codec::{Cursor, begin_record, end_record, open_record};
+use crate::codec::{begin_record, end_record, open_record, put_text};
 use crate::{RecordKind, StorageError, StoredRecordHeader};
 
 /// Length of a device token: [`DEVICE_TOKEN_PREFIX`] plus 64 lowercase hex
@@ -51,7 +53,9 @@ pub const DEVICE_TOKEN_LEN: usize = 68;
 pub const DEVICE_TOKEN_PREFIX: &str = "ptk_";
 
 /// Longest backend URL (`scheme://host[:port]`), the SIM7080G driver's
-/// `sim7080g::http::MAX_URL_LEN`.
+/// `sim7080g::http::MAX_URL_LEN`. The board and `host-sim`, which depend on
+/// both crates, assert at compile time that this and the two limits below
+/// are the driver's.
 pub const MAX_BACKEND_URL_LEN: usize = 128;
 
 /// Bytes reserved for the APN in [`ProvisioningData`].
@@ -293,39 +297,24 @@ pub fn validate_ca_cert_name(name: &str) -> Result<(), ProvisioningError> {
     Ok(())
 }
 
-/// Copies `text` into the start of a zeroed `N`-byte field.
-fn field<const N: usize>(text: &str) -> ([u8; N], u8) {
-    let mut out = [0_u8; N];
-    let len = text.len().min(N);
-    if let (Some(dst), Some(src)) = (out.get_mut(..len), text.as_bytes().get(..len)) {
-        dst.copy_from_slice(src);
-    }
-    (out, u8::try_from(len).unwrap_or(u8::MAX))
-}
-
-/// The text in the first `len` bytes of `field` (always ASCII: validated
-/// on construction and on decode).
-fn text(field: &[u8], len: u8) -> &str {
-    field
-        .get(..usize::from(len))
-        .and_then(|bytes| core::str::from_utf8(bytes).ok())
-        .unwrap_or_default()
+/// Validated `text` in its fixed-capacity field.
+pub(crate) fn fixed<const N: usize>(
+    text: &str,
+    field: ProvisioningField,
+) -> Result<ArrayString<N>, ProvisioningError> {
+    ArrayString::from(text).map_err(|_| ProvisioningError::Invalid(field))
 }
 
 /// A validated collar identity and backend. See the module docs.
 ///
-/// Unused bytes of every field are zero, so equal records compare (and
-/// encode) equal.
+/// `Debug` is written by hand: a derived one would print the token.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProvisioningData {
     device_id: [u8; 16],
-    device_token: [u8; DEVICE_TOKEN_LEN],
-    backend_url: [u8; MAX_BACKEND_URL_LEN],
-    backend_url_len: u8,
-    apn: [u8; MAX_APN_LEN],
-    apn_len: u8,
-    ca_cert_name: [u8; MAX_CA_CERT_NAME_LEN],
-    ca_cert_name_len: u8,
+    device_token: ArrayString<DEVICE_TOKEN_LEN>,
+    backend_url: ArrayString<MAX_BACKEND_URL_LEN>,
+    apn: ArrayString<MAX_APN_LEN>,
+    ca_cert_name: ArrayString<MAX_CA_CERT_NAME_LEN>,
 }
 
 impl ProvisioningData {
@@ -364,19 +353,12 @@ impl ProvisioningData {
             validate_ca_cert_name(ca_cert_name)?;
         }
 
-        let (device_token, _) = field::<DEVICE_TOKEN_LEN>(device_token);
-        let (backend_url, backend_url_len) = field::<MAX_BACKEND_URL_LEN>(backend_url);
-        let (apn, apn_len) = field::<MAX_APN_LEN>(apn);
-        let (ca_cert_name, ca_cert_name_len) = field::<MAX_CA_CERT_NAME_LEN>(ca_cert_name);
         Ok(Self {
             device_id,
-            device_token,
-            backend_url,
-            backend_url_len,
-            apn,
-            apn_len,
-            ca_cert_name,
-            ca_cert_name_len,
+            device_token: fixed(device_token, ProvisioningField::DeviceToken)?,
+            backend_url: fixed(backend_url, ProvisioningField::BackendUrl)?,
+            apn: fixed(apn, ProvisioningField::Apn)?,
+            ca_cert_name: fixed(ca_cert_name, ProvisioningField::CaCertName)?,
         })
     }
 
@@ -389,26 +371,26 @@ impl ProvisioningData {
     /// The bearer token. A secret: never log it.
     #[must_use]
     pub fn device_token(&self) -> &str {
-        text(&self.device_token, DEVICE_TOKEN_LEN as u8)
+        &self.device_token
     }
 
     /// The backend base URL.
     #[must_use]
     pub fn backend_url(&self) -> &str {
-        text(&self.backend_url, self.backend_url_len)
+        &self.backend_url
     }
 
     /// The APN; empty means network-assigned.
     #[must_use]
     pub fn apn(&self) -> &str {
-        text(&self.apn, self.apn_len)
+        &self.apn
     }
 
     /// The CA certificate file name in the modem's `/customer/` directory;
     /// empty if none (plain `http://` only).
     #[must_use]
     pub fn ca_cert_name(&self) -> &str {
-        text(&self.ca_cert_name, self.ca_cert_name_len)
+        &self.ca_cert_name
     }
 
     /// `true` for an `https://` backend (TLS 1.2 with [`Self::ca_cert_name`]).
@@ -423,8 +405,6 @@ impl ProvisioningData {
         Redacted(DEVICE_TOKEN_LEN)
     }
 }
-
-const _: () = assert!(DEVICE_TOKEN_LEN <= u8::MAX as usize);
 
 impl fmt::Debug for ProvisioningData {
     /// Never prints the token.
@@ -469,16 +449,14 @@ impl fmt::Display for ProvisioningData {
 ///
 /// [`StorageError::BufferTooSmall`] if `out` cannot hold the record.
 pub fn encode_provisioning(data: &ProvisioningData, out: &mut [u8]) -> Result<usize, StorageError> {
-    let url = data.backend_url().as_bytes();
-    let apn = data.apn().as_bytes();
-    let ca = data.ca_cert_name().as_bytes();
-    let payload_len = 16 + DEVICE_TOKEN_LEN + 3 + url.len() + apn.len() + ca.len();
+    let strings = [data.backend_url(), data.apn(), data.ca_cert_name()];
+    let payload_len =
+        16 + DEVICE_TOKEN_LEN + strings.map(|text| 1 + text.len()).iter().sum::<usize>();
     let (mut writer, total) = begin_record(RecordKind::Provisioning, payload_len, out)?;
     writer.put(&data.device_id);
-    writer.put(&data.device_token);
-    for value in [url, apn, ca] {
-        writer.put_u8(u8::try_from(value.len()).unwrap_or(u8::MAX));
-        writer.put(value);
+    writer.put(data.device_token().as_bytes());
+    for text in strings {
+        put_text(&mut writer, text);
     }
     end_record(writer, total)
 }
@@ -498,18 +476,18 @@ pub fn decode_provisioning(bytes: &[u8]) -> Result<ProvisioningData, StorageErro
         expected: PROVISIONING_PAYLOAD_MAX_LEN,
         found: payload.len(),
     };
-    let mut cursor = Cursor::new(payload);
-    let device_id = cursor.array::<16>().ok_or(short)?;
-    let token = cursor.bytes(DEVICE_TOKEN_LEN).ok_or(short)?;
+    let mut reader = ByteReader::new(payload);
+    let device_id = reader.take::<16>().ok_or(short)?;
+    let token = reader.bytes(DEVICE_TOKEN_LEN).ok_or(short)?;
     let mut strings = [""; 3];
     for slot in &mut strings {
-        let len = cursor.u8().ok_or(short)?;
-        let raw = cursor.bytes(usize::from(len)).ok_or(short)?;
+        let len = reader.u8().ok_or(short)?;
+        let raw = reader.bytes(usize::from(len)).ok_or(short)?;
         *slot = ascii(raw)?;
     }
-    if !cursor.is_empty() {
+    if !reader.is_empty() {
         return Err(StorageError::LengthMismatch {
-            expected: payload.len() - cursor.remaining(),
+            expected: payload.len() - reader.remaining(),
             found: payload.len(),
         });
     }

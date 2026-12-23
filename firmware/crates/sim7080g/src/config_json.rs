@@ -95,19 +95,44 @@ impl core::error::Error for ConfigParseError {}
 // Strict DeviceConfig parser.
 // ---------------------------------------------------------------------------
 
+/// Reads the value of the named field at the cursor into the configuration.
+type Setter = fn(&mut Cursor<'_>, &'static str, &mut DeviceConfig) -> Result<(), ConfigParseError>;
+
+/// An integer field: its JSON name is the [`DeviceConfig`] field's.
+macro_rules! uint_field {
+    ($field:ident) => {
+        (stringify!($field), |cursor, name, config| {
+            config.$field = cursor.uint(name)?;
+            Ok(())
+        })
+    };
+}
+
 /// The fields of the backend `DeviceConfig` JSON, in its emission order.
-const FIELDS: [&str; 11] = [
-    "device_id",
-    "config_version",
-    "tracking_mode",
-    "normal_interval_s",
-    "live_interval_s",
-    "eco_interval_s",
-    "stationary_max_interval_s",
-    "stationary_radius_m",
-    "gnss_timeout_warm_s",
-    "gnss_timeout_cold_s",
-    "max_batches_per_wake",
+const FIELDS: [(&str, Setter); 11] = [
+    ("device_id", |cursor, name, config| {
+        config.device_id = cursor
+            .text_field(name)?
+            .and_then(parse_uuid)
+            .ok_or(ConfigParseError::InvalidUuid)?;
+        Ok(())
+    }),
+    uint_field!(config_version),
+    ("tracking_mode", |cursor, name, config| {
+        config.tracking_mode = cursor
+            .text_field(name)?
+            .and_then(TrackingMode::from_name)
+            .ok_or(ConfigParseError::InvalidTrackingMode)?;
+        Ok(())
+    }),
+    uint_field!(normal_interval_s),
+    uint_field!(live_interval_s),
+    uint_field!(eco_interval_s),
+    uint_field!(stationary_max_interval_s),
+    uint_field!(stationary_radius_m),
+    uint_field!(gnss_timeout_warm_s),
+    uint_field!(gnss_timeout_cold_s),
+    uint_field!(max_batches_per_wake),
 ];
 
 /// Parses one standalone `DeviceConfig` JSON object.
@@ -141,15 +166,14 @@ pub fn parse_device_config_json(json: &[u8]) -> Result<DeviceConfig, ConfigParse
             cursor.skip_ws();
             match FIELDS
                 .iter()
-                .position(|name| !key.escaped && key.raw == name.as_bytes())
+                .zip(&mut seen)
+                .find(|((name, _), _)| !key.escaped && key.raw == name.as_bytes())
             {
-                Some(index) => {
-                    let slot = seen.get_mut(index).ok_or(ConfigParseError::Malformed)?;
-                    if *slot {
+                Some(((name, set), seen)) => {
+                    if core::mem::replace(seen, true) {
                         return Err(ConfigParseError::DuplicateKey);
                     }
-                    *slot = true;
-                    cursor.field(index, &mut config)?;
+                    set(&mut cursor, name, &mut config)?;
                 }
                 None => cursor.skip_value()?,
             }
@@ -165,7 +189,7 @@ pub fn parse_device_config_json(json: &[u8]) -> Result<DeviceConfig, ConfigParse
     if cursor.peek().is_some() {
         return Err(ConfigParseError::Malformed);
     }
-    if let Some((name, _)) = FIELDS.iter().zip(seen).find(|(_, seen)| !seen) {
+    if let Some(((name, _), _)) = FIELDS.iter().zip(seen).find(|(_, seen)| !seen) {
         return Err(ConfigParseError::MissingField(name));
     }
     config.validate().map_err(ConfigParseError::Invalid)?;
@@ -386,42 +410,9 @@ impl<'a> Cursor<'a> {
         self.expect(b':')
     }
 
-    /// Reads field `index` of [`FIELDS`] into `config`.
-    fn field(&mut self, index: usize, config: &mut DeviceConfig) -> Result<(), ConfigParseError> {
-        let name = FIELDS.get(index).copied().unwrap_or("?");
-        match index {
-            0 => {
-                let text = self.string_field(name)?;
-                config.device_id = core::str::from_utf8(text)
-                    .ok()
-                    .and_then(parse_uuid)
-                    .ok_or(ConfigParseError::InvalidUuid)?;
-            }
-            1 => config.config_version = self.uint(name)?,
-            2 => {
-                config.tracking_mode = match self.string_field(name)? {
-                    b"normal" => TrackingMode::Normal,
-                    b"live" => TrackingMode::Live,
-                    b"eco" => TrackingMode::Eco,
-                    _ => return Err(ConfigParseError::InvalidTrackingMode),
-                };
-            }
-            3 => config.normal_interval_s = self.uint(name)?,
-            4 => config.live_interval_s = self.uint(name)?,
-            5 => config.eco_interval_s = self.uint(name)?,
-            6 => config.stationary_max_interval_s = self.uint(name)?,
-            7 => config.stationary_radius_m = self.uint(name)?,
-            8 => config.gnss_timeout_warm_s = self.uint(name)?,
-            9 => config.gnss_timeout_cold_s = self.uint(name)?,
-            10 => config.max_batches_per_wake = self.uint(name)?,
-            _ => return Err(ConfigParseError::Malformed),
-        }
-        Ok(())
-    }
-
     /// A string field without escapes (the backend never escapes UUIDs or
-    /// tracking modes).
-    fn string_field(&mut self, name: &'static str) -> Result<&'a [u8], ConfigParseError> {
+    /// tracking modes). Inner `None`: not UTF-8.
+    fn text_field(&mut self, name: &'static str) -> Result<Option<&'a str>, ConfigParseError> {
         if self.peek() != Some(b'"') {
             return Err(ConfigParseError::WrongType(name));
         }
@@ -429,7 +420,7 @@ impl<'a> Cursor<'a> {
         if text.escaped {
             return Err(ConfigParseError::WrongType(name));
         }
-        Ok(text.raw)
+        Ok(core::str::from_utf8(text.raw).ok())
     }
 
     /// A non-negative integer that fits `N`.

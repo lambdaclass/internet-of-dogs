@@ -7,7 +7,7 @@ import { usePalette } from '../../ui/theme';
 import { LabeledPin, PIN_TIP } from './LabeledPin';
 import { useTracksViewChanges } from './useTracksViewChanges';
 
-/** Neither is a color of `CommunityMarker`: these dogs wear no collar. */
+/** Neither is a color of `CommunityMarker`: no collar says where these dogs are. */
 const LOOKS = {
   lost: { color: '#c2410c', symbol: '?' },
   found: { color: '#1d4ed8', symbol: '✓' },
@@ -22,8 +22,8 @@ export interface CommunityReportMarkerProps {
 }
 
 /**
- * A dog without a collar that somebody lost (orange, `?`) or found (blue,
- * `✓`), in a square pin where they said it was. Tapping it selects it.
+ * A dog that somebody lost (orange, `?`) or found (blue, `✓`), in a square pin
+ * where they said it was. Tapping it selects it.
  */
 export const CommunityReportMarker = memo(function CommunityReportMarkerView({
   report,

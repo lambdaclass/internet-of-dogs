@@ -1,4 +1,5 @@
-//! Wake-cycle controller tests against scripted in-memory ports.
+//! Wake-cycle controller tests against the in-memory ports of
+//! `tracker_core::sim`.
 
 #![allow(
     clippy::unwrap_used,
@@ -8,22 +9,19 @@
     reason = "test-only crate: helpers outside #[test] fns must fail loudly too"
 )]
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::Rc;
 
 use embassy_futures::block_on;
 use tracker_core::cycle::{FlushStatus, GnssOutcome, MAX_BATCH_FIXES, QueueWrite, SkipReason};
 use tracker_core::policy::CRITICAL_SLEEP_S;
-use tracker_core::ports::{
-    BatteryReader, PositionSource, QueuePushOutcome, TelemetryQueuePort, TelemetryUplink,
-    UplinkResponse, WakeClock,
-};
+use tracker_core::ports::{BatteryReader, QueuePushOutcome, TelemetryQueuePort, UplinkResponse};
 use tracker_core::rtc_state::BOOT_LOOP_SLEEP_S;
+use tracker_core::sim::{FixedBattery, RamQueue, ScriptedGnss, ScriptedUplink, SimClock, SimFault};
 use tracker_core::{
-    BackoffState, BatteryPercent, BatterySnapshot, BatteryTier, Coordinates, CycleAction,
-    DeviceConfig, MicroDegrees, RtcState, TelemetryFix, TrackingMode, UnixTime, UploadOutcome,
-    WakePorts, WakeSummary, run_wake_cycle,
+    BackoffState, BatteryPercent, BatterySnapshot, BatteryTier, Coordinates, DeviceConfig,
+    RtcState, TelemetryFix, TrackingMode, UnixTime, UploadOutcome, WakePorts, WakeSummary,
+    run_wake_cycle,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -34,173 +32,65 @@ enum Event {
     Upload(Vec<u32>),
 }
 
-type Log = Rc<RefCell<Vec<Event>>>;
-
-/// Seconds since the wake started; GNSS and uploads advance it.
-type Elapsed = Rc<Cell<u32>>;
-
-struct FakeGnss {
-    log: Log,
-    elapsed: Elapsed,
-    results: VecDeque<Result<TelemetryFix, ()>>,
-}
-
-impl PositionSource for FakeGnss {
-    type Error = ();
-
-    async fn acquire_fix(&mut self, timeout_s: u32) -> Result<TelemetryFix, ()> {
-        self.log.borrow_mut().push(Event::Gnss { timeout_s });
-        self.elapsed.set(self.elapsed.get() + 20);
-        self.results.pop_front().unwrap_or(Err(()))
-    }
-}
-
+type Log = RefCell<Vec<Event>>;
 type Responder = Box<dyn FnMut(&[TelemetryFix]) -> Result<UplinkResponse, ()>>;
 
-struct FakeUplink<const MAX: usize> {
-    log: Log,
-    elapsed: Elapsed,
-    respond: Responder,
-}
+/// Logs the calls the wake cycle makes to a port, and forwards them.
+struct Logged<'a, P>(&'a Log, &'a mut P);
 
-impl<const MAX: usize> TelemetryUplink for FakeUplink<MAX> {
-    type Error = ();
-    const MAX_BATCH_FIXES: usize = MAX;
+impl<P: BatteryReader> BatteryReader for Logged<'_, P> {
+    type Error = P::Error;
 
-    async fn upload(&mut self, batch: &[TelemetryFix]) -> Result<UplinkResponse, ()> {
-        assert!(
-            !batch.is_empty() && batch.len() <= MAX,
-            "batch of {}",
-            batch.len()
-        );
-        self.log.borrow_mut().push(Event::Upload(
-            batch
-                .iter()
-                .map(|fix| fix.recorded_at().as_secs())
-                .collect(),
-        ));
-        self.elapsed.set(self.elapsed.get() + 5);
-        (self.respond)(batch)
+    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, P::Error> {
+        self.0.borrow_mut().push(Event::Battery);
+        self.1.read_battery().await
     }
 }
 
-struct FakeQueue {
-    log: Log,
-    items: VecDeque<TelemetryFix>,
-    capacity: usize,
-    fail_push: bool,
-    fail_peek: bool,
-}
+impl<P: TelemetryQueuePort> TelemetryQueuePort for Logged<'_, P> {
+    type Error = P::Error;
 
-impl TelemetryQueuePort for FakeQueue {
-    type Error = ();
-
-    async fn push(&mut self, fix: &TelemetryFix) -> Result<QueuePushOutcome, ()> {
-        self.log
-            .borrow_mut()
-            .push(Event::Push(fix.recorded_at().as_secs()));
-        if self.fail_push {
-            return Err(());
-        }
-        let mut evicted = 0;
-        while self.items.len() >= self.capacity {
-            self.items.pop_front();
-            evicted += 1;
-        }
-        self.items.push_back(*fix);
-        Ok(if evicted == 0 {
-            QueuePushOutcome::Stored
-        } else {
-            QueuePushOutcome::StoredWithEviction { evicted }
-        })
+    async fn push(&mut self, fix: &TelemetryFix) -> Result<QueuePushOutcome, P::Error> {
+        let secs = fix.recorded_at().as_secs();
+        self.0.borrow_mut().push(Event::Push(secs));
+        self.1.push(fix).await
     }
 
-    async fn peek(&mut self) -> Result<Option<TelemetryFix>, ()> {
-        if self.fail_peek {
-            return Err(());
-        }
-        Ok(self.items.front().copied())
+    async fn peek_batch(&mut self, out: &mut [TelemetryFix]) -> Result<usize, P::Error> {
+        self.1.peek_batch(out).await
     }
 
-    async fn pop(&mut self) -> Result<Option<TelemetryFix>, ()> {
-        Ok(self.items.pop_front())
-    }
-
-    async fn peek_batch(&mut self, out: &mut [TelemetryFix]) -> Result<usize, ()> {
-        if self.fail_peek {
-            return Err(());
-        }
-        let count = out.len().min(self.items.len());
-        for (slot, fix) in out.iter_mut().zip(&self.items) {
-            *slot = *fix;
-        }
-        Ok(count)
+    async fn pop_batch(&mut self, count: usize) -> Result<usize, P::Error> {
+        self.1.pop_batch(count).await
     }
 }
 
-struct FakeBattery {
-    log: Log,
-    reading: Result<Option<BatterySnapshot>, ()>,
-}
-
-impl BatteryReader for FakeBattery {
-    type Error = ();
-
-    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, ()> {
-        self.log.borrow_mut().push(Event::Battery);
-        self.reading
-    }
-}
-
-struct FakeClock(Elapsed);
-
-impl WakeClock for FakeClock {
-    fn elapsed_s(&mut self) -> u32 {
-        self.0.get()
-    }
+fn secs_of(fixes: &[TelemetryFix]) -> Vec<u32> {
+    fixes
+        .iter()
+        .map(|fix| fix.recorded_at().as_secs())
+        .collect()
 }
 
 struct Rig<const MAX: usize = 4> {
     log: Log,
-    elapsed: Elapsed,
-    gnss: FakeGnss,
-    uplink: FakeUplink<MAX>,
-    queue: FakeQueue,
-    battery: FakeBattery,
-    clock: FakeClock,
+    /// GNSS answers, in order; without one, no fix.
+    fixes: VecDeque<TelemetryFix>,
+    respond: Responder,
+    queue: RamQueue<1_000>,
+    battery: FixedBattery,
     rtc: RtcState,
     config: DeviceConfig,
 }
 
 impl<const MAX: usize> Rig<MAX> {
     fn new() -> Self {
-        let log = Log::default();
-        let elapsed = Elapsed::default();
         Self {
-            gnss: FakeGnss {
-                log: log.clone(),
-                elapsed: elapsed.clone(),
-                results: VecDeque::new(),
-            },
-            uplink: FakeUplink {
-                log: log.clone(),
-                elapsed: elapsed.clone(),
-                respond: Box::new(|_| Ok(UplinkResponse::new(UploadOutcome::Accepted))),
-            },
-            queue: FakeQueue {
-                log: log.clone(),
-                items: VecDeque::new(),
-                capacity: 1_000,
-                fail_push: false,
-                fail_peek: false,
-            },
-            battery: FakeBattery {
-                log: log.clone(),
-                reading: Ok(Some(snapshot(80, false))),
-            },
-            clock: FakeClock(elapsed.clone()),
-            log,
-            elapsed,
+            log: Log::default(),
+            fixes: VecDeque::new(),
+            respond: Box::new(|_| Ok(UplinkResponse::new(UploadOutcome::Accepted))),
+            queue: RamQueue::new(),
+            battery: FixedBattery::new(BatteryPercent::new(80).unwrap(), false),
             rtc: RtcState::DEFAULT,
             config: DeviceConfig::DEFAULT,
         }
@@ -210,7 +100,7 @@ impl<const MAX: usize> Rig<MAX> {
         &mut self,
         respond: impl FnMut(&[TelemetryFix]) -> Result<UplinkResponse, ()> + 'static,
     ) {
-        self.uplink.respond = Box::new(respond);
+        self.respond = Box::new(respond);
     }
 
     fn always(&mut self, outcome: UploadOutcome) {
@@ -218,37 +108,43 @@ impl<const MAX: usize> Rig<MAX> {
     }
 
     fn next_fix(&mut self, fix: TelemetryFix) {
-        self.gnss.results.push_back(Ok(fix));
+        self.fixes.push_back(fix);
     }
 
     fn backlog(&mut self, seconds: impl IntoIterator<Item = u32>) {
-        self.queue
-            .items
-            .extend(seconds.into_iter().map(|secs| fix_at(0, 0, secs)));
+        for secs in seconds {
+            self.queue.insert(fix_at(0, 0, secs));
+        }
     }
 
     fn queued(&self) -> Vec<u32> {
-        self.queue
-            .items
-            .iter()
-            .map(|fix| fix.recorded_at().as_secs())
-            .collect()
+        secs_of(self.queue.fixes())
     }
 
     /// Runs one wake (the wake clock restarts at 0, like a fresh boot).
     fn wake(&mut self) -> WakeSummary {
-        self.log.borrow_mut().clear();
-        self.elapsed.set(0);
-        let config = self.config;
+        let clock = SimClock::new();
+        let (log, fixes, respond) = (&self.log, &mut self.fixes, &mut self.respond);
+        log.borrow_mut().clear();
         block_on(run_wake_cycle(
             &mut self.rtc,
-            &config,
+            &self.config,
             WakePorts {
-                gnss: &mut self.gnss,
-                uplink: &mut self.uplink,
-                queue: &mut self.queue,
-                battery: &mut self.battery,
-                clock: &mut self.clock,
+                gnss: &mut ScriptedGnss::new(|timeout_s| {
+                    log.borrow_mut().push(Event::Gnss { timeout_s });
+                    clock.spend(20);
+                    fixes.pop_front().ok_or(())
+                }),
+                uplink: &mut ScriptedUplink::<_, MAX>::with_batch_limit(|batch| {
+                    let len = batch.len();
+                    assert!((1..=MAX).contains(&len), "batch of {len}");
+                    log.borrow_mut().push(Event::Upload(secs_of(batch)));
+                    clock.spend(5);
+                    respond(batch)
+                }),
+                queue: &mut Logged(log, &mut self.queue),
+                battery: &mut Logged(log, &mut self.battery),
+                clock: &mut &clock,
             },
         ))
     }
@@ -282,7 +178,7 @@ fn fix_at(north_m: i32, east_m: i32, secs: u32) -> TelemetryFix {
     let lat = -34_603_700 + north_m * 9;
     let lon = -58_381_600 + east_m * 11;
     TelemetryFix::new(
-        Coordinates::new(MicroDegrees::new(lat), MicroDegrees::new(lon)).unwrap(),
+        Coordinates::from_microdegrees(lat, lon).unwrap(),
         UnixTime::from_secs(secs),
     )
 }
@@ -308,7 +204,6 @@ fn normal_wake_fixes_queues_uploads_then_sleeps() {
     assert_eq!(summary.flush.status, FlushStatus::Drained);
     assert_eq!((summary.flush.requests, summary.flush.accepted), (1, 1));
     assert_eq!(summary.next_sleep_s, 300);
-    assert_eq!(summary.next_action(), CycleAction::Sleep { seconds: 300 });
 
     // Battery first, GNSS strictly before the uplink.
     assert_eq!(
@@ -569,15 +464,18 @@ fn isolation_adds_at_most_one_full_batch_of_requests_per_wake() {
         rig.respond(reject_poison(|_| true)); // the worst case: every fix
         rig.backlog(1..=100);
         let mut wakes = 0;
-        while !rig.queue.items.is_empty() {
-            let before = rig.queue.items.len();
+        while !rig.queue.fixes().is_empty() {
+            let before = rig.queue.fixes().len();
             let summary = rig.wake();
             assert!(
                 usize::from(summary.flush.requests) <= usize::from(max_batches) + MAX_BATCH_FIXES,
                 "{max_batches} batches per wake: {:?}",
                 summary.flush
             );
-            assert!(rig.queue.items.len() < before, "every wake makes progress");
+            assert!(
+                rig.queue.fixes().len() < before,
+                "every wake makes progress"
+            );
             wakes += 1;
         }
         assert_eq!(rig.rtc.dropped_malformed, 100);
@@ -635,7 +533,7 @@ fn entering_critical_takes_one_last_gasp_fix() {
         summary.gnss,
         GnssOutcome::Skipped(SkipReason::CriticalBattery)
     );
-    assert_eq!(rig.gnss.results.len(), 1);
+    assert_eq!(rig.fixes.len(), 1);
 }
 
 #[test]
@@ -661,7 +559,7 @@ fn critical_battery_skips_gnss_and_uploads_once() {
     assert_eq!(rig.uploads(), vec![vec![1, 2, 3, 4]]);
     assert_eq!(summary.flush.status, FlushStatus::BatchLimit);
     assert_eq!(summary.next_sleep_s, CRITICAL_SLEEP_S);
-    assert_eq!(rig.gnss.results.len(), 1);
+    assert_eq!(rig.fixes.len(), 1);
 
     // With the backoff active, nothing is sent and the sleep covers it.
     rig.always(UploadOutcome::AuthOrDeviceRejected);
@@ -729,7 +627,7 @@ fn battery_hysteresis_spans_wakes() {
 fn unknown_battery_keeps_the_previous_tier() {
     let mut rig = Rig::<4>::new();
     rig.rtc.last_battery_tier = BatteryTier::Low;
-    rig.battery.reading = Err(());
+    rig.battery.reading = Err(SimFault);
     rig.next_fix(fix_at(0, 0, 1));
     let summary = rig.wake();
     assert!(summary.battery_read_failed);
@@ -771,7 +669,7 @@ fn stationary_pet_stretches_sleep_and_movement_resets_it() {
 fn evictions_are_counted() {
     let mut rig = Rig::<4>::new();
     rig.always(UploadOutcome::TransientFailure);
-    rig.queue.capacity = 2;
+    rig.queue = RamQueue::with_capacity(2);
     rig.backlog([1, 2]);
     rig.next_fix(fix_at(0, 0, 3));
     let summary = rig.wake();

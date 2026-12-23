@@ -5,7 +5,8 @@ defmodule InternetOfDogsWeb.JsonBody do
   1. `Content-Type` must be `application/json`, optionally followed by
      `;` and parameters (compared exactly), else `415` with
      `accept: application/json`;
-  2. the body must fit in 8,000,000 bytes, else `413`;
+  2. the body must fit in 8,000,000 bytes (or the endpoint's own limit),
+     else `413`;
   3. it must be valid JSON, else `400` `Request body must be valid JSON`;
   4. it must decode with the given decoder, else `400` with the decoder's
      first problem (`InternetOfDogs.Domain.Decode.describe/1`).
@@ -24,7 +25,8 @@ defmodule InternetOfDogsWeb.JsonBody do
   `{:ok, conn, value}` with the decoded body, or `{:halt, conn}` with the
   error response already sent.
 
-  `:max_body_bytes` overrides the 8,000,000-byte limit (tests only).
+  `:max_body_bytes` overrides the 8,000,000-byte limit, for endpoints that
+  take larger bodies (community reports carry photos).
   """
   @spec read(Plug.Conn.t(), (term() -> Decode.result(value)), keyword()) ::
           {:ok, Plug.Conn.t(), value} | {:halt, Plug.Conn.t()}

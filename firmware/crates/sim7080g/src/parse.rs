@@ -32,6 +32,16 @@ pub fn u32_dec(text: &str) -> Option<u32> {
     unsigned(text, 10).and_then(|value| u32::try_from(value).ok())
 }
 
+/// Parses a hexadecimal `u32` without a prefix, in either case.
+#[must_use]
+pub fn u32_hex(text: &str) -> Option<u32> {
+    // `from_str_radix` would also take a sign.
+    if !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(text, 16).ok()
+}
+
 /// Parses a signed decimal number such as `-34.6037125` into an integer
 /// scaled by `10^frac_digits`, rounding half away from zero on the first
 /// dropped digit. No floating point is involved, so the result is exact.
@@ -105,6 +115,11 @@ mod tests {
         assert_eq!(u32_dec("4294967295"), Some(u32::MAX));
         assert_eq!(u32_dec("4294967296"), None);
         assert_eq!(u32_dec("99999999999"), None);
+        assert_eq!(u32_hex("1a2B"), Some(0x1A2B));
+        assert_eq!(u32_hex("FFFFFFFF"), Some(u32::MAX));
+        for bad in ["", "100000000", "+1", "-1", "0x1", "g", "1 "] {
+            assert_eq!(u32_hex(bad), None, "{bad}");
+        }
     }
 
     #[test]

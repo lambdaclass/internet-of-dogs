@@ -32,8 +32,7 @@
 //! | 13     | 1    | flags: bit 0 `panic_recorded`, bit 1 `deep_sleep_entered`; bits 2-7 zero |
 //! | 14     | 4    | IEEE CRC32 of bytes `0..14`                        |
 
-use crate::rtc_state::{RtcState, RtcStateError, crc32, panic_code};
-use crate::wire::{ByteReader, ByteWriter};
+use crate::rtc_state::{RtcState, RtcStateError, decode_image, encode_image, panic_code};
 
 /// Magic opening an encoded [`SleepMeta`] (`"PTSM"`: sleep metadata, `PT`
 /// from the project's former name `pet-tracker`; unchanged for wire
@@ -100,12 +99,6 @@ impl SleepMeta {
     /// Serialises the record (see the module docs for the layout).
     #[must_use]
     pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
-        let mut out = [0_u8; Self::ENCODED_LEN];
-        let mut writer = ByteWriter::new(&mut out);
-        writer.put(&SLEEP_META_MAGIC);
-        writer.put_u8(SLEEP_META_VERSION);
-        writer.put_u32(self.planned_sleep_s);
-        writer.put_u32(self.pre_sleep_rtc_s);
         let mut flags = 0;
         if self.panic_recorded {
             flags |= FLAG_PANIC_RECORDED;
@@ -113,14 +106,11 @@ impl SleepMeta {
         if self.deep_sleep_entered {
             flags |= FLAG_DEEP_SLEEP_ENTERED;
         }
-        writer.put_u8(flags);
-        // The fields fill exactly `ENCODED_LEN - 4` bytes (checked by the
-        // layout test); the CRC covers them and takes the rest.
-        let _ = writer.finish();
-        if let Some((body, tail)) = out.split_last_chunk_mut::<4>() {
-            *tail = crc32(body).to_le_bytes();
-        }
-        out
+        encode_image(SLEEP_META_MAGIC, SLEEP_META_VERSION, |writer| {
+            writer.put_u32(self.planned_sleep_s);
+            writer.put_u32(self.pre_sleep_rtc_s);
+            writer.put_u8(flags);
+        })
     }
 
     /// Parses and validates an encoded record.
@@ -132,39 +122,20 @@ impl SleepMeta {
     /// [`RtcStateError::InvalidField`] for reserved flag bits behind a valid
     /// CRC.
     pub fn decode(bytes: &[u8; Self::ENCODED_LEN]) -> Result<Self, RtcStateError> {
-        let Some((body, stored_crc)) = bytes.split_last_chunk::<4>() else {
-            return Err(RtcStateError::InvalidField("length"));
-        };
-        if body.first_chunk::<4>() != Some(&SLEEP_META_MAGIC) {
-            return Err(RtcStateError::BadMagic);
-        }
-        let stored = u32::from_le_bytes(*stored_crc);
-        let computed = crc32(body);
-        if stored != computed {
-            return Err(RtcStateError::CrcMismatch { stored, computed });
-        }
-
-        let mut reader = ByteReader::new(body);
-        let field = |name| RtcStateError::InvalidField(name);
-        let _magic = reader.take::<4>().ok_or(field("magic"))?;
-        let version = reader.u8().ok_or(field("version"))?;
-        if version != SLEEP_META_VERSION {
-            return Err(RtcStateError::UnsupportedVersion(version));
-        }
-        let planned_sleep_s = reader.u32().ok_or(field("planned_sleep_s"))?;
-        let pre_sleep_rtc_s = reader.u32().ok_or(field("pre_sleep_rtc_s"))?;
-        let flags = reader.u8().ok_or(field("flags"))?;
-        if flags & !FLAGS_KNOWN != 0 {
-            return Err(field("flags"));
-        }
-        if !reader.is_empty() {
-            return Err(field("trailing bytes"));
-        }
-        Ok(Self {
-            planned_sleep_s,
-            pre_sleep_rtc_s,
-            panic_recorded: flags & FLAG_PANIC_RECORDED != 0,
-            deep_sleep_entered: flags & FLAG_DEEP_SLEEP_ENTERED != 0,
+        decode_image(bytes, SLEEP_META_MAGIC, SLEEP_META_VERSION, |reader| {
+            let field = |name| RtcStateError::InvalidField(name);
+            let planned_sleep_s = reader.u32().ok_or(field("planned_sleep_s"))?;
+            let pre_sleep_rtc_s = reader.u32().ok_or(field("pre_sleep_rtc_s"))?;
+            let flags = reader.u8().ok_or(field("flags"))?;
+            if flags & !FLAGS_KNOWN != 0 {
+                return Err(field("flags"));
+            }
+            Ok(Self {
+                planned_sleep_s,
+                pre_sleep_rtc_s,
+                panic_recorded: flags & FLAG_PANIC_RECORDED != 0,
+                deep_sleep_entered: flags & FLAG_DEEP_SLEEP_ENTERED != 0,
+            })
         })
     }
 }
@@ -261,6 +232,7 @@ mod tests {
     use super::*;
     use crate::backoff::BackoffState;
     use crate::rtc_state::BOOT_LOOP_SLEEP_S;
+    use crate::rtc_state::crc32;
 
     fn sample() -> SleepMeta {
         SleepMeta {

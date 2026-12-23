@@ -12,10 +12,11 @@
 
 use std::fmt;
 
+use storage::ca_cert::Hex;
+use storage::sha256::Sha256;
 use tracker_core::UploadOutcome;
 use tracker_core::cycle::{FlushStatus, GnssOutcome, QueueWrite, WakeSummary};
 
-use super::prng::Sha256;
 use super::proxy::{ProxyAction, Release};
 use super::workload::{FlashCut, Gnss, PatchEvent};
 
@@ -59,7 +60,7 @@ impl Trace {
             hasher.update(line.as_bytes());
             hasher.update(b"\n");
         }
-        super::prng::to_hex(&hasher.finalize())
+        Hex(&hasher.finalize()).to_string()
     }
 }
 

@@ -662,7 +662,109 @@ defmodule InternetOfDogs.EventsTest do
 
   # Topics --------------------------------------------------------------------
 
+  # Lost & Found -----------------------------------------------------------------
+
+  defp make_report do
+    %{
+      id: zone_id(),
+      kind: :lost,
+      status: :active,
+      owner_id: owner_a(),
+      linked_device_id: device_a(),
+      linked_pet_public: false,
+      pet_name: "Luna",
+      size: "small",
+      colors: "brown",
+      breed: nil,
+      has_collar: "no",
+      custody_state: nil,
+      description: "Shy",
+      latitude: 1.0,
+      longitude: 2.0,
+      location_note: nil,
+      observed_at: at(0),
+      expires_at: at(60),
+      contact_name: "Ana",
+      contact_info: "555 0100",
+      flag_count: 4,
+      created_at: at(0),
+      updated_at: at(0),
+      photos: [],
+      update_count: 0
+    }
+  end
+
+  defp report_events do
+    update = %{
+      id: device_b(),
+      kind: :comment,
+      author_name: "Leo",
+      body: "Seen her",
+      latitude: nil,
+      longitude: nil,
+      observed_at: nil,
+      created_at: at(1),
+      linked_report: nil
+    }
+
+    [
+      {:community_report_created, make_report()},
+      {:community_report_updated, make_report()},
+      {:community_report_resolved, zone_id(), :reunited},
+      {:community_report_update_added, zone_id(), update}
+    ]
+  end
+
+  test "report events reach the public feed only, and nothing else does" do
+    server = :"#{__MODULE__}.PublicReports"
+    start_supervised!({Phoenix.PubSub, name: server})
+
+    owner_filters = [
+      {:owner_feed, owner_a(), true},
+      {:owner_feed, owner_b(), true},
+      {:owner_device_only, owner_a(), device_a()}
+    ]
+
+    Events.subscribe(:public_reports, server)
+
+    for event <- report_events() do
+      Events.publish(event, server)
+      assert_received {:internet_of_dogs_event, ^event}
+      for filter <- owner_filters, do: refute(Events.matches?(filter, Events.audience(event)))
+    end
+
+    for event <- [created(device_a()), telemetry(device_a()), pet_updated(device_a())] do
+      Events.publish(event, server)
+      refute Events.matches?(:public_reports, Events.audience(event))
+    end
+
+    refute_received {:internet_of_dogs_event, _}
+  end
+
+  test "report events carry nothing private" do
+    frames = Enum.map(report_events(), &Jason.encode!(Events.to_json(&1)))
+
+    assert Enum.map(frames, &Jason.decode!(&1)["type"]) == [
+             "community_report_created",
+             "community_report_updated",
+             "community_report_resolved",
+             "community_report_update_added"
+           ]
+
+    for frame <- frames,
+        secret <- [owner_a(), device_a(), "555 0100", "contact", "flag", "token"],
+        do: refute(frame =~ secret, "#{frame} has #{secret}")
+
+    assert Jason.decode!(Enum.at(frames, 2)) == %{
+             "type" => "community_report_resolved",
+             "report_id" => zone_id(),
+             "status" => "reunited"
+           }
+  end
+
   test "topics" do
+    assert Events.topics(:public_reports) === ["community:public"]
+
     assert Events.topics({:owner_feed, owner_a(), true}) === ["owner:" <> owner_a(), "community"]
     assert Events.topics({:owner_feed, owner_a(), false}) === ["owner:" <> owner_a()]
 

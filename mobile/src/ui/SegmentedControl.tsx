@@ -7,7 +7,8 @@ export interface SegmentedControlProps<T extends string | number> {
   /** What is being chosen, for screen readers; prefixes each option's label. */
   label: string;
   options: readonly T[];
-  value: T;
+  /** `null`: none yet. */
+  value: T | null;
   onChange: (value: T) => void;
   /** The text of an option; defaults to the option itself. */
   format?: (value: T) => string;

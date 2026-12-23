@@ -25,10 +25,10 @@ function describeSharing(
     case 'private':
       return `Only you can see ${name}. It never appears on the community map, not even when reported lost.`;
     case 'lost_only':
-      return `Hidden from other users unless you report ${name} lost; then its exact location is shared until it is found or the report expires.`;
+      return `Hidden from other users unless you report ${name} lost; then its exact location is public until it is found or the report expires.`;
     case 'community':
       return approximate_location
-        ? 'Other users see an area of about 150 m around the pet. Its exact location is shared only while it is reported lost.'
+        ? 'Other users see an area of about 150 m around the pet. Its exact location is public only while it is reported lost.'
         : `Other users always see ${name}'s exact location, including at home.`;
   }
 }

@@ -43,8 +43,8 @@ use core::fmt;
 
 use crate::backoff::BackoffState;
 use crate::battery::BatteryTier;
-use crate::telemetry::{Coordinates, MicroDegrees, UnixTime};
-use crate::wire::{ByteReader, ByteWriter};
+use crate::telemetry::{Coordinates, UnixTime};
+use crate::wire::{ByteReader, ByteWriter, crc32_update};
 
 /// Magic opening an encoded [`RtcState`] (`"PTRT"`: RTC state, `PT` from the
 /// project's former name `pet-tracker`; unchanged for wire compatibility).
@@ -117,24 +117,62 @@ pub const fn panic_location_code(file: &str, line: u32) -> u16 {
 
 /// IEEE 802.3 CRC32 (reflected polynomial `0xEDB8_8320`, init and final XOR
 /// `0xFFFF_FFFF`), the same CRC as zlib, PNG and Ethernet.
-///
-/// Bitwise and table-free: the state is ~60 bytes, so speed is irrelevant and
-/// 1 KiB of lookup table in flash is not worth it.
 #[must_use]
 pub const fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    let mut rest = bytes;
-    while let [byte, tail @ ..] = rest {
-        crc ^= *byte as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            bit += 1;
-        }
-        rest = tail;
+    !crc32_update(0xFFFF_FFFF, bytes)
+}
+
+/// Builds one RTC memory image: `magic`, `version`, whatever `put_fields`
+/// writes, and the CRC32 of all of it.
+///
+/// The fields must fill exactly `N - 9` bytes; a layout mistake fails the
+/// round-trip tests of the record.
+pub(crate) fn encode_image<const N: usize>(
+    magic: [u8; 4],
+    version: u8,
+    put_fields: impl FnOnce(&mut ByteWriter<'_>),
+) -> [u8; N] {
+    let mut out = [0_u8; N];
+    if let Some((body, tail)) = out.split_last_chunk_mut::<4>() {
+        let mut writer = ByteWriter::new(body);
+        writer.put(&magic);
+        writer.put_u8(version);
+        put_fields(&mut writer);
+        *tail = crc32(body).to_le_bytes();
     }
-    !crc
+    out
+}
+
+/// Checks the frame of an image built by [`encode_image`] and parses its
+/// fields with `take_fields`, which must consume all of them.
+///
+/// Checks, in order: magic, CRC32, version, the fields, no trailing bytes.
+pub(crate) fn decode_image<const N: usize, R>(
+    bytes: &[u8; N],
+    magic: [u8; 4],
+    version: u8,
+    take_fields: impl FnOnce(&mut ByteReader<'_>) -> Result<R, RtcStateError>,
+) -> Result<R, RtcStateError> {
+    let field = |name| RtcStateError::InvalidField(name);
+    let (body, stored_crc) = bytes.split_last_chunk::<4>().ok_or(field("length"))?;
+    let mut reader = ByteReader::new(body);
+    if reader.take() != Some(magic) {
+        return Err(RtcStateError::BadMagic);
+    }
+    let stored = u32::from_le_bytes(*stored_crc);
+    let computed = crc32(body);
+    if stored != computed {
+        return Err(RtcStateError::CrcMismatch { stored, computed });
+    }
+    let found = reader.u8().ok_or(field("version"))?;
+    if found != version {
+        return Err(RtcStateError::UnsupportedVersion(found));
+    }
+    let record = take_fields(&mut reader)?;
+    if !reader.is_empty() {
+        return Err(field("trailing bytes"));
+    }
+    Ok(record)
 }
 
 /// State carried from one wake to the next.
@@ -292,10 +330,12 @@ impl RtcState {
     /// Serialises the state (see the module docs for the layout).
     #[must_use]
     pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
-        let mut out = [0_u8; Self::ENCODED_LEN];
-        let mut writer = ByteWriter::new(&mut out);
-        writer.put(&RTC_STATE_MAGIC);
-        writer.put_u8(RTC_STATE_VERSION);
+        encode_image(RTC_STATE_MAGIC, RTC_STATE_VERSION, |writer| {
+            self.put_fields(writer);
+        })
+    }
+
+    fn put_fields(&self, writer: &mut ByteWriter<'_>) {
         writer.put_u32(self.boot_count);
         writer.put_u32(self.monotonic_secs);
         writer.put_u8(self.panic_count_window);
@@ -330,13 +370,6 @@ impl RtcState {
         writer.put_u32(self.dropped_malformed);
         writer.put_u32(self.dropped_queue_full);
         writer.put_u32(self.modem_hard_resets);
-        // The fields fill exactly `ENCODED_LEN - 4` bytes (a layout mistake
-        // fails the round-trip tests); the CRC covers them and takes the rest.
-        let _ = writer.finish();
-        if let Some((body, tail)) = out.split_last_chunk_mut::<4>() {
-            *tail = crc32(body).to_le_bytes();
-        }
-        out
     }
 
     /// Parses and validates an encoded state.
@@ -348,25 +381,11 @@ impl RtcState {
     /// [`RtcStateError::InvalidField`] (a CRC-valid image whose fields are
     /// out of range: only possible with a buggy or foreign encoder).
     pub fn decode(bytes: &[u8; Self::ENCODED_LEN]) -> Result<Self, RtcStateError> {
-        let Some((body, stored_crc)) = bytes.split_last_chunk::<4>() else {
-            return Err(RtcStateError::InvalidField("length"));
-        };
-        if body.first_chunk::<4>() != Some(&RTC_STATE_MAGIC) {
-            return Err(RtcStateError::BadMagic);
-        }
-        let stored = u32::from_le_bytes(*stored_crc);
-        let computed = crc32(body);
-        if stored != computed {
-            return Err(RtcStateError::CrcMismatch { stored, computed });
-        }
+        decode_image(bytes, RTC_STATE_MAGIC, RTC_STATE_VERSION, Self::take_fields)
+    }
 
-        let mut reader = ByteReader::new(body);
+    fn take_fields(reader: &mut ByteReader<'_>) -> Result<Self, RtcStateError> {
         let field = |name| RtcStateError::InvalidField(name);
-        let _magic = reader.take::<4>().ok_or(field("magic"))?;
-        let version = reader.u8().ok_or(field("version"))?;
-        if version != RTC_STATE_VERSION {
-            return Err(RtcStateError::UnsupportedVersion(version));
-        }
         let boot_count = reader.u32().ok_or(field("boot_count"))?;
         let monotonic_secs = reader.u32().ok_or(field("monotonic_secs"))?;
         let panic_count_window = reader.u8().ok_or(field("panic_count_window"))?;
@@ -381,7 +400,7 @@ impl RtcState {
         let longitude = reader.i32().ok_or(field("last_fix longitude"))?;
         let last_fix = if fix_present {
             Some(
-                Coordinates::new(MicroDegrees::new(latitude), MicroDegrees::new(longitude))
+                Coordinates::from_microdegrees(latitude, longitude)
                     .map_err(|_| field("last_fix"))?,
             )
         } else if latitude == 0 && longitude == 0 {
@@ -405,9 +424,6 @@ impl RtcState {
         let dropped_malformed = reader.u32().ok_or(field("dropped_malformed"))?;
         let dropped_queue_full = reader.u32().ok_or(field("dropped_queue_full"))?;
         let modem_hard_resets = reader.u32().ok_or(field("modem_hard_resets"))?;
-        if !reader.is_empty() {
-            return Err(field("trailing bytes"));
-        }
 
         Ok(Self {
             boot_count,
@@ -519,13 +535,7 @@ mod tests {
             panic_window_start_s: 86_000,
             last_panic_code: 0xBEEF,
             last_battery_tier: BatteryTier::Low,
-            last_fix: Some(
-                Coordinates::new(
-                    MicroDegrees::new(-34_603_700),
-                    MicroDegrees::new(-58_381_600),
-                )
-                .unwrap(),
-            ),
+            last_fix: Some(Coordinates::from_microdegrees(-34_603_700, -58_381_600).unwrap()),
             stationary_streak: 7,
             backoff: BackoffState::from_parts(3, 90_000),
             last_known_utc: Some(UnixTime::from_secs(1_767_225_600)),
@@ -742,9 +752,9 @@ mod tests {
             "src/rtc_mem.rs",
             "src/modem_hw.rs",
             "src/flash.rs",
-            "src/self_test.rs",
+            "src/pmu.rs",
             "src/board.rs",
-            "src/provisioning.rs",
+            "src/wake.rs",
         ];
         let codes: std::collections::BTreeSet<u16> = files
             .iter()

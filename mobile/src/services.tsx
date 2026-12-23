@@ -1,7 +1,7 @@
 /**
  * The app's long-lived services, created once and shared through React
  * context: the API client and endpoints, the query cache, the session and
- * map stores, push notifications, the live-updates socket and whether the
+ * map stores, push notifications, the live-updates sockets and whether the
  * server can be reached. Tests build their own with fakes
  * (`createAppServices`) and pass them to `<App services={...} />`.
  */
@@ -29,7 +29,7 @@ import {
   sessionStorage as keychainSessionStorage,
   type SessionStorage,
 } from './api/sessionStorage';
-import { LiveSocketClient, type AppStateLike } from './api/ws';
+import { LiveSocketClient, reportsFeedUrl, type AppStateLike } from './api/ws';
 import { PUSH_DEVICE_LABEL_MAX_LENGTH } from './domain/limits';
 import {
   createAuthStore,
@@ -47,6 +47,8 @@ export interface AppServices {
   mapStore: MapStore;
   push: PushNotifications;
   liveSocket: LiveSocketClient;
+  /** The public Lost & Found feed, connected while the community map is open. */
+  reportsSocket: LiveSocketClient;
   connectivity: Connectivity;
   /** The `AppState` that drives TanStack Query's focus manager. */
   appState: AppStateLike;
@@ -59,6 +61,7 @@ export interface AppServiceOverrides {
   browser?: AuthBrowser;
   pushAdapter?: PushAdapter;
   liveSocket?: LiveSocketClient;
+  reportsSocket?: LiveSocketClient;
   connectivityAdapter?: ConnectivityAdapter;
   appState?: AppServices['appState'];
 }
@@ -126,6 +129,9 @@ export function createAppServices(
     mapStore: createMapStore(),
     push,
     liveSocket,
+    reportsSocket:
+      overrides.reportsSocket ??
+      new LiveSocketClient({ url: reportsFeedUrl() }),
     connectivity: createConnectivity({
       adapter: overrides.connectivityAdapter ?? netInfoAdapter,
       client,

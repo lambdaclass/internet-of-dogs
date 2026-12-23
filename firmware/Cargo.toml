@@ -12,6 +12,7 @@ members = [
     "crates/sim7080g",
     "crates/axp2101",
     "crates/storage",
+    "crates/collar-app",
     "tools/host-sim",
 ]
 exclude = ["boards/lilygo-t-sim7080g-s3"]
@@ -31,11 +32,22 @@ tracker-core = { path = "crates/tracker-core" }
 sim7080g = { path = "crates/sim7080g" }
 axp2101 = { path = "crates/axp2101" }
 storage = { path = "crates/storage" }
+collar-app = { path = "crates/collar-app" }
 
 # Persistence. `sequential-storage` is power-loss safe and wear-levelling;
 # no default features: no alloc, no postcard, no heapless.
 sequential-storage = { version = "8.0.2", default-features = false }
 embedded-storage-async = "0.4.2"
+
+# SHA-256, behind the `storage::sha256` facade. No default features: no
+# alloc, no OID tables.
+sha2 = { version = "0.11", default-features = false }
+
+# Fixed-capacity text (`ArrayString`). No default features: no std.
+arrayvec = { version = "0.7", default-features = false }
+
+# Logging facade. No default features: no std. The board picks the backend.
+log = { version = "0.4.27", default-features = false }
 
 # Modem UART transport. Must stay on the same major version that esp-hal
 # implements for `Uart<'_, Async>`: esp-hal 1.2.3 (board `Cargo.lock`) ships

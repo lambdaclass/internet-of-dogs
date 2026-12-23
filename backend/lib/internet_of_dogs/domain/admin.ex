@@ -36,6 +36,7 @@ defmodule InternetOfDogs.Domain.Admin do
   alias InternetOfDogs.Domain.{
     Alert,
     Battery,
+    CommunityReport,
     Decode,
     Delivery,
     DeviceConfig,
@@ -63,16 +64,21 @@ defmodule InternetOfDogs.Domain.Admin do
     :owner_role_changed,
     :owner_sessions_revoked,
     :device_lost_cleared,
-    :delivery_retried
+    :delivery_retried,
+    :community_report_removed
   ]
   @role_patch_fields ["role"]
 
   @type status :: :online | :stale | :offline | :never_seen
 
   @type audit_action ::
-          :owner_role_changed | :owner_sessions_revoked | :device_lost_cleared | :delivery_retried
+          :owner_role_changed
+          | :owner_sessions_revoked
+          | :device_lost_cleared
+          | :delivery_retried
+          | :community_report_removed
 
-  @type target_type :: :owner | :device | :delivery
+  @type target_type :: :owner | :device | :delivery | :community_report
 
   @typedoc "Filters of `GET /api/v1/admin/owners`. `q` is trimmed and non-empty."
   @type owners_query :: %{
@@ -97,6 +103,14 @@ defmodule InternetOfDogs.Domain.Admin do
   @type deliveries_query :: %{
           status: Delivery.status() | nil,
           channel: Delivery.channel() | nil,
+          limit: 1..200,
+          offset: non_neg_integer()
+        }
+
+  @typedoc "Filters of `GET /api/v1/admin/community-reports`."
+  @type community_reports_query :: %{
+          status: CommunityReport.status() | nil,
+          flagged_only: boolean(),
           limit: 1..200,
           offset: non_neg_integer()
         }
@@ -196,28 +210,32 @@ defmodule InternetOfDogs.Domain.Admin do
   def action_to_string(:owner_sessions_revoked), do: "owner_sessions_revoked"
   def action_to_string(:device_lost_cleared), do: "device_lost_cleared"
   def action_to_string(:delivery_retried), do: "delivery_retried"
+  def action_to_string(:community_report_removed), do: "community_report_removed"
 
   @spec action_from_string(term()) :: {:ok, audit_action()} | {:error, String.t()}
   def action_from_string("owner_role_changed"), do: {:ok, :owner_role_changed}
   def action_from_string("owner_sessions_revoked"), do: {:ok, :owner_sessions_revoked}
   def action_from_string("device_lost_cleared"), do: {:ok, :device_lost_cleared}
   def action_from_string("delivery_retried"), do: {:ok, :delivery_retried}
+  def action_from_string("community_report_removed"), do: {:ok, :community_report_removed}
 
   def action_from_string(_),
     do:
       {:error,
        "action must be one of: owner_role_changed, owner_sessions_revoked, " <>
-         "device_lost_cleared, delivery_retried"}
+         "device_lost_cleared, delivery_retried, community_report_removed"}
 
   @spec target_type_to_string(target_type()) :: String.t()
   def target_type_to_string(:owner), do: "owner"
   def target_type_to_string(:device), do: "device"
   def target_type_to_string(:delivery), do: "delivery"
+  def target_type_to_string(:community_report), do: "community_report"
 
   @spec target_type_from_string(term()) :: {:ok, target_type()} | :error
   def target_type_from_string("owner"), do: {:ok, :owner}
   def target_type_from_string("device"), do: {:ok, :device}
   def target_type_from_string("delivery"), do: {:ok, :delivery}
+  def target_type_from_string("community_report"), do: {:ok, :community_report}
   def target_type_from_string(_), do: :error
 
   # Query parameters -------------------------------------------------------
@@ -249,7 +267,7 @@ defmodule InternetOfDogs.Domain.Admin do
          {:ok, owner_id} <- optional(params, "owner_id", &parse_uuid(&1, "owner_id")),
          {:ok, status} <- optional(params, "status", &status_from_string/1),
          {:ok, battery_tier} <- optional(params, "battery_tier", &parse_battery_tier/1),
-         {:ok, lost_only} <- lost_only(param(params, "lost_only")),
+         {:ok, lost_only} <- boolean(params, "lost_only"),
          {:ok, limit} <- limit(params),
          {:ok, offset} <- offset(params) do
       {:ok,
@@ -285,6 +303,18 @@ defmodule InternetOfDogs.Domain.Admin do
          {:ok, limit} <- limit(params),
          {:ok, offset} <- offset(params) do
       {:ok, %{action: action, limit: limit, offset: offset}}
+    end
+  end
+
+  @doc "Parse `status` (every status by default), `flagged_only`, `limit` and `offset`."
+  @spec parse_community_reports_query([{String.t(), String.t()}]) ::
+          {:ok, community_reports_query()} | {:error, String.t()}
+  def parse_community_reports_query(params) do
+    with {:ok, status} <- optional(params, "status", &CommunityReport.status_from_string/1),
+         {:ok, flagged_only} <- boolean(params, "flagged_only"),
+         {:ok, limit} <- limit(params),
+         {:ok, offset} <- offset(params) do
+      {:ok, %{status: status, flagged_only: flagged_only, limit: limit, offset: offset}}
     end
   end
 
@@ -353,10 +383,15 @@ defmodule InternetOfDogs.Domain.Admin do
     end
   end
 
-  defp lost_only(nil), do: {:ok, false}
-  defp lost_only("false"), do: {:ok, false}
-  defp lost_only("true"), do: {:ok, true}
-  defp lost_only(_), do: {:error, "lost_only must be true or false"}
+  # `false` when absent.
+  defp boolean(params, key) do
+    case param(params, key) do
+      nil -> {:ok, false}
+      "false" -> {:ok, false}
+      "true" -> {:ok, true}
+      _ -> {:error, key <> " must be true or false"}
+    end
+  end
 
   defp limit(params) do
     case param(params, "limit") do

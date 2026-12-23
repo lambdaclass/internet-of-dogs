@@ -73,6 +73,24 @@ defmodule InternetOfDogsWeb.Auth do
   end
 
   @doc """
+  The session of a request to a public route, or `nil` for a visitor.
+
+  A cookie whose session expired is a visitor's: a browser keeps sending
+  it, and the page cannot delete it. A bearer token was sent on purpose, so
+  one that does not work gets the usual `401`. A write authenticated by the
+  cookie must still come from this origin (`403`).
+  """
+  @spec optional_session(Plug.Conn.t()) :: {:ok, session() | nil} | {:halt, Plug.Conn.t()}
+  def optional_session(conn) do
+    case resolve(conn.method, conn.req_headers) do
+      {:ok, session} -> {:ok, session}
+      {:error, :no_session} -> {:ok, nil}
+      {:error, {:unknown_session, :cookie}} -> {:ok, nil}
+      {:error, reason} -> {:halt, respond(conn, reason)}
+    end
+  end
+
+  @doc """
   Resolve the owner session presented in request headers. On failure,
   returns the function that sends the error response (`401`, `403`, or the
   database error), so WebSocket handshakes can reuse it.
@@ -80,23 +98,35 @@ defmodule InternetOfDogsWeb.Auth do
   @spec authenticate(String.t(), [{String.t(), String.t()}]) ::
           {:ok, session()} | {:error, (Plug.Conn.t() -> Plug.Conn.t())}
   def authenticate(method, headers) do
+    with {:error, reason} <- resolve(method, headers), do: {:error, &respond(&1, reason)}
+  end
+
+  defp respond(conn, :no_session), do: Responses.unauthorized(conn)
+  defp respond(conn, {:unknown_session, _source}), do: Responses.unauthorized(conn)
+
+  defp respond(conn, :cross_origin),
+    do: Responses.error(conn, 403, "Cross-origin request rejected")
+
+  defp respond(conn, {:database, error}), do: Responses.database_error(conn, error)
+
+  defp resolve(method, headers) do
     case SessionToken.from_headers(headers) do
       nil ->
-        {:error, &Responses.unauthorized/1}
+        {:error, :no_session}
 
       {token, source} ->
         safe_method = method in ["GET", "HEAD"]
 
         if source == :cookie and not safe_method and
              not same_origin?(header(headers, "origin"), header(headers, "host")) do
-          {:error, &Responses.error(&1, 403, "Cross-origin request rejected")}
+          {:error, :cross_origin}
         else
           token_hash = SessionToken.hash(token)
 
           case Owners.find_by_session(token_hash) do
             {:ok, owner} -> {:ok, %{owner: owner, token_hash: token_hash}}
-            {:error, :not_found} -> {:error, &Responses.unauthorized/1}
-            {:error, error} -> {:error, &Responses.database_error(&1, error)}
+            {:error, :not_found} -> {:error, {:unknown_session, source}}
+            {:error, error} -> {:error, {:database, error}}
           end
         end
     end

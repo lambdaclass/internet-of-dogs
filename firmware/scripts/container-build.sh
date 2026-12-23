@@ -2,20 +2,26 @@
 # Release build of one board crate. Runs INSIDE the Docker `build` stage
 # (see ../Dockerfile); from the host, use scripts/build-esp32s3.sh instead.
 #
-# Usage: container-build.sh <board> <out-dir>
+# Usage: container-build.sh <board> <out-dir> [<features>]
 #   Runs clippy (-D warnings) and a warning-free release build, validates the
 #   app image against partitions.csv with espflash, and writes
 #   <board>.elf, <board>.app.bin and build-report.txt to <out-dir>. The report
 #   ends with the size change against `main`, which never fails the build.
+#   <features>: comma-separated cargo features of the board crate.
 set -euo pipefail
 
 # Sizes of the default image on `main`, bytes. Update all three together.
-baseline_commit=358b731
-baseline_app_bin=736864
-baseline_text=605709
+baseline_commit=eade291
+baseline_app_bin=720064
+baseline_text=588909
 
 board="$1"
 out="$2"
+features="${3:-}"
+feature_args=()
+if [[ -n "$features" ]]; then
+    feature_args=(--features "$features")
+fi
 
 # The Espressif image exports the Xtensa linker only for interactive shells.
 # shellcheck source=/dev/null
@@ -26,11 +32,11 @@ cd "/work/boards/$board"
 # crates of a worktree older than the last build would count as built already.
 find /work/crates . -path ./target -prune -o -type f -exec touch {} +
 
-echo "==> cargo clippy --release -- -D warnings"
-cargo clippy --release --locked -- -D warnings
+echo "==> cargo clippy --release${features:+ --features $features} -- -D warnings"
+cargo clippy --release --locked "${feature_args[@]}" -- -D warnings
 
-echo "==> cargo build --release"
-cargo build --release --locked 2>&1 | tee /tmp/cargo-build.log
+echo "==> cargo build --release${features:+ --features $features}"
+cargo build --release --locked "${feature_args[@]}" 2>&1 | tee /tmp/cargo-build.log
 if grep -E '^(warning|error)' /tmp/cargo-build.log; then
     echo "error: the build emitted warnings; treating them as errors" >&2
     exit 1
@@ -50,6 +56,9 @@ espflash save-image --skip-update-check --chip esp32s3 --flash-size 16mb \
 
 {
     echo "board:      $board"
+    if [[ -n "$features" ]]; then
+        echo "features:   $features"
+    fi
     echo "toolchain:  $(rustc --version)"
     echo "linker:     $(xtensa-esp32s3-elf-gcc --version | head -n 1)"
     echo "espflash:   $(espflash --version)"

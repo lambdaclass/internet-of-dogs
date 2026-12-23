@@ -14,11 +14,12 @@ import {
 import {
   ALERTS_LIMIT_DEFAULT,
   COMMUNITY_LIMIT_DEFAULT,
-  COMMUNITY_REPORTS_LIMIT_MAX,
+  COMMUNITY_REPORTS_LIMIT_DEFAULT,
 } from '../domain/limits';
 import type {
   CommunityPetsResponse,
-  CommunityReportsResponse,
+  CommunityReport,
+  CommunityReportDetail,
   TelemetryPoint,
   Uuid,
 } from '../domain/types';
@@ -112,27 +113,42 @@ export function communityPetsQuery(api: Api, filter: CommunityFilter) {
   });
 }
 
-/** The open reports in every area of `filter`, each once. */
+export interface CommunityReportsResult {
+  reports: CommunityReport[];
+  /** As in `CommunityPetsResult`. */
+  truncated: boolean;
+}
+
+/**
+ * The active reports in every area of `filter`, each once. The `lost_pets` of
+ * the replies are left out: `communityPetsQuery` has them, with more detail.
+ */
 export function communityReportsQuery(
   api: Api,
   { kind, areas }: CommunityReportsFilter,
 ) {
   return queryOptions({
     queryKey: queryKeys.communityReports({ kind, areas }),
-    queryFn: async (): Promise<CommunityReportsResponse> => {
+    queryFn: async (): Promise<CommunityReportsResult> => {
+      const limit = COMMUNITY_REPORTS_LIMIT_DEFAULT;
       const replies = await Promise.all(
         areas.map(area =>
-          api.listCommunityReports({
-            kind: kind ?? undefined,
-            limit: COMMUNITY_REPORTS_LIMIT_MAX,
-            area,
-          }),
+          api.listCommunityReports({ kind: kind ?? undefined, limit, area }),
         ),
       );
       return {
         reports: mergeCommunityReports(replies.map(({ reports }) => reports)),
-        truncated: replies.some(({ truncated }) => truncated),
+        truncated: replies.some(({ reports }) => reports.length >= limit),
       };
     },
+  });
+}
+
+/** One report, with what the lists leave out: contact details and updates. */
+export function communityReportQuery(api: Api, reportId: Uuid) {
+  return queryOptions({
+    queryKey: queryKeys.communityReport(reportId),
+    queryFn: async (): Promise<CommunityReportDetail> =>
+      (await api.getCommunityReport(reportId)).report,
   });
 }

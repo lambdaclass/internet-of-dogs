@@ -1,10 +1,37 @@
-//! Bounds-checked little-endian cursors for the firmware's fixed binary
-//! layouts ([`crate::rtc_state`], and the flash records in the `storage`
-//! crate).
+//! Bounds-checked little-endian cursors, and the CRC-32, of the firmware's
+//! binary layouts ([`crate::rtc_state`], and the flash records and
+//! `otadata` in the `storage` crate).
 //!
 //! Neither cursor can index out of bounds: a short buffer turns into `None`
 //! (reads) or a sticky overflow flag (writes), so codecs built on them keep
 //! the crate's no-panic policy without `unwrap` or slice indexing.
+
+/// Feeds `bytes` into a CRC-32 register that holds `init`, and returns the
+/// register (reflected polynomial `0xEDB8_8320`).
+///
+/// The initial value and the final XOR are the caller's, because the two
+/// users differ: [`crate::rtc_state::crc32`] is the IEEE CRC (starts from
+/// `0xFFFF_FFFF`), the ESP-IDF `otadata` CRC starts from 0. Both invert the
+/// result.
+///
+/// Bitwise and table-free: the inputs are a few dozen bytes, so speed is
+/// irrelevant and 1 KiB of lookup table in flash is not worth it.
+#[must_use]
+pub const fn crc32_update(init: u32, bytes: &[u8]) -> u32 {
+    let mut crc = init;
+    let mut rest = bytes;
+    while let [byte, tail @ ..] = rest {
+        crc ^= *byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+        rest = tail;
+    }
+    crc
+}
 
 /// Sequential little-endian writer into a caller-provided buffer.
 #[derive(Debug)]
@@ -108,6 +135,14 @@ impl<'a> ByteReader<'a> {
         Some(*head)
     }
 
+    /// Takes the next `len` bytes, or `None` if fewer remain (nothing is
+    /// consumed in that case).
+    pub fn bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.rest.split_at_checked(len)?;
+        self.rest = tail;
+        Some(head)
+    }
+
     /// Reads one byte.
     pub fn u8(&mut self) -> Option<u8> {
         self.take::<1>().map(|[byte]| byte)
@@ -195,7 +230,28 @@ mod tests {
     fn reader_short_read_consumes_nothing() {
         let mut reader = ByteReader::new(&[1, 2, 3]);
         assert_eq!(reader.u32(), None);
+        assert_eq!(reader.bytes(4), None);
         assert_eq!(reader.remaining(), 3);
         assert_eq!(reader.u16(), Some(0x0201));
+    }
+
+    #[test]
+    fn reader_takes_runtime_lengths() {
+        let mut reader = ByteReader::new(b"\x02apn");
+        let len = reader.u8().map(usize::from).unwrap();
+        assert_eq!(reader.bytes(len), Some(&b"ap"[..]));
+        assert_eq!(reader.bytes(0), Some(&b""[..]));
+        assert_eq!(reader.bytes(1), Some(&b"n"[..]));
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn crc32_update_is_the_raw_register() {
+        // Standard check value: IEEE init and final XOR.
+        assert_eq!(!crc32_update(u32::MAX, b"123456789"), 0xCBF4_3926);
+        // Splitting the input does not change the result.
+        let head = crc32_update(u32::MAX, b"1234");
+        assert_eq!(!crc32_update(head, b"56789"), 0xCBF4_3926);
+        assert_eq!(crc32_update(7, b""), 7);
     }
 }

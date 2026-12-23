@@ -11,20 +11,34 @@ defmodule InternetOfDogs.Ingest do
   is newer than the current one, and the community projection
   (`devices.community_*`) is recomputed from it; the projection is only
   rewritten when what other owners see changes
-  (`InternetOfDogs.Domain.Community.needs_update?/2`). The telemetry rows,
-  per-zone state, battery tier, alerts, their deliveries, last location and
-  projection are committed together or not at all.
+  (`InternetOfDogs.Domain.Community.needs_update?/2`). If the upload named the
+  collar's serving cell, that is stored too, with the newest stored point. The
+  telemetry rows, per-zone state, battery tier, alerts, their deliveries, last
+  location, projection and cell observation are committed together or not at
+  all.
 
   The outcome says how the upload changed what other owners see
   (`community`), so the telemetry handler can publish exactly the right live
   events once the transaction has committed, and wake
   `InternetOfDogs.DeliveryWorker` when an alert fired. The worker also polls the
   outbox, so committed deliveries are sent even without that wake-up.
+
+  The cell observation is private and deliberately not part of the outcome,
+  so no response, live event or delivery built from one can carry it.
   """
 
   alias InternetOfDogs.DB
-  alias InternetOfDogs.DB.{Alerts, Deliveries, Devices, Geofence, Telemetry}
-  alias InternetOfDogs.Domain.{Alert, Battery, Community, DeviceConfig, DeviceToken}
+  alias InternetOfDogs.DB.{Alerts, CellObservations, Deliveries, Devices, Geofence, Telemetry}
+
+  alias InternetOfDogs.Domain.{
+    Alert,
+    Battery,
+    CellObservation,
+    Community,
+    DeviceConfig,
+    DeviceToken
+  }
+
   alias InternetOfDogs.Domain.Geofence, as: GeofenceDomain
   alias InternetOfDogs.Repo
 
@@ -75,8 +89,10 @@ defmodule InternetOfDogs.Ingest do
   order; batch uploads sort them oldest first beforehand. `token` is the
   collar token presented with the request, if any. Options:
   `:secret_key_base` keys the approximate community positions, `:now`
-  decides whether a lost report has expired, and every alert's deliveries
-  get `:delivery_max_attempts` attempts.
+  decides whether a lost report has expired, every alert's deliveries get
+  `:delivery_max_attempts` attempts, and `:cell` (default `nil`) is the
+  validated cell observation of the upload, stored unless every point is a
+  duplicate.
   """
   @spec ingest(
           String.t(),
@@ -89,6 +105,7 @@ defmodule InternetOfDogs.Ingest do
     secret_key_base = Keyword.fetch!(opts, :secret_key_base)
     now = Keyword.fetch!(opts, :now)
     max_attempts = Keyword.fetch!(opts, :delivery_max_attempts)
+    cell = Keyword.get(opts, :cell)
 
     Repo.transaction(fn ->
       # Locking the device row serialises ingestion per device, which makes
@@ -96,7 +113,8 @@ defmodule InternetOfDogs.Ingest do
       # tier race free.
       with {:ok, locked} <- lock(device_id),
            :ok <- authorize(locked, token),
-           {:ok, outcome} <- store_all(locked, points, secret_key_base, now, max_attempts) do
+           {:ok, outcome} <- store_all(locked, points, secret_key_base, now, max_attempts),
+           :ok <- save_cell(device_id, outcome.accepted, cell) do
         outcome
       else
         {:error, error} -> Repo.rollback(error)
@@ -155,6 +173,23 @@ defmodule InternetOfDogs.Ingest do
          community: community
        }}
     else
+      {:error, error} -> {:error, {:database, error}}
+    end
+  end
+
+  # At most one observation per upload, at the time of the newest stored point
+  # (`accepted` is oldest first). When every point was a duplicate, the cell
+  # is too: the collar is re-sending an upload it did not see acknowledged.
+  @spec save_cell(String.t(), [ingested()], CellObservation.new_observation() | nil) ::
+          :ok | {:error, error()}
+  defp save_cell(_device_id, _accepted, nil), do: :ok
+  defp save_cell(_device_id, [], _cell), do: :ok
+
+  defp save_cell(device_id, accepted, cell) do
+    %{telemetry: newest} = List.last(accepted)
+
+    case CellObservations.insert(device_id, newest.recorded_at, cell) do
+      {:ok, _stored} -> :ok
       {:error, error} -> {:error, {:database, error}}
     end
   end

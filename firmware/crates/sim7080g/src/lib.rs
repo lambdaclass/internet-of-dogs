@@ -1,26 +1,30 @@
 //! Async, allocation-free driver for the SIMCom SIM7080G modem
 //! (LTE Cat-M / NB-IoT + GNSS) on the LILYGO T-SIM7080G-S3.
 //!
-//! - [`at`]: AT command engine with interleaved-URC capture ([`urc`]).
 //! - [`Modem`]: RF-exclusive typestate with fallible, ownership-preserving
-//!   transitions, power sequencing and escalating recovery.
+//!   transitions, power sequencing and escalating recovery, over an AT
+//!   command engine that captures interleaved URCs.
 //! - [`gnss`]: the `+CGNSINF` parser, fix quality gates and acquisition.
 //! - [`cellular`]: LTE-M / NB-IoT attach, signal quality, PDP context.
+//! - [`cell`]: the serving cell and its neighbors (`AT+CENG?`, `AT+CPSI?`).
 //! - [`http`]: HTTPS (TLS 1.2) POST and GET through the modem's `AT+SH*`
 //!   client, with the response streamed in `AT+SHREAD=<offset>,<len>`
 //!   chunks into a [`http::BodySink`] (or, for downloads of any size such as
 //!   a firmware image, a [`http::DownloadSink`]).
 //! - [`json`]: the backend telemetry JSON encoders (single fix and the
-//!   `POST /api/v1/telemetry/batch` envelope).
+//!   `POST /api/v1/telemetry/batch` envelope), with or without the cell.
 //! - [`config_json`]: the streaming extractor and strict parser of the
 //!   `"config"` object the backend piggybacks on upload responses.
 //! - [`session`]: [`ModemSession`], the `tracker_core::ports` adapters
 //!   ([`tracker_core::ports::PositionSource`] and
 //!   [`tracker_core::ports::TelemetryUplink`]) that let
 //!   `tracker_core::run_wake_cycle` drive the modem directly.
+//! - [`timing`]: the driver's deadlines and power-sequencing delays.
 //! - [`platform`]: the traits the board implements (UART, PWRKEY, rails,
 //!   delays, deadlines); [`sim`] (feature `sim`) implements them with a
 //!   deterministic simulated modem.
+//! - [`trace`]: UART traffic as printable log lines with the bearer token
+//!   redacted (the board's `bench-at-trace` feature).
 //!
 //! # RF exclusivity
 //!
@@ -93,12 +97,21 @@
 //! ```
 
 #![no_std]
+#![allow(
+    async_fn_in_trait,
+    reason = "single-core Embassy executor: futures never cross threads, so no Send bound is needed"
+)]
+#![allow(
+    clippy::result_large_err,
+    reason = "a failed transition hands the modem (and its fixed AT buffers) back by value; Ok is as large, and there is no heap to box it"
+)]
 
 #[cfg(test)]
 #[macro_use]
 extern crate std;
 
-pub mod at;
+pub(crate) mod at;
+pub mod cell;
 pub mod cellular;
 pub mod civil;
 pub mod config_json;
@@ -113,11 +126,17 @@ pub mod session;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod state;
-pub mod urc;
+pub mod timing;
+pub mod trace;
+pub(crate) mod urc;
 
+pub use at::{AtEngine, FinalResult, Info, LineOrigin, LineTap, Prompt, check_quoted_arg};
+pub use cell::{CellInfo, CellNeighbor, CellRat, CellSignal, CellSummary, MAX_CELL_NEIGHBORS};
 pub use cellular::{AttachInfo, CellularConfig, NetworkMode};
 pub use civil::MIN_VALID_UNIX_TIME;
 pub use config_json::{ConfigExtractor, ConfigParseError, parse_device_config_json};
+/// The I/O traits behind [`Transport`], for boards that wrap their UART.
+pub use embedded_io_async;
 pub use error::ModemError;
 pub use gnss::{FixRejection, GnssCriteria, GnssParseError, GnssSample, parse_cgnsinf};
 pub use http::{
@@ -125,10 +144,11 @@ pub use http::{
     MAX_RESPONSE_SCAN_BYTES, SAFE_BATCH_BODY_BYTES, SHREAD_CHUNK_BYTES, SliceSink,
     TELEMETRY_BATCH_PATH, TELEMETRY_PATH, TlsConfig,
 };
-pub use json::{encode_telemetry_batch_json, encode_telemetry_json, format_rfc3339_utc};
-pub use modem::{
-    Modem, ModemConfig, RecoveryLevel, RecoveryReport, ShutdownReport, TransitionError,
+pub use json::{
+    encode_telemetry_batch_json, encode_telemetry_batch_json_with_cell, encode_telemetry_json,
+    encode_telemetry_json_with_cell, format_rfc3339_utc,
 };
+pub use modem::{Modem, RecoveryLevel, RecoveryReport, ShutdownReport, TransitionError};
 pub use platform::{AsyncTimeout, ModemControl, TimedOut, Transport};
 pub use session::{ModemSession, ModemSlot, SessionError, SessionSettings, with_session_rssi};
-pub use urc::{RegistrationStatus, Urc, UrcState};
+pub use urc::{HttpResult, RegistrationStatus, Urc, UrcState};

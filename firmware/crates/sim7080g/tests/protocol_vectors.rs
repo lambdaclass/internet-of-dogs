@@ -20,21 +20,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
+use sim7080g::cell::bounds;
 use sim7080g::config_json::ConfigExtractor;
 use sim7080g::http::BodySink;
 use sim7080g::json::{
-    BATCH_ENVELOPE_LEN, GUARANTEED_BATCH_FIXES, MAX_BATCH_FIXES, MAX_POINT_JSON_LEN,
-    MIN_POINT_JSON_LEN,
+    BATCH_ENVELOPE_LEN, GUARANTEED_BATCH_FIXES, MAX_BATCH_FIXES, MAX_CELL_JSON_LEN,
+    MAX_POINT_JSON_LEN, MIN_POINT_JSON_LEN,
 };
 use sim7080g::{
-    ConfigParseError, MAX_RESPONSE_SCAN_BYTES, ModemError, SAFE_BATCH_BODY_BYTES,
-    encode_telemetry_batch_json, encode_telemetry_json, format_rfc3339_utc,
-    parse_device_config_json,
+    CellInfo, CellNeighbor, CellRat, CellSignal, ConfigParseError, MAX_CELL_NEIGHBORS,
+    MAX_RESPONSE_SCAN_BYTES, ModemError, SAFE_BATCH_BODY_BYTES, encode_telemetry_batch_json,
+    encode_telemetry_batch_json_with_cell, encode_telemetry_json, encode_telemetry_json_with_cell,
+    format_rfc3339_utc, parse_device_config_json,
 };
 use tracker_core::config::ConfigError;
 use tracker_core::{
-    BatteryPercent, Coordinates, DeviceConfig, MicroDegrees, TelemetryFix, TrackingMode, UnixTime,
-    UploadOutcome, parse_uuid,
+    BatteryPercent, Coordinates, DeviceConfig, TelemetryFix, TrackingMode, UnixTime, UploadOutcome,
+    parse_uuid,
 };
 
 fn vectors_dir() -> PathBuf {
@@ -107,8 +109,8 @@ fn telemetry_fix(fix: &Value) -> TelemetryFix {
         format_rfc3339_utc(recorded_at).as_slice(),
         str_of(fix, "recorded_at_rfc3339").as_bytes()
     );
-    let coordinates = Coordinates::new(MicroDegrees::new(latitude), MicroDegrees::new(longitude))
-        .expect("vector coordinates are valid");
+    let coordinates =
+        Coordinates::from_microdegrees(latitude, longitude).expect("vector coordinates are valid");
     let mut out = TelemetryFix::new(coordinates, recorded_at);
     let measurement = |key: &str| fix.get(key).map(|value| value.as_f64().unwrap() as f32);
     if let Some(altitude) = measurement("altitude_m") {
@@ -188,12 +190,7 @@ fn error_name(error: ConfigParseError) -> (&'static str, Option<&'static str>) {
 }
 
 fn tracking_mode(name: &str) -> TrackingMode {
-    match name {
-        "normal" => TrackingMode::Normal,
-        "live" => TrackingMode::Live,
-        "eco" => TrackingMode::Eco,
-        other => panic!("unknown tracking_mode {other:?}"),
-    }
+    TrackingMode::from_name(name).unwrap_or_else(|| panic!("unknown tracking_mode {name:?}"))
 }
 
 /// A vector `config` object (all 11 wire fields) as a `DeviceConfig`.
@@ -297,14 +294,12 @@ fn firmware_cannot_build_fixes_the_backend_rejects() {
         let name = str_of(case, "name");
         let request: Value = serde_json::from_str(str_of(case, "request_json")).unwrap();
         let degrees = |key: &str| (request[key].as_f64().unwrap() * 1e6).round() as i32;
-        let base = Coordinates::new(MicroDegrees::new(0), MicroDegrees::new(0)).unwrap();
+        let base = Coordinates::from_microdegrees(0, 0).unwrap();
         let fix = TelemetryFix::new(base, UnixTime::from_secs(0));
         let rejected = match error.as_str().unwrap() {
-            "latitude_out_of_range" | "longitude_out_of_range" => Coordinates::new(
-                MicroDegrees::new(degrees("latitude")),
-                MicroDegrees::new(degrees("longitude")),
-            )
-            .is_err(),
+            "latitude_out_of_range" | "longitude_out_of_range" => {
+                Coordinates::from_microdegrees(degrees("latitude"), degrees("longitude")).is_err()
+            }
             "invalid_accuracy" => fix
                 .with_accuracy_m(request["accuracy_m"].as_f64().unwrap() as f32)
                 .is_err(),
@@ -430,6 +425,176 @@ fn empty_batch_is_rejected_before_encoding() {
         encode_telemetry_batch_json(&device, &[], &mut out),
         Err(ModemError::InvalidArgument("fixes"))
     );
+}
+
+// Serving cell -------------------------------------------------------------------
+
+const TELEMETRY_FILES: [&str; 2] = ["telemetry_batch.json", "telemetry_single.json"];
+
+/// An optional vector integer; absent is `None`.
+fn optional<T: TryFrom<i64>>(value: &Value, key: &str) -> Option<T> {
+    value.get(key).map(|_| int(value, key))
+}
+
+fn cell_signal(value: &Value) -> CellSignal {
+    CellSignal::new(
+        optional(value, "rsrp"),
+        optional(value, "rsrq"),
+        optional(value, "rssi"),
+        optional(value, "sinr"),
+    )
+}
+
+/// Builds the `CellInfo` a vector `cell` describes.
+fn cell_info(value: &Value) -> CellInfo {
+    let rat = CellRat::ALL
+        .into_iter()
+        .find(|rat| rat.name() == str_of(value, "rat"))
+        .unwrap_or_else(|| panic!("unknown rat in {value}"));
+    let mut cell = CellInfo::new(
+        rat,
+        uint(value, "mcc"),
+        uint(value, "mnc"),
+        uint(value, "tac"),
+        uint(value, "cell_id"),
+    )
+    .expect("vector identities are within bounds")
+    .with_channel(optional(value, "pci"), optional(value, "earfcn"))
+    .with_signal(cell_signal(value));
+    if value.get("neighbors").is_some() {
+        for neighbor in array(value, "neighbors") {
+            cell.push_neighbor(
+                CellNeighbor::new(
+                    uint(neighbor, "earfcn"),
+                    uint(neighbor, "pci"),
+                    cell_signal(neighbor),
+                )
+                .expect("vector neighbors are within bounds"),
+            );
+        }
+    }
+    cell
+}
+
+/// Checks that an encoded `cell` or neighbor holds exactly what the backend
+/// is expected to decode: the firmware omits what is `null` or empty there.
+fn assert_cell_matches(actual: &Value, decoded: &Value, context: &str) {
+    let actual = actual.as_object().unwrap();
+    let decoded = decoded.as_object().unwrap();
+    for key in actual.keys() {
+        assert!(decoded.contains_key(key), "{context}: unknown `{key}`");
+    }
+    for (key, expected) in decoded {
+        match (key.as_str(), actual.get(key)) {
+            ("neighbors", None) => assert_eq!(expected, &Value::Array(Vec::new()), "{context}"),
+            ("neighbors", Some(list)) => {
+                let (list, expected) = (list.as_array().unwrap(), expected.as_array().unwrap());
+                assert_eq!(list.len(), expected.len(), "{context}");
+                for (neighbor, expected) in list.iter().zip(expected) {
+                    assert_cell_matches(neighbor, expected, context);
+                }
+            }
+            (_, None) => assert!(expected.is_null(), "{context}: `{key}` missing"),
+            (_, Some(value)) => assert_eq!(value, expected, "{context}: `{key}`"),
+        }
+    }
+}
+
+#[test]
+fn cell_constants_match_the_vectors() {
+    for file in TELEMETRY_FILES {
+        let vectors = load(file);
+        let constants = &vectors["constants"];
+        let rats: Vec<&str> = array(constants, "cell_rats")
+            .iter()
+            .map(|rat| rat.as_str().unwrap())
+            .collect();
+        assert_eq!(rats, CellRat::ALL.map(CellRat::name), "{file}");
+        assert_eq!(
+            MAX_CELL_NEIGHBORS,
+            usize_of(constants, "cell_max_neighbors"),
+            "{file}"
+        );
+        let expected = serde_json::json!({
+            "mcc": [bounds::MCC.start(), bounds::MCC.end()],
+            "mnc": [bounds::MNC.start(), bounds::MNC.end()],
+            "tac": [bounds::TAC.start(), bounds::TAC.end()],
+            "cell_id": [bounds::CELL_ID.start(), bounds::CELL_ID.end()],
+            "pci": [bounds::PCI.start(), bounds::PCI.end()],
+            "earfcn": [bounds::EARFCN.start(), bounds::EARFCN.end()],
+            "rsrp": [bounds::RSRP.start(), bounds::RSRP.end()],
+            "rsrq": [bounds::RSRQ.start(), bounds::RSRQ.end()],
+            "rssi": [bounds::RSSI.start(), bounds::RSSI.end()],
+            "sinr": [bounds::SINR.start(), bounds::SINR.end()],
+        });
+        assert_eq!(constants["cell_bounds"], expected, "{file}");
+    }
+    let vectors = load("telemetry_batch.json");
+    assert_eq!(
+        MAX_CELL_JSON_LEN,
+        usize_of(&vectors["constants"], "firmware_max_cell_json_len")
+    );
+}
+
+#[test]
+fn batch_cell_vectors_encode_exactly() {
+    let vectors = load("telemetry_batch.json");
+    let cases = array(&vectors, "cell_firmware_encoded");
+    assert!(cases.len() >= 5);
+    for case in cases {
+        let name = str_of(case, "name");
+        let device = device_id(str_of(case, "device_id"));
+        let fixes: Vec<TelemetryFix> = array(case, "fixes").iter().map(telemetry_fix).collect();
+        let cell = cell_info(&case["cell"]);
+        let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
+        let (len, packed) =
+            encode_telemetry_batch_json_with_cell(&device, &fixes, Some(&cell), &mut out).unwrap();
+        let expected = str_of(case, "expected_json");
+        assert_eq!(
+            std::str::from_utf8(&out[..len]).unwrap(),
+            expected,
+            "{name}: encoded bytes differ"
+        );
+        assert_eq!(packed, usize_of(case, "expected_packed"), "{name}: packed");
+        assert!(!expected.contains("null"), "{name}");
+
+        let parsed: Value = serde_json::from_str(expected).unwrap();
+        assert_eq!(parsed.as_object().unwrap().len(), 3, "{name}: envelope");
+        let points = array(&parsed, "points");
+        let decoded_points = array(case, "expected_decoded_points");
+        assert_eq!(points.len(), packed, "{name}");
+        assert_eq!(decoded_points.len(), packed, "{name}");
+        for (point, decoded) in points.iter().zip(decoded_points) {
+            assert_point_matches(point.as_object().unwrap(), decoded, name);
+        }
+        assert_cell_matches(&parsed["cell"], &case["expected_decoded_cell"], name);
+    }
+}
+
+#[test]
+fn single_cell_vectors_encode_exactly() {
+    let vectors = load("telemetry_single.json");
+    let cases = array(&vectors, "cell_firmware_encoded");
+    assert!(cases.len() >= 2);
+    for case in cases {
+        let name = str_of(case, "name");
+        let fix = telemetry_fix(&case["fix"]);
+        let device = device_id(str_of(&case["fix"], "device_id"));
+        let cell = cell_info(&case["cell"]);
+        let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
+        let len = encode_telemetry_json_with_cell(&device, &fix, Some(&cell), &mut out).unwrap();
+        let expected = str_of(case, "expected_json");
+        assert_eq!(
+            std::str::from_utf8(&out[..len]).unwrap(),
+            expected,
+            "{name}: encoded bytes differ"
+        );
+        assert!(!expected.contains("null"), "{name}");
+
+        let parsed: Value = serde_json::from_str(expected).unwrap();
+        assert_point_matches(parsed.as_object().unwrap(), &case["expected_decoded"], name);
+        assert_cell_matches(&parsed["cell"], &case["expected_decoded_cell"], name);
+    }
 }
 
 // Upload responses ---------------------------------------------------------------

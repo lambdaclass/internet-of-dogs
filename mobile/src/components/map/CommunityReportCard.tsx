@@ -1,14 +1,40 @@
 import React from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Image,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from 'react-native';
 
-import { formatReportKind } from '../../domain/community';
+import { describeError } from '../../api/client';
+import {
+  describeDog,
+  formatCustody,
+  formatReportKind,
+} from '../../domain/community';
 import { formatAgo } from '../../domain/format';
-import type { CommunityReport } from '../../domain/types';
-import { useResolveCommunityReport } from '../../hooks/useCommunityReports';
+import type {
+  CommunityReport,
+  CommunityReportDetail,
+  CommunityReportUpdateKind,
+} from '../../domain/types';
+import {
+  useCommunityReport,
+  useResolveCommunityReport,
+} from '../../hooks/useCommunityReports';
+import { useIsOnline } from '../../hooks/useConnectivity';
+import { useServices } from '../../services';
 import { Button } from '../../ui/Button';
 import { shared, usePalette } from '../../ui/theme';
+import { ErrorState } from '../common/ErrorState';
 
-/** The report chosen on the community map. Its reporter can resolve it here. */
+/**
+ * The report chosen on the community map. What the map does not know (how to
+ * reach who reported it, and what others added) is asked for here. Its
+ * reporter can say here that the dog is back home.
+ */
 export function CommunityReportCard({
   report,
   now,
@@ -18,14 +44,15 @@ export function CommunityReportCard({
   now: number;
   onClose: () => void;
 }) {
+  const { client } = useServices();
   const colors = usePalette();
-  const resolve = useResolveCommunityReport(report);
-  const { kind, pet_name, description, contact_note, reporter_handle } = report;
-  const reporter = report.is_mine
-    ? 'Reported by you'
-    : reporter_handle === null
-    ? 'Reported'
-    : `Reported by ${reporter_handle}`;
+  const online = useIsOnline();
+  const detailQuery = useCommunityReport(report.id);
+  const resolve = useResolveCommunityReport(report.id);
+  const detail = detailQuery.data;
+  const { kind, pet_name, custody_state, location_note } = report;
+  const text = { color: colors.text };
+  const muted = [shared.small, { color: colors.muted }];
 
   return (
     <View
@@ -33,28 +60,56 @@ export function CommunityReportCard({
       testID="report-card"
     >
       <ScrollView style={styles.texts} contentContainerStyle={styles.content}>
-        <Text
-          accessibilityRole="header"
-          style={[styles.title, { color: colors.text }]}
-        >
+        <Text accessibilityRole="header" style={[styles.title, text]}>
           {formatReportKind(kind)}
           {pet_name === null ? '' : `: ${pet_name}`}
         </Text>
-        <Text style={[shared.small, { color: colors.muted }]}>
-          {reporter} {formatAgo(report.created_at, now)}
+        <Text style={text}>
+          {kind === 'lost' ? 'Last seen' : 'Found'}{' '}
+          {formatAgo(report.observed_at, now)}
+          {location_note === null ? '' : ` · ${location_note}`}
         </Text>
-        <Text style={{ color: colors.text }}>{description}</Text>
-        {contact_note === null ? null : (
-          <Text selectable style={{ color: colors.text }}>
-            Contact: {contact_note}
-          </Text>
+        <Text style={text}>{describeDog(report)}</Text>
+        {custody_state === null ? null : (
+          <Text style={text}>{formatCustody(custody_state)}</Text>
         )}
+        <Text style={text}>{report.description}</Text>
+        {report.photos.length === 0 ? null : (
+          <View style={styles.photos}>
+            {report.photos.map(({ id, url }, index) => (
+              <Image
+                key={id}
+                accessible
+                accessibilityLabel={`Photo ${index + 1} of the dog`}
+                source={{ uri: `${client.baseUrl}${url}` }}
+                style={styles.photo}
+              />
+            ))}
+          </View>
+        )}
+        {detail !== undefined ? (
+          <Details detail={detail} now={now} />
+        ) : detailQuery.isError || !online ? (
+          <ErrorState
+            title="Could not load the contact details"
+            reason={describeError(detailQuery.error)}
+            retrying={detailQuery.isFetching}
+            onRetry={detailQuery.refetch}
+            testID="report-error"
+          />
+        ) : (
+          <ActivityIndicator accessibilityLabel="Loading the contact details" />
+        )}
+        <Text style={muted}>
+          {detail?.can_manage ? 'Reported by you' : 'Reported'}{' '}
+          {formatAgo(report.created_at, now)}
+        </Text>
       </ScrollView>
       <View style={styles.actions}>
-        {report.is_mine ? (
+        {detail?.can_manage ? (
           <View style={styles.action}>
             <Button
-              label="Mark as resolved"
+              label="Mark as reunited"
               compact
               busy={resolve.isPending}
               onPress={() => resolve.mutate()}
@@ -77,11 +132,49 @@ export function CommunityReportCard({
   );
 }
 
+const UPDATE_VERBS: Record<CommunityReportUpdateKind, string> = {
+  comment: 'commented',
+  sighting: 'saw the dog',
+  match_link: 'linked another report',
+};
+
+/** How to reach who reported the dog, and what others added. */
+function Details({
+  detail,
+  now,
+}: {
+  detail: CommunityReportDetail;
+  now: number;
+}) {
+  const colors = usePalette();
+  const contact = [detail.contact_name, detail.contact_info].filter(
+    part => part !== null,
+  );
+  return (
+    <>
+      {contact.length === 0 ? null : (
+        <Text selectable style={{ color: colors.text }}>
+          Contact: {contact.join(', ')}
+        </Text>
+      )}
+      {detail.updates.map(update => (
+        <View key={update.id} testID={`report-update-${update.id}`}>
+          <Text style={[shared.small, { color: colors.muted }]}>
+            {update.author_name} {UPDATE_VERBS[update.kind]}{' '}
+            {formatAgo(update.observed_at ?? update.created_at, now)}
+          </Text>
+          <Text style={{ color: colors.text }}>{update.body}</Text>
+        </View>
+      ))}
+    </>
+  );
+}
+
 const styles = StyleSheet.create({
-  // A long description scrolls: the map above keeps its room.
+  // A long report scrolls: the map above keeps its room.
   texts: {
     flexGrow: 0,
-    maxHeight: 180,
+    maxHeight: 240,
   },
   content: {
     gap: 6,
@@ -89,6 +182,15 @@ const styles = StyleSheet.create({
   title: {
     fontSize: 16,
     fontWeight: '700',
+  },
+  photos: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  photo: {
+    width: 88,
+    height: 88,
+    borderRadius: 8,
   },
   actions: {
     flexDirection: 'row',

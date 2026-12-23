@@ -243,22 +243,32 @@ const calls: Call[] = [
     api =>
       api.createCommunityReport({
         kind: 'found',
-        pet_name: null,
-        description: 'Small and white',
+        size: 'small',
+        colors: 'White',
+        custody_state: 'with_finder',
+        description: 'Friendly',
         latitude: -34.6,
         longitude: -58.4,
-        ttl_hours: 48,
+        observed_at: '2026-12-23T12:00:00Z',
       }),
     'POST',
     '/api/v1/community/reports',
     {
       kind: 'found',
-      pet_name: null,
-      description: 'Small and white',
+      size: 'small',
+      colors: 'White',
+      custody_state: 'with_finder',
+      description: 'Friendly',
       latitude: -34.6,
       longitude: -58.4,
-      ttl_hours: 48,
+      observed_at: '2026-12-23T12:00:00Z',
     },
+  ],
+  [
+    'getCommunityReport',
+    api => api.getCommunityReport(REPORT),
+    'GET',
+    `/api/v1/community/reports/${REPORT}`,
   ],
   [
     'resolveCommunityReport',
@@ -317,6 +327,7 @@ describe('path parameters', () => {
     await api.patchZone('dev 1', 'zone/2', { name: 'Yard' });
     await api.ackAlert('../x', 'al%ert');
     await api.deleteMobileToken('t&k');
+    await api.getCommunityReport('r?1');
     await api.resolveCommunityReport('r/1');
 
     expect(sent.map(request => request.url.slice(BASE.length))).toEqual([
@@ -324,6 +335,7 @@ describe('path parameters', () => {
       '/api/v1/devices/dev%201/safe-zones/zone%2F2',
       '/api/v1/devices/..%2Fx/alerts/al%25ert/ack',
       '/api/v1/push/mobile-tokens/t%26k',
+      '/api/v1/community/reports/r%3F1',
       '/api/v1/community/reports/r%2F1/resolve',
     ]);
   });
@@ -412,6 +424,20 @@ describe('query parameters', () => {
     expect(last().url).toBe(
       `${BASE}/api/v1/community/reports?kind=lost&limit=200` +
         '&min_lat=-34.7&max_lat=-34.5&min_lng=-58.6&max_lng=-58.3',
+    );
+  });
+
+  it('community reports: status and a circle', async () => {
+    const { api, last } = setup();
+
+    await api.listCommunityReports({
+      status: 'reunited',
+      area: { lat: -34.6, lng: -58.4, radius_m: 5000 },
+    });
+
+    expect(last().url).toBe(
+      `${BASE}/api/v1/community/reports?status=reunited` +
+        '&lat=-34.6&lng=-58.4&radius_m=5000',
     );
   });
 });

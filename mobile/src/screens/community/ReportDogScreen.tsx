@@ -1,6 +1,6 @@
 /**
- * Report a dog that wears no collar, lost or found, at a place picked on the
- * map. Everybody signed in can then see the report on the community map.
+ * Report a dog that somebody lost or found, at a place picked on the map.
+ * Anyone can then see the report, with or without an account.
  */
 
 import React, { useState } from 'react';
@@ -11,6 +11,7 @@ import {
   Text,
   TextInput,
   View,
+  type TextInputProps,
 } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import MapView, {
@@ -24,11 +25,21 @@ import { describeError } from '../../api/client';
 import { formatReportKind } from '../../domain/community';
 import { normalizeCoordinate, type Coordinate } from '../../domain/geo';
 import {
-  REPORT_CONTACT_NOTE_MAX_LENGTH,
+  REPORT_BREED_MAX_LENGTH,
+  REPORT_COLORS_MAX_LENGTH,
+  REPORT_CONTACT_INFO_MAX_LENGTH,
+  REPORT_CONTACT_NAME_MAX_LENGTH,
   REPORT_DESCRIPTION_MAX_LENGTH,
+  REPORT_LOCATION_NOTE_MAX_LENGTH,
   REPORT_PET_NAME_MAX_LENGTH,
+  REPORT_TTL_DAYS,
 } from '../../domain/limits';
-import type { CommunityReportKind } from '../../domain/types';
+import type {
+  CollarAnswer,
+  CommunityReportKind,
+  CustodyState,
+  DogSize,
+} from '../../domain/types';
 import { useCreateCommunityReport } from '../../hooks/useCommunityReports';
 import type { RootStackParamList } from '../../navigation/types';
 import { Button } from '../../ui/Button';
@@ -38,6 +49,44 @@ import { shared, usePalette } from '../../ui/theme';
 type Props = NativeStackScreenProps<RootStackParamList, 'ReportDog'>;
 
 const KINDS: readonly CommunityReportKind[] = ['lost', 'found'];
+
+/** How long ago the dog was seen, in hours: close enough, and no date to type. */
+const HOURS_AGO = [0, 1, 6, 24, 72] as const;
+const HOUR_MS = 3600_000;
+
+const formatHoursAgo = (hours: number) =>
+  hours === 0 ? 'Now' : hours < 24 ? `${hours} h` : `${hours / 24} d`;
+
+const SIZES: Record<DogSize, string> = {
+  small: 'Small',
+  medium: 'Medium',
+  large: 'Large',
+  unknown: 'Not sure',
+};
+
+const COLLARS: Record<CollarAnswer, string> = {
+  yes: 'Yes',
+  no: 'No',
+  unknown: 'Not sure',
+};
+
+const CUSTODY: Record<CustodyState, string> = {
+  with_finder: 'Safe with me',
+  roaming: 'Still loose',
+};
+
+const keysOf = <T extends string>(labels: Record<T, string>) =>
+  Object.keys(labels) as T[];
+
+const NO_TEXTS = {
+  petName: '',
+  colors: '',
+  breed: '',
+  description: '',
+  locationNote: '',
+  contactName: '',
+  contactInfo: '',
+};
 
 /** `null` for a text left blank. */
 const optional = (text: string) => text.trim() || null;
@@ -50,13 +99,24 @@ export function ReportDogScreen({ navigation, route }: Props) {
   const [place, setPlace] = useState<Coordinate | null>(
     region && { latitude: region.latitude, longitude: region.longitude },
   );
-  const [petName, setPetName] = useState('');
-  const [description, setDescription] = useState('');
-  const [contactNote, setContactNote] = useState('');
+  const [hoursAgo, setHoursAgo] = useState<number>(0);
+  const [size, setSize] = useState<DogSize>('unknown');
+  const [collar, setCollar] = useState<CollarAnswer>('unknown');
+  const [custody, setCustody] = useState<CustodyState | null>(null);
+  const [texts, setTexts] = useState(NO_TEXTS);
   const create = useCreateCommunityReport();
+  const disabled = create.isPending;
+
+  const lost = kind === 'lost';
+  const complete =
+    place !== null &&
+    optional(texts.colors) !== null &&
+    optional(texts.description) !== null &&
+    // Whoever lost a dog knows its name; the server insists on it.
+    (!lost || optional(texts.petName) !== null);
 
   const pickPlace = (event: MapPressEvent) => {
-    if (!create.isPending) {
+    if (!disabled) {
       setPlace(event.nativeEvent.coordinate);
     }
   };
@@ -65,28 +125,31 @@ export function ReportDogScreen({ navigation, route }: Props) {
       create.mutate(
         {
           kind,
-          pet_name: optional(petName),
-          description: description.trim(),
-          contact_note: optional(contactNote),
+          pet_name: optional(texts.petName),
+          size,
+          colors: texts.colors.trim(),
+          breed: optional(texts.breed),
+          has_collar: collar,
+          custody_state: lost ? null : custody,
+          description: texts.description.trim(),
           ...normalizeCoordinate(place),
+          location_note: optional(texts.locationNote),
+          observed_at: new Date(Date.now() - hoursAgo * HOUR_MS).toISOString(),
+          contact_name: optional(texts.contactName),
+          contact_info: optional(texts.contactInfo),
         },
         { onSuccess: () => navigation.goBack() },
       );
     }
   };
 
-  const inputStyle = [
-    shared.input,
-    {
-      color: colors.text,
-      borderColor: colors.border,
-      backgroundColor: colors.card,
-    },
-  ];
-  const inputProps = {
-    editable: !create.isPending,
-    placeholderTextColor: colors.muted,
-  };
+  /** The props of the `Field` that edits `texts[name]`. */
+  const field = (name: keyof typeof NO_TEXTS) => ({
+    editable: !disabled,
+    onChangeText: (text: string) =>
+      setTexts(current => ({ ...current, [name]: text })),
+    value: texts[name],
+  });
 
   return (
     <ScrollView
@@ -105,11 +168,11 @@ export function ReportDogScreen({ navigation, route }: Props) {
         onChange={setKind}
         format={formatReportKind}
         testID="report-kind"
-        disabled={create.isPending}
+        disabled={disabled}
       />
 
       <Text style={{ color: colors.text }}>
-        {kind === 'lost'
+        {lost
           ? 'Tap the map where the dog was last seen.'
           : 'Tap the map where you found the dog.'}
       </Text>
@@ -130,44 +193,114 @@ export function ReportDogScreen({ navigation, route }: Props) {
           )}
         </MapView>
       </View>
+      <Field
+        {...field('locationNote')}
+        label="About the place"
+        isOptional
+        maxLength={REPORT_LOCATION_NOTE_MAX_LENGTH}
+        placeholder="Near the north gate of the park"
+        testID="report-location-note"
+      />
+      <Text style={{ color: colors.text }}>
+        {lost ? 'Last seen how long ago?' : 'Found how long ago?'}
+      </Text>
+      <SegmentedControl
+        label="How long ago"
+        options={HOURS_AGO}
+        value={hoursAgo}
+        onChange={setHoursAgo}
+        format={formatHoursAgo}
+        testID="report-hours-ago"
+        disabled={disabled}
+      />
 
-      <Text style={{ color: colors.text }}>Pet name (optional)</Text>
-      <TextInput
-        {...inputProps}
-        accessibilityLabel="Pet name, optional"
+      <Field
+        {...field('petName')}
+        label="Pet name"
+        isOptional={!lost}
         autoCapitalize="words"
         maxLength={REPORT_PET_NAME_MAX_LENGTH}
-        onChangeText={setPetName}
-        style={inputStyle}
         testID="report-pet-name"
-        value={petName}
       />
-      <Text style={{ color: colors.text }}>Description</Text>
-      <TextInput
-        {...inputProps}
-        accessibilityLabel="Description"
+      <Text style={{ color: colors.text }}>Size</Text>
+      <SegmentedControl
+        label="Size"
+        options={keysOf(SIZES)}
+        value={size}
+        onChange={setSize}
+        format={option => SIZES[option]}
+        testID="report-size"
+        disabled={disabled}
+      />
+      <Field
+        {...field('colors')}
+        label="Colors"
+        maxLength={REPORT_COLORS_MAX_LENGTH}
+        placeholder="Brown, white chest"
+        testID="report-colors"
+      />
+      <Field
+        {...field('breed')}
+        label="Breed"
+        isOptional
+        maxLength={REPORT_BREED_MAX_LENGTH}
+        testID="report-breed"
+      />
+      <Text style={{ color: colors.text }}>Wearing a collar?</Text>
+      <SegmentedControl
+        label="Wearing a collar"
+        options={keysOf(COLLARS)}
+        value={collar}
+        onChange={setCollar}
+        format={option => COLLARS[option]}
+        testID="report-collar"
+        disabled={disabled}
+      />
+      {lost ? null : (
+        <>
+          <Text style={{ color: colors.text }}>
+            Where is it now? (optional)
+          </Text>
+          <SegmentedControl
+            label="Where the dog is now"
+            options={keysOf(CUSTODY)}
+            value={custody}
+            onChange={setCustody}
+            format={option => CUSTODY[option]}
+            testID="report-custody"
+            disabled={disabled}
+          />
+        </>
+      )}
+      <Field
+        {...field('description')}
+        label="Description"
         maxLength={REPORT_DESCRIPTION_MAX_LENGTH}
         multiline
-        onChangeText={setDescription}
-        placeholder="Size, color, collar, behavior…"
-        style={[inputStyle, styles.description]}
+        placeholder="Behavior, marks, tags…"
         testID="report-description"
-        value={description}
       />
-      <Text style={{ color: colors.text }}>Contact note (optional)</Text>
-      <TextInput
-        {...inputProps}
-        accessibilityLabel="Contact note, optional"
-        maxLength={REPORT_CONTACT_NOTE_MAX_LENGTH}
-        onChangeText={setContactNote}
+
+      <Field
+        {...field('contactName')}
+        label="Your name"
+        isOptional
+        autoCapitalize="words"
+        maxLength={REPORT_CONTACT_NAME_MAX_LENGTH}
+        testID="report-contact-name"
+      />
+      <Field
+        {...field('contactInfo')}
+        label="Phone or email"
+        isOptional
+        autoCapitalize="none"
+        maxLength={REPORT_CONTACT_INFO_MAX_LENGTH}
         placeholder="How to reach you"
-        style={inputStyle}
-        testID="report-contact-note"
-        value={contactNote}
+        testID="report-contact-info"
       />
       <Text style={[shared.small, { color: colors.muted }]}>
-        Everyone who uses the community map can see all of this for 7 days, or
-        until you mark it as resolved.
+        All of this is public: anyone can see it, even without an account, for{' '}
+        {REPORT_TTL_DAYS} days or until you mark the dog as reunited.
       </Text>
 
       {create.isError ? (
@@ -177,12 +310,42 @@ export function ReportDogScreen({ navigation, route }: Props) {
       ) : null}
       <Button
         label="Send report"
-        busy={create.isPending}
-        disabled={place === null || description.trim() === ''}
+        busy={disabled}
+        disabled={!complete}
         onPress={submit}
         testID="send-report"
       />
     </ScrollView>
+  );
+}
+
+/** A text of the report under its label. */
+function Field({
+  label,
+  isOptional = false,
+  ...input
+}: TextInputProps & { label: string; isOptional?: boolean }) {
+  const colors = usePalette();
+  return (
+    <View style={styles.field}>
+      <Text style={{ color: colors.text }}>
+        {isOptional ? `${label} (optional)` : label}
+      </Text>
+      <TextInput
+        {...input}
+        accessibilityLabel={isOptional ? `${label}, optional` : label}
+        placeholderTextColor={colors.muted}
+        style={[
+          shared.input,
+          {
+            color: colors.text,
+            borderColor: colors.border,
+            backgroundColor: colors.card,
+          },
+          input.multiline ? styles.multiline : null,
+        ]}
+      />
+    </View>
   );
 }
 
@@ -192,7 +355,10 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     overflow: 'hidden',
   },
-  description: {
+  field: {
+    gap: 8,
+  },
+  multiline: {
     minHeight: 96,
     textAlignVertical: 'top',
   },

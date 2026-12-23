@@ -1,7 +1,6 @@
 //! Modem driver tests against the simulated SIM7080G: power sequencing,
 //! escalating recovery, cellular attach, HTTPS and fault injection.
 
-use std::boxed::Box;
 use std::string::String;
 use std::vec::Vec;
 
@@ -9,35 +8,32 @@ use embassy_futures::block_on;
 use tracker_core::UploadOutcome;
 
 use crate::at::Info;
-use crate::cellular::{
-    ATTACH_CSQ_RETRY_MS, CellularConfig, DEFAULT_XTRA_URL, MAX_XTRA_URL_LEN, NetworkMode,
-    XTRA_FILE_PATH, XtraRefresh,
-};
+use crate::cellular::{ATTACH_CSQ_RETRY_MS, CellularConfig, NetworkMode};
 use crate::error::ModemError;
-use crate::gnss::XtraStatus;
 use crate::http::{
-    DownloadSink, HttpEndpoint, MAX_HTTP_BODY_BYTES, MAX_RESPONSE_SCAN_BYTES, SHREAD_CHUNK_BYTES,
-    SliceSink, TlsConfig,
+    DownloadSink, HttpEndpoint, LateReads, MAX_HTTP_BODY_BYTES, MAX_RESPONSE_SCAN_BYTES,
+    SHREAD_CHUNK_BYTES, SliceSink, TlsConfig,
 };
 use crate::modem::{Modem, RecoveryLevel};
 use crate::sim::{
-    Hang, SIM_IMAGE_MAGIC, SIM_XTRA_VALIDITY_HOURS, SimBody, SimConfig, SimControl, SimModem,
-    SimReply, SimUart, sim_image_byte,
+    Hang, SIM_IMAGE_MAGIC, SimBody, SimConfig, SimControl, SimModem, SimReply, SimUart,
+    sim_image_byte,
 };
 use crate::state::{CellularActive, Idle, PoweredOff, StateKind};
+use crate::timing;
 use crate::urc::{RegistrationStatus, parse_cereg_query};
 
 type SimHandle<'a, S> = Modem<SimUart<'a>, SimControl<'a>, S>;
 
-fn off(sim: &SimModem) -> SimHandle<'_, PoweredOff> {
+fn off<'a>(sim: &'a SimModem<'a>) -> SimHandle<'a, PoweredOff> {
     Modem::new(sim.uart(), sim.control())
 }
 
-fn idle(sim: &SimModem) -> SimHandle<'_, Idle> {
+fn idle<'a>(sim: &'a SimModem<'a>) -> SimHandle<'a, Idle> {
     block_on(off(sim).power_on()).expect("power on")
 }
 
-fn cellular(sim: &SimModem) -> SimHandle<'_, CellularActive> {
+fn cellular<'a>(sim: &'a SimModem<'a>) -> SimHandle<'a, CellularActive> {
     let (modem, _) =
         block_on(idle(sim).attach_cellular(&CellularConfig::new("iot.test"))).expect("attach");
     modem
@@ -81,7 +77,6 @@ fn cold_power_on_pulses_pwrkey_and_configures() {
     for command in ["ATE0", "AT+CMEE=1", "AT+CNETLIGHT=0"] {
         assert!(log.contains(command), "{command} missing from\n{log}");
     }
-    assert!(modem.urcs().ready, "RDY was captured during the handshake");
 }
 
 #[test]
@@ -209,7 +204,7 @@ fn recovery_escalates_to_a_hard_power_cycle() {
     assert!(report.is_hard_reset());
     assert_eq!(sim.stats().dc3_off_events, 1);
     assert!(
-        sim.snapshot().now_ms - before >= u64::from(modem.config().power_cycle_off_ms),
+        sim.snapshot().now_ms - before >= u64::from(timing::POWER_CYCLE_OFF_MS),
         "DC3 stayed off for the configured time"
     );
     // Fully usable afterwards.
@@ -298,7 +293,7 @@ fn unexpected_power_down_is_reported_as_such() {
         block_on(modem.signal_quality()),
         Err(ModemError::PoweredDown)
     );
-    assert!(modem.urcs().powered_down);
+    assert!(modem.at.urcs().powered_down);
 }
 
 #[test]
@@ -546,15 +541,17 @@ fn cfun<S: crate::state::ModemState>(modem: &mut SimHandle<'_, S>) -> Result<u8,
     block_on(modem.query(b"AT+CFUN?", "+CFUN:", crate::parse::u8_dec))
 }
 
-/// Information lines (not URCs) a command printed before its final result.
+/// Every information line a command printed before its final result.
 fn info_lines<S: crate::state::ModemState>(
     modem: &mut SimHandle<'_, S>,
     command: &[u8],
 ) -> (Result<(), ModemError>, Vec<String>) {
     let mut lines = Vec::new();
-    let result = block_on(modem.exec(command, 10_000, Info::Any, &mut |line| {
-        lines.push(String::from(line));
-    }));
+    let result = block_on(
+        modem.exec_within(10_000, command, Info::Prefixed(""), &mut |line| {
+            lines.push(String::from(line));
+        }),
+    );
     (result, lines)
 }
 
@@ -600,13 +597,15 @@ fn cellular_rf_off_drops_registration_and_the_data_session() {
     assert!(sim.snapshot().pdp_active);
     // Only reachable by bypassing the typestate (`Idle` has no PDP context).
     let mut modem: SimHandle<'_, Idle> = modem.into_state();
-    let (result, _) = info_lines(&mut modem, b"AT+CFUN=0");
-    assert_eq!(result, Ok(()));
+    assert_eq!(
+        block_on(modem.exec_within(10_000, b"AT+CFUN=0", Info::Ignore, &mut |_| {})),
+        Ok(())
+    );
     let snapshot = sim.snapshot();
     assert!(!snapshot.pdp_active && !snapshot.http_connected);
     // `+APP PDP: 0,DEACTIVE` followed the `OK`: the next command records it.
     assert_eq!(cfun(&mut modem), Ok(0));
-    assert!(modem.urcs().pdp_deactivated);
+    assert!(modem.at.urcs().pdp_deactivated);
 
     // Back on, the modem registers from scratch and attaches again.
     sim.clear_transcript();
@@ -707,7 +706,7 @@ fn failed_cellular_rf_on_ends_the_attach_before_the_sim_check() {
         if expected == ModemError::Timeout {
             assert_eq!(
                 sim.snapshot().now_ms - before,
-                u64::from(crate::modem::CFUN_TIMEOUT_MS)
+                u64::from(timing::CFUN_TIMEOUT_MS)
             );
         }
 
@@ -946,6 +945,78 @@ fn pdp_drop_mid_request_is_detected_and_the_session_closed() {
 }
 
 #[test]
+fn a_late_encoded_body_that_fails_is_not_posted_and_the_session_is_closed() {
+    let oversized = [b' '; MAX_HTTP_BODY_BYTES + 1];
+    for (encoded, expected) in [
+        (Err(ModemError::BufferTooSmall), ModemError::BufferTooSmall),
+        (
+            Ok(&oversized[..]),
+            ModemError::BodyTooLarge {
+                len: MAX_HTTP_BODY_BYTES + 1,
+                max: MAX_HTTP_BODY_BYTES,
+            },
+        ),
+    ] {
+        let sim = SimModem::new(SimConfig::DEFAULT);
+        let mut modem = cellular(&sim);
+        sim.clear_transcript();
+        let result = block_on(modem.http_post_json_encoded_with(
+            &TLS,
+            "/api/v1/telemetry/batch",
+            LateReads {
+                rssi: true,
+                cell: false,
+            },
+            |late| {
+                assert_eq!(late.rssi_dbm, Some(-73), "read before encoding");
+                assert_eq!(late.cell, None, "not asked");
+                encoded
+            },
+            &mut SliceSink::new(&mut []),
+        ));
+        assert_eq!(result, Ok(Err(expected)));
+        let log = transcript(&sim);
+        assert!(
+            log.contains("AT+SHCONN") && log.ends_with("AT+CSQ\nAT+SHDISC\n"),
+            "{log}"
+        );
+        assert!(!sim.snapshot().http_connected);
+        assert_eq!(sim.stats().http_requests, 0);
+        assert!(!modem.pdp_dropped());
+    }
+}
+
+#[test]
+fn a_late_encoded_post_validates_first_and_maps_a_dropped_pdp_context() {
+    let sim = SimModem::new(SimConfig {
+        drop_pdp_on_request: true,
+        ..SimConfig::DEFAULT
+    });
+    let mut modem = cellular(&sim);
+    let commands = sim.stats().commands;
+    let mut post = |path: &str| {
+        block_on(modem.http_post_json_encoded_with(
+            &TLS,
+            path,
+            LateReads {
+                rssi: true,
+                cell: true,
+            },
+            |_| Ok(BODY),
+            &mut SliceSink::new(&mut []),
+        ))
+    };
+    assert_eq!(post("no-slash"), Err(ModemError::InvalidArgument("path")),);
+    assert_eq!(sim.stats().commands, commands, "refused before any I/O");
+
+    assert_eq!(post("/api/v1/telemetry"), Err(ModemError::PdpDeactivated));
+    assert!(transcript(&sim).ends_with("AT+SHDISC\n"));
+    let commands = sim.stats().commands;
+    assert_eq!(post("/api/v1/telemetry"), Err(ModemError::PdpDeactivated));
+    assert_eq!(sim.stats().commands, commands, "already known to be gone");
+}
+
+#[test]
 fn failed_connect_still_disconnects() {
     let sim = SimModem::new(SimConfig {
         faults: &[("AT+SHCONN", SimReply::Cme(3))],
@@ -1038,7 +1109,7 @@ impl DownloadSink for Collect {
     }
 }
 
-fn image_config(len: u32, seed: u32) -> SimConfig {
+fn image_config(len: u32, seed: u32) -> SimConfig<'static> {
     SimConfig {
         http_get_body: SimBody::Image { len, seed },
         ..SimConfig::DEFAULT
@@ -1287,322 +1358,4 @@ fn invalid_gets_are_rejected_before_any_io() {
     };
     assert!(block_on(modem.http_get_with(&evil, "/fw", 1, &mut sink)).is_err());
     assert_eq!(sim.stats().commands, commands, "nothing was sent");
-}
-
-// ---------------------------------------------------------------------------
-// A-GNSS: XTRA download (`AT+HTTPTOFS`, `AT+CGNSCPY`, `AT+CGNSXTRA=1`), the
-// opt-in `refresh_xtra`.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn xtra_refresh_downloads_copies_and_enables() {
-    let sim = SimModem::new(SimConfig::DEFAULT);
-    let mut modem = cellular(&sim);
-    assert_eq!(block_on(modem.query_xtra_status()), Ok(XtraStatus::Missing));
-    sim.clear_transcript();
-    assert_eq!(
-        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-        Ok(XtraRefresh::Loaded { bytes: 34_335 })
-    );
-    let log = transcript(&sim);
-    assert_eq!(
-        log,
-        format!(
-            "AT+HTTPTOFS=\"{DEFAULT_XTRA_URL}\",\"{XTRA_FILE_PATH}\",60\nAT+CGNSCPY\nAT+CGNSXTRA=1\n"
-        )
-    );
-    let stats = sim.stats();
-    assert_eq!(
-        (stats.file_downloads, stats.xtra_copies, stats.xtra_enables),
-        (1, 1, 1)
-    );
-    assert!(sim.snapshot().pdp_active, "the data session stays up");
-    assert_eq!(
-        block_on(modem.query_xtra_status()),
-        Ok(XtraStatus::Valid {
-            age_hours: 0,
-            validity_hours: SIM_XTRA_VALIDITY_HOURS
-        })
-    );
-    assert!(XtraRefresh::Loaded { bytes: 1 }.is_loaded());
-
-    // The loaded file survives the detach and is still there for GNSS.
-    // XTRA stays enabled by `refresh_xtra`: `start_gnss` sends no
-    // `AT+CGNSXTRA=1` of its own.
-    let idle = block_on(modem.detach_cellular()).unwrap();
-    let mut gnss = block_on(idle.start_gnss()).unwrap();
-    assert!(block_on(gnss.query_xtra_status()).is_ok_and(|status| !status.needs_refresh()));
-    assert!(sim.snapshot().xtra_enabled);
-    assert_eq!(sim.stats().xtra_enables, 1);
-}
-
-#[test]
-fn xtra_refresh_on_1951b17_fails_at_the_enable_after_loading() {
-    // What `1951B17SIM7080` did on the bench: download and copy succeed,
-    // then `AT+CGNSXTRA=1` is refused (`+CME ERROR: operation not
-    // allowed`, `3` with `AT+CMEE=1`) and `AT+CGNSXTRA` reports a lone
-    // `-2`. The error comes after the file is already in the engine.
-    let sim = SimModem::new(SimConfig {
-        faults: &[
-            ("AT+CGNSXTRA=1", SimReply::Cme(3)),
-            ("AT+CGNSXTRA", SimReply::Answer("+CGNSXTRA: -2")),
-        ],
-        ..SimConfig::DEFAULT
-    });
-    let mut modem = cellular(&sim);
-    sim.clear_transcript();
-    assert_eq!(
-        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-        Err(ModemError::CmeError(3))
-    );
-    assert!(
-        transcript(&sim).ends_with("\nAT+CGNSCPY\nAT+CGNSXTRA=1\n"),
-        "{}",
-        transcript(&sim)
-    );
-    let stats = sim.stats();
-    assert_eq!(
-        (stats.file_downloads, stats.xtra_copies, stats.xtra_enables),
-        (1, 1, 0),
-        "loaded, never enabled"
-    );
-    assert_eq!(
-        block_on(modem.query_xtra_status()),
-        Err(ModemError::UnexpectedResponse),
-        "+CGNSXTRA: -2 is no status"
-    );
-}
-
-#[test]
-fn xtra_refresh_accepts_a_bare_ok_from_cgnscpy() {
-    // `1951B17SIM7080` answered one successful copy with `OK` alone, no
-    // `+CGNSCPY: 0` (and another with `+CGNSCPY: 0`).
-    let sim = SimModem::new(SimConfig {
-        cgnscpy_reports_success: false,
-        ..SimConfig::DEFAULT
-    });
-    let mut modem = cellular(&sim);
-    // Before any download the copy fails, and says so.
-    assert_eq!(
-        block_on(modem.query(b"AT+CGNSCPY", "+CGNSCPY:", crate::parse::u8_dec)),
-        Ok(1)
-    );
-    sim.clear_transcript();
-    assert_eq!(
-        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-        Ok(XtraRefresh::Loaded { bytes: 34_335 })
-    );
-    assert!(
-        transcript(&sim).ends_with("\nAT+CGNSCPY\nAT+CGNSXTRA=1\n"),
-        "{}",
-        transcript(&sim)
-    );
-    let stats = sim.stats();
-    assert_eq!((stats.xtra_copies, stats.xtra_enables), (1, 1));
-    assert_eq!(
-        block_on(modem.query_xtra_status()),
-        Ok(XtraStatus::Valid {
-            age_hours: 0,
-            validity_hours: SIM_XTRA_VALIDITY_HOURS
-        })
-    );
-
-    // A `+CGNSCPY:` line without a code is not taken for a copy.
-    for line in ["+CGNSCPY:", "+CGNSCPY: x", "+CGNSCPY: 256"] {
-        let faults: &'static [(&'static str, SimReply)] =
-            Box::leak(vec![("AT+CGNSCPY", SimReply::Answer(line))].into_boxed_slice());
-        let sim = SimModem::new(SimConfig {
-            faults,
-            ..SimConfig::DEFAULT
-        });
-        let mut modem = cellular(&sim);
-        sim.clear_transcript();
-        assert_eq!(
-            block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-            Err(ModemError::UnexpectedResponse),
-            "{line}"
-        );
-        assert!(!transcript(&sim).contains("AT+CGNSXTRA=1"), "{line}");
-    }
-}
-
-#[test]
-fn xtra_refresh_passes_a_clamped_timeout_to_the_modem() {
-    for (timeout_ms, argument) in [
-        (0, ",10\n"),
-        (9_999, ",10\n"),
-        (120_000, ",120\n"),
-        (u32::MAX, ",1000\n"),
-    ] {
-        let sim = SimModem::new(SimConfig::DEFAULT);
-        let mut modem = cellular(&sim);
-        sim.clear_transcript();
-        assert!(block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, timeout_ms)).is_ok());
-        let log = transcript(&sim);
-        let first = log.lines().next().unwrap_or_default();
-        assert!(
-            first.starts_with("AT+HTTPTOFS=") && format!("{first}\n").ends_with(argument),
-            "{timeout_ms}: {log}"
-        );
-    }
-    // The longest URL still fits the command buffer.
-    let longest = format!(
-        "http://example.test/{}",
-        "a".repeat(MAX_XTRA_URL_LEN - "http://example.test/".len())
-    );
-    let sim = SimModem::new(SimConfig::DEFAULT);
-    let mut modem = cellular(&sim);
-    assert!(block_on(modem.refresh_xtra(&longest, 60_000)).is_ok());
-}
-
-#[test]
-fn xtra_refresh_failures() {
-    // A bad URL never reaches the modem.
-    let sim = SimModem::new(SimConfig::DEFAULT);
-    let mut modem = cellular(&sim);
-    let commands = sim.stats().commands;
-    for bad in [
-        "",
-        "ftp://x/y",
-        "http://x/\"y",
-        "http://x/y\r\nAT+CPOWD=1",
-        "http://x/a b",
-    ] {
-        assert_eq!(
-            block_on(modem.refresh_xtra(bad, 60_000)),
-            Err(ModemError::InvalidArgument("xtra_url")),
-            "{bad:?}"
-        );
-    }
-    assert_eq!(sim.stats().commands, commands, "nothing was sent");
-
-    // HTTP and modem-side download failures: nothing is copied.
-    for status in [404, 601, 603, 65_535] {
-        let sim = SimModem::new(SimConfig {
-            file_download_status: Some(status),
-            ..SimConfig::DEFAULT
-        });
-        let mut modem = cellular(&sim);
-        sim.clear_transcript();
-        assert_eq!(
-            block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-            Ok(XtraRefresh::DownloadFailed { status, bytes: 0 })
-        );
-        assert!(!transcript(&sim).contains("AT+CGNSCPY"), "{status}");
-        assert_eq!(sim.stats().file_downloads, 0);
-        assert!(!XtraRefresh::DownloadFailed { status, bytes: 0 }.is_loaded());
-    }
-
-    // `200` with an empty body is no file either.
-    let sim = SimModem::new(SimConfig {
-        file_download_len: 0,
-        ..SimConfig::DEFAULT
-    });
-    let mut modem = cellular(&sim);
-    assert_eq!(
-        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-        Ok(XtraRefresh::DownloadFailed {
-            status: 200,
-            bytes: 0
-        })
-    );
-
-    // The copy fails.
-    let sim = SimModem::new(SimConfig {
-        faults: &[("AT+CGNSCPY", SimReply::Answer("+CGNSCPY: 1"))],
-        ..SimConfig::DEFAULT
-    });
-    let mut modem = cellular(&sim);
-    sim.clear_transcript();
-    assert_eq!(
-        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-        Ok(XtraRefresh::CopyFailed {
-            bytes: 34_335,
-            code: 1
-        })
-    );
-    assert!(!transcript(&sim).contains("AT+CGNSXTRA=1"));
-
-    // AT errors and a download that never reports back.
-    for (faults, expected) in [
-        (
-            &[("AT+HTTPTOFS", SimReply::Error)][..],
-            ModemError::CommandFailed,
-        ),
-        (
-            &[("AT+HTTPTOFS", SimReply::Cme(50))][..],
-            ModemError::CmeError(50),
-        ),
-        (
-            &[("AT+CGNSCPY", SimReply::Error)][..],
-            ModemError::CommandFailed,
-        ),
-        (
-            &[("AT+CGNSXTRA=1", SimReply::Silent)][..],
-            ModemError::Timeout,
-        ),
-    ] {
-        let sim = SimModem::new(SimConfig {
-            faults,
-            ..SimConfig::DEFAULT
-        });
-        let mut modem = cellular(&sim);
-        assert_eq!(
-            block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-            Err(expected),
-            "{faults:?}"
-        );
-    }
-    let sim = SimModem::new(SimConfig {
-        file_download_status: None,
-        ..SimConfig::DEFAULT
-    });
-    let mut modem = cellular(&sim);
-    let started = sim.snapshot().now_ms;
-    assert_eq!(
-        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 30_000)),
-        Err(ModemError::Timeout)
-    );
-    assert!(
-        sim.snapshot().now_ms - started >= 30_000,
-        "waited the whole budget"
-    );
-}
-
-#[test]
-fn xtra_refresh_detects_a_dropped_pdp_context() {
-    // Dropped before the call: nothing is sent.
-    let sim = SimModem::new(SimConfig::DEFAULT);
-    let mut modem = cellular(&sim);
-    sim.inject(b"\r\n+APP PDP: 0,DEACTIVE\r\n");
-    let _ = block_on(modem.signal_quality());
-    assert!(modem.pdp_dropped());
-    sim.clear_transcript();
-    assert_eq!(
-        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-        Err(ModemError::PdpDeactivated)
-    );
-    assert_eq!(transcript(&sim), "");
-
-    // Dropped while the command is answered.
-    let sim = SimModem::new(SimConfig::DEFAULT);
-    let mut modem = cellular(&sim);
-    sim.inject(b"\r\n+APP PDP: 0,DEACTIVE\r\n");
-    assert_eq!(
-        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-        Err(ModemError::PdpDeactivated)
-    );
-
-    // Dropped during the download, after `OK`.
-    let sim = SimModem::new(SimConfig {
-        drop_pdp_on_request: true,
-        ..SimConfig::DEFAULT
-    });
-    let mut modem = cellular(&sim);
-    assert_eq!(
-        block_on(modem.refresh_xtra(DEFAULT_XTRA_URL, 60_000)),
-        Err(ModemError::PdpDeactivated)
-    );
-    assert!(modem.pdp_dropped());
-    assert_eq!(sim.stats().xtra_copies, 0);
 }

@@ -24,7 +24,7 @@ pub enum ModemError {
     /// in (quotes, CR/LF, non-printable bytes) or is too long. Names the
     /// offending argument; nothing was sent to the modem.
     InvalidArgument(&'static str),
-    /// A formatted AT command does not fit [`CMD_BUF_LEN`]; nothing was sent
+    /// A formatted AT command does not fit the command buffer; nothing was sent
     /// to the modem. The limits on the arguments are checked against that
     /// size at compile time, so this is a driver bug.
     CommandTooLong,
@@ -34,8 +34,8 @@ pub enum ModemError {
     Transport,
     /// A power or antenna control line (PWRKEY GPIO, AXP2101 rail) failed.
     Control,
-    /// A response line exceeded [`crate::at::LINE_BUF_LEN`]; it was drained
-    /// up to its newline and discarded.
+    /// A response line exceeded the 512-byte line buffer; it was drained up
+    /// to its newline and discarded.
     LineTooLong,
     /// The modem answered something that does not fit the command.
     UnexpectedResponse,
@@ -65,6 +65,24 @@ pub enum ModemError {
         /// Why the most recent sample was rejected, if any was received.
         last_rejection: Option<FixRejection>,
     },
+}
+
+impl ModemError {
+    /// The modem is gone: the UART failed ([`Self::Transport`]) or the modem
+    /// switched itself off ([`Self::PoweredDown`]). No later command can
+    /// succeed, so best-effort steps and polling loops stop here.
+    #[must_use]
+    pub const fn is_link_dead(self) -> bool {
+        matches!(self, Self::Transport | Self::PoweredDown)
+    }
+
+    /// The modem understood the command and said no: `ERROR`
+    /// ([`Self::CommandFailed`]) or `+CME ERROR` ([`Self::CmeError`]). The
+    /// link works.
+    #[must_use]
+    pub const fn is_refusal(self) -> bool {
+        matches!(self, Self::CommandFailed | Self::CmeError(_))
+    }
 }
 
 impl fmt::Display for ModemError {
@@ -104,3 +122,30 @@ impl fmt::Display for ModemError {
 }
 
 impl core::error::Error for ModemError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dead_link_and_a_refusal_are_told_apart() {
+        for error in [ModemError::Transport, ModemError::PoweredDown] {
+            assert!(error.is_link_dead() && !error.is_refusal(), "{error:?}");
+        }
+        for error in [ModemError::CommandFailed, ModemError::CmeError(3)] {
+            assert!(error.is_refusal() && !error.is_link_dead(), "{error:?}");
+        }
+        // Neither: a slow or garbled answer says nothing about the link, and
+        // the driver sends no command that `+CMS ERROR` answers.
+        for error in [
+            ModemError::Timeout,
+            ModemError::LineTooLong,
+            ModemError::UnexpectedResponse,
+            ModemError::CmsError(3),
+            ModemError::Control,
+            ModemError::Unresponsive,
+        ] {
+            assert!(!error.is_link_dead() && !error.is_refusal(), "{error:?}");
+        }
+    }
+}

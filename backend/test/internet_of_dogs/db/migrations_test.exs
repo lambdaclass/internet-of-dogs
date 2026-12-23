@@ -303,7 +303,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "012_mobile_oauth_handoff",
              "013_device_favorites_and_ring",
              "014_oauth_app_return_to",
-             "015_community_reports"
+             "015_community_reports_and_photos",
+             "016_cell_tower_observations"
            ]
 
     for migration <- loaded do
@@ -333,7 +334,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       mobile_oauth,
       favorites_and_ring,
       app_return_to,
-      community_reports
+      community_reports,
+      cell_observations
     ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
@@ -627,8 +629,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       assert create_audit =~ fragment, fragment
     end
 
-    # The audit actions the API writes are exactly the ones the table allows.
-    for action <- InternetOfDogs.Domain.Admin.audit_actions() do
+    # The audit actions the API writes; 015 (below) adds removed reports.
+    for action <- InternetOfDogs.Domain.Admin.audit_actions() -- [:community_report_removed] do
       assert create_audit =~ "'" <> InternetOfDogs.Domain.Admin.action_to_string(action) <> "'"
     end
 
@@ -814,54 +816,85 @@ defmodule InternetOfDogs.DB.MigrationsTest do
 
     assert InternetOfDogs.OAuth.MobileCode.return_to() in InternetOfDogs.OAuth.Pkce.return_to_values()
 
-    # 015 adds the reports of dogs without a collar, the index of the open
-    # ones by place, and that of a reporter's own.
-    assert [create_reports, open_location_index, reporter_index] = community_reports.statements
+    # 015 adds the Lost & Found tables and their indexes, and lets the audit
+    # log record removed reports.
+    assert [
+             create_reports,
+             reports_location,
+             _reports_created,
+             _reports_device,
+             create_photos,
+             create_updates,
+             _updates_report,
+             _updates_linked,
+             _drop_action,
+             add_action,
+             _drop_target,
+             add_target
+           ] = community_reports.statements
 
-    assert String.starts_with?(create_reports, "CREATE TABLE IF NOT EXISTS community_reports (")
+    assert create_reports =~
+             "owner_id              UUID REFERENCES owners (id) ON DELETE SET NULL"
+
+    assert create_photos =~ "byte_size > 0 AND byte_size <= 2097152"
+    assert create_updates =~ "REFERENCES community_reports (id) ON DELETE CASCADE"
+
+    assert reports_location ==
+             "CREATE INDEX IF NOT EXISTS idx_community_reports_active_location_gist\n" <>
+               "    ON community_reports USING GIST (location) WHERE status = 'active'"
+
+    # Deleting an account or a device sets these columns to NULL: a check on
+    # them could then fail, and block the deletion.
+    for check <- Regex.scan(~r/CONSTRAINT \w+\s+CHECK.*/, create_reports),
+        column <- ["owner_id", "linked_device_id"],
+        do: refute(hd(check) =~ column)
+
+    # The audit log takes exactly the actions and targets the API writes.
+    quoted = fn sql ->
+      ~r/'([^']*)'/ |> Regex.scan(sql, capture: :all_but_first) |> List.flatten()
+    end
+
+    alias InternetOfDogs.Domain.Admin
+    assert quoted.(add_action) == Enum.map(Admin.audit_actions(), &Admin.action_to_string/1)
+    assert quoted.(add_target) == ["owner", "device", "delivery", "community_report"]
+
+    # 016 adds the private cell observations, a hypertable like telemetry.
+    assert [create_cells, create_cells_hypertable] = cell_observations.statements
+
+    assert String.starts_with?(create_cells, "CREATE TABLE IF NOT EXISTS cell_observations (")
+
+    assert create_cells_hypertable ==
+             "SELECT create_hypertable('cell_observations', by_range('observed_at'), if_not_exists => TRUE)"
 
     for fragment <- [
-          "id           UUID PRIMARY KEY DEFAULT gen_random_uuid()",
-          "reporter_id  UUID NOT NULL REFERENCES owners (id) ON DELETE CASCADE",
-          "kind         TEXT NOT NULL CHECK (kind IN ('lost', 'found'))",
-          "pet_name     TEXT,",
-          "description  TEXT NOT NULL CHECK (char_length(trim(description)) BETWEEN 1 AND 500)",
-          "contact_note TEXT,",
-          "latitude     DOUBLE PRECISION NOT NULL CHECK (latitude BETWEEN -90 AND 90)",
-          "longitude    DOUBLE PRECISION NOT NULL CHECK (longitude BETWEEN -180 AND 180)",
-          "location     GEOGRAPHY(POINT, 4326) NOT NULL",
-          "status       TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved'))",
-          "expires_at   TIMESTAMPTZ NOT NULL",
-          "created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()",
-          "resolved_at  TIMESTAMPTZ"
+          "id          UUID NOT NULL DEFAULT gen_random_uuid()",
+          "device_id   UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE",
+          "observed_at TIMESTAMPTZ NOT NULL",
+          "received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+          "neighbors   JSONB NOT NULL DEFAULT '[]'::jsonb",
+          "jsonb_typeof(neighbors) = 'array'",
+          # A hypertable's unique keys must include the partitioning column.
+          "PRIMARY KEY (device_id, observed_at, id)"
         ] do
-      assert create_reports =~ fragment, fragment
+      assert create_cells =~ fragment, fragment
     end
 
-    # The kinds and statuses the API writes are ones the table allows.
-    for kind <- [:lost, :found] do
-      assert create_reports =~
-               "'" <> InternetOfDogs.Domain.CommunityReport.kind_to_string(kind) <> "'"
+    # The table allows exactly what the API validates.
+    alias InternetOfDogs.Domain.CellObservation
+    [rat_check] = Regex.run(~r/CHECK \(rat IN \(.*\)\)/, create_cells)
+    assert quoted.(rat_check) == CellObservation.rats()
+
+    for {field, {min, max}} <- CellObservation.bounds() do
+      assert create_cells =~ "#{field} >= #{min} AND #{field} <= #{max}", Atom.to_string(field)
     end
 
-    for status <- [:open, :resolved] do
-      assert create_reports =~
-               "'" <> InternetOfDogs.Domain.CommunityReport.status_to_string(status) <> "'"
-    end
-
-    assert open_location_index ==
-             "CREATE INDEX IF NOT EXISTS idx_community_reports_open_location\n" <>
-               "    ON community_reports USING GIST (location)\n    WHERE status = 'open'"
-
-    assert reporter_index ==
-             "CREATE INDEX IF NOT EXISTS idx_community_reports_reporter\n" <>
-               "    ON community_reports (reporter_id, created_at DESC)"
+    assert create_cells =~ "jsonb_array_length(neighbors) <= #{CellObservation.max_neighbors()}"
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
     counts = Enum.map(loaded, &length(&1.statements))
-    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3, 3]
+    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3, 12, 2]
   end
 
   test "load/1 of a missing directory" do

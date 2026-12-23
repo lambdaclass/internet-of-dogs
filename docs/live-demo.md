@@ -125,8 +125,9 @@ profile).
 
 ### 1. One-click login and Switch user
 
-- The sign-in screen has a **Demo accounts** section (marked `DEMO_MODE`)
-  listing Camila, Lucas, Mateo, Sofía, and Valentina, each with 2 pets.
+- Without a session the page shows the public **Community Lost & Found**.
+  Click **Sign in**: the sign-in screen has a **Demo accounts** section
+  (marked `DEMO_MODE`) listing Camila, Lucas, Mateo, Sofía, and Valentina, each with 2 pets.
 - Click **Sofía**. This is a `POST /api/v1/auth/demo-login` with her email
   only (no password; the route exists only with `DEMO_MODE=true`): the
   server sets the HttpOnly `pt_session` cookie, and the page never sees the
@@ -190,8 +191,9 @@ explicit **Report Lost** shares a pet's exact position.
   private, does not report Luna lost"), and other owners still see Luna
   approximate and not lost. Set it back to **Normal**.
 - Report a pet lost by hand: select Luna and click **Report Lost**. The
-  confirmation explains that for the next 24 hours other users will see
-  Luna's exact location and that the collar switches to Live tracking.
+  confirmation explains that for the next 24 hours anyone will see Luna's
+  exact location on the public Lost & Found map, and that the collar
+  switches to Live tracking.
   After confirming, the control shows the report's expiry and **Mark as
   Found**. Switch to Mateo to see Luna as a red pin with a "Lost pet
   alert: Luna (Sofi)" toast, then switch back and click **Mark as Found**:

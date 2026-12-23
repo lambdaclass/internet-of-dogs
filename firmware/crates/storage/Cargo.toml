@@ -8,12 +8,22 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# `sim`: an in-memory NOR flash with power-cut injection
+# (`storage::sim_flash::SimNorFlash`). Used by the host simulator and the
+# on-target self-test; never by production code paths.
+sim = []
+
 [dependencies]
 tracker-core.workspace = true
 sequential-storage.workspace = true
 embedded-storage-async.workspace = true
+sha2.workspace = true
+arrayvec.workspace = true
 
 [dev-dependencies]
+# Itself, for the integration tests that need `SimNorFlash`.
+storage = { path = ".", features = ["sim"] }
 embassy-futures.workspace = true
 proptest.workspace = true
 

@@ -20,8 +20,9 @@
 //! - [`cycle`]: tracking modes and the wake-cycle controller
 //!   ([`run_wake_cycle`]).
 //! - [`ports`]: traits through which the core reaches hardware.
-//! - [`wire`]: bounds-checked little-endian cursors for binary layouts.
-//! - [`error`]: the top-level firmware error taxonomy.
+//! - [`wire`]: bounds-checked little-endian cursors and the CRC-32 of the
+//!   binary layouts.
+//! - `sim` (feature `sim`): in-memory ports for tests and simulators.
 
 #![no_std]
 
@@ -30,10 +31,11 @@ pub mod battery;
 pub mod boot;
 pub mod config;
 pub mod cycle;
-pub mod error;
 pub mod policy;
 pub mod ports;
 pub mod rtc_state;
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 pub mod telemetry;
 pub mod wire;
 
@@ -44,10 +46,7 @@ pub use battery::{
 };
 pub use boot::{BootEffects, ResetCause, SleepMeta};
 pub use config::{ConfigError, DeviceConfig, format_uuid, parse_uuid};
-pub use cycle::{
-    CycleAction, TrackingMode, WakePorts, WakeSummary, effective_mode, run_wake_cycle,
-};
-pub use error::FirmwareError;
+pub use cycle::{TrackingMode, WakePorts, WakeSummary, effective_mode, run_wake_cycle};
 pub use policy::{
     LiveWarmDecision, MAX_LIVE_WARM_CYCLES, MIN_LIVE_WARM_WAIT_S, live_warm_decision,
 };

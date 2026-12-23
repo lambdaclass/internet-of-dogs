@@ -10,6 +10,7 @@ import { useServices } from '../../services';
 import { Button } from '../../ui/Button';
 import { shared, usePalette } from '../../ui/theme';
 import { FavoriteButton } from './FavoriteButton';
+import { LostButton } from './LostButton';
 import { PetSummary, type PetSummaryProps } from './PetSummary';
 import { RingButton } from './RingButton';
 
@@ -62,6 +63,9 @@ export function PetTile({ device, fix, now }: PetSummaryProps) {
             testID={`view-on-map-${device.id}`}
           />
         </View>
+        <View style={styles.action}>
+          <LostButton device={device} now={now} />
+        </View>
       </View>
       {status === null ? null : (
         <Text
@@ -95,11 +99,15 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 2,
   },
+  // Two in a row on a phone, with the third below them; three where they fit.
   actions: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
   },
   action: {
-    flex: 1,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: 120,
   },
 });

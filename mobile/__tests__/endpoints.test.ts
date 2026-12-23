@@ -14,6 +14,7 @@ const BASE = 'http://10.0.2.2:8080';
 const DEVICE = '3f2b8f6e-1c1a-4c3e-9a7e-0c9b1f2d4e5a';
 const ZONE = '9d6a1c2e-7b44-4f0e-8a31-5e2f6c7d8b90';
 const ALERT = 'c4e1f2a3-b5d6-47e8-9f01-a2b3c4d5e6f7';
+const REPORT = 'b7a6c5d4-e3f2-4a1b-8c9d-0e1f2a3b4c5d';
 const TOKEN_ID = '0e1d2c3b-4a59-4687-b7c6-d5e4f3a2b1c0';
 const MOBILE_CODE = `ptm_${'ab'.repeat(32)}`;
 
@@ -232,6 +233,50 @@ const calls: Call[] = [
     '/api/v1/community/pets',
   ],
   [
+    'listCommunityReports',
+    api => api.listCommunityReports(),
+    'GET',
+    '/api/v1/community/reports',
+  ],
+  [
+    'createCommunityReport',
+    api =>
+      api.createCommunityReport({
+        kind: 'found',
+        size: 'small',
+        colors: 'White',
+        custody_state: 'with_finder',
+        description: 'Friendly',
+        latitude: -34.6,
+        longitude: -58.4,
+        observed_at: '2026-12-23T12:00:00Z',
+      }),
+    'POST',
+    '/api/v1/community/reports',
+    {
+      kind: 'found',
+      size: 'small',
+      colors: 'White',
+      custody_state: 'with_finder',
+      description: 'Friendly',
+      latitude: -34.6,
+      longitude: -58.4,
+      observed_at: '2026-12-23T12:00:00Z',
+    },
+  ],
+  [
+    'getCommunityReport',
+    api => api.getCommunityReport(REPORT),
+    'GET',
+    `/api/v1/community/reports/${REPORT}`,
+  ],
+  [
+    'resolveCommunityReport',
+    api => api.resolveCommunityReport(REPORT),
+    'POST',
+    `/api/v1/community/reports/${REPORT}/resolve`,
+  ],
+  [
     'listMobileTokens',
     api => api.listMobileTokens(),
     'GET',
@@ -275,19 +320,23 @@ describe.each(calls)('%s', (_name, invoke, method, path, body) => {
 });
 
 describe('path parameters', () => {
-  it('URL-encodes device, zone, alert and token ids', async () => {
+  it('URL-encodes device, zone, alert, token and report ids', async () => {
     const { api, sent } = setup();
 
     await api.getDevice('a/b?c#d');
     await api.patchZone('dev 1', 'zone/2', { name: 'Yard' });
     await api.ackAlert('../x', 'al%ert');
     await api.deleteMobileToken('t&k');
+    await api.getCommunityReport('r?1');
+    await api.resolveCommunityReport('r/1');
 
     expect(sent.map(request => request.url.slice(BASE.length))).toEqual([
       '/api/v1/devices/a%2Fb%3Fc%23d',
       '/api/v1/devices/dev%201/safe-zones/zone%2F2',
       '/api/v1/devices/..%2Fx/alerts/al%25ert/ack',
       '/api/v1/push/mobile-tokens/t%26k',
+      '/api/v1/community/reports/r%3F1',
+      '/api/v1/community/reports/r%2F1/resolve',
     ]);
   });
 });
@@ -361,6 +410,35 @@ describe('query parameters', () => {
     await api.communityPets({ lost_only: false });
 
     expect(last().url).toBe(`${BASE}/api/v1/community/pets?lost_only=false`);
+  });
+
+  it('community reports: kind, limit and a bounding box', async () => {
+    const { api, last } = setup();
+
+    await api.listCommunityReports({
+      kind: 'lost',
+      limit: 200,
+      area: { min_lat: -34.7, max_lat: -34.5, min_lng: -58.6, max_lng: -58.3 },
+    });
+
+    expect(last().url).toBe(
+      `${BASE}/api/v1/community/reports?kind=lost&limit=200` +
+        '&min_lat=-34.7&max_lat=-34.5&min_lng=-58.6&max_lng=-58.3',
+    );
+  });
+
+  it('community reports: status and a circle', async () => {
+    const { api, last } = setup();
+
+    await api.listCommunityReports({
+      status: 'reunited',
+      area: { lat: -34.6, lng: -58.4, radius_m: 5000 },
+    });
+
+    expect(last().url).toBe(
+      `${BASE}/api/v1/community/reports?status=reunited` +
+        '&lat=-34.6&lng=-58.4&radius_m=5000',
+    );
   });
 });
 

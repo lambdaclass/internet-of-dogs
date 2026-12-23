@@ -1,9 +1,9 @@
 import React, { memo } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
 import { Circle, Marker } from 'react-native-maps';
 
 import type { CommunityPet } from '../../domain/types';
 import { usePalette } from '../../ui/theme';
+import { LabeledPin, PIN_TIP } from './LabeledPin';
 import { useTracksViewChanges } from './useTracksViewChanges';
 
 /** Readable on both Apple's and Google's map, light or dark. */
@@ -12,8 +12,6 @@ const LOST_COLOR = '#dc2626';
 const AREA_FILL = 'rgba(15, 118, 110, 0.15)';
 /** Apple's map only: Google's draws the outline solid. */
 const AREA_DASH = [6, 6];
-
-const TIP = { x: 0.5, y: 1 };
 
 export interface CommunityMarkerProps {
   /** Must keep its identity while unchanged: the marker is memoized. */
@@ -55,7 +53,7 @@ export const CommunityMarker = memo(function CommunityMarkerView({
         accessibilityLabel={`${pet.name}, ${
           pet.is_lost ? 'lost pet' : 'community pet'
         }`}
-        anchor={TIP}
+        anchor={PIN_TIP}
         coordinate={coordinate}
         description={[
           pet.owner_handle === null ? null : `Owned by ${pet.owner_handle}`,
@@ -69,60 +67,12 @@ export const CommunityMarker = memo(function CommunityMarkerView({
         tracksViewChanges={tracksViewChanges}
         zIndex={pet.is_lost ? 2 : 1}
       >
-        <View style={styles.marker}>
-          <Text
-            numberOfLines={1}
-            style={[
-              styles.name,
-              {
-                color: pet.is_lost ? colors.error : colors.text,
-                backgroundColor: colors.card,
-                borderColor: color,
-              },
-            ]}
-          >
-            {pet.is_lost ? `LOST ${pet.name}` : pet.name}
-          </Text>
-          <View style={[styles.head, { backgroundColor: color }]} />
-          <View style={[styles.tip, { borderTopColor: color }]} />
-        </View>
+        <LabeledPin
+          label={pet.is_lost ? `LOST ${pet.name}` : pet.name}
+          color={color}
+          labelColor={pet.is_lost ? colors.error : colors.text}
+        />
       </Marker>
     </>
   );
-});
-
-const styles = StyleSheet.create({
-  // Fixed width, so the tip stays on the position whatever the name.
-  marker: {
-    width: 140,
-    alignItems: 'center',
-  },
-  name: {
-    maxWidth: 140,
-    marginBottom: 2,
-    fontSize: 11,
-    fontWeight: '700',
-    borderWidth: 1,
-    borderRadius: 6,
-    paddingHorizontal: 5,
-    paddingVertical: 1,
-    overflow: 'hidden',
-  },
-  head: {
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    borderWidth: 3,
-    borderColor: '#ffffff',
-  },
-  tip: {
-    width: 0,
-    height: 0,
-    marginTop: -2,
-    borderLeftWidth: 5,
-    borderRightWidth: 5,
-    borderTopWidth: 8,
-    borderLeftColor: 'transparent',
-    borderRightColor: 'transparent',
-  },
 });

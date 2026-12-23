@@ -1,6 +1,8 @@
 /**
- * Live updates: one WebSocket to `GET /api/v1/ws` (every event about the
- * owner's devices, plus community map events about other owners' pets),
+ * Live updates: a WebSocket to `GET /api/v1/ws` (every event about the
+ * owner's devices, plus community map events about other owners' pets) and,
+ * while the community map is open, another to `GET /api/v1/community/ws`
+ * (Lost & Found reports; public, so it ignores the token). Each is
  * authenticated with `Authorization: Bearer pts_...` (React Native's
  * WebSocket takes headers; native handshakes send no `Origin`, which the
  * backend's same-origin check allows).
@@ -12,7 +14,8 @@
  *   it anyway) and reconnects at once when the app is active again.
  * - `reconnect()` skips the backoff once the network is back
  *   (`./connectivity.ts`).
- * - Sends the backend's `ping` text frame every 25 s; a connection that
+ * - Sends the backend's `ping` text frame every 25 s (the public endpoint
+ *   closes connections that are silent for 120 s); a connection that
  *   then stays silent for two intervals is considered dead and replaced.
  * - Parses every frame into a typed `WsEvent`; malformed frames and unknown
  *   event types are dropped (newer servers may add types).
@@ -93,11 +96,23 @@ const EVENT_TYPES: ReadonlySet<LiveEventType> = new Set<LiveEventType>([
   'alert_acknowledged',
   'community_pet_updated',
   'community_pet_removed',
+  'community_report_created',
+  'community_report_updated',
+  'community_report_resolved',
+  'community_report_update_added',
 ]);
+
+const feedUrl = (wsBaseUrl: string, path: string) =>
+  `${wsBaseUrl.replace(/\/+$/, '')}${path}`;
 
 /** The account feed: `${wsBaseUrl}/api/v1/ws`. */
 export function accountFeedUrl(wsBaseUrl: string = config.wsBaseUrl): string {
-  return `${wsBaseUrl.replace(/\/+$/, '')}/api/v1/ws`;
+  return feedUrl(wsBaseUrl, '/api/v1/ws');
+}
+
+/** The public Lost & Found feed: `${wsBaseUrl}/api/v1/community/ws`. */
+export function reportsFeedUrl(wsBaseUrl: string = config.wsBaseUrl): string {
+  return feedUrl(wsBaseUrl, '/api/v1/community/ws');
 }
 
 /** A frame as a typed event, or `null` when it is not JSON or of an unknown type. */

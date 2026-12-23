@@ -5,13 +5,21 @@
 
 import { queryOptions } from '@tanstack/react-query';
 
-import { mergeCommunityPets, type CommunityFilter } from '../domain/community';
+import {
+  mergeCommunityPets,
+  mergeCommunityReports,
+  type CommunityFilter,
+  type CommunityReportsFilter,
+} from '../domain/community';
 import {
   ALERTS_LIMIT_DEFAULT,
   COMMUNITY_LIMIT_DEFAULT,
+  COMMUNITY_REPORTS_LIMIT_DEFAULT,
 } from '../domain/limits';
 import type {
   CommunityPetsResponse,
+  CommunityReport,
+  CommunityReportDetail,
   TelemetryPoint,
   Uuid,
 } from '../domain/types';
@@ -102,5 +110,45 @@ export function communityPetsQuery(api: Api, filter: CommunityFilter) {
         truncated: replies.some(({ pets }) => pets.length >= limit),
       };
     },
+  });
+}
+
+export interface CommunityReportsResult {
+  reports: CommunityReport[];
+  /** As in `CommunityPetsResult`. */
+  truncated: boolean;
+}
+
+/**
+ * The active reports in every area of `filter`, each once. The `lost_pets` of
+ * the replies are left out: `communityPetsQuery` has them, with more detail.
+ */
+export function communityReportsQuery(
+  api: Api,
+  { kind, areas }: CommunityReportsFilter,
+) {
+  return queryOptions({
+    queryKey: queryKeys.communityReports({ kind, areas }),
+    queryFn: async (): Promise<CommunityReportsResult> => {
+      const limit = COMMUNITY_REPORTS_LIMIT_DEFAULT;
+      const replies = await Promise.all(
+        areas.map(area =>
+          api.listCommunityReports({ kind: kind ?? undefined, limit, area }),
+        ),
+      );
+      return {
+        reports: mergeCommunityReports(replies.map(({ reports }) => reports)),
+        truncated: replies.some(({ reports }) => reports.length >= limit),
+      };
+    },
+  });
+}
+
+/** One report, with what the lists leave out: contact details and updates. */
+export function communityReportQuery(api: Api, reportId: Uuid) {
+  return queryOptions({
+    queryKey: queryKeys.communityReport(reportId),
+    queryFn: async (): Promise<CommunityReportDetail> =>
+      (await api.getCommunityReport(reportId)).report,
   });
 }

@@ -1,11 +1,20 @@
 /**
- * What a list of community pets contains: the areas and the filter it was
- * asked for. Shared by the query and by the live updates, which must decide
- * whether a pet that appeared or moved belongs in a list. Pure.
+ * What a list of community pets or reports contains: the areas and the filter
+ * it was asked for. Shared by the queries and by whatever changes their
+ * results (live updates, one's own reports), which must decide whether a pet
+ * or a report belongs in a list. Pure.
  */
 
 import { boxContains } from './geo';
-import type { CommunityBoundingBox, CommunityPet } from './types';
+import type {
+  CollarAnswer,
+  CommunityBoundingBox,
+  CommunityPet,
+  CommunityReport,
+  CommunityReportKind,
+  CustodyState,
+  DogSize,
+} from './types';
 
 export interface CommunityFilter {
   lost_only: boolean;
@@ -41,4 +50,78 @@ export function mergeCommunityPets(
     }
   }
   return [...byId.values()];
+}
+
+export interface CommunityReportsFilter {
+  /** `null`: both kinds. */
+  kind: CommunityReportKind | null;
+  /** As in `CommunityFilter`. */
+  areas: readonly CommunityBoundingBox[];
+}
+
+export function matchesReportsFilter(
+  report: CommunityReport,
+  filter: CommunityReportsFilter,
+): boolean {
+  return (
+    report.status === 'active' &&
+    (filter.kind === null || filter.kind === report.kind) &&
+    filter.areas.some(area => boxContains(area, report))
+  );
+}
+
+/**
+ * The reports of several replies as one list, each once: one exactly on the
+ * edge of two areas is in both.
+ */
+export function mergeCommunityReports(
+  lists: readonly (readonly CommunityReport[])[],
+): CommunityReport[] {
+  return [...new Map(lists.flat().map(report => [report.id, report])).values()];
+}
+
+const REPORT_KIND_LABELS: Record<CommunityReportKind, string> = {
+  lost: 'Lost dog',
+  found: 'Found dog',
+};
+
+export function formatReportKind(kind: CommunityReportKind): string {
+  return REPORT_KIND_LABELS[kind];
+}
+
+/** The wording of these three follows the web app's `lost-found.js`. */
+const DOG_SIZE_LABELS: Record<DogSize, string> = {
+  small: 'Small',
+  medium: 'Medium',
+  large: 'Large',
+  unknown: 'Size unknown',
+};
+
+const COLLAR_LABELS: Record<CollarAnswer, string> = {
+  yes: 'Wearing a collar',
+  no: 'No collar',
+  unknown: 'Not sure about a collar',
+};
+
+const CUSTODY_LABELS: Record<CustodyState, string> = {
+  with_finder: 'Safe with the person who found it',
+  roaming: 'Still loose in the area',
+};
+
+/** What the dog looks like: `Medium · Beagle · Brown and white · No collar` */
+export function describeDog(
+  report: Pick<CommunityReport, 'size' | 'breed' | 'colors' | 'has_collar'>,
+): string {
+  return [
+    DOG_SIZE_LABELS[report.size],
+    report.breed,
+    report.colors,
+    COLLAR_LABELS[report.has_collar],
+  ]
+    .filter(part => part !== null)
+    .join(' · ');
+}
+
+export function formatCustody(state: CustodyState): string {
+  return CUSTODY_LABELS[state];
 }

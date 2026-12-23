@@ -85,14 +85,29 @@ export function boundsForCoordinates(
   };
 }
 
+/**
+ * A place as the API takes it: a map may report longitudes past 180, and
+ * digits beyond the sixth (0.1 m) that mean nothing.
+ */
+export function normalizeCoordinate({
+  latitude,
+  longitude,
+}: Coordinate): Coordinate {
+  const round = (degrees: number) => Math.round(degrees * 1e6) / 1e6;
+  return {
+    latitude: round(latitude),
+    longitude: round(wrapLongitude(longitude)),
+  };
+}
+
 /** About 1 m: finer digits would only make every small pan a new request. */
 const roundDegrees = (degrees: number) => Math.round(degrees * 1e5) / 1e5;
 
 /**
  * The bounding boxes that cover what the map shows, for
- * `GET /api/v1/community/pets`: one, or two when the region crosses the
- * antimeridian, since the API requires `min_lng <= max_lng` (first the part
- * up to 180, then the part from -180).
+ * `GET /api/v1/community/pets` and `/reports`: one, or two when the region
+ * crosses the antimeridian, since the API requires `min_lng <= max_lng` (first
+ * the part up to 180, then the part from -180).
  */
 export function boundingBoxesForRegion(
   region: MapRegion,

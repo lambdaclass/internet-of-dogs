@@ -1,6 +1,6 @@
 /**
  * The signed-in app: the Pets, Map, Alerts, Community and Settings tabs, and
- * the collar screens stacked over them, below a banner while offline. Signing
+ * the collar and report screens stacked over them, below a banner while offline. Signing
  * out unmounts it, so the next session starts on the pets again.
  */
 
@@ -27,6 +27,7 @@ import { OfflineBanner } from '../components/common/OfflineBanner';
 import { useAlerts } from '../hooks/useAlerts';
 import { AlertsScreen } from '../screens/alerts/AlertsScreen';
 import { CommunityMapScreen } from '../screens/community/CommunityMapScreen';
+import { ReportDogScreen } from '../screens/community/ReportDogScreen';
 import { AddDeviceScreen } from '../screens/device/AddDeviceScreen';
 import { DeviceDetailScreen } from '../screens/device/DeviceDetailScreen';
 import { LiveMapScreen } from '../screens/map/LiveMapScreen';
@@ -84,6 +85,11 @@ export function RootNavigator() {
               name="AddDevice"
               component={AddDeviceScreen}
               options={{ title: 'Add a collar' }}
+            />
+            <Stack.Screen
+              name="ReportDog"
+              component={ReportDogScreen}
+              options={{ title: 'Report a dog' }}
             />
           </Stack.Navigator>
         </NavigationContainer>

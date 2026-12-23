@@ -24,6 +24,7 @@ import {
   REX,
   walk,
 } from '../test-utils/fixtures';
+import { spyOnAlert } from '../test-utils/navigation';
 import {
   applyToCache,
   renderWithServices,
@@ -41,6 +42,7 @@ const camera: Record<
 > = jest.requireMock('react-native-maps').__camera;
 
 beforeEach(() => jest.clearAllMocks());
+afterEach(() => jest.restoreAllMocks());
 
 interface Pet {
   device: Device;
@@ -337,6 +339,52 @@ it('the selected pet can become a favorite and ring from its card', async () => 
     screen.getByRole('button', { name: 'Ring request for Rex queued' }),
   ).toBeDisabled();
   expect(fetch.requests(ring)).toHaveLength(1);
+});
+
+it('the selected pet can be reported lost and found from its card', async () => {
+  const lost = `POST /api/v1/devices/${LUNA}/lost`;
+  const found = `DELETE /api/v1/devices/${LUNA}/lost`;
+  const lostLuna: Device = {
+    ...LUNA_PET.device,
+    map_visibility: 'private',
+    is_lost: true,
+    lost_since: minutesAgo(0),
+    lost_expires_at: minutesAgo(-24 * 60),
+  };
+  const luna: Pet = {
+    ...LUNA_PET,
+    device: { ...LUNA_PET.device, map_visibility: 'private' },
+  };
+  const { user, fetch } = await start([luna, REX_PET], {
+    [lost]: reply(200, lostLuna),
+    [found]: reply(200, luna.device),
+  });
+  const alerts = spyOnAlert();
+  await screen.findByTestId(`marker-${LUNA}`);
+  // Only the selected pet has the button.
+  expect(screen.queryByTestId(`lost-toggle-${REX}`)).not.toBeOnTheScreen();
+
+  await user.press(screen.getByRole('button', { name: 'Report Luna as lost' }));
+  expect(alerts.alert).toHaveBeenCalledWith(
+    'Report Luna as lost?',
+    expect.stringMatching(/^Luna's sharing is Private/),
+    expect.anything(),
+  );
+  await act(async () => alerts.button('Report Lost').onPress?.());
+  expect(await screen.findByLabelText(/^Luna, lost, online/)).toBeOnTheScreen();
+  expect(fetch.requests(lost)[0]?.json).toEqual({ ttl_hours: 24 });
+
+  await user.press(screen.getByRole('button', { name: 'Mark Luna as found' }));
+  expect(await screen.findByLabelText(/^Luna, online/)).toBeOnTheScreen();
+  expect(fetch.requests(found)).toHaveLength(1);
+  expect(screen.getByTestId(`pet-card-${LUNA}`)).toBeSelected();
+
+  // Rex is already lost.
+  await user.press(screen.getByTestId(`pet-card-${REX}`));
+  expect(
+    screen.getByRole('button', { name: 'Mark Rex as found' }),
+  ).toBeOnTheScreen();
+  expect(screen.queryByTestId(`lost-toggle-${LUNA}`)).not.toBeOnTheScreen();
 });
 
 it('without pets offers to add a collar', async () => {

@@ -4,7 +4,10 @@
  * with one prefix. The cached value of each key is noted next to it.
  */
 
-import type { CommunityFilter } from '../domain/community';
+import type {
+  CommunityFilter,
+  CommunityReportsFilter,
+} from '../domain/community';
 import type { HistoryQuery, Uuid } from '../domain/types';
 
 export const queryKeys = {
@@ -43,19 +46,35 @@ export const queryKeys = {
   /** `AlertsResponse` (`GET .../alerts?limit=`), newest first. */
   alerts: (deviceId: Uuid, limit?: number) =>
     ['devices', deviceId, 'alerts', { limit: limit ?? null }] as const,
-  /** Every community map query (prefix). */
+  /** Every community map query (prefix): pets and reports. */
   community: ['community'] as const,
+  /** Every query of other owners' pets (prefix). */
+  communityPetsScope: ['community', 'pets'] as const,
   /**
    * `CommunityPetsResult` (`GET /api/v1/community/pets` of each area). Live
    * updates read the filter back from the key (`./wsCacheSync.ts`).
    */
   communityPets: (filter: CommunityFilter) =>
     ['community', 'pets', filter] as const,
+  /** Every list of community reports (prefix). */
+  communityReportsScope: ['community', 'reports'] as const,
+  /**
+   * `CommunityReportsResult` (`GET /api/v1/community/reports` of each area).
+   * Its filter is read back from the key, as for `communityPets`.
+   */
+  communityReports: (filter: CommunityReportsFilter) =>
+    ['community', 'reports', filter] as const,
+  /** Every report asked for on its own (prefix). */
+  communityReportScope: ['community', 'report'] as const,
+  /** `CommunityReportDetail` (`GET /api/v1/community/reports/:id`). */
+  communityReport: (reportId: Uuid) =>
+    ['community', 'report', reportId] as const,
 };
 
 /** Keys of the mutations whose progress more than one component shows. */
 export const mutationKeys = {
   favorite: (deviceId: Uuid) => ['favorite', deviceId] as const,
+  lost: (deviceId: Uuid) => ['lost', deviceId] as const,
   ring: (deviceId: Uuid) => ['ring', deviceId] as const,
 };
 

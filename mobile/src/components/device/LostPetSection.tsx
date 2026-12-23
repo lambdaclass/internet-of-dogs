@@ -1,22 +1,18 @@
 import React, { useState } from 'react';
-import { Alert, StyleSheet, Text, View } from 'react-native';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { StyleSheet, Text, View } from 'react-native';
 
-import { describeError } from '../../api/client';
-import { applyWsEvent } from '../../api/wsCacheSync';
 import {
   formatAgo,
   formatDateTime,
   formatRemaining,
-  isDeviceLost,
 } from '../../domain/format';
 import {
   LOST_TTL_DEFAULT_HOURS,
   LOST_TTL_OPTIONS_HOURS,
 } from '../../domain/limits';
 import type { Device } from '../../domain/types';
+import { useLostPet } from '../../hooks/useLostPet';
 import { useNow } from '../../hooks/useNow';
-import { useServices } from '../../services';
 import { Button } from '../../ui/Button';
 import { SegmentedControl } from '../../ui/SegmentedControl';
 import { shared, usePalette } from '../../ui/theme';
@@ -24,52 +20,26 @@ import { shared, usePalette } from '../../ui/theme';
 const formatHours = (hours: number) => `${hours} h`;
 
 /**
- * Reporting the pet lost, which shows its exact location on the community
- * map (unless its sharing is private) and switches the collar to `live`,
- * until the report expires or the pet is marked as found.
+ * Reporting the pet lost, which makes its exact location public (unless its
+ * sharing is private) and switches the collar to `live`, until the report
+ * expires or the pet is marked as found.
  */
 export function LostPetSection({ device }: { device: Device }) {
-  const { api } = useServices();
-  const queryClient = useQueryClient();
   const colors = usePalette();
   const now = useNow();
   const [ttlHours, setTtlHours] = useState<number>(LOST_TTL_DEFAULT_HOURS);
 
-  const setDevice = (updated: Device) =>
-    applyWsEvent(queryClient, { type: 'device_updated', device: updated });
-  const report = useMutation({
-    mutationFn: (ttl_hours: number) => api.markLost(device.id, { ttl_hours }),
-    onSuccess: setDevice,
-  });
-  const found = useMutation({
-    mutationFn: () => api.clearLost(device.id),
-    onSuccess: setDevice,
-  });
-
   const { name, lost_expires_at } = device;
-  const lost = isDeviceLost(device, now);
+  const {
+    isLost: lost,
+    pending,
+    reporting,
+    error,
+    confirmReportLost,
+    markFound,
+  } = useLostPet(device, now, { inlineErrors: true });
+  const clearing = pending && !reporting;
   const isPrivate = device.map_visibility === 'private';
-
-  const confirmReport = () => {
-    const audience = isPrivate
-      ? `${name}'s sharing is Private, so it will not appear on the community map, not even while reported lost.`
-      : `For the next ${ttlHours} hours, other users will see ${name}'s exact location on the community map, so they can help find it.`;
-    Alert.alert(
-      `Report ${name} as lost?`,
-      `${audience} Its collar switches to Live tracking. You can mark ${name} as found at any time.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Report Lost',
-          style: 'destructive',
-          onPress: () => {
-            found.reset();
-            report.mutate(ttlHours);
-          },
-        },
-      ],
-    );
-  };
 
   return (
     <View
@@ -97,8 +67,8 @@ export function LostPetSection({ device }: { device: Device }) {
                   Date.parse(lost_expires_at) - now,
                 )}. `}
             {isPrivate
-              ? 'Private: not shown on the community map.'
-              : 'Its exact location is shown on the community map.'}
+              ? 'Private: not shown on any public map.'
+              : 'Its exact location is shown on the public Lost & Found map.'}
           </Text>
         </View>
       ) : (
@@ -118,14 +88,14 @@ export function LostPetSection({ device }: { device: Device }) {
             onChange={setTtlHours}
             format={formatHours}
             testID="lost-ttl"
-            disabled={report.isPending}
+            disabled={reporting}
           />
           <Button
             label="Report Lost"
             variant="danger"
-            busy={report.isPending}
-            disabled={found.isPending}
-            onPress={confirmReport}
+            busy={reporting}
+            disabled={clearing}
+            onPress={() => confirmReportLost(ttlHours)}
             testID="report-lost"
           />
         </>
@@ -135,23 +105,17 @@ export function LostPetSection({ device }: { device: Device }) {
         <Button
           label="Mark as Found"
           variant={lost ? 'primary' : 'secondary'}
-          busy={found.isPending}
-          disabled={report.isPending}
-          onPress={() => {
-            report.reset();
-            found.mutate();
-          }}
+          busy={clearing}
+          disabled={reporting}
+          onPress={markFound}
           testID="mark-found"
         />
       ) : null}
-      {report.isError || found.isError ? (
+      {error === null ? null : (
         <Text accessibilityRole="alert" style={{ color: colors.error }}>
-          {report.isError
-            ? `Could not report ${name} as lost: `
-            : `Could not mark ${name} as found: `}
-          {describeError(report.error ?? found.error)}
+          {error}
         </Text>
-      ) : null}
+      )}
     </View>
   );
 }

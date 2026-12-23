@@ -399,7 +399,7 @@ describe('lost pet', () => {
 
     expect(alerts.alert).toHaveBeenCalledWith(
       'Report Luna as lost?',
-      expect.stringMatching(/next 48 hours, other users will see.*exact/),
+      expect.stringMatching(/next 48 hours, anyone will see.*exact/),
       expect.anything(),
     );
     expect(alerts.button('Cancel').style).toBe('cancel');
@@ -407,7 +407,7 @@ describe('lost pet', () => {
 
     await act(() => alerts.button('Report Lost').onPress?.());
     expect(await screen.findByTestId('lost-banner')).toHaveTextContent(
-      /Reported lost until 20\d\d-\d\d-\d\d \d\d:\d\d.*Expires in 2 d\. Its exact location is shown/,
+      /Reported lost until 20\d\d-\d\d-\d\d \d\d:\d\d.*Expires in 2 d\. Its exact location is shown on the public Lost & Found map/,
     );
     expect(fetch.requests(REPORT)[0]?.json).toEqual({ ttl_hours: 48 });
     noButton('Report Lost');
@@ -422,11 +422,11 @@ describe('lost pet', () => {
     );
     await user.press(button('Report Lost'));
     expect(alerts.alert.mock.lastCall?.[1]).toContain(
-      'will not appear on the community map',
+      'will not appear on any public map',
     );
     await act(() => alerts.button('Report Lost').onPress?.());
     expect(await screen.findByTestId('lost-banner')).toHaveTextContent(
-      /Private: not shown on the community map/,
+      /Private: not shown on any public map/,
     );
   });
 

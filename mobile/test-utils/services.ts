@@ -196,11 +196,19 @@ export function createTestServices(options: TestServiceOptions = {}) {
   const storage = new MemoryStorage(options.storedToken ?? null);
   const browser = options.browser ?? fakeBrowser();
   const sockets = fakeSockets();
+  const reportsSockets = fakeSockets();
   const appState = new FakeAppState();
   const network = new FakeNetwork();
   const liveSocket = new LiveSocketClient({
     url: 'ws://10.0.2.2:8080/api/v1/ws',
     createSocket: sockets.createSocket,
+    appState,
+    heartbeatIntervalMs: 0,
+    random: () => 0,
+  });
+  const reportsSocket = new LiveSocketClient({
+    url: 'ws://10.0.2.2:8080/api/v1/community/ws',
+    createSocket: reportsSockets.createSocket,
     appState,
     heartbeatIntervalMs: 0,
     random: () => 0,
@@ -224,8 +232,19 @@ export function createTestServices(options: TestServiceOptions = {}) {
     browser,
     pushAdapter: options.pushAdapter,
     liveSocket,
+    reportsSocket,
     connectivityAdapter: network,
     appState,
   });
-  return { services, fetch, storage, browser, sockets, appState, network };
+  return {
+    services,
+    fetch,
+    storage,
+    browser,
+    sockets,
+    /** Of the public Lost & Found feed. */
+    reportsSockets,
+    appState,
+    network,
+  };
 }

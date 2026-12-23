@@ -11,12 +11,18 @@
  * | `safe_zone_created` / `_updated` / `_deleted` | the device's zone list (oldest first) |
  * | `telemetry` | the device's latest fix (unless the cache has a newer one); history marked stale; triggered alerts added; a battery alert refetches the device list (`battery_tier`) |
  * | `alert_acknowledged` | the alert in the device's alert lists |
- * | `community_pet_updated` / `_removed` | the pet in each community list: added, updated or removed, as the list's areas and filter say |
+ * | `community_pet_updated` / `_removed` | the pet in each list of community pets: added, updated or removed, as the list's areas and filter say |
+ * | `community_report_created` / `_updated` | the same, for each list of reports; the report on its own is asked for again (the event has no contact details) |
+ * | `community_report_resolved` | the report leaves every list |
+ * | `community_report_update_added` | `update_count` in the lists; the report on its own is asked for again |
  * | `pong` | nothing |
  *
  * Only caches that exist are changed: an event about data no screen has
  * loaded yet does not create a partial cache entry (except the latest fix
  * and the device, which are complete in the event).
+ *
+ * The report events come from a feed of their own (`syncReportsCache`), whose
+ * `connected` says nothing about the other data.
  */
 
 import type { QueryClient } from '@tanstack/react-query';
@@ -24,13 +30,16 @@ import type { QueryClient } from '@tanstack/react-query';
 import { compareAlerts } from '../domain/alerts';
 import {
   matchesCommunityFilter,
+  matchesReportsFilter,
   type CommunityFilter,
+  type CommunityReportsFilter,
 } from '../domain/community';
 import type {
   Alert,
   AlertsResponse,
   CommunityPet,
   CommunityPetsResponse,
+  CommunityReport,
   Device,
   DeviceConfig,
   DevicesResponse,
@@ -39,6 +48,7 @@ import type {
   TelemetryPoint,
   Uuid,
 } from '../domain/types';
+import type { CommunityReportsResult } from './queries';
 import { queryKeys } from './queryKeys';
 import type { WsEvent } from './ws';
 
@@ -176,7 +186,7 @@ function setLatest(queryClient: QueryClient, point: TelemetryPoint): void {
  */
 function setCommunityPet(queryClient: QueryClient, pet: CommunityPet): void {
   const lists = queryClient.getQueriesData<CommunityPetsResponse>({
-    queryKey: queryKeys.community,
+    queryKey: queryKeys.communityPetsScope,
   });
   for (const [queryKey, data] of lists) {
     // See `queryKeys.communityPets`.
@@ -205,11 +215,45 @@ function setCommunityPet(queryClient: QueryClient, pet: CommunityPet): void {
 
 function removeCommunityPet(queryClient: QueryClient, petId: Uuid): void {
   queryClient.setQueriesData<CommunityPetsResponse>(
-    { queryKey: queryKeys.community },
+    { queryKey: queryKeys.communityPetsScope },
     data =>
       data === undefined
         ? data
         : { ...data, pets: data.pets.filter(pet => pet.pet_id !== petId) },
+  );
+}
+
+/** Like `setCommunityPet`: it may have been moved, or be over. */
+export function setCommunityReport(
+  queryClient: QueryClient,
+  report: CommunityReport,
+): void {
+  const lists = queryClient.getQueriesData<CommunityReportsResult>({
+    queryKey: queryKeys.communityReportsScope,
+  });
+  for (const [queryKey, data] of lists) {
+    // See `queryKeys.communityReports`.
+    const filter = queryKey[2] as CommunityReportsFilter | undefined;
+    if (data === undefined || filter === undefined) {
+      continue;
+    }
+    queryClient.setQueryData<CommunityReportsResult>(queryKey, {
+      ...data,
+      reports: matchesReportsFilter(report, filter)
+        ? upsertById(data.reports, report, 'start')
+        : data.reports.filter(({ id }) => id !== report.id),
+    });
+  }
+}
+
+function updateReports(
+  queryClient: QueryClient,
+  update: (reports: CommunityReport[]) => CommunityReport[],
+): void {
+  queryClient.setQueriesData<CommunityReportsResult>(
+    { queryKey: queryKeys.communityReportsScope },
+    data =>
+      data === undefined ? data : { ...data, reports: update(data.reports) },
   );
 }
 
@@ -288,13 +332,70 @@ export function applyWsEvent(queryClient: QueryClient, event: WsEvent): void {
     case 'community_pet_removed':
       removeCommunityPet(queryClient, event.pet_id);
       return;
+    case 'community_report_created':
+    case 'community_report_updated':
+      setCommunityReport(queryClient, event.report);
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.communityReport(event.report.id),
+      });
+      return;
+    case 'community_report_resolved':
+      updateReports(queryClient, reports =>
+        reports.filter(({ id }) => id !== event.report_id),
+      );
+      // Off the map, nothing shows it: no need to ask for it now.
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.communityReport(event.report_id),
+        refetchType: 'none',
+      });
+      return;
+    case 'community_report_update_added':
+      updateReports(queryClient, reports =>
+        reports.map(report =>
+          report.id === event.report_id
+            ? { ...report, update_count: report.update_count + 1 }
+            : report,
+        ),
+      );
+      // Both reports show a link between them.
+      for (const id of [event.report_id, event.update.linked_report?.id]) {
+        if (id !== undefined) {
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.communityReport(id),
+          });
+        }
+      }
+      return;
   }
 }
 
+type EventSource = {
+  subscribe(listener: (event: WsEvent) => void): () => void;
+};
+
 /** Apply every event of `socket` to `queryClient`; returns the unsubscribe function. */
 export function syncQueryCache(
-  socket: { subscribe(listener: (event: WsEvent) => void): () => void },
+  socket: EventSource,
   queryClient: QueryClient,
 ): () => void {
   return socket.subscribe(event => applyWsEvent(queryClient, event));
+}
+
+/** The same for the public Lost & Found feed, which only knows about reports. */
+export function syncReportsCache(
+  socket: EventSource,
+  queryClient: QueryClient,
+): () => void {
+  return socket.subscribe(event => {
+    if (event.type === 'connected') {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.communityReportsScope,
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.communityReportScope,
+      });
+    } else {
+      applyWsEvent(queryClient, event);
+    }
+  });
 }

@@ -4,6 +4,7 @@ import { Pressable, StyleSheet, View } from 'react-native';
 import type { Uuid } from '../../domain/types';
 import { usePalette } from '../../ui/theme';
 import { FavoriteButton } from './FavoriteButton';
+import { LostButton } from './LostButton';
 import { PetSummary, type PetSummaryProps } from './PetSummary';
 import { RingButton } from './RingButton';
 
@@ -43,10 +44,13 @@ export function PetCard({
       </Pressable>
       {selected ? (
         <View style={styles.actions}>
-          <View style={styles.ring}>
-            <RingButton device={device} />
+          <View style={styles.row}>
+            <View style={styles.ring}>
+              <RingButton device={device} />
+            </View>
+            <FavoriteButton device={device} />
           </View>
-          <FavoriteButton device={device} />
+          <LostButton device={device} now={now} />
         </View>
       ) : null}
     </View>
@@ -63,13 +67,16 @@ const styles = StyleSheet.create({
     padding: 12,
     gap: 2,
   },
+  // The lost button has its own row: the card is too narrow for three.
   actions: {
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingBottom: 8,
+  },
+  row: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingLeft: 10,
-    paddingRight: 4,
-    paddingBottom: 8,
   },
   ring: {
     flex: 1,

@@ -38,6 +38,8 @@ import { createTestServices, TOKEN } from '../test-utils/services';
 const DEVICES = 'GET /api/v1/devices';
 const FAVORITE = `PATCH /api/v1/devices/${REX}/favorite`;
 const RING = `POST /api/v1/devices/${LUNA}/ring`;
+const REPORT_LOST = `POST /api/v1/devices/${LUNA}/lost`;
+const CLEAR_LOST = `DELETE /api/v1/devices/${LUNA}/lost`;
 
 const luna = device(LUNA, 'Luna');
 const rex = device(REX, 'Rex', {
@@ -463,5 +465,91 @@ describe('ring', () => {
       device: { ...luna, ring_requested_at: new Date().toISOString() },
     });
     expect(queued()).toBeDisabled();
+  });
+});
+
+describe('reporting a pet lost', () => {
+  const lostLuna: Device = {
+    ...luna,
+    is_lost: true,
+    lost_since: minutesAgo(0),
+    lost_expires_at: minutesAgo(-24 * 60),
+  };
+
+  it('is one press and a confirmation away, and so is finding it', async () => {
+    const { user, alerts, fetch } = await start([luna, rex], {
+      [REPORT_LOST]: reply(200, lostLuna),
+      [CLEAR_LOST]: reply(200, luna),
+    });
+    await user.press(
+      await screen.findByRole('button', { name: 'Report Luna as lost' }),
+    );
+    expect(alerts.alert).toHaveBeenCalledWith(
+      'Report Luna as lost?',
+      expect.stringMatching(/^For the next 24 hours/),
+      expect.anything(),
+    );
+    expect(fetch.requests(REPORT_LOST)).toHaveLength(0);
+
+    await act(async () => alerts.button('Report Lost').onPress?.());
+    const found = await screen.findByRole('button', {
+      name: 'Mark Luna as found',
+    });
+    expect(found).toHaveTextContent('Mark as found');
+    expect(fetch.requests(REPORT_LOST)[0]?.json).toEqual({ ttl_hours: 24 });
+    expect(screen.getByTestId(`pet-tile-${LUNA}`)).toHaveTextContent(/LOST/);
+    expect(button('Report Rex as lost')).toBeOnTheScreen();
+
+    await user.press(found);
+    expect(
+      await screen.findByRole('button', { name: 'Report Luna as lost' }),
+    ).toHaveTextContent('Report lost');
+    expect(fetch.requests(CLEAR_LOST)).toHaveLength(1);
+    // The tile was not opened by any of it.
+    expect(screen.queryByText('hw-luna')).not.toBeOnTheScreen();
+  });
+
+  it('is disabled while it is sent, for that pet only', async () => {
+    const answer = pending();
+    const { user } = await start([lostLuna, rex], {
+      [CLEAR_LOST]: answer.route,
+    });
+    await user.press(
+      await screen.findByRole('button', { name: 'Mark Luna as found' }),
+    );
+    expect(button('Mark Luna as found')).toBeDisabled();
+    expect(button('Report Rex as lost')).toBeEnabled();
+    await answer.respond(reply(200, luna));
+    expect(
+      await screen.findByRole('button', { name: 'Report Luna as lost' }),
+    ).toBeEnabled();
+  });
+
+  it('says why it failed, and can be repeated', async () => {
+    const { user, alerts } = await start([lostLuna], {
+      [CLEAR_LOST]: reply(500, { error: 'Internal server error' }),
+    });
+    await user.press(
+      await screen.findByRole('button', { name: 'Mark Luna as found' }),
+    );
+    await waitFor(() =>
+      expect(alerts.alert).toHaveBeenCalledWith(
+        'Could not mark Luna as found',
+        'Internal server error',
+      ),
+    );
+    expect(button('Mark Luna as found')).toBeEnabled();
+  });
+
+  it('leaves an expired session to the sign-in screen', async () => {
+    const { user, alerts, fetch } = await start([lostLuna], {
+      [CLEAR_LOST]: reply(401, { error: 'Authentication required' }),
+    });
+    await user.press(
+      await screen.findByRole('button', { name: 'Mark Luna as found' }),
+    );
+    await waitFor(() => expect(fetch.requests(CLEAR_LOST)).toHaveLength(1));
+    await waitFor(() => expect(button('Mark Luna as found')).toBeEnabled());
+    expect(alerts.alert).not.toHaveBeenCalled();
   });
 });

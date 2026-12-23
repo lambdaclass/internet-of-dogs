@@ -1,7 +1,12 @@
 import { QueryClient } from '@tanstack/react-query';
 
+import type { CommunityReportsResult } from '../src/api/queries';
 import { queryKeys } from '../src/api/queryKeys';
-import { applyWsEvent, syncQueryCache } from '../src/api/wsCacheSync';
+import {
+  applyWsEvent,
+  syncQueryCache,
+  syncReportsCache,
+} from '../src/api/wsCacheSync';
 import type { WsEvent } from '../src/api/ws';
 import type {
   Alert,
@@ -9,12 +14,15 @@ import type {
   CircleSafeZone,
   CommunityPet,
   CommunityPetsResponse,
+  CommunityReport,
+  CommunityReportUpdate,
   Device,
   DeviceConfig,
   DevicesResponse,
   SafeZonesResponse,
   TelemetryPoint,
 } from '../src/domain/types';
+import { communityReport, reportDetail } from '../test-utils/fixtures';
 
 const A = '3f2b8f6e-1c1a-4c3e-9a7e-0c9b1f2d4e5a';
 const B = '7a1c2d3e-4f50-4617-8293-a4b5c6d7e8f9';
@@ -529,12 +537,159 @@ describe('community', () => {
     expect(names(lostOnly)).toEqual([]);
   });
 
+  it('leaves the reports alone', () => {
+    const reports = queryKeys.communityReports({ kind: null, areas: [HERE] });
+    const loaded = { reports: [communityReport('p1')], truncated: false };
+    queryClient.setQueryData(reports, loaded);
+    publish(pet('p2', 'Kira'));
+    applyWsEvent(queryClient, { type: 'community_pet_removed', pet_id: 'p1' });
+    expect(queryClient.getQueryData(reports)).toBe(loaded);
+
+    // Nothing says what was missed while disconnected.
+    applyWsEvent(queryClient, { type: 'connected' });
+    expect(queryClient.getQueryState(reports)?.isInvalidated).toBe(true);
+  });
+
   it('does not create a list nobody has loaded', () => {
     queryClient.removeQueries({ queryKey: queryKeys.community });
     publish(pet('p1', 'Toby'));
     expect(
       queryClient.getQueriesData({ queryKey: queryKeys.community }),
     ).toEqual([]);
+  });
+});
+
+describe('community reports', () => {
+  const HERE = { min_lat: -35, max_lat: -34, min_lng: -59, max_lng: -58 };
+  const both = queryKeys.communityReports({ kind: null, areas: [HERE] });
+  const lostOnly = queryKeys.communityReports({ kind: 'lost', areas: [HERE] });
+  const bobby = communityReport('bobby');
+
+  const listed = (key: readonly unknown[]) =>
+    queryClient
+      .getQueryData<CommunityReportsResult>(key)
+      ?.reports.map(({ id }) => id);
+  const isStale = (key: readonly unknown[]) =>
+    queryClient.getQueryState(key)?.isInvalidated;
+  const publish = (
+    type: 'community_report_created' | 'community_report_updated',
+    report: CommunityReport,
+  ) => applyWsEvent(queryClient, { type, report });
+
+  beforeEach(() => {
+    for (const key of [both, lostOnly]) {
+      queryClient.setQueryData(key, { reports: [bobby], truncated: true });
+    }
+    queryClient.setQueryData(
+      queryKeys.communityReport('bobby'),
+      reportDetail(bobby, { contact_info: '555-0100' }),
+    );
+  });
+
+  it('adds a new one, first, to the lists whose area and kind include it', () => {
+    publish('community_report_created', communityReport('kira'));
+    publish(
+      'community_report_created',
+      communityReport('stray', { kind: 'found' }),
+    );
+    publish(
+      'community_report_created',
+      communityReport('far', { latitude: 40 }),
+    );
+    expect(listed(both)).toEqual(['stray', 'kira', 'bobby']);
+    expect(listed(lostOnly)).toEqual(['kira', 'bobby']);
+    // Nobody has asked for it on its own.
+    expect(
+      queryClient.getQueryData(queryKeys.communityReport('kira')),
+    ).toBeUndefined();
+  });
+
+  it('changes an edited one in its place, and asks for its contact again', () => {
+    const edited = { ...bobby, colors: 'Black' };
+    publish('community_report_updated', edited);
+    expect(queryClient.getQueryData(both)).toEqual({
+      reports: [edited],
+      truncated: true,
+    });
+    expect(isStale(queryKeys.communityReport('bobby'))).toBe(true);
+
+    publish('community_report_updated', { ...edited, latitude: 40 });
+    expect(listed(both)).toEqual([]);
+  });
+
+  it.each(['reunited', 'removed'] as const)(
+    'takes a %s one off every list',
+    status => {
+      applyWsEvent(queryClient, {
+        type: 'community_report_resolved',
+        report_id: 'bobby',
+        status,
+      });
+      expect(listed(both)).toEqual([]);
+      expect(listed(lostOnly)).toEqual([]);
+      expect(isStale(queryKeys.communityReport('bobby'))).toBe(true);
+    },
+  );
+
+  it('counts an update, and asks again for both ends of a link', () => {
+    const stray = communityReport('stray', { kind: 'found' });
+    queryClient.setQueryData(
+      queryKeys.communityReport('stray'),
+      reportDetail(stray),
+    );
+    const update: CommunityReportUpdate = {
+      id: 'u1',
+      kind: 'match_link',
+      author_name: 'Leo',
+      body: 'Is it this one?',
+      latitude: null,
+      longitude: null,
+      observed_at: null,
+      created_at: '2026-12-22T10:00:00Z',
+      linked_report: stray,
+    };
+    applyWsEvent(queryClient, {
+      type: 'community_report_update_added',
+      report_id: 'bobby',
+      update,
+    });
+    expect(
+      queryClient.getQueryData<CommunityReportsResult>(both)?.reports,
+    ).toEqual([{ ...bobby, update_count: 1 }]);
+    expect(isStale(queryKeys.communityReport('bobby'))).toBe(true);
+    expect(isStale(queryKeys.communityReport('stray'))).toBe(true);
+  });
+
+  it('a new connection of their feed only says that they may be stale', () => {
+    const pets = queryKeys.communityPets({ lost_only: false, areas: [HERE] });
+    queryClient.setQueryData(pets, { pets: [], truncated: false });
+    queryClient.setQueryData(queryKeys.devices, { devices: [] });
+    let send: (event: WsEvent) => void = () => {};
+    const unsubscribe = jest.fn();
+    const stop = syncReportsCache(
+      {
+        subscribe: listener => {
+          send = listener;
+          return unsubscribe;
+        },
+      },
+      queryClient,
+    );
+
+    send({ type: 'connected' });
+    expect(isStale(both)).toBe(true);
+    expect(isStale(queryKeys.communityReport('bobby'))).toBe(true);
+    expect(isStale(pets)).toBe(false);
+    expect(isStale(queryKeys.devices)).toBe(false);
+
+    send({
+      type: 'community_report_resolved',
+      report_id: 'bobby',
+      status: 'reunited',
+    });
+    expect(listed(both)).toEqual([]);
+    stop();
+    expect(unsubscribe).toHaveBeenCalled();
   });
 });
 

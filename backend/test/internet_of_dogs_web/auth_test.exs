@@ -1,7 +1,7 @@
 defmodule InternetOfDogsWeb.AuthTest do
   @moduledoc """
   The same-origin check shared by cookie-authenticated writes and WebSocket
-  handshakes, ported from the original Gleam backend's WebSocket tests.
+  handshakes, and the platform admin role check.
   """
 
   use ExUnit.Case, async: true
@@ -37,8 +37,8 @@ defmodule InternetOfDogsWeb.AuthTest do
     refute same_origin?("http://localhost:8080", <<0xCC, 0x81, 0xFF>>)
   end
 
-  # Beyond the Gleam tests: the details of Gleam's `uri.parse` that the port
-  # keeps.
+  # How the origin is split and compared: no default port, IPv6 brackets, host
+  # case, and origins without a host.
 
   test "no default port is filled in" do
     # An origin that spells out its default port only matches a Host header

@@ -1,11 +1,7 @@
 defmodule InternetOfDogs.Domain.ValidationTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
-
-  The Gleam decoders `validation.number_decoder()` and
-  `validation.object_keys()` live in `InternetOfDogs.Domain.Decode` as
-  `Decode.number/1` and `Decode.object_keys/1`; `json.parse(text, decoder)`
-  becomes `Jason.decode!(text) |> decoder`.
+  Tests for `InternetOfDogs.Domain.Validation`, and for `Decode.number/1` and
+  `Decode.object_keys/1` of `InternetOfDogs.Domain.Decode`.
   """
 
   use ExUnit.Case, async: true
@@ -97,10 +93,10 @@ defmodule InternetOfDogs.Domain.ValidationTest do
     assert check.(["id"]) == {:error, "Request body must include at least one of: a, b"}
   end
 
-  # Parity additions (not in the Gleam suite) ----------------------------------------
+  # Messages and edge cases ----------------------------------------------------------
 
-  # `float.to_string` and `int.to_string` render the bounds in the messages.
-  test "parity: range messages" do
+  # Float bounds are rendered with a decimal point, integer bounds without.
+  test "range messages" do
     assert Validation.latitude(90.000001, "latitude") ==
              {:error, "latitude must be between -90.0 and 90.0"}
 
@@ -120,14 +116,14 @@ defmodule InternetOfDogs.Domain.ValidationTest do
               "from must be an RFC 3339 timestamp with timezone, e.g. 2026-01-01T12:00:00Z"}
   end
 
-  # `-0.0 <. 0.0` is false in Gleam, so negative zero is accepted unchanged.
-  test "parity: optional non negative accepts negative zero" do
+  # `-0.0 < 0.0` is false, so negative zero is accepted unchanged.
+  test "optional non negative accepts negative zero" do
     assert Validation.optional_non_negative(-0.0, "speed_mps") === {:ok, -0.0}
   end
 
-  # `number_decoder` reports `Float` for every non-number, with the JSON type
-  # as `found`; an integer is widened with `int.to_float`.
-  test "parity: number decoder found types" do
+  # `Decode.number/1` reports `Float` for every non-number, with the type of
+  # the value as `found`; an integer is widened to a float.
+  test "number decoder found types" do
     assert parse("-0", &Decode.number/1) === {:ok, 0.0}
     assert parse("1e2", &Decode.number/1) === {:ok, 100.0}
     assert parse("\"150\"", &Decode.number/1) == {:error, {"Float", "String", []}}
@@ -137,9 +133,9 @@ defmodule InternetOfDogs.Domain.ValidationTest do
     assert parse("{}", &Decode.number/1) == {:error, {"Float", "Dict", []}}
   end
 
-  # `object_keys` sorts with `string.compare` (byte order) and rejects
-  # non-objects as `Dict`.
-  test "parity: object keys byte order and errors" do
+  # `Decode.object_keys/1` sorts in byte order and rejects non-objects as
+  # `Dict`.
+  test "object keys byte order and errors" do
     assert parse("{\"b\": 1, \"B\": 2, \"a\": 3, \"é\": 4}", &Decode.object_keys/1) ==
              {:ok, ["B", "a", "b", "é"]}
 
@@ -149,7 +145,7 @@ defmodule InternetOfDogs.Domain.ValidationTest do
 
   # The first unknown key (in the given order) is reported, and an unknown key
   # wins over "no editable key".
-  test "parity: check patch fields reports the first unknown key" do
+  test "check patch fields reports the first unknown key" do
     check = fn fields -> Validation.check_patch_fields(fields, ["a", "b"], ["id"]) end
     assert check.(["y", "z"]) == {:error, "Unknown field: y (allowed: a, b)"}
     assert check.(["id", "z"]) == {:error, "Unknown field: z (allowed: a, b)"}

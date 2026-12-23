@@ -3,8 +3,7 @@ defmodule InternetOfDogs.HttpClientTest do
   `InternetOfDogs.HttpClient` through OTP's real `:httpc`, against a raw
   `:gen_tcp` server on 127.0.0.1: what goes on the wire, what comes back,
   and the delivery policy (no redirects, no cookies, transport errors and
-  timeouts as readable errors). The original Gleam backend had no unit
-  test for its HTTP client; these pin the behaviour documented in
+  timeouts as readable errors). These tests pin the behaviour documented in
   `InternetOfDogs.HttpClient`.
   """
 

@@ -1,7 +1,7 @@
 defmodule InternetOfDogs.Domain.VapidTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests (the ES256 tests exercise
-  `InternetOfDogs.Domain.P256`, the port of the Gleam `p256` module).
+  Tests for `InternetOfDogs.Domain.Vapid`. The ES256 tests exercise
+  `InternetOfDogs.Domain.P256`.
   """
 
   use ExUnit.Case, async: true
@@ -48,10 +48,9 @@ defmodule InternetOfDogs.Domain.VapidTest do
     assert Vapid.base64url_decode("AQ===") === :error
   end
 
-  # Not in the Gleam suite: the results of the Gleam `vapid.base64url_decode`
-  # (gleam v1.15.2, OTP 28) for one `=` of padding and for non-zero trailing
-  # bits, which `bit_array.base64_url_decode` tolerates.
-  test "base64url decode matches the Gleam implementation on lenient inputs" do
+  # `AQ=` has one `=` where two belong; `AR`, `AQJ` and `__` have non-zero
+  # trailing bits.
+  test "base64url decode tolerates short padding and non-zero trailing bits" do
     assert Vapid.base64url_decode("AQ=") === {:ok, <<1>>}
     assert Vapid.base64url_decode("AR") === {:ok, <<1>>}
     assert Vapid.base64url_decode("AB") === {:ok, <<0>>}
@@ -67,8 +66,7 @@ defmodule InternetOfDogs.Domain.VapidTest do
     assert Vapid.validate_subject("https://example.com/contact") ===
              {:ok, "https://example.com/contact"}
 
-    # The Gleam suite only matches `Error(_)`; the messages are those of the
-    # Gleam `vapid.validate_subject`.
+    # The message quotes the rejected subject.
     assert Vapid.validate_subject("mailto:nobody") ===
              {:error,
               "VAPID_SUBJECT must be a mailto: address or an https:// URL, got: mailto:nobody"}
@@ -121,7 +119,7 @@ defmodule InternetOfDogs.Domain.VapidTest do
     assert Vapid.verify_jwt(jwt, keypair.public_key) === {:ok, @claims}
   end
 
-  # Not in the Gleam suite: the exact claims segment, as gleam_json writes it.
+  # The exact claims segment.
   test "JWT claims are aud, exp and sub, in that order" do
     assert {:ok, jwt} = Vapid.sign_jwt(Vapid.generate(), @claims)
     [_header, payload, _signature] = String.split(jwt, ".")
@@ -162,8 +160,8 @@ defmodule InternetOfDogs.Domain.VapidTest do
              {:error, "JWT must have three segments"}
   end
 
-  # Not in the Gleam suite: the other `verify_jwt` errors.
-  test "malformed JWTs are rejected with the Gleam messages" do
+  # The other `verify_jwt` errors.
+  test "malformed JWTs are rejected with a message naming the problem" do
     keypair = Vapid.generate()
     assert {:ok, jwt} = Vapid.sign_jwt(keypair, @claims)
     [_header, payload, signature] = String.split(jwt, ".")
@@ -227,7 +225,7 @@ defmodule InternetOfDogs.Domain.VapidTest do
               }}
   end
 
-  # Not in the Gleam suite: `parse_authorization` errors.
+  # `parse_authorization` errors.
   test "parse authorization rejects other schemes and missing parameters" do
     assert Vapid.parse_authorization("Bearer abc") ===
              {:error, "authorization scheme must be vapid"}
@@ -256,9 +254,9 @@ defmodule InternetOfDogs.Domain.VapidTest do
     assert {:error, _} = Vapid.audience("ftp://push.example.net/x")
   end
 
-  # Not in the Gleam suite: the exact messages and IPv6 hosts of
-  # `vapid.audience` (gleam_stdlib 1.3.1 `uri.parse` is `uri_string:parse`).
-  test "audience messages and IPv6 literals match the Gleam implementation" do
+  # The exact messages and IPv6 hosts of `Vapid.audience/1`, which splits the
+  # endpoint with `uri_string:parse/1`.
+  test "audience messages and IPv6 literals" do
     assert Vapid.audience("not a url") ===
              {:error, "push endpoint must be an absolute http(s) URL"}
 
@@ -277,7 +275,7 @@ defmodule InternetOfDogs.Domain.VapidTest do
     assert P256.public_from_private(private_key) === {:ok, public_key}
   end
 
-  # Not in the Gleam suite: scalars outside 1..n-1 have no public point.
+  # Scalars outside 1..n-1 have no public point.
   test "public_from_private rejects invalid scalars" do
     n = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
     assert P256.public_from_private(<<0::256>>) === :error

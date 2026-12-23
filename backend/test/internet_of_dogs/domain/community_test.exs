@@ -1,13 +1,11 @@
 defmodule InternetOfDogs.Domain.CommunityTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
+  Tests for `InternetOfDogs.Domain.Community`, the community pet map.
 
-  Gleam's `==` compiles to `=:=` and its `!=` to `/=`, so `==` assertions are
-  ported as `===` and `!=` assertions as `!=`.
-
-  Every Gleam test is ported. `to_json key order` and the tests under "Parity
-  with the Gleam implementation" are extra: they pin the key order of
-  `community.to_json` and outputs produced by the Gleam code.
+  Assertions written with `===` tell integers from floats and `0.0` from
+  `-0.0`. `to_json key order` pins the key order of `Community.to_json/1`,
+  and the tests under "Pinned outputs" pin exact anchors, cells and
+  projections for fixed inputs.
   """
 
   use ExUnit.Case, async: true
@@ -431,7 +429,7 @@ defmodule InternetOfDogs.Domain.CommunityTest do
     }
   end
 
-  # `json.parse(encoded, decode.at([key], decoder))`.
+  # Decodes the value under `key` in JSON text.
   defp parse_at(encoded, key, decoder),
     do: encoded |> Jason.decode!() |> Decode.field(key, decoder)
 
@@ -474,8 +472,7 @@ defmodule InternetOfDogs.Domain.CommunityTest do
     refute String.contains?(encoded, "display_name")
   end
 
-  # Not in the Gleam suite, whose decoders ignore key order: the key order of
-  # `community.to_json`.
+  # The key order of `Community.to_json/1`.
   test "to_json key order" do
     assert Jason.encode!(Community.to_json(pet("Ana"))) ===
              ~s({"pet_id":"16fd2706-8baf-433b-82eb-8c7fada847da","name":"Luna",) <>
@@ -484,13 +481,13 @@ defmodule InternetOfDogs.Domain.CommunityTest do
                ~s("recorded_at":"2026-01-01T00:00:00Z"})
   end
 
-  # Parity with the Gleam implementation ----------------------------------------------
+  # Pinned outputs --------------------------------------------------------------------
   #
-  # Not in the Gleam suite. The expected values were produced by running the
-  # Gleam `community.fuzz`, `community.cell` and `community.project_for_storage`
-  # (gleam v1.15.2, OTP 28, commit b270591) on the same inputs.
+  # The exact values of `Community.fuzz/4`, `Community.cell/2` and
+  # `Community.project_for_storage/1` for fixed inputs. The anchor of a cell
+  # is static, so these values must not drift.
 
-  test "fuzz and cell match the Gleam implementation" do
+  test "fuzz and cell return the pinned anchors and cells" do
     another = "another-secret-key-base-0123456789abcdef"
 
     cases = [
@@ -511,7 +508,7 @@ defmodule InternetOfDogs.Domain.CommunityTest do
     end
 
     # SHA-256 over `<<lat:float, lng:float, row:64, column:64>>` of the anchor
-    # and cell of every sample fix, for both owners, in Gleam.
+    # and cell of every sample fix, for both owners.
     bytes =
       for {latitude, longitude} <- sample_fixes(),
           owner_id <- [owner_a(), owner_b()],
@@ -527,7 +524,7 @@ defmodule InternetOfDogs.Domain.CommunityTest do
              "f7dc4b56cbc5b05076734fd852e3c7fd7f9d8aa27ef6ed8c4dd4505b7e8f7404"
   end
 
-  test "approximate projection matches the Gleam implementation" do
+  test "approximate projection returns the pinned anchor" do
     assert approximate(owner_a(), -34.6037, -58.3816, 30) === %{
              latitude: -34.603962,
              longitude: -58.381811,
@@ -538,8 +535,9 @@ defmodule InternetOfDogs.Domain.CommunityTest do
            }
   end
 
-  test "signed zero is not a published change, as in Gleam" do
-    # Gleam's `!=` compiles to Erlang's `/=`, so `0.0` and `-0.0` compare equal.
+  test "signed zero is not a published change" do
+    # Projections are compared with `!=` (Erlang's `/=`), so `0.0` and `-0.0`
+    # compare equal.
     exact = %{
       latitude: 0.0,
       longitude: 10.0,
@@ -556,6 +554,6 @@ defmodule InternetOfDogs.Domain.CommunityTest do
 
   # Helpers ---------------------------------------------------------------------------
 
-  # `gleam/float.max`.
+  # The larger of two floats; the second on a tie.
   defp float_max(a, b), do: if(a > b, do: a, else: b)
 end

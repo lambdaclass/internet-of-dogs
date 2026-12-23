@@ -1,5 +1,5 @@
 defmodule InternetOfDogs.ConfigTest do
-  @moduledoc "Ported from the original Gleam backend's tests."
+  @moduledoc "Tests for `InternetOfDogs.Config`."
 
   use ExUnit.Case, async: true
 
@@ -101,7 +101,7 @@ defmodule InternetOfDogs.ConfigTest do
 
     assert {:error, _} = from([{"DB_PORT", "0"}])
     assert {:error, _} = from([{"DB_POOL_SIZE", "-1"}])
-    # Like Gleam's `int.parse`: no surrounding whitespace, no decimals.
+    # Only a plain integer is read: no surrounding whitespace, no decimals.
     assert {:error, _} = from([{"PORT", " 9000"}])
     assert {:error, _} = from([{"PORT", "9000.0"}])
     assert {:ok, %Config{port: 9000}} = from([{"PORT", "+9000"}])
@@ -291,7 +291,7 @@ defmodule InternetOfDogs.ConfigTest do
     assert {:error, _} = from([{"ALLOW_INSECURE_DELIVERY_URLS", "yes"}])
   end
 
-  # Not in the Gleam suite ------------------------------------------------------
+  # Admin accounts --------------------------------------------------------------
 
   test "ADMIN_EMAILS is a trimmed, normalised, deduplicated list" do
     {:ok, config} =

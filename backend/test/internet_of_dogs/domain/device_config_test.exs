@@ -1,5 +1,5 @@
 defmodule InternetOfDogs.Domain.DeviceConfigTest do
-  @moduledoc "Ported from the original Gleam backend's tests."
+  @moduledoc "Tests for `InternetOfDogs.Domain.DeviceConfig`."
 
   use ExUnit.Case, async: true
 
@@ -12,7 +12,7 @@ defmodule InternetOfDogs.Domain.DeviceConfigTest do
 
   defp defaults, do: DeviceConfig.default(device_id())
 
-  # `ConfigPatch(..)` with every field `None`.
+  # A patch that changes no field.
   defp empty_patch do
     %{
       tracking_mode: nil,
@@ -27,7 +27,7 @@ defmodule InternetOfDogs.Domain.DeviceConfigTest do
     }
   end
 
-  # `json.parse(text, decoder)`.
+  # Decodes JSON text with `decoder`.
   defp parse(text, decoder), do: text |> Jason.decode!() |> decoder.()
 
   # Defaults --------------------------------------------------------------------

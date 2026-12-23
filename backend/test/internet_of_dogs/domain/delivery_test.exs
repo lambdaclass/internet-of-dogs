@@ -1,7 +1,7 @@
 defmodule InternetOfDogs.Domain.DeliveryTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests:
-  classification, backoff, list queries and JSON, then the delivery pipeline
+  Tests for `InternetOfDogs.Domain.Delivery`: classification, backoff, list
+  queries and JSON, then the delivery pipeline
   (`InternetOfDogs.DeliveryWorker.attempt/4`) against the in-memory
   `InternetOfDogs.FakeReceiver`.
   """
@@ -44,7 +44,7 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
                Delivery.classify_response(:webhook, code, nil)
     end
 
-    # Not in the Gleam suite: the message.
+    # The message of a gone push subscription.
     assert Delivery.classify_response(:web_push, 410, nil) ==
              {:permanent_dead_letter, 410,
               "HTTP 410: the push subscription has expired or was revoked", true}
@@ -63,7 +63,7 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
     assert error =~ "redirects are not followed"
   end
 
-  # Not in the Gleam suite: statuses outside 200..599 are retried.
+  # Statuses outside 200..599 are retried.
   test "classify unexpected statuses as transient" do
     assert Delivery.classify_response(:webhook, 102, "3") == {:retry, 102, "HTTP 102", nil}
     assert Delivery.classify_response(:web_push, 600, nil) == {:retry, 600, "HTTP 600", nil}
@@ -73,7 +73,7 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
     assert Delivery.transport_failure("timeout") == {:retry, nil, "timeout", nil}
   end
 
-  # Not in the Gleam suite: native mobile push (Expo).
+  # Native mobile push (Expo).
 
   test "channel strings round-trip, mobile push included" do
     for channel <- [:web_push, :webhook, :mobile_push] do
@@ -281,7 +281,7 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
     assert %{"status" => "delivered", "next_attempt_at" => nil} =
              encode.(%{pending.delivery | status: :delivered})
 
-    # Not in the Gleam suite: the exact shape.
+    # The exact shape.
     assert Jason.encode!(Delivery.to_json(pending.delivery)) ==
              ~s({"id":"11111111-2222-4333-8444-555555555555",) <>
                ~s("alert_id":"6f1c2b0e-8a8e-4d7a-9a51-000000000001",) <>
@@ -520,7 +520,7 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
              {:permanent_dead_letter, nil, "url must start with https://", false}
   end
 
-  # Not in the Gleam suite: the request a webhook attempt sends.
+  # The request a webhook attempt sends.
   test "webhook requests are signed JSON posts to the webhook url" do
     alert = sample_alert(15)
 
@@ -652,8 +652,8 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
              {:permanent_dead_letter, nil, "Web Push is not configured (no VAPID keys)", false}
   end
 
-  # Not in the Gleam suite: corrupt stored subscriptions and refused endpoints
-  # are dead lettered without sending anything.
+  # Corrupt stored subscriptions and refused endpoints are dead lettered
+  # without sending anything.
   test "web push with a refused endpoint or corrupt keys is dead lettered" do
     never = fn _request -> flunk("nothing may be sent") end
     device = browser()
@@ -677,7 +677,7 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
               false}
   end
 
-  # Not in the Gleam suite: the request a push attempt sends.
+  # The request a push attempt sends.
   test "web push requests carry VAPID, aes128gcm, TTL, urgency and topic" do
     server = Vapid.generate()
     device = browser()
@@ -718,7 +718,7 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
     assert byte_size(payload) <= WebPush.max_payload_size()
     message = Jason.decode!(payload)["alert"]["message"]
     assert String.length(message) == 401
-    # Not in the Gleam suite: 400 graphemes and an ellipsis.
+    # 400 graphemes and an ellipsis.
     assert message == String.duplicate("🐕", 400) <> "…"
     # Short messages are sent unchanged, exactly like the webhook payload.
     short = sample_alert(14)
@@ -726,8 +726,6 @@ defmodule InternetOfDogs.Domain.DeliveryTest do
   end
 
   # Mobile push (Expo) -------------------------------------------------------------------
-  #
-  # Not in the Gleam suite.
 
   @expo_token "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]"
   @expo_ok ~s({"data":{"status":"ok","id":"XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"}})

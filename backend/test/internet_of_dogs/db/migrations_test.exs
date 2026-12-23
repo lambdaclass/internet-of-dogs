@@ -1,5 +1,5 @@
 defmodule InternetOfDogs.DB.MigrationsTest do
-  @moduledoc "Ported from the original Gleam backend's tests."
+  @moduledoc "Tests for `InternetOfDogs.DB.Migrations`, including the bundled migration files."
 
   use ExUnit.Case, async: true
 

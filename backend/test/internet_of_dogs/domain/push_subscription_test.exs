@@ -1,6 +1,6 @@
 defmodule InternetOfDogs.Domain.PushSubscriptionTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
+  Tests for `InternetOfDogs.Domain.PushSubscription`.
   """
 
   use ExUnit.Case, async: true
@@ -30,8 +30,8 @@ defmodule InternetOfDogs.Domain.PushSubscriptionTest do
     assert {:error, _} = decode(~s({"endpoint":"#{@endpoint}"}))
   end
 
-  # Not in the Gleam suite: the first decode error of each shape, as
-  # `web.describe_decode_errors` reports `decode.subfield` failures.
+  # The first decode error of each shape, with the path `Decode.describe/1`
+  # names in its message.
   test "decode errors name the nested field" do
     assert decode(~s({"endpoint":"x"})) === {:error, {"Field", "Nothing", ["keys"]}}
 
@@ -120,8 +120,7 @@ defmodule InternetOfDogs.Domain.PushSubscriptionTest do
              false
            ) === {:error, "user_agent must be at most 512 characters"}
 
-    # Not in the Gleam suite: the limit counts graphemes, and the value is
-    # trimmed first.
+    # The limit counts graphemes, and the value is trimmed first.
     assert {:ok, %{user_agent: ua}} =
              PushSubscription.validate(
                %{
@@ -155,7 +154,7 @@ defmodule InternetOfDogs.Domain.PushSubscriptionTest do
     refute String.contains?(encoded, @auth)
     refute String.contains?(encoded, "0f8fad5b-d9cb-469f-a165-70867728950e")
 
-    # Not in the Gleam suite: the exact shape.
+    # The exact shape.
     assert encoded ==
              ~s({"id":"7c9e6679-7425-40de-944b-e07fc1f90ae7","endpoint":"#{@endpoint}",) <>
                ~s("user_agent":"Firefox","created_at":"2025-12-06T05:46:40Z"})

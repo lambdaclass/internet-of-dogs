@@ -30,10 +30,10 @@ defmodule InternetOfDogsWeb.RouterTest do
     Jason.decode!(conn.resp_body)["error"]
   end
 
-  # A request with these headers; POST and PATCH carry an empty JSON object,
-  # like the Gleam router tests. `put_req_header/3` refuses `host` (Plug.Test
-  # sets `conn.host` instead), but Bandit passes the `Host` header through in
-  # `req_headers`, which is what the same-origin check reads.
+  # A request with these headers; POST and PATCH carry an empty JSON object.
+  # `put_req_header/3` refuses `host` (Plug.Test sets `conn.host` instead),
+  # but Bandit passes the `Host` header through in `req_headers`, which is
+  # what the same-origin check reads.
   defp send_request(method, path, headers \\ []) do
     conn =
       Enum.reduce(headers, build_conn(), fn
@@ -168,7 +168,7 @@ defmodule InternetOfDogsWeb.RouterTest do
     end
   end
 
-  test "paths are matched raw, after dot-segment resolution, like wisp.path_segments" do
+  test "paths are matched raw, after dot-segment resolution" do
     # Dot segments and empty segments are resolved...
     # (A leading `//` is covered by the live checks: Plug.Test would parse it
     # as a network-path reference.)
@@ -943,7 +943,7 @@ defmodule InternetOfDogsWeb.RouterTest do
       assert conn.status == 200, path
       assert get_resp_header(conn, "content-type") == [type], path
       assert [etag] = get_resp_header(conn, "etag")
-      # wisp's ETag: uppercase hex size, a dash, uppercase hex mtime.
+      # The ETag: uppercase hex size, a dash, uppercase hex mtime.
       assert etag =~ ~r/^[0-9A-F]+-[0-9A-F]+$/, path
     end
   end

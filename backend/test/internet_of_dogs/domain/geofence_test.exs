@@ -1,9 +1,8 @@
 defmodule InternetOfDogs.Domain.GeofenceTest do
   @moduledoc """
-  Ported from the original Gleam backend's tests.
-  Every Gleam test is ported, including the randomized polygon property test
-  with the same seeded generator (see
-  `polygon_alerts_match_reference_model_property_test` below).
+  Tests for `InternetOfDogs.Domain.Geofence`, including a randomized polygon
+  property test with a seeded generator (see `polygon alerts match reference
+  model property` below).
   """
 
   use ExUnit.Case, async: true
@@ -71,8 +70,8 @@ defmodule InternetOfDogs.Domain.GeofenceTest do
   # is newer, and every change of inside/outside between consecutive applied
   # points is an alert.
   #
-  # The generator is the Gleam test's 64-bit LCG with the same seed, so every
-  # trial draws the same fixtures, coordinates and timestamps.
+  # The generator is a 64-bit LCG with a fixed seed, so every run draws the
+  # same fixtures, coordinates and timestamps.
 
   # A deterministic 64-bit linear congruential generator; the state is an
   # integer.
@@ -100,11 +99,11 @@ defmodule InternetOfDogs.Domain.GeofenceTest do
     {Enum.at(items, index), rng}
   end
 
-  # Gleam's `float.min`/`float.max`: the second argument on a tie.
+  # The smaller and the larger of two floats: the second argument on a tie.
   defp fmin(a, b), do: if(a < b, do: a, else: b)
   defp fmax(a, b), do: if(a > b, do: a, else: b)
 
-  # Gleam's `list.window_by_2`.
+  # Each element paired with the one after it.
   defp window_by_2(list), do: Enum.zip(list, Enum.drop(list, 1))
 
   # A rectangle (`%{min_lat, max_lat, min_x, max_x}`) is in latitude and

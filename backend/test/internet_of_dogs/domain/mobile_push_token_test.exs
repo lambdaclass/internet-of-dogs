@@ -1,7 +1,7 @@
 defmodule InternetOfDogs.Domain.MobilePushTokenTest do
   @moduledoc """
   Native mobile push tokens (Expo): request decoding, validation and the API
-  JSON. New with mobile push, so there is no Gleam suite to port.
+  JSON.
   """
 
   use ExUnit.Case, async: true

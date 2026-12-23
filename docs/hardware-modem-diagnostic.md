@@ -1432,19 +1432,23 @@ provisioned image of `b87e796` untethered on battery, with no serial log:
   the provisioned wake loop drove the real modem for every wake of the
   walk.
 
+Closed since by the wired capture of 2026-12-22
+([hardware-modem-upload-log.md](hardware-modem-upload-log.md)):
+
+- **The transcript of an upload.** The AT transcript and the HTTP exchange
+  of one provisioned wake, redacted, up to its `201` answer.
+- **The HTTP AT timings.** `AT+SHCONN` took 2,779 ms, `AT+SHREQ` 718 ms, and
+  `AT+SHREAD` 77 ms for 657 B.
+
 These stay open in M3 through M6 of [ROADMAP.md](../ROADMAP.md):
 
-- **The transcript of an upload.** The walk ran untethered, so no AT
-  transcript or HTTP exchange of a `201` upload has been captured. A wired
-  bench capture of one provisioned wake is still to do.
 - **TTFF as a figure.** One outdoor start here is a single sample, and the
   walk logged no TTFF (its 71 to 86 s between fixes only bound it). Cold,
   warm, and assisted distributions are ROADMAP H1.
-- **The HTTP AT timings and `SimModem`.** Still to do:
-  - timing `AT+SHCONN`, `AT+SHREQ`, and `AT+SHREAD` on hardware;
-  - updating the `SimModem` defaults against all of the measurements,
-    including registration times from 1.7 s to 36.6 s and 18-field
-    `+CGNSINF` reports.
+- **The `SimModem` defaults.** Still to be updated against all of the
+  measurements, including registration times from 1.7 s to 36.6 s and the
+  HTTP/TLS timings of the upload log. Its `+CGNSINF` reports already have
+  the 18 fields captured here.
 - **Current draw.** Nothing was measured on a power profiler. Run 1 ran on
   USB-C only, and Run 2 on USB-C with a battery, so neither battery drain
   nor modem peak current is known.

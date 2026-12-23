@@ -86,6 +86,10 @@ bench-ota-rollback-test = []
 # The board then stays in bench mode (heartbeat + USB console, no wake, no
 # deep sleep). Logs no token, IMEI, ICCID or IMSI. Never ship it.
 bench-modem-test = []
+# Any build: logs timestamped AT> / AT< lines on the real ModemSession UART
+# (`src/modem_hw.rs`), redacting Authorization / Bearer / ptk_ tokens.
+# Never ship it.
+bench-at-trace = []
 
 [profile.dev]
 # Unoptimised Xtensa code is too slow and too large to be useful on target.

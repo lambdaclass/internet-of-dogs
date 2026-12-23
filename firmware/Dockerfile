@@ -3,6 +3,7 @@
 # Reproducible ESP32-S3 (Xtensa) build of the internet-of-dogs firmware.
 #
 #   firmware/scripts/build-esp32s3.sh   # build, export the ELF, print a report
+#   firmware/scripts/build-esp32s3.sh --features <list>   # same, bench features
 #
 # Stages:
 #   toolchain        pinned Espressif Rust toolchain (also usable interactively)
@@ -39,6 +40,8 @@ CMD ["bash"]
 FROM toolchain AS build
 
 ARG BOARD=lilygo-t-sim7080g-s3
+# Cargo features of the board crate, comma-separated; empty: the default image.
+ARG FEATURES=""
 COPY --chown=esp:esp . /work
 WORKDIR /work/boards/${BOARD}
 
@@ -46,7 +49,7 @@ WORKDIR /work/boards/${BOARD}
 # rebuilds, nothing cached inside image layers.
 RUN --mount=type=cache,id=internet-of-dogs-fw-registry,target=/home/esp/.cargo/registry,uid=1000,gid=1000,sharing=locked \
     --mount=type=cache,id=internet-of-dogs-fw-target,target=/work/boards/${BOARD}/target,uid=1000,gid=1000,sharing=locked \
-    bash /work/scripts/container-build.sh "${BOARD}" /home/esp/out
+    bash /work/scripts/container-build.sh "${BOARD}" /home/esp/out "${FEATURES}"
 
 # --- artifact ----------------------------------------------------------------
 FROM scratch AS artifact

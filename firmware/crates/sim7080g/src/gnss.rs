@@ -71,10 +71,12 @@
 //!
 //! # Engine set-up: constellations, the stalled-XTRA recovery, and why not XTRA
 //!
-//! After `AT+CFUN=0` (cellular RF off, which must succeed) and before
-//! `AT+CGNSPWR=1`, [`Modem::start_gnss`] makes two best-effort requests.
-//! Either may be refused or time out; GNSS then runs with the modem's own
-//! settings, and `start_gnss` does not fail because of it.
+//! On the first GNSS start after each modem power-on, after `AT+CFUN=0`
+//! (cellular RF off, which must succeed) and before `AT+CGNSPWR=1`,
+//! [`Modem::start_gnss`] makes two best-effort requests. Either may be
+//! refused or time out; GNSS then runs with the modem's own settings, and
+//! `start_gnss` does not fail because of it. Later starts skip both (see
+//! [Once per power-on](#once-per-power-on-so-warm-cycles-can-hot-start)).
 //!
 //! - **Constellations (`AT+CGNSMOD`).** [`Modem::configure_constellations`]
 //!   asks for [`GnssConstellations::PREFERRED`]: GPS and GLONASS. The
@@ -96,7 +98,33 @@
 //!   That cold start purges the engine's assistance data, and it is
 //!   best-effort too: whatever it answers, `start_gnss` succeeds. `ERROR`
 //!   (no file) and a validity line (valid, expired or of unknown age) send
-//!   no `AT+CGNSCOLD`, so warm and hot starts keep their assistance data.
+//!   no `AT+CGNSCOLD`.
+//!
+//! ## Once per power-on, so warm cycles can hot start
+//!
+//! `+CGNSXTRA: -2` does not go away. On 2026-12-22 a traced
+//! `1951B17SIM7080` (`docs/hardware-modem-upload-log.md`) still answered it
+//! after an accepted `AT+CGNSCOLD`, and after an `AT+CPOWD=1` power cycle on
+//! top of one. Until then `start_gnss` checked it on every start, so on that
+//! modem every start was a cold start. In the capture, a warm Live cycle
+//! that began 5 s after the previous one, which had a fix with 6 satellites
+//! in view and an HPA of 24.7 m, spent 2,487 ms on `AT+CGNSXTRA` and
+//! 1,109 ms on `AT+CGNSCOLD`. The engine then reported its default position,
+//! no satellites for 36 s, and no fix in the 45 s left of the capture.
+//!
+//! The set-up therefore runs once per modem power-on. The first start that
+//! gets `AT+CGNSPWR=1` accepted completes it, whatever `AT+CGNSCOLD`
+//! answered. While `DC3` stays on, later starts send only `AT+CFUN=0` and
+//! `AT+CGNSPWR=1`: nothing that discards the engine's ephemeris, almanac and
+//! time. A power-off, a PWRKEY recovery or a `DC3` cycle loses them anyway,
+//! so the next start prepares again. The hot-start TTFF this should give has
+//! not been measured yet.
+//!
+//! If the one cold start failed to clear a stall, later starts do not retry
+//! it. The wake cycle covers that case: only a cycle with a fix keeps the
+//! modem powered (`tracker_core::policy::live_warm_decision`).
+//!
+//! ## Why not XTRA
 //!
 //! `start_gnss` does **not** send `AT+CGNSXTRA=1`, which would enable
 //! Qualcomm's predicted-orbit (XTRA) assistance data. On the bench,
@@ -109,12 +137,10 @@
 //! (`AT+CLTS=1`). Outdoors, the engine then saw 0 satellites for 120 s,
 //! although it decoded UTC time. The next run skipped XTRA and sent
 //! `AT+CGNSCOLD`, which purges the engine's assistance data, right after
-//! `AT+CGNSPWR=1`. It had a first fix in 24.0 s. That run changed two
-//! things at once, so whether `AT+CGNSCOLD` alone clears `+CGNSXTRA: -2` is
-//! not yet shown on hardware. If the state survives it, `start_gnss` sends
-//! `AT+CGNSCOLD` on every start, and every fix is a cold start. The driver
-//! has no XTRA download. [`parse_cgnsxtra`] ([`XtraStatus`]) decodes the
-//! read-only status for `bench-modem-test`.
+//! `AT+CGNSPWR=1`. It had a first fix in 24.0 s.
+//!
+//! The driver has no XTRA download. [`parse_cgnsxtra`] ([`XtraStatus`])
+//! decodes the read-only status for `bench-modem-test`.
 //!
 //! # Settle window
 //!
@@ -871,8 +897,10 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
     /// answers the lone `+CGNSXTRA: -2` of [`is_cgnsxtra_stalled`]. `ERROR`
     /// (no file), a validity line and any other answer are `false`.
     ///
-    /// Read-only. [`Modem::start_gnss`] calls it before `AT+CGNSPWR=1`, and
-    /// answers `true` with `AT+CGNSCOLD`.
+    /// Read-only. [`Modem::start_gnss`] calls it before the first
+    /// `AT+CGNSPWR=1` of each modem power-on, and answers `true` with
+    /// `AT+CGNSCOLD`. The cold start does not clear the answer on
+    /// `1951B17SIM7080` (see the module docs).
     ///
     /// # Errors
     ///
@@ -906,12 +934,18 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// 1. `AT+CFUN=0` (deadline at least 10 s): cellular RF off. LTE and
     ///    GNSS share one RF front end, and the SIM7080G boots with cellular
     ///    RF on (`+CFUN: 1`) and scans for LTE at once;
-    /// 2. best-effort engine set-up: [`Self::configure_constellations`],
-    ///    then [`Self::query_xtra_stalled`] (see the module docs);
+    /// 2. first start since the modem was powered on only: best-effort
+    ///    engine set-up, [`Self::configure_constellations`], then
+    ///    [`Self::query_xtra_stalled`] (see the module docs);
     /// 3. active antenna (`BLDO2`) on;
     /// 4. `AT+CGNSPWR=1`;
-    /// 5. only if the engine reported the stalled `+CGNSXTRA: -2`, a
-    ///    best-effort `AT+CGNSCOLD`.
+    /// 5. only if step 2 found the stalled `+CGNSXTRA: -2`, a best-effort
+    ///    `AT+CGNSCOLD`.
+    ///
+    /// A later start with the modem still powered (a warm Live cycle) is
+    /// `AT+CFUN=0`, `BLDO2` on and `AT+CGNSPWR=1`: no set-up and no
+    /// `AT+CGNSCOLD`, which would discard the ephemeris, almanac and time a
+    /// hot start needs.
     ///
     /// Cellular RF stays off after [`Modem::stop_gnss`];
     /// [`Modem::attach_cellular`] switches it back on. The order matches
@@ -933,7 +967,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// `1951B17SIM7080` refuses (`+CME ERROR: operation not allowed`), and
     /// no `AT+CGNSCPY`. Without the stalled answer (no file, or a file that
     /// is valid, expired or of unknown age) there is no `AT+CGNSCOLD`
-    /// either, so warm and hot starts keep their assistance data.
+    /// either.
     ///
     /// # Errors
     ///
@@ -952,27 +986,30 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
         if let Err(error) = self.set_cellular_rf(false).await {
             return Err(self.fail(error));
         }
-        let result = match self.prepare_gnss().await {
-            Ok(xtra_stalled) => match self.control.set_gnss_antenna_power(true).await {
-                Ok(()) => self.exec_ok(b"AT+CGNSPWR=1").await.map(|()| xtra_stalled),
-                Err(_) => Err(ModemError::Control),
-            },
-            Err(error) => Err(error),
-        };
-        match result {
-            Ok(xtra_stalled) => {
-                if xtra_stalled {
-                    // Purges the stalled assistance data. Best effort: the
-                    // engine is on, so no error undoes the transition.
-                    let _ = self.exec_ok(b"AT+CGNSCOLD").await;
-                }
-                Ok(self.into_state())
-            }
+        match self.start_engine().await {
+            Ok(()) => Ok(self.into_state()),
             Err(error) => {
                 let _ = self.control.set_gnss_antenna_power(false).await;
                 Err(self.fail(error))
             }
         }
+    }
+
+    /// Steps 2 to 5 of [`Self::start_gnss`].
+    async fn start_engine(&mut self) -> Result<(), ModemError> {
+        let xtra_stalled = !self.gnss_prepared && self.prepare_gnss().await?;
+        self.control
+            .set_gnss_antenna_power(true)
+            .await
+            .map_err(|_| ModemError::Control)?;
+        self.exec_ok(b"AT+CGNSPWR=1").await?;
+        if xtra_stalled {
+            // Purges the stalled assistance data. Best effort: the engine is
+            // on, so no error undoes the transition.
+            let _ = self.exec_ok(b"AT+CGNSCOLD").await;
+        }
+        self.gnss_prepared = true;
+        Ok(())
     }
 
     /// The best-effort set-up of [`Self::start_gnss`]: the constellations,

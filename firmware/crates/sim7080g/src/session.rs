@@ -24,10 +24,13 @@
 //! has a cellular signal strength of its own. The uplink therefore attaches
 //! first and stamps [`AttachInfo::rssi_dbm`] (read once the data session is
 //! up, see [`crate::cellular`]) on the fixes without one; a fix that already
-//! carries a value keeps it. If the attach could not read it (or a session
-//! reused from an earlier request has none), one best-effort `AT+CSQ` is
-//! made before encoding. Until the first field walk (2026-12-21) the body
-//! was encoded before the attach, and all 9 fixes were stored with
+//! carries a value keeps it. A known reading costs the upload no extra
+//! command. If the attach could not read it (or a session reused from an
+//! earlier request has none), the uplink opens the HTTP session first and
+//! asks one best-effort `AT+CSQ` between `AT+SHCONN` and `AT+SHBOD`: a fast
+//! warm attach can still answer `+CSQ: 99,99`, and by then the handshake has
+//! kept the radio busy for seconds. Until the first field walk (2026-12-21)
+//! the body was encoded before the attach, and all 9 fixes were stored with
 //! `signal_rssi = NULL`.
 //!
 //! [`ModemSession::park_idle`] brings the modem back to [`Idle`] with its
@@ -676,10 +679,13 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
     }
 
     /// Attaches, stamps the session's signal strength on the fixes without
-    /// one, encodes as many of the oldest (at most
-    /// [`CYCLE_MAX_BATCH_FIXES`]) as fit and POSTs them. The outer result is
-    /// the modem's; the inner one an encoding failure (the modem is fine and
-    /// stays attached).
+    /// one, encodes as many of the oldest as fit and POSTs them. The signal
+    /// strength is the last attach's. If that attach could not read one (or
+    /// there was none), it is read once the HTTP session is open, and kept in
+    /// [`SessionStats::last_attach`] for the next request.
+    ///
+    /// The outer result is the modem's; the inner one an encoding failure
+    /// (the modem is fine and stays attached).
     async fn post_batch(
         &self,
         slot: ModemSlot<T, C>,
@@ -689,7 +695,59 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             Ok(cellular) => cellular,
             Err((slot, error)) => return (slot, Err(error)),
         };
-        let session_rssi_dbm = self.session_rssi(&mut cellular).await;
+        let SessionSettings {
+            endpoint,
+            batch_path,
+            ..
+        } = &self.settings;
+        let mut body = [0_u8; SAFE_BATCH_BODY_BYTES];
+        let mut packed = 0;
+        let mut extractor = ConfigExtractor::new();
+        let attach_rssi_dbm = self.stats.get().last_attach.and_then(|info| info.rssi_dbm);
+        let result = if attach_rssi_dbm.is_some() {
+            match self.encode_batch(batch, attach_rssi_dbm, &mut body) {
+                Ok((body, count)) => {
+                    packed = count;
+                    cellular
+                        .http_post_json_with(endpoint, batch_path, body, &mut extractor)
+                        .await
+                        .map(Ok)
+                }
+                Err(error) => Ok(Err(error)),
+            }
+        } else {
+            cellular
+                .http_post_json_encoded_with(
+                    endpoint,
+                    batch_path,
+                    |rssi_dbm| {
+                        self.note_session_rssi(rssi_dbm);
+                        let (body, count) = self.encode_batch(batch, rssi_dbm, &mut body)?;
+                        packed = count;
+                        Ok(body)
+                    },
+                    &mut extractor,
+                )
+                .await
+        };
+        let posted = result.map(|encoded| {
+            encoded.map(|response| (self.record_response(&response, &extractor), packed))
+        });
+        // The modem stays attached for the next request; a dropped PDP
+        // context is re-established by `to_cellular`.
+        (ModemSlot::Cellular(cellular), posted)
+    }
+
+    /// Encodes as many of the oldest fixes of `batch` (at most
+    /// [`CYCLE_MAX_BATCH_FIXES`]) as fit into `body`, with `session_rssi_dbm`
+    /// on those without a signal strength. Returns the encoded bytes and how
+    /// many fixes they carry.
+    fn encode_batch<'b>(
+        &self,
+        batch: &[TelemetryFix],
+        session_rssi_dbm: Option<i16>,
+        body: &'b mut [u8; SAFE_BATCH_BODY_BYTES],
+    ) -> Result<(&'b [u8], usize), ModemError> {
         let mut stamped = [TelemetryFix::PLACEHOLDER; CYCLE_MAX_BATCH_FIXES];
         let mut count = 0;
         for (out, fix) in stamped.iter_mut().zip(batch) {
@@ -697,80 +755,39 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             count += 1;
         }
         let fixes = stamped.get(..count).unwrap_or_default();
-        let mut body = [0_u8; SAFE_BATCH_BODY_BYTES];
-        let encoded = encode_telemetry_batch_json(&self.settings.device_id, fixes, &mut body)
-            .and_then(|(len, packed)| {
-                body.get(..len)
-                    .map(|body| (body, packed))
-                    .ok_or(ModemError::BufferTooSmall)
-            });
-        let (body, packed) = match encoded {
-            Ok(encoded) => encoded,
-            Err(error) => return (ModemSlot::Cellular(cellular), Ok(Err(error))),
-        };
-        let posted = self.post_body(&mut cellular, body).await;
-        // The modem stays attached for the next request; a dropped PDP
-        // context is re-established by `to_cellular`.
-        (
-            ModemSlot::Cellular(cellular),
-            posted.map(|posted| Ok((posted, packed))),
-        )
+        let (len, packed) = encode_telemetry_batch_json(&self.settings.device_id, fixes, body)?;
+        let encoded = body.get(..len).ok_or(ModemError::BufferTooSmall)?;
+        Ok((encoded, packed))
     }
 
-    /// The signal strength to stamp on this request's fixes: the last
-    /// attach's, or, if that attach could not read one (or there was none),
-    /// one more `AT+CSQ`, best effort. A value read here is kept in
-    /// [`SessionStats::last_attach`] for the next request.
-    async fn session_rssi(&self, cellular: &mut Modem<T, C, CellularActive>) -> Option<i16> {
-        let attach = self.stats.get().last_attach;
-        if let Some(rssi_dbm) = attach.and_then(|info| info.rssi_dbm) {
-            return Some(rssi_dbm);
-        }
-        let rssi_dbm = cellular.signal_quality().await.ok().flatten()?;
-        if let Some(info) = attach {
-            self.update(|stats| {
-                stats.last_attach = Some(AttachInfo {
-                    rssi_dbm: Some(rssi_dbm),
-                    ..info
-                });
-            });
-        }
-        Some(rssi_dbm)
-    }
-
-    async fn post_body(
-        &self,
-        cellular: &mut Modem<T, C, CellularActive>,
-        body: &[u8],
-    ) -> Result<Posted, ModemError> {
-        let mut extractor = ConfigExtractor::new();
-        let settings = &self.settings;
-        let result = cellular
-            .http_post_json_with(
-                &settings.endpoint,
-                settings.batch_path,
-                body,
-                &mut extractor,
-            )
-            .await;
-        result.map(|response| {
-            let config = match response.status {
-                200..=299 | 409 => extractor.finish(),
-                _ => Err(ConfigParseError::NotFound),
-            };
-            self.update(|stats| {
-                stats.requests = stats.requests.saturating_add(1);
-                stats.last_status = Some(response.status);
-                stats.last_reads = response.reads;
-                if let (200..=299 | 409, Err(error)) = (response.status, config) {
-                    stats.last_config_error = Some(error);
-                }
-            });
-            Posted {
-                outcome: response.outcome,
-                config: config.ok(),
+    /// Keeps a signal strength read during a request, for the later requests
+    /// of the same attach.
+    fn note_session_rssi(&self, rssi_dbm: Option<i16>) {
+        self.update(|stats| {
+            if let (Some(info), Some(_)) = (stats.last_attach.as_mut(), rssi_dbm) {
+                info.rssi_dbm = rssi_dbm;
             }
-        })
+        });
+    }
+
+    /// Counts an answered batch and takes the piggybacked `"config"`.
+    fn record_response(&self, response: &HttpResponse, extractor: &ConfigExtractor) -> Posted {
+        let config = match response.status {
+            200..=299 | 409 => extractor.finish(),
+            _ => Err(ConfigParseError::NotFound),
+        };
+        self.update(|stats| {
+            stats.requests = stats.requests.saturating_add(1);
+            stats.last_status = Some(response.status);
+            stats.last_reads = response.reads;
+            if let (200..=299 | 409, Err(error)) = (response.status, config) {
+                stats.last_config_error = Some(error);
+            }
+        });
+        Posted {
+            outcome: response.outcome,
+            config: config.ok(),
+        }
     }
 }
 

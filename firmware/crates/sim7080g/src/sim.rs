@@ -7,9 +7,9 @@
 //! registration, a signal strength not known yet right after registration
 //! (`+CSQ: 99,99`), a missing SIM and a PDP drop mid-request. It keeps the GNSS
 //! engine's constellation setting (`AT+CGNSMOD`, refusing more extra
-//! constellations than configured) and its XTRA state (`AT+CGNSXTRA`, the
-//! stalled `+CGNSXTRA: -2` of firmware `1951B17SIM7080`, and the
-//! `AT+CGNSCOLD` that purges it). `GET` requests
+//! constellations than configured) and its XTRA state (`AT+CGNSXTRA`, and
+//! the stalled `+CGNSXTRA: -2` of firmware `1951B17SIM7080`, which outlives
+//! `AT+CGNSCOLD` and power cycles). `GET` requests
 //! serve a configurable status and body ([`SimBody`]: fixed bytes, or a
 //! generated binary ESP app image of any length that never sits in RAM),
 //! with a PDP drop part-way through the download or a corrupted byte on
@@ -267,9 +267,8 @@ pub struct SimConfig {
     /// The GNSS engine starts in the state firmware `1951B17SIM7080`
     /// reached after `AT+CGNSCPY`: `AT+CGNSXTRA` answers a lone
     /// `+CGNSXTRA: -2` instead of a validity line or `ERROR`. The state
-    /// persists across reboots and power cycles until `AT+CGNSCOLD` purges
-    /// it. Both are simulator choices: the bench has shown neither whether
-    /// the state survives a power cycle nor whether a cold start clears it.
+    /// never ends: on hardware it survived `AT+CGNSCOLD` and an `AT+CPOWD=1`
+    /// power cycle (`docs/hardware-modem-upload-log.md`).
     pub xtra_stalled: bool,
 }
 
@@ -480,7 +479,7 @@ struct SimCore {
     gnss_mode: GnssConstellations,
     /// The XTRA file in the GNSS engine (persistent).
     xtra_file: Option<SimXtraFile>,
-    /// The stalled `+CGNSXTRA: -2` state (persistent until `AT+CGNSCOLD`).
+    /// The stalled `+CGNSXTRA: -2` state (persistent).
     xtra_stalled: bool,
     /// Method of the last answered `AT+SHREQ`.
     http_method: Option<HttpMethod>,
@@ -867,11 +866,11 @@ impl SimCore {
             "AT+CGNSCOLD" => {
                 // Accepted only with the engine on (a simulator choice that
                 // pins the order the bench used: right after
-                // `AT+CGNSPWR=1`). It purges the engine's assistance data:
-                // the XTRA file in the engine and the stalled state.
+                // `AT+CGNSPWR=1`). It purges the XTRA file in the engine,
+                // but not the stalled state: `1951B17SIM7080` still answers
+                // `-2` afterwards.
                 if self.gnss_on {
                     self.xtra_file = None;
-                    self.xtra_stalled = false;
                     self.stats.gnss_cold_starts += 1;
                     self.ok();
                 } else {
@@ -1546,7 +1545,7 @@ mod tests {
     use crate::modem::Modem;
 
     #[test]
-    fn a_stalled_xtra_engine_answers_minus_two_until_a_cold_start() {
+    fn a_stalled_xtra_engine_answers_minus_two_through_cold_starts_and_power_cycles() {
         let sim = SimModem::new(SimConfig {
             xtra_file: Some(SimXtraFile {
                 age_hours: 2,
@@ -1566,25 +1565,25 @@ mod tests {
         );
         assert_eq!(block_on(modem.query_xtra_stalled()), Ok(true));
 
-        // Refused while the engine is off; the state survives a power cycle.
+        // A cold start is refused while the engine is off.
         assert_eq!(
             block_on(modem.exec_ok(b"AT+CGNSCOLD")),
             Err(ModemError::CommandFailed)
         );
-        let (off, _) = block_on(modem.power_off());
-        let mut modem = block_on(off.power_on()).unwrap();
-        assert!(sim.snapshot().xtra_stalled);
         assert_eq!(sim.stats().gnss_cold_starts, 0);
 
-        // With the engine on, the cold start purges the stalled state and the
-        // file in the engine.
+        // With the engine on it purges the file in the engine, but not the
+        // stalled state, and neither does a power cycle on top of it.
         assert_eq!(block_on(modem.exec_ok(b"AT+CGNSPWR=1")), Ok(()));
         assert_eq!(block_on(modem.exec_ok(b"AT+CGNSCOLD")), Ok(()));
         assert_eq!(sim.stats().gnss_cold_starts, 1);
         let snapshot = sim.snapshot();
-        assert!(!snapshot.xtra_stalled && snapshot.gnss_on);
+        assert!(snapshot.xtra_stalled && snapshot.gnss_on);
         assert_eq!(snapshot.xtra_file, None);
-        assert_eq!(block_on(modem.query_xtra_stalled()), Ok(false));
+        assert_eq!(block_on(modem.query_xtra_stalled()), Ok(true));
+        let (off, _) = block_on(modem.power_off());
+        let mut modem = block_on(off.power_on()).unwrap();
+        assert_eq!(block_on(modem.query_xtra_stalled()), Ok(true));
     }
 
     #[test]

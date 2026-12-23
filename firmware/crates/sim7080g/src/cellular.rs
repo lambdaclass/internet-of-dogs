@@ -23,9 +23,12 @@
 //!    `docs/hardware-modem-diagnostic.md`, Run 2) `AT+CSQ` asked straight
 //!    after `AT+CEREG?` answered `+CSQ: 99,99` (not known), and on the
 //!    first field walk all 9 fixes were stored without a signal strength.
-//!    That the answer is known once the PDP context is up is expected, not
-//!    yet observed on hardware. An unknown answer is asked once more
-//!    [`ATTACH_CSQ_RETRY_MS`] later; a known one costs no extra command.
+//!    Asked after the PDP context came up, following an 8.0 s registration,
+//!    the same firmware answered `+CSQ: 23,99`, -67 dBm
+//!    (`docs/hardware-modem-upload-log.md`). A 1.7 s attach can still be too
+//!    fast. An unknown answer is asked once more [`ATTACH_CSQ_RETRY_MS`]
+//!    later; a known one costs no extra command. If both are unknown, the
+//!    uplink asks again once `AT+SHCONN` is done (see [`crate::session`]).
 //!    The reading is diagnostic: it never fails the attach.
 
 use crate::at::{CMD_BUF_LEN, Info, check_quoted_arg};

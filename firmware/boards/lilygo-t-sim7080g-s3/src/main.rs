@@ -80,6 +80,8 @@
 //!     - Feature `bench-modem-test` (any provisioning, PMU present): the live
 //!       AXP2101 + SIM7080G diagnostic ([`modem_diag`]) instead of either,
 //!       then bench mode (never a wake, never a deep sleep).
+//!     - Feature `bench-at-trace` (any provisioning) changes none of this: it
+//!       logs the modem's AT traffic, with the bearer token redacted.
 
 #![no_std]
 #![no_main]
@@ -476,9 +478,11 @@ struct Wake<'a, 'f, 'd> {
 /// modem idle with `DC3` still on (`ModemSession::park_idle`: GNSS antenna
 /// `BLDO2` off, data session detached), waits out the rest of the interval
 /// in 1 s ticks, and runs the next cycle in the same boot, where the
-/// SIM7080G hot-starts GNSS (its ephemeris and time survive in the powered
-/// modem). The first field walk measured 71 to 86 s between Live fixes with
-/// a deep sleep (and a `DC3` cut) after every cycle, for a 30 s interval.
+/// SIM7080G can hot-start GNSS: the modem stays powered, and the driver
+/// cold-starts a stalled engine only once per power-on (see
+/// `sim7080g::gnss`). The first field walk measured 71 to 86 s between Live
+/// fixes with a deep sleep (and a `DC3` cut) after every cycle, for a 30 s
+/// interval.
 ///
 /// Between two cycles the RTC clock is set to the time really elapsed and
 /// the state saved to RTC memory ([`save_warm_rtc_state`]), so a reset in
@@ -1021,6 +1025,12 @@ fn log_banner(provisioning: &Provisioning, compact: bool, firmware: &FirmwareInf
         env!("CARGO_PKG_VERSION")
     );
     info!("firmware: {}", firmware.as_str());
+    if cfg!(feature = "bench-at-trace") {
+        warn!(
+            "bench-at-trace: logging UART AT traffic on the real ModemSession path \
+             (tokens redacted)"
+        );
+    }
     if !compact {
         log_board();
     }

@@ -9,10 +9,11 @@ use proptest::prelude::*;
 use tracker_core::{Coordinates, UnixTime};
 
 use super::*;
-use crate::modem::Modem;
+use crate::cellular::CellularConfig;
+use crate::modem::{Modem, RecoveryLevel};
 use crate::sim::{
-    ENGINE_OFF_CGNSINF, NO_FIX_CGNSINF, SAMPLE_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimConfig,
-    SimModem, SimReply, SimXtraFile,
+    ENGINE_OFF_CGNSINF, Hang, NO_FIX_CGNSINF, SAMPLE_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimConfig,
+    SimControl, SimModem, SimReply, SimUart, SimXtraFile,
 };
 use crate::state::StateKind;
 
@@ -1299,25 +1300,105 @@ fn start_gnss_cold_starts_a_stalled_xtra_engine() {
         );
         let snapshot = sim.snapshot();
         assert!(snapshot.gnss_on && snapshot.antenna);
-        assert!(!snapshot.xtra_stalled, "purged");
         assert_eq!(sim.stats().antenna_on_with_cellular_rf, 0);
     }
+}
 
-    // Recovered once, the next start finds no stall and keeps the data.
+/// The first GNSS start of a power-on session, on a stalled engine.
+const PREPARED_START: &str = "AT+CFUN=0\nAT+CGNSMOD?\nAT+CGNSXTRA\nAT+CGNSPWR=1\nAT+CGNSCOLD\n";
+
+/// Every later one: nothing that discards the engine's ephemeris.
+const WARM_START: &str = "AT+CFUN=0\nAT+CGNSPWR=1\n";
+
+/// Starts GNSS and returns the modem with the AT commands that took.
+fn start<'a>(
+    sim: &SimModem,
+    idle: Modem<SimUart<'a>, SimControl<'a>, Idle>,
+) -> (Modem<SimUart<'a>, SimControl<'a>, GnssActive>, String) {
+    sim.clear_transcript();
+    let gnss = block_on(idle.start_gnss()).unwrap();
+    let snapshot = sim.snapshot();
+    assert!(snapshot.gnss_on && snapshot.antenna && snapshot.cfun == 0);
+    (gnss, transcript(sim))
+}
+
+#[test]
+fn the_engine_is_prepared_once_per_power_on() {
+    // `+CGNSXTRA: -2` never goes away, so a check on every start would
+    // cold-start every warm Live cycle.
     let sim = SimModem::new(SimConfig {
         xtra_stalled: true,
         ..SimConfig::DEFAULT
     });
-    let gnss = block_on(idle(&sim).start_gnss()).unwrap();
-    let idle = block_on(gnss.stop_gnss()).unwrap();
-    sim.clear_transcript();
-    let gnss = block_on(idle.start_gnss()).unwrap();
-    assert_eq!(gnss.state(), StateKind::GnssActive);
-    assert_eq!(
-        transcript(&sim),
-        "AT+CFUN=0\nAT+CGNSMOD?\nAT+CGNSXTRA\nAT+CGNSPWR=1\n"
-    );
+    let (mut gnss, mut log) = start(&sim, idle(&sim));
+    assert_eq!(log, PREPARED_START);
+
+    // Two warm cycles, each after an upload's attach and detach.
+    for _ in 0..2 {
+        let idle = block_on(gnss.stop_gnss()).unwrap();
+        let config = CellularConfig::new("iot.test");
+        let (cellular, _) = block_on(idle.attach_cellular(&config)).unwrap();
+        let idle = block_on(cellular.detach_cellular()).unwrap();
+        (gnss, log) = start(&sim, idle);
+        assert_eq!(log, WARM_START);
+        assert!(block_on(gnss.acquire_fix(&GnssCriteria::DEFAULT, 5_000)).is_ok());
+    }
     assert_eq!(sim.stats().gnss_cold_starts, 1);
+    assert_eq!(sim.stats().starved_gnss_polls, 0);
+
+    // A new power-on session, after a graceful and after a forced power-off.
+    let (off, _) = block_on(block_on(gnss.stop_gnss()).unwrap().power_off());
+    let (gnss, log) = start(&sim, block_on(off.power_on()).unwrap());
+    assert_eq!(log, PREPARED_START);
+    let (off, _) = block_on(gnss.force_power_off());
+    let (_gnss, log) = start(&sim, block_on(off.power_on()).unwrap());
+    assert_eq!(log, PREPARED_START);
+    assert_eq!(sim.stats().gnss_cold_starts, 3);
+}
+
+#[test]
+fn only_a_recovery_that_reboots_the_modem_prepares_the_engine_again() {
+    for (hang, level, expected) in [
+        (Hang::None, RecoveryLevel::SoftAt, WARM_START),
+        (
+            Hang::UntilPwrkey,
+            RecoveryLevel::PwrKeyToggle,
+            PREPARED_START,
+        ),
+        (
+            Hang::UntilPowerCycle,
+            RecoveryLevel::HardPowerCycle,
+            PREPARED_START,
+        ),
+    ] {
+        let sim = SimModem::new(SimConfig {
+            xtra_stalled: true,
+            ..SimConfig::DEFAULT
+        });
+        let (gnss, _) = start(&sim, idle(&sim));
+        sim.set_hang(hang);
+        let (idle, report) = block_on(gnss.recover_to_idle()).unwrap();
+        assert_eq!(report.level, level);
+        let (_gnss, log) = start(&sim, idle);
+        assert_eq!(log, expected, "{level:?}");
+    }
+}
+
+#[test]
+fn a_start_that_never_ran_the_engine_does_not_count_as_prepared() {
+    // `AT+CGNSPWR=1` is refused: the next start still has to check for the
+    // stall and cold-start.
+    let sim = SimModem::new(SimConfig {
+        xtra_stalled: true,
+        faults: &[("AT+CGNSPWR=1", SimReply::Error)],
+        ..SimConfig::DEFAULT
+    });
+    let failed = block_on(idle(&sim).start_gnss()).unwrap_err();
+    assert_eq!(failed.error, ModemError::CommandFailed);
+    assert!(!sim.snapshot().antenna);
+    sim.configure(|config| config.faults = &[]);
+    let (_gnss, log) = start(&sim, failed.modem);
+    assert_eq!(log, PREPARED_START);
 }
 
 #[test]

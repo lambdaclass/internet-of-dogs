@@ -22,6 +22,8 @@
 //! - [`platform`]: the traits the board implements (UART, PWRKEY, rails,
 //!   delays, deadlines); [`sim`] (feature `sim`) implements them with a
 //!   deterministic simulated modem.
+//! - [`trace`]: UART traffic as printable log lines with the bearer token
+//!   redacted (the board's `bench-at-trace` feature).
 //!
 //! # RF exclusivity
 //!
@@ -115,12 +117,15 @@ pub mod session;
 pub mod sim;
 pub mod state;
 pub mod timing;
+pub mod trace;
 pub(crate) mod urc;
 
 pub use at::{FinalResult, check_quoted_arg};
 pub use cellular::{AttachInfo, CellularConfig, NetworkMode};
 pub use civil::MIN_VALID_UNIX_TIME;
 pub use config_json::{ConfigExtractor, ConfigParseError, parse_device_config_json};
+/// The I/O traits behind [`Transport`], for boards that wrap their UART.
+pub use embedded_io_async;
 pub use error::ModemError;
 pub use gnss::{FixRejection, GnssCriteria, GnssParseError, GnssSample, parse_cgnsinf};
 pub use http::{

@@ -33,6 +33,7 @@ import type {
   DeviceCreatePayload,
   DevicesResponse,
   DeviceWithToken,
+  FavoritePatch,
   HealthStatus,
   HistoryQuery,
   HistoryResponse,
@@ -44,6 +45,7 @@ import type {
   MobilePushTokenPayload,
   MobilePushTokensResponse,
   ProfilePatch,
+  RingResponse,
   RotateTokenResponse,
   SafeZone,
   SafeZoneCreatePayload,
@@ -182,6 +184,18 @@ export function createApi(client: ApiClient) {
     /** `DELETE /api/v1/devices/:id/lost`: the pet was found. Answers the device. */
     clearLost: (deviceId: Uuid) =>
       request<Device>('DELETE', `${devicePath(deviceId)}/lost`),
+
+    /** `PATCH /api/v1/devices/:id/favorite`: answers the updated device. */
+    patchFavorite: (deviceId: Uuid, patch: FavoritePatch) =>
+      request<Device>('PATCH', `${devicePath(deviceId)}/favorite`, patch),
+
+    /**
+     * `POST /api/v1/devices/:id/ring` (`202`): ask the collar to ring. The
+     * server only records the request. Rejects with a `429` `ApiError` (see
+     * `retryAfterSeconds`) while the previous request cools down.
+     */
+    ringDevice: (deviceId: Uuid) =>
+      request<RingResponse>('POST', `${devicePath(deviceId)}/ring`),
 
     // Telemetry ------------------------------------------------------------
 

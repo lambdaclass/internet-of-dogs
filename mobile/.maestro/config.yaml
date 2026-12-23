@@ -7,6 +7,7 @@ executionOrder:
   continueOnFailure: false
   flowsOrder:
     - sign_in_demo
+    - pets_home
     - live_map_and_history
     - alerts_ack
     - community_and_lost_mode

@@ -21,15 +21,26 @@ export type Reply =
   | Error
   | ((url: string, init: FetchInit) => Promise<FetchResponse>);
 
-/** A response with a JSON body (`undefined` = empty body, a string = sent as is). */
-export function reply(status: number, body?: unknown): FetchResponse {
+/**
+ * A response with a JSON body (`undefined` = empty body, a string = sent as
+ * is). Header names are given in lowercase.
+ */
+export function reply(
+  status: number,
+  body?: unknown,
+  headers: Record<string, string> = {},
+): FetchResponse {
   const text =
     body === undefined
       ? ''
       : typeof body === 'string'
       ? body
       : JSON.stringify(body);
-  return { status, text: () => Promise.resolve(text) };
+  return {
+    status,
+    headers: { get: name => headers[name.toLowerCase()] ?? null },
+    text: () => Promise.resolve(text),
+  };
 }
 
 /** Never answers; rejects like `fetch` once the request's signal aborts. */

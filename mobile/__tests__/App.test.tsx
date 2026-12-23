@@ -1,7 +1,7 @@
 /**
- * The whole app with fake services: session restore, sign-in, the live map
- * kept current by WebSocket events, the tabs, push notifications, sign-out
- * and expired sessions.
+ * The whole app with fake services: session restore, sign-in, the pets and the
+ * live map kept current by WebSocket events, the tabs, push notifications,
+ * sign-out and expired sessions.
  *
  * @format
  */
@@ -20,6 +20,7 @@ import type { FetchResponse } from '../src/api/client';
 import { queryKeys } from '../src/api/queryKeys';
 import { reply, type Reply } from '../test-utils/fetch';
 import { alert, device, fix, LUNA, REX } from '../test-utils/fixtures';
+import { settleTabs } from '../test-utils/render';
 import {
   createTestServices,
   FakePush,
@@ -71,17 +72,32 @@ async function start(options: TestServiceOptions = {}) {
   return {
     ...context,
     user,
+    /** Switch to the Map tab, once signed in. */
+    openMap: async () => {
+      await user.press(
+        await screen.findByRole('button', { name: 'Map, tab, 2 of 5' }),
+      );
+      await settleTabs();
+    },
     /** Switch to the Settings tab, once signed in. */
-    openSettings: async () =>
-      user.press(
-        await screen.findByRole('button', { name: 'Settings, tab, 4 of 4' }),
-      ),
+    openSettings: async () => {
+      await user.press(
+        await screen.findByRole('button', { name: 'Settings, tab, 5 of 5' }),
+      );
+      await settleTabs();
+    },
   };
 }
 
-it('restores a stored session and shows the map, then the settings', async () => {
-  const { sockets, fetch, openSettings } = await start();
+it('restores a stored session and shows the pets, then the map and settings', async () => {
+  const { sockets, fetch, openMap, openSettings } = await start();
 
+  expect(await screen.findByTestId(`pet-tile-${LUNA}`)).toHaveTextContent(
+    /^Luna/,
+  );
+  expect(screen.queryByTestId('map')).not.toBeOnTheScreen();
+
+  await openMap();
   expect(await screen.findByTestId(`marker-${LUNA}`)).toHaveProp('coordinate', {
     latitude: -34.6037,
     longitude: -58.3816,
@@ -115,6 +131,7 @@ it('shows a splash while the session is restored', async () => {
     respond(reply(200, { owner: OWNER, demo_mode: false })),
   );
   expect(await screen.findByText('Luna')).toBeOnTheScreen();
+  await settleTabs();
 });
 
 it('without a stored session shows the sign-in screen, and no socket', async () => {
@@ -127,7 +144,8 @@ it('without a stored session shows the sign-in screen, and no socket', async () 
 });
 
 it('applies live updates without refetching', async () => {
-  const { sockets, fetch } = await start();
+  const { sockets, fetch, openMap } = await start();
+  await openMap();
   await screen.findByTestId(`marker-${LUNA}`);
   const latest = `GET /api/v1/devices/${LUNA}/latest`;
   const deviceFetches = fetch.requests(DEVICES).length;
@@ -178,9 +196,10 @@ it('applies live updates without refetching', async () => {
 });
 
 it('signs out: ends the session, closes the socket, forgets the data', async () => {
-  const { user, sockets, storage, fetch, services, openSettings } =
+  const { user, sockets, storage, fetch, services, openMap, openSettings } =
     await start();
-  await user.press(await screen.findByText('Luna'));
+  await openMap();
+  await user.press(await screen.findByTestId(`pet-card-${LUNA}`));
   expect(services.mapStore.getState().selectedDeviceId).toBe(LUNA);
   const socket = sockets.last();
   await openSettings();
@@ -249,10 +268,11 @@ it('has a tab for each part of the app', async () => {
   const { user } = await start();
   await screen.findByTestId('alerts-badge');
   for (const name of [
-    'Map, tab, 1 of 4',
+    'Pets, tab, 1 of 5',
+    'Map, tab, 2 of 5',
     'Alerts, tab, 1 not acknowledged',
-    'Community, tab, 3 of 4',
-    'Settings, tab, 4 of 4',
+    'Community, tab, 4 of 5',
+    'Settings, tab, 5 of 5',
   ]) {
     expect(screen.getByRole('button', { name })).toBeOnTheScreen();
   }
@@ -261,6 +281,7 @@ it('has a tab for each part of the app', async () => {
   expect(await screen.findByTestId('community-map')).toBeOnTheScreen();
   await user.press(screen.getByRole('button', { name: /^Alerts/ }));
   expect(await screen.findByTestId('alert-a1')).toBeOnTheScreen();
+  await settleTabs();
 });
 
 describe('push notifications', () => {
@@ -314,7 +335,7 @@ describe('push notifications', () => {
   it('a tapped alert opens its pet on the map, over any screen', async () => {
     const pushAdapter = new FakePush();
     const { user, services } = await start({ pushAdapter, routes: twoPets });
-    await user.press(await screen.findByRole('button', { name: 'Details' }));
+    await user.press(await screen.findByTestId(`pet-tile-${LUNA}`));
     expect(await screen.findByText('hw-luna')).toBeOnTheScreen();
 
     await act(async () => pushAdapter.tap(tapped));
@@ -331,13 +352,22 @@ describe('push notifications', () => {
     expect(screen.queryByTestId('map')).not.toBeOnTheScreen();
     await act(async () => pushAdapter.tap({ ...tapped, device_id: LUNA }));
     expect(await screen.findByTestId(`pet-card-${LUNA}`)).toBeSelected();
+    await settleTabs();
   });
 
-  it('the alert that launched the app opens its pet once restored', async () => {
+  it('the alert that launched the app opens its pet on the map once restored', async () => {
     const pushAdapter = new FakePush();
     pushAdapter.launchedBy = tapped;
-    await start({ pushAdapter, routes: twoPets });
+    const { openSettings, user } = await start({
+      pushAdapter,
+      routes: twoPets,
+    });
     expect(await screen.findByTestId(`pet-card-${REX}`)).toBeSelected();
+
+    // Only that once: the next session starts on the pets.
+    await openSettings();
+    await user.press(screen.getByRole('button', { name: 'Sign out' }));
+    await screen.findByRole('button', { name: 'Continue with Google' });
   });
 });
 
@@ -371,6 +401,7 @@ it('signing in connects the socket with the new session', async () => {
 
   expect(await screen.findByText('Luna')).toBeOnTheScreen();
   expect(sockets.last().token).toBe(OTHER_TOKEN);
+  await settleTabs();
 });
 
 it('offline at start: stays signed in and offers to retry', async () => {

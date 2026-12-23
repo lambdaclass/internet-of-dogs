@@ -51,6 +51,8 @@ export function device(
     is_lost: false,
     lost_since: null,
     lost_expires_at: null,
+    is_favorite: false,
+    ring_requested_at: null,
     ...overrides,
   };
 }

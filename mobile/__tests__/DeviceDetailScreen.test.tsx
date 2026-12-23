@@ -16,6 +16,7 @@ import {
   deviceConfig,
   DEVICE_TOKEN,
   LUNA,
+  minutesAgo,
   REX,
 } from '../test-utils/fixtures';
 import { renderStackScreen, spyOnAlert } from '../test-utils/navigation';
@@ -82,6 +83,78 @@ it('shows what the server knows about the collar', async () => {
   expect(screen.getByText('1')).toBeOnTheScreen();
   expect(screen.getByText('Set')).toBeOnTheScreen();
   expect(mode('Normal')).toBeChecked();
+});
+
+describe('quick actions', () => {
+  const RING = `POST /api/v1/devices/${LUNA}/ring`;
+  const FAVORITE = `PATCH /api/v1/devices/${LUNA}/favorite`;
+  const press = (user: ReturnType<typeof userEvent.setup>, name: string) =>
+    user.press(screen.getByRole('button', { name }));
+
+  it('marks the pet as a favorite', async () => {
+    const context = await start({
+      [FAVORITE]: reply(200, { ...luna, is_favorite: true }),
+    });
+    await press(context.user, 'Favorite Luna');
+    expect(
+      await screen.findByRole('button', { name: 'Remove Luna from favorites' }),
+    ).toBeSelected();
+    expect(context.fetch.requests(FAVORITE)[0]?.json).toEqual({
+      is_favorite: true,
+    });
+    expect(cachedDevices(context)?.[0]?.is_favorite).toBe(true);
+  });
+
+  it('rings the collar, and says that the request is only queued', async () => {
+    const ring_requested_at = new Date().toISOString();
+    const { user } = await start({
+      [RING]: reply(202, {
+        device: { ...luna, ring_requested_at },
+        ring_requested_at,
+        delivery: 'queued',
+        cooldown_seconds: 15,
+      }),
+    });
+    expect(screen.getByText('Ring collar')).toBeOnTheScreen();
+    expect(screen.queryByTestId('ring-status')).not.toBeOnTheScreen();
+    expect(
+      screen.getByText(/^Collars do not play a sound yet/),
+    ).toBeOnTheScreen();
+
+    await press(user, "Request a ring on Luna's collar");
+    expect(await screen.findByTestId('ring-status')).toHaveTextContent(
+      "Ring requested — queued for the collar's next check-in",
+    );
+    expect(screen.getByText(/^Queued \(1[45]s\)$/)).toBeOnTheScreen();
+    expect(
+      screen.getByRole('button', { name: 'Ring request for Luna queued' }),
+    ).toBeDisabled();
+  });
+
+  it('says when it was last asked to ring', async () => {
+    await start({}, { ...luna, ring_requested_at: minutesAgo(5) });
+    expect(screen.getByTestId('ring-status')).toHaveTextContent(
+      'Last ring requested 5 min ago',
+    );
+    expect(
+      screen.getByRole('button', { name: "Request a ring on Luna's collar" }),
+    ).toBeEnabled();
+  });
+
+  it('chooses the pet for the live map, or for its history', async () => {
+    const { user, services } = await start();
+    const { mapStore } = services;
+    await press(user, 'History');
+    expect(mapStore.getState()).toMatchObject({
+      selectedDeviceId: LUNA,
+      mapMode: 'history',
+    });
+    await press(user, 'View Luna on the map');
+    expect(mapStore.getState()).toMatchObject({
+      selectedDeviceId: LUNA,
+      mapMode: 'live',
+    });
+  });
 });
 
 it('changes the tracking mode and updates the cached device', async () => {

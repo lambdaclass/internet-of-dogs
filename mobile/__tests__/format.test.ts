@@ -1,9 +1,11 @@
 import { compareAlerts, formatAlertType } from '../src/domain/alerts';
 import { mergeCommunityPets } from '../src/domain/community';
 import {
+  batteryLevel,
   effectiveIntervalSeconds,
   formatAgo,
   formatBattery,
+  formatBatteryStatus,
   formatDateTime,
   formatDistance,
   formatDuration,
@@ -73,6 +75,21 @@ it('warns about a low battery from the reading or the tier', () => {
   // Hysteresis: the backend still calls 22 % low.
   expect(isLowBattery(22, 'low')).toBe(true);
   expect(isLowBattery(null, 'critical')).toBe(true);
+});
+
+it('describes the battery by the worse of its reading and its tier', () => {
+  expect(batteryLevel(21)).toBe('normal');
+  expect(batteryLevel(20)).toBe('low');
+  expect(batteryLevel(10)).toBe('critical');
+  // The tier has hysteresis, or has not caught up yet.
+  expect(batteryLevel(12, 'critical')).toBe('critical');
+  expect(batteryLevel(9, 'low')).toBe('critical');
+  expect(batteryLevel(null, 'low')).toBe('low');
+
+  expect(formatBatteryStatus(82.4)).toBe('Battery 82 %');
+  expect(formatBatteryStatus(15, 'low')).toBe('Low battery 15 %');
+  expect(formatBatteryStatus(8, 'low')).toBe('Critical battery 8 %');
+  expect(formatBatteryStatus(null)).toBe('Battery —');
 });
 
 it('formats distances', () => {

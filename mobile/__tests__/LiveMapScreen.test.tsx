@@ -24,7 +24,11 @@ import {
   REX,
   walk,
 } from '../test-utils/fixtures';
-import { applyToCache, renderWithServices } from '../test-utils/render';
+import {
+  applyToCache,
+  renderWithServices,
+  settleTabs,
+} from '../test-utils/render';
 import { createTestServices, TOKEN } from '../test-utils/services';
 
 const DEVICES = 'GET /api/v1/devices';
@@ -77,9 +81,12 @@ async function start(pets: Pet[], routes: Record<string, Reply> = {}) {
   syncQueryCache(liveSocket, queryClient);
   liveSocket.connect(TOKEN);
   await renderWithServices(<RootNavigator />, context.services);
+  const user = userEvent.setup();
+  await user.press(screen.getByRole('button', { name: /^Map, tab/ }));
+  await settleTabs();
   return {
     ...context,
-    user: userEvent.setup(),
+    user,
     receive: (frame: unknown) =>
       applyToCache(() => context.sockets.last().receive(frame)),
   };
@@ -287,6 +294,51 @@ it('opens the details of the selected pet', async () => {
   expect(await screen.findByText('hw-rex')).toBeOnTheScreen();
 });
 
+it('the selected pet can become a favorite and ring from its card', async () => {
+  const favorite = `PATCH /api/v1/devices/${REX}/favorite`;
+  const ring = `POST /api/v1/devices/${REX}/ring`;
+  const requestedAt = new Date().toISOString();
+  const { user, fetch } = await start([LUNA_PET, REX_PET], {
+    [favorite]: reply(200, { ...REX_PET.device, is_favorite: true }),
+    [ring]: reply(202, {
+      device: {
+        ...REX_PET.device,
+        is_favorite: true,
+        ring_requested_at: requestedAt,
+      },
+      ring_requested_at: requestedAt,
+      delivery: 'queued',
+      cooldown_seconds: 15,
+    }),
+  });
+  await screen.findByTestId(`pet-card-${REX}`);
+  // Only the selected pet has them.
+  expect(screen.getByTestId(`favorite-${LUNA}`)).toBeOnTheScreen();
+  expect(screen.queryByTestId(`favorite-${REX}`)).not.toBeOnTheScreen();
+
+  await user.press(screen.getByTestId(`pet-card-${REX}`));
+  expect(screen.queryByTestId(`ring-${LUNA}`)).not.toBeOnTheScreen();
+  await user.press(screen.getByRole('button', { name: 'Favorite Rex' }));
+  expect(
+    await screen.findByRole('button', { name: 'Remove Rex from favorites' }),
+  ).toBeSelected();
+  expect(fetch.requests(favorite)[0]?.json).toEqual({ is_favorite: true });
+  // It stays in its place, and selected.
+  expect(
+    screen.getAllByTestId(/^pet-card-/).map(({ props }) => props.testID),
+  ).toEqual([`pet-card-${LUNA}`, `pet-card-${REX}`]);
+  expect(screen.getByTestId(`pet-card-${REX}`)).toBeSelected();
+
+  await user.press(
+    screen.getByRole('button', { name: "Request a ring on Rex's collar" }),
+  );
+  expect(await screen.findByText(/^Queued \(1[45]s\)$/)).toBeOnTheScreen();
+  expect(
+    screen.getByRole('button', { name: 'Ring request for Rex queued' }),
+  ).toBeDisabled();
+  expect(fetch.requests(ring)).toHaveLength(1);
+});
+
 it('without pets offers to add a collar', async () => {
   const { user } = await start([]);
   expect(await screen.findByTestId('devices-empty')).toBeOnTheScreen();
@@ -319,6 +371,8 @@ it('offline, does not wait for a fix that cannot load', async () => {
   queryClient.setQueryData(queryKeys.latestTelemetry(REX), REX_PET.point);
   onlineManager.setOnline(false);
   await renderWithServices(<RootNavigator />, services);
+  await userEvent.press(screen.getByRole('button', { name: /^Map, tab/ }));
+  await settleTabs();
 
   expect(screen.getByTestId(`pet-card-${LUNA}`)).toHaveTextContent(
     /Last fix unavailable/,

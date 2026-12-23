@@ -7,12 +7,20 @@ import {
 } from '@tanstack/react-query';
 
 import { devicesQuery, latestTelemetryQuery } from '../api/queries';
-import type { Device, TelemetryPoint } from '../domain/types';
+import { byNewest } from '../domain/pets';
+import type { Device, DevicesResponse, TelemetryPoint } from '../domain/types';
 import { useServices } from '../services';
 
+// Outside the hook: a stable function lets TanStack Query reuse the result.
+const newestFirst = (data: DevicesResponse): DevicesResponse => ({
+  ...data,
+  devices: [...data.devices].sort(byNewest),
+});
+
+/** Newest first: the API's order would move a pet when it becomes a favorite. */
 export function useDevices() {
   const { api } = useServices();
-  return useQuery(devicesQuery(api));
+  return useQuery({ ...devicesQuery(api), select: newestFirst });
 }
 
 export interface LatestFix {
@@ -28,7 +36,7 @@ export interface LatestFixes {
   settled: boolean;
 }
 
-// Outside the hook: a stable function lets TanStack Query reuse the result.
+// Outside the hook, like `newestFirst`.
 const combineFixes = (
   results: UseQueryResult<TelemetryPoint | null>[],
 ): LatestFixes => ({

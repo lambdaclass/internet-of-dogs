@@ -22,12 +22,14 @@ appId: ${APP_ID || "com.internetofdogs"}
     id: 'lost-only-toggle'
 
 - tapOn:
-    id: 'tab-map'
+    id: 'tab-pets'
+- scrollUntilVisible:
+    element:
+      id: 'pet-tile-.*'
+      text: 'Luna.*'
 - tapOn:
-    id: 'pet-card-.*'
+    id: 'pet-tile-.*'
     text: 'Luna.*'
-- tapOn:
-    id: 'open-details'
 - assertVisible:
     id: 'collar-name'
     text: 'Luna'

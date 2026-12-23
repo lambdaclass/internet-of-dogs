@@ -18,9 +18,9 @@ appId: ${APP_ID || "com.internetofdogs"}
     id: 'demo-account-${DEMO_EMAIL || "sofia@demo.local"}'
 - extendedWaitUntil:
     visible:
-      id: 'pet-card-.*'
+      id: 'pet-tile-.*'
     timeout: 20000
 - assertVisible:
-    id: 'tab-map'
+    id: 'tab-pets'
 - assertNotVisible:
     id: 'offline-banner'

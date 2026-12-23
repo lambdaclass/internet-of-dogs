@@ -6,6 +6,13 @@ appId: ${APP_ID || "com.internetofdogs"}
 
 # The live map.
 - tapOn:
+    id: 'tab-map'
+- extendedWaitUntil:
+    visible:
+      id: 'pet-card-.*'
+      text: 'Luna.*'
+    timeout: 20000
+- tapOn:
     id: 'pet-card-.*'
     text: 'Luna.*'
 - assertVisible:

@@ -90,6 +90,38 @@ export function isLowBattery(
   );
 }
 
+/** `Domain.Battery`: the `critical` tier starts at this percentage. */
+export const CRITICAL_BATTERY_PCT = 10;
+
+/** The worse of the backend's tier and the latest reading (see `isLowBattery`). */
+export function batteryLevel(
+  batteryPct: Maybe<number>,
+  tier: BatteryTier = 'normal',
+): BatteryTier {
+  if (
+    tier === 'critical' ||
+    (isFiniteNumber(batteryPct) && batteryPct <= CRITICAL_BATTERY_PCT)
+  ) {
+    return 'critical';
+  }
+  return isLowBattery(batteryPct, tier) ? 'low' : 'normal';
+}
+
+const BATTERY_LEVEL_LABELS: Record<BatteryTier, string> = {
+  normal: 'Battery',
+  low: 'Low battery',
+  critical: 'Critical battery',
+};
+
+/** `Battery 82 %`, `Low battery 15 %` */
+export function formatBatteryStatus(
+  batteryPct: Maybe<number>,
+  tier: BatteryTier = 'normal',
+): string {
+  const label = BATTERY_LEVEL_LABELS[batteryLevel(batteryPct, tier)];
+  return `${label} ${formatBattery(batteryPct)}`;
+}
+
 /** `850 m`, `4.25 km`, `12.3 km` */
 export function formatDistance(meters: Maybe<number>): string {
   if (!isFiniteNumber(meters)) {

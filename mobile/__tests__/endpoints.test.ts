@@ -4,9 +4,11 @@ import type {
   CircleSafeZone,
   HealthStatus,
   MobilePushToken,
+  RingResponse,
   SessionResponse,
 } from '../src/domain/types';
 import { reply, scriptedFetch } from '../test-utils/fetch';
+import { device as petDevice } from '../test-utils/fixtures';
 
 const BASE = 'http://10.0.2.2:8080';
 const DEVICE = '3f2b8f6e-1c1a-4c3e-9a7e-0c9b1f2d4e5a';
@@ -159,6 +161,26 @@ const calls: Call[] = [
     api => api.clearLost(DEVICE),
     'DELETE',
     `/api/v1/devices/${DEVICE}/lost`,
+  ],
+  [
+    'patchFavorite',
+    api => api.patchFavorite(DEVICE, { is_favorite: true }),
+    'PATCH',
+    `/api/v1/devices/${DEVICE}/favorite`,
+    { is_favorite: true },
+  ],
+  [
+    'patchFavorite (remove)',
+    api => api.patchFavorite(DEVICE, { is_favorite: false }),
+    'PATCH',
+    `/api/v1/devices/${DEVICE}/favorite`,
+    { is_favorite: false },
+  ],
+  [
+    'ringDevice',
+    api => api.ringDevice(DEVICE),
+    'POST',
+    `/api/v1/devices/${DEVICE}/ring`,
   ],
   [
     'latestTelemetry',
@@ -453,6 +475,29 @@ describe('responses', () => {
 
     await expect(api.health()).resolves.toEqual(ok);
     await expect(api.health()).resolves.toEqual(degraded);
+  });
+
+  it('ringDevice resolves the queued request, and rejects with the wait on 429', async () => {
+    const requestedAt = '2026-12-23T10:00:00Z';
+    const queued: RingResponse = {
+      device: petDevice(DEVICE, 'Luna', { ring_requested_at: requestedAt }),
+      ring_requested_at: requestedAt,
+      delivery: 'queued',
+      cooldown_seconds: 15,
+    };
+    const message = 'Collar was rung recently; wait 9s before ringing again';
+    const { api } = setup(
+      reply(202, queued),
+      reply(429, { error: message }, { 'retry-after': '9' }),
+    );
+
+    await expect(api.ringDevice(DEVICE)).resolves.toEqual(queued);
+    await expect(api.ringDevice(DEVICE)).rejects.toMatchObject({
+      kind: 'http',
+      status: 429,
+      message,
+      retryAfterSeconds: 9,
+    });
   });
 
   it('204 endpoints resolve to undefined', async () => {

@@ -17,6 +17,7 @@ configuration for the [stores](#store-release).
 | `src/domain/types.ts` | JSON contracts mirrored from `backend/lib/internet_of_dogs/domain/*.ex`, the controllers and `events.ex` (WebSocket frames) |
 | `src/domain/format.ts` | Ages, distances, speeds, battery; when a collar counts as online, low on battery or lost |
 | `src/domain/geo.ts` | Distances, map regions and the bounding boxes they cover, route statistics, and thinning a route before it is drawn |
+| `src/domain/pets.ts` | The order of the pets; the cooldown of a ring request |
 | `src/domain/alerts.ts`, `src/domain/community.ts` | Alert names and order; which community pets belong in a list |
 | `src/domain/limits.ts` | Backend validation bounds (config intervals, radii, TTLs, query limits) |
 | `src/api/client.ts` | `fetch` wrapper: Bearer token, `ApiError`, `401` and network failure hooks, timeouts |
@@ -32,9 +33,9 @@ configuration for the [stores](#store-release).
 | `src/state/mapStore.ts` | Zustand map store: selected pet, follow mode, live or history, playback |
 | `src/state/queryClient.ts` | TanStack Query defaults (retries only for connectivity and `5xx`) |
 | `src/services.tsx` | The app's singletons (API client, stores, socket) and their React context |
-| `src/navigation/` | `RootNavigator`: the Map, Alerts, Community and Settings tabs, with the collar screens stacked over them; `navigationRef`, for navigating from a tapped notification |
-| `src/screens/` | `auth/SignInScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `alerts/AlertsScreen`, `community/CommunityMapScreen`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
-| `src/components/` | Map markers and route line, pet card, lost report and sharing controls, one-time token, `common/OfflineBanner` and `common/ErrorState` |
+| `src/navigation/` | `RootNavigator`: the Pets (first), Map, Alerts, Community and Settings tabs, with the collar screens stacked over them; `navigationRef`, for showing a pet on the map from any screen or a tapped notification |
+| `src/screens/` | `auth/SignInScreen`, `pets/PetsScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `alerts/AlertsScreen`, `community/CommunityMapScreen`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
+| `src/components/` | Map markers and route line, pet tile and card, favorite and ring buttons, lost report and sharing controls, one-time token, `common/OfflineBanner` and `common/ErrorState` |
 | `src/ui/` | Theme (light/dark), `Button`, `SegmentedControl` |
 | `App.tsx` | Providers and the session gate (splash, sign-in or `RootNavigator`) |
 | `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, network, WebSocket, AppState, browser, push notifications and token storage |
@@ -53,6 +54,21 @@ URL type, since the authentication session catches the redirect itself. The
 providers' setup is unchanged (see
 [`docs/oauth-setup.md`](../docs/oauth-setup.md#the-mobile-app)); a backend
 with only demo or development sign-in works too.
+
+### Pets
+
+The first screen follows "My Pets" on the web dashboard: a card per pet, the
+favorites above the others and the newest first in each section. A
+notification that launches the app opens the map instead.
+
+- **Favorites** (`PATCH /api/v1/devices/:id/favorite`) move at once, on every
+  screen, and go back with an explanation if the server refuses. The map and
+  the alerts list the pets newest first, whether they are favorites or not.
+- **Ring** (`POST /api/v1/devices/:id/ring`) only records a request: **collars
+  do not play a sound yet**, so the app says "Queued", never "Ringing". The
+  button then counts down the server's 15 s cooldown; after a `429` it waits
+  as long as `Retry-After` says.
+- **View Map** shows how many pets are lost or, when none is, online.
 
 ### Map and history
 
@@ -193,6 +209,7 @@ Emulator against the demo backend. They need the
 | Flow | What |
 | --- | --- |
 | `sign_in_demo.yaml` | Signs in from a clean start with a demo account; the other flows begin with it |
+| `pets_home.yaml` | Marks Sofía's Luna as a favorite, rings its collar, and goes to its map and history from its details |
 | `live_map_and_history.yaml` | Picks a pet, replays its route, changes speed and range |
 | `alerts_ack.yaml` | Waits for an alert of Valentina's Coco and acknowledges it |
 | `community_and_lost_mode.yaml` | Community map and its filter; reports Sofía's Luna lost, then found |

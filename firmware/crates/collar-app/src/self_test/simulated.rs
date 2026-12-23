@@ -1,59 +1,24 @@
-//! On-target self-tests.
+//! Self-tests that run the drivers and the wake cycle over their
+//! simulators (feature `self-test`).
 //!
-//! They run the hardware-agnostic code on the Xtensa target, so the real
-//! toolchain compiles, links and executes it before later milestones wire it
-//! to the radio, the PMU rails and the SPI flash.
+//! Drivers:
 //!
-//! Milestone 1:
-//!
-//! - [`rtc_state`]: CRC32-protected RTC state round trip, and rejection of
-//!   every single-bit flip.
-//! - [`record_codecs`]: telemetry-fix and device-configuration records.
-//! - [`dry_run_wake`]: one full [`run_wake_cycle`] over a [`TelemetryQueue`]
-//!   and a [`ConfigStore`] on RAM-backed NOR flash ([`SimNorFlash`]), with a
-//!   canned GNSS fix, a loopback uplink and the caller's battery reader. No
-//!   RF is powered and the SPI flash is not touched.
-//!
-//! Milestone 2 (drivers against simulators; no modem pin or PMU register of
-//! the real board is touched):
-//!
-//! - [`gnss_json`]: a literal `+CGNSINF` line through [`parse_cgnsinf`], the
-//!   fix-quality gates and [`encode_telemetry_json`], compared byte for byte
-//!   with the expected backend JSON (exercises the Xtensa float formatting).
 //! - [`modem_round_trip`]: one complete duty cycle through the `Modem`
 //!   typestate over the simulated SIM7080G (`sim7080g::sim::SimModem`):
 //!   power on, GNSS fix, LTE-M attach, HTTPS POST, detach, power off.
 //! - [`pmu_bring_up`]: `init_t_sim7080g_s3` on the simulated AXP2101
 //!   register file (`axp2101::sim::SimPmu`), checking that DC1 is never
 //!   touched and that a BLDO1 disable is refused before any I2C traffic.
-//!
-//! Milestone 3 (the backend protocol, still against simulators):
-//!
-//! - [`config_downlink`]: a real-shaped `201` batch answer, fed in odd-sized
-//!   chunks through the streaming [`ConfigExtractor`]; the root `"config"`
-//!   member (not the decoys inside the echoed rows) must decode to v2/Live.
-//! - [`session_round_trip`]: the `tracker-core` port adapters
-//!   (`sim7080g::ModemSession`) over the simulated SIM7080G: GNSS fix,
-//!   `POST /api/v1/telemetry/batch`, the >1 KiB answer read back with
-//!   chunked `AT+SHREAD=<offset>,<len>`, the piggybacked config adopted, and
-//!   a graceful power-off with both rails off.
-//!
-//! Milestone 4 (deep-sleep bookkeeping, pure logic and the simulated PMU;
-//! the real RTC memory is not touched):
-//!
-//! - [`reconcile`]: [`RtcState::reconcile_sleep`] on time, early (clamped to
-//!   the pre-sleep clock), late and saturating, and the [`SleepMeta`] codec.
-//! - [`panic_codes`]: [`panic_location_code`] stays above the reserved codes
-//!   and separates lines.
-//! - [`boot_loop_breaker`]: three crashes recorded the way the panic handler
-//!   does trip the breaker; the 900 s cooldown sleep, reconciled on the
-//!   deep-sleep wake, clears it.
 //! - [`pmu_irq`]: the AXP2101 interrupt enable and the write-1-to-clear
 //!   status registers on `SimPmu`: only pending bits are written back, the
 //!   `IRQ` line is released, DC1 is never touched.
+//! - [`session_round_trip`]: the `tracker-core` port adapters
+//!   (`sim7080g::ModemSession`): GNSS fix, `POST /api/v1/telemetry/batch`,
+//!   the >1 KiB answer read back with chunked `AT+SHREAD=<offset>,<len>`,
+//!   the piggybacked config adopted, and a graceful power-off with both
+//!   rails off.
 //!
-//! Milestone 5 (runtime provisioning, RAM flash and the simulated modem;
-//! the real `config` partition is not touched):
+//! Provisioning:
 //!
 //! - [`provisioning_store`]: `ProvisioningData`, a chunked CA certificate,
 //!   its sync record and a `DeviceConfig` side by side in one
@@ -63,11 +28,10 @@
 //!   [`ProvisioningConsole`] (identity, token, backend, APN, a pasted PEM,
 //!   `save`, `reboot`), plus tokens pasted into the wrong fields; the
 //!   record must be stored and no reply may contain the token.
-//! - [`ca_sync`]: [`sync_ca_cert_to_modem`] over the simulated SIM7080G
-//!   uploads the stored certificate once, then skips it with no AT traffic.
+//! - [`ca_sync`]: [`sync_ca_cert_to_modem`] uploads the stored certificate
+//!   once, then skips it with no AT traffic.
 //!
-//! Milestone 6 (dual-slot OTA, RAM flash and the simulated modem; the real
-//! `otadata` and app slots are not touched):
+//! OTA:
 //!
 //! - [`ota_lifecycle`]: the [`OtaWriter`] and the `otadata` store through a
 //!   whole update cycle on RAM flash: the running slot refused before any
@@ -75,29 +39,36 @@
 //!   written and verified, activated, booted by the simulated bootloader
 //!   (`PendingVerify`), rejected (rolled back), activated again and
 //!   confirmed `Valid`.
-//! - [`session_http_get`]: [`crate::ota::apply_ota_from_modem`] over the
-//!   simulated SIM7080G: a multi-block binary image downloaded with
-//!   `ModemSession::http_get_stream` (`GET`, chunked `AT+SHREAD`), streamed
-//!   into the inactive slot, verified on the stream and on a read-back,
-//!   activated, and booted pending verification; the modem left `Idle`.
+//! - [`session_http_get`]: [`apply_ota_from_modem`]: a multi-block binary
+//!   image downloaded with `ModemSession::http_get_stream` (`GET`, chunked
+//!   `AT+SHREAD`), streamed into the inactive slot, verified on the stream
+//!   and on a read-back, activated, and booted pending verification; the
+//!   modem left `Idle`.
+//!
+//! The wake cycle, with the caller's battery reader:
+//!
+//! - [`dry_run_wake`]: one full [`run_wake_cycle`] over a [`TelemetryQueue`]
+//!   and a [`ConfigStore`] on RAM-backed NOR flash ([`SimNorFlash`]), with a
+//!   canned GNSS fix and a loopback uplink.
 
 use core::cell::RefCell;
 use core::convert::Infallible;
-use core::fmt::{self, Write as _};
+use core::fmt::{self, Write as _, from_fn};
 use core::ops::Range;
 
 use arrayvec::ArrayString;
 use axp2101::register::DC1_VOLTAGE_ADDR;
 use axp2101::sim::SimPmu;
 use axp2101::{Axp2101, ControllableRail, IrqMask, RailError};
-use embassy_time::Instant;
+use embedded_storage_async::nor_flash::NorFlash;
+use log::{error, info};
 use sim7080g::sim::{SimBody, SimConfig, SimModem, sim_image_byte};
+use sim7080g::state::StateKind;
 use sim7080g::{
-    CellularConfig, ConfigExtractor, GnssCriteria, HttpEndpoint, Modem, ModemSession, ModemSlot,
+    CellularConfig, GnssCriteria, HttpEndpoint, Modem, ModemSession, ModemSlot,
     SAFE_BATCH_BODY_BYTES, SHREAD_CHUNK_BYTES, SessionSettings, TELEMETRY_PATH, TlsConfig,
-    encode_telemetry_json, parse_cgnsinf,
+    encode_telemetry_json,
 };
-use storage::codec::{CONFIG_RECORD_LEN, FIX_RECORD_MAX_LEN};
 use storage::console::{ConsoleAction, ProvisioningConsole};
 use storage::ota::{
     BootVerdict, OTADATA_LEN, OtaDataStore, OtaError, OtaImageState, OtaSlot, OtaWriter,
@@ -108,103 +79,184 @@ use storage::{
     CaSyncState, CaSyncStatus, ConfigStore, MAX_STORED_CA_PEM_BYTES, ProvisioningData,
     StorageError, TelemetryQueue,
 };
+use tracker_core::cycle::FlushStatus;
 use tracker_core::ports::{BatteryReader, PositionSource, TelemetryUplink, UplinkResponse};
-use tracker_core::rtc_state::{BOOT_LOOP_SLEEP_S, BOOT_LOOP_WINDOW_S};
-use tracker_core::sim::{ScriptedGnss, ScriptedUplink};
+use tracker_core::sim::{ScriptedGnss, ScriptedUplink, SimClock};
 use tracker_core::{
-    BackoffState, BatteryPercent, BatteryTier, Coordinates, DeviceConfig, FixError, ResetCause,
-    RtcState, SleepMeta, TelemetryFix, TrackingMode, UnixTime, UploadOutcome, WakePorts,
-    WakeSummary, panic_code, panic_location_code, run_wake_cycle,
+    BatteryTier, DeviceConfig, RtcState, TrackingMode, UploadOutcome, WakePorts, WakeSummary,
+    run_wake_cycle,
 };
 
-use crate::UptimeClock;
+use super::Runner;
+use super::pure::{CREATED_RESPONSE, SELF_TEST_DEVICE_ID, is_expected_config, sample_fix};
+use crate::Progress;
 use crate::ca_sync::{CaSync, sync_ca_cert_to_modem};
-use crate::ota::{OtaInstalled, OtaTarget, apply_ota_from_modem};
+use crate::ota::{OtaInstalled, OtaInstaller, OtaTarget, apply_ota_from_modem};
 use crate::provisioning::{ProvisioningSource, RuntimeCredentials};
-use crate::watchdog::Watchdogs;
+
+/// Runs every test of this module except [`dry_run_wake`], which needs the
+/// board's battery reader ([`run_dry_wake`]).
+///
+/// Three groups, each its own future: a single body awaiting every self-test
+/// would need one very large stack frame.
+pub async fn run<P: Progress>(runner: &mut Runner<'_, P>) {
+    run_drivers(runner).await;
+    run_provisioning(runner).await;
+    run_ota(runner).await;
+}
+
+async fn run_drivers<P: Progress>(runner: &mut Runner<'_, P>) {
+    runner.check_with(
+        "SIM7080G typestate (simulated modem)",
+        modem_round_trip().await.map(|run| {
+            from_fn(move |f| {
+                write!(
+                    f,
+                    "HTTP {}, {} B, {} AT commands, {} ms virtual",
+                    run.http_status, run.body_len, run.at_commands, run.virtual_ms
+                )
+            })
+        }),
+    );
+    runner.check_with(
+        "AXP2101 bring-up (simulated PMU)",
+        pmu_bring_up()
+            .await
+            .map(|writes| from_fn(move |f| write!(f, "{writes} writes, DC1 untouched"))),
+    );
+    runner.check_with(
+        "AXP2101 IRQ (simulated PMU)",
+        pmu_irq().await.map(|writes| {
+            from_fn(move |f| {
+                write!(
+                    f,
+                    "enable + write-1-to-clear, {writes} writes, DC1 untouched"
+                )
+            })
+        }),
+    );
+    runner.check_with(
+        "ModemSession batch (simulated modem)",
+        session_round_trip().await.map(|run| {
+            from_fn(move |f| {
+                write!(
+                    f,
+                    "HTTP {}, {} B answer in {} AT+SHREAD, config v{} adopted, {} ms virtual",
+                    run.http_status,
+                    run.response_len,
+                    run.reads,
+                    run.config_version,
+                    run.virtual_ms
+                )
+            })
+        }),
+    );
+}
+
+async fn run_provisioning<P: Progress>(runner: &mut Runner<'_, P>) {
+    runner.check_with(
+        "provisioning store (RAM flash)",
+        provisioning_store().await.map(|run| {
+            from_fn(move |f| {
+                write!(
+                    f,
+                    "provisioning + {} B CA in {} chunk(s) + sync + config, token redacted",
+                    run.ca_bytes, run.ca_chunks
+                )
+            })
+        }),
+    );
+    runner.check_with(
+        "provisioning console (RAM flash)",
+        console_flow()
+            .await
+            .map(|len| from_fn(move |f| write!(f, "{len} B of replies, no token in them"))),
+    );
+    runner.check_with(
+        "CA sync (simulated modem)",
+        ca_sync()
+            .await
+            .map(|len| from_fn(move |f| write!(f, "{len} B uploaded once, then already synced"))),
+    );
+}
+
+async fn run_ota<P: Progress>(runner: &mut Runner<'_, P>) {
+    runner.check_with(
+        "OTA lifecycle (RAM flash)",
+        ota_lifecycle().await.map(|run| {
+            from_fn(move |f| {
+                write!(
+                    f,
+                    "write + verify, activate, rollback, re-activate, confirmed as seq {}, {} \
+                     otadata writes/erases",
+                    run.confirmed_seq, run.otadata_ops
+                )
+            })
+        }),
+    );
+    let progress = runner.progress;
+    runner.check_with(
+        "HTTPS GET into OTA slot (simulated modem)",
+        session_http_get(progress).await.map(|run| {
+            from_fn(move |f| {
+                write!(
+                    f,
+                    "{} B in {} AT+SHREAD, stream + read-back SHA-256, {} activated as seq {}, \
+                     {} ms virtual",
+                    run.installed.len,
+                    run.reads,
+                    run.installed.slot,
+                    run.installed.seq,
+                    run.virtual_ms
+                )
+            })
+        }),
+    );
+}
+
+/// Runs [`dry_run_wake`] with the caller's `battery` and logs what the
+/// controller did. Returns the battery tier it settled on and whether the
+/// dry run passed.
+pub async fn run_dry_wake(
+    battery: &mut impl BatteryReader,
+    progress: &impl Progress,
+) -> (BatteryTier, bool) {
+    let run = match dry_run_wake(battery).await {
+        Ok(run) => run,
+        Err(error) => {
+            error!("wake-cycle dry run: storage error: {error}");
+            return (BatteryTier::Normal, false);
+        }
+    };
+    let summary = &run.summary;
+    info!(
+        "wake-cycle dry run: tier={:?} mode={:?} gnss={:?} queue={:?} flush={:?} accepted={} \
+         queued_after={} next_sleep={}s config v{} device {}",
+        summary.tier,
+        summary.mode,
+        summary.gnss,
+        summary.queue_write,
+        summary.flush.status,
+        summary.flush.accepted,
+        run.queued_after,
+        summary.next_sleep_s,
+        run.config.config_version,
+        run.config.device_uuid(),
+    );
+    let mut runner = Runner::new(progress);
+    runner.check("wake-cycle dry run", run.drained());
+    (summary.tier, runner.all_passed())
+}
+
+// ---------------------------------------------------------------------------
+// Wake-cycle dry run
+// ---------------------------------------------------------------------------
 
 /// RAM stand-in for the flash partitions: two 4 KiB sectors for the queue,
 /// two for the configuration.
 type RamFlash = SimNorFlash<{ 4 * SECTOR_SIZE }>;
 const QUEUE_REGION: Range<u32> = 0..(2 * SECTOR_SIZE) as u32;
 const CONFIG_REGION: Range<u32> = (2 * SECTOR_SIZE) as u32..(4 * SECTOR_SIZE) as u32;
-
-/// The canned fix: a position, a date, and every optional field set.
-fn sample_fix() -> Result<TelemetryFix, FixError> {
-    let coordinates = Coordinates::from_microdegrees(-34_603_700, -58_381_600)?;
-    TelemetryFix::new(coordinates, UnixTime::from_secs(1_765_000_000))
-        .with_altitude_m(25.0)?
-        .with_accuracy_m(4.5)?
-        .with_speed_mps(1.25)
-        .map(|fix| {
-            fix.with_battery(BatteryPercent::saturating(77))
-                .with_signal_rssi_dbm(-87)
-        })
-}
-
-/// Round-trips a non-default [`RtcState`] and checks that each of its
-/// `8 * ENCODED_LEN` single-bit corruptions is rejected.
-///
-/// # Errors
-///
-/// What went wrong.
-pub fn rtc_state() -> Result<(), &'static str> {
-    let state = RtcState {
-        boot_count: 42,
-        monotonic_secs: 123_456,
-        last_battery_tier: BatteryTier::Low,
-        last_fix: sample_fix().ok().map(|fix| fix.coordinates()),
-        stationary_streak: 3,
-        backoff: BackoffState::from_parts(2, 123_700),
-        last_known_utc: Some(UnixTime::from_secs(1_765_000_000)),
-        ..RtcState::DEFAULT
-    };
-    let bytes = state.encode();
-    if RtcState::decode(&bytes) != Ok(state) {
-        return Err("round trip mismatch");
-    }
-    for bit in 0..RtcState::ENCODED_LEN * 8 {
-        let mut corrupted = bytes;
-        if let Some(byte) = corrupted.get_mut(bit / 8) {
-            *byte ^= 1 << (bit % 8);
-        }
-        if RtcState::decode(&corrupted).is_ok() {
-            return Err("single-bit flip not detected");
-        }
-    }
-    Ok(())
-}
-
-/// Round-trips a fully populated fix and the default configuration through
-/// their flash record codecs.
-///
-/// # Errors
-///
-/// What went wrong.
-pub fn record_codecs() -> Result<(), &'static str> {
-    let fix = sample_fix().map_err(|_| "sample fix rejected")?;
-    let mut record = [0_u8; FIX_RECORD_MAX_LEN];
-    let len = storage::encode_fix(&fix, &mut record).map_err(|_| "fix encode failed")?;
-    let decoded = record
-        .get(..len)
-        .ok_or("fix record length out of range")
-        .and_then(|bytes| storage::decode_fix(bytes).map_err(|_| "fix decode failed"))?;
-    if decoded != fix {
-        return Err("fix round trip mismatch");
-    }
-
-    let mut record = [0_u8; CONFIG_RECORD_LEN];
-    let len = storage::encode_config(&DeviceConfig::DEFAULT, &mut record)
-        .map_err(|_| "config encode failed")?;
-    let decoded = record
-        .get(..len)
-        .ok_or("config record length out of range")
-        .and_then(|bytes| storage::decode_config(bytes).map_err(|_| "config decode failed"))?;
-    if decoded != DeviceConfig::DEFAULT {
-        return Err("config round trip mismatch");
-    }
-    Ok(())
-}
 
 /// Result of [`dry_run_wake`].
 pub struct DryRun {
@@ -215,6 +267,26 @@ pub struct DryRun {
     pub queued_after: usize,
     /// The configuration loaded back from the RAM config store.
     pub config: DeviceConfig,
+}
+
+impl DryRun {
+    /// The loopback uplink accepts everything, so whatever was queued
+    /// (nothing on a critical battery) must have been drained.
+    ///
+    /// # Errors
+    ///
+    /// Fixes were left in the queue.
+    pub fn drained(&self) -> Result<(), &'static str> {
+        let flushed = matches!(
+            self.summary.flush.status,
+            FlushStatus::Drained | FlushStatus::QueueEmpty
+        );
+        if self.queued_after == 0 && flushed {
+            Ok(())
+        } else {
+            Err("queue not drained")
+        }
+    }
 }
 
 /// Runs one wake cycle against RAM-backed storage and stub radios.
@@ -240,7 +312,7 @@ pub async fn dry_run_wake<B: BatteryReader>(battery: &mut B) -> Result<DryRun, S
             }),
             queue: &mut queue,
             battery,
-            clock: &mut UptimeClock(Instant::now()),
+            clock: &mut &SimClock::new(),
         },
     )
     .await;
@@ -253,25 +325,8 @@ pub async fn dry_run_wake<B: BatteryReader>(battery: &mut B) -> Result<DryRun, S
 }
 
 // ---------------------------------------------------------------------------
-// Milestone 2
+// Drivers
 // ---------------------------------------------------------------------------
-
-/// Device UUID used by the M2 self-tests.
-const SELF_TEST_DEVICE_ID: [u8; 16] = [
-    0x3f, 0x2a, 0x6c, 0x1e, 0x9b, 0x4d, 0x4f, 0x8a, 0xa1, 0x52, 0x0e, 0x7c, 0x45, 0xd3, 0x90, 0x6b,
-];
-
-/// A 3D fix as the SIM7080G reports it: 18 fields, HDOP 1.1, HPA 15.9 m.
-const CGNSINF_LINE: &str = "+CGNSINF: 1,1,20261214143000.000,-34.603700,-58.381600,25.500,\
-                            4.500,90.0,0,,1.1,1.6,1.2,,12,,15.9,19.3";
-
-/// The `POST /api/v1/telemetry` body expected for [`CGNSINF_LINE`].
-const EXPECTED_JSON: &str = concat!(
-    r#"{"device_id":"3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b","#,
-    r#""recorded_at":"2026-12-14T14:30:00Z","#,
-    r#""latitude":-34.603700,"longitude":-58.381600,"#,
-    r#""altitude_m":25.5,"accuracy_m":15.9,"speed_mps":1.25}"#
-);
 
 /// Endpoint used against the simulated modem (nothing leaves the board).
 const SELF_TEST_ENDPOINT: HttpEndpoint<'static> = HttpEndpoint {
@@ -281,34 +336,6 @@ const SELF_TEST_ENDPOINT: HttpEndpoint<'static> = HttpEndpoint {
     },
     bearer_token: Some("self-test"),
 };
-
-/// Parses [`CGNSINF_LINE`], gates the fix and encodes it; the JSON must
-/// equal [`EXPECTED_JSON`]. Returns the body length.
-///
-/// # Errors
-///
-/// The first mismatch.
-pub fn gnss_json() -> Result<usize, &'static str> {
-    let sample = parse_cgnsinf(CGNSINF_LINE).map_err(|_| "+CGNSINF parse failed")?;
-    let fix = GnssCriteria::DEFAULT
-        .evaluate(&sample)
-        .map_err(|_| "fix rejected by the quality gates")?;
-    let coordinates = fix.coordinates();
-    if coordinates.latitude().get() != -34_603_700 || coordinates.longitude().get() != -58_381_600 {
-        return Err("coordinates mismatch");
-    }
-    if fix.recorded_at() != UnixTime::from_secs(1_797_258_600) {
-        return Err("UTC conversion mismatch");
-    }
-
-    let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
-    let len = encode_telemetry_json(&SELF_TEST_DEVICE_ID, &fix, &mut out)
-        .map_err(|_| "JSON encode failed")?;
-    if out.get(..len) != Some(EXPECTED_JSON.as_bytes()) {
-        return Err("JSON mismatch");
-    }
-    Ok(len)
-}
 
 /// Outcome of [`modem_round_trip`].
 pub struct ModemRun {
@@ -419,75 +446,56 @@ pub async fn pmu_bring_up() -> Result<usize, &'static str> {
     Ok(writes)
 }
 
-// ---------------------------------------------------------------------------
-// Milestone 3
-// ---------------------------------------------------------------------------
-
-/// One echoed telemetry row of a batch answer. Its nested `"config"` member
-/// is a decoy: only the root member counts.
-macro_rules! echoed_row {
-    () => {
-        concat!(
-            r#"{"device_id":"3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b","#,
-            r#""recorded_at":"2026-12-14T14:30:00Z","received_at":"2026-12-14T14:30:01.204Z","#,
-            r#""latitude":-34.6037,"longitude":-58.3816,"altitude_m":25.5,"accuracy_m":15.9,"#,
-            r#""speed_mps":1.25,"battery_pct":null,"signal_rssi":null,"#,
-            r#""config":{"config_version":99,"tracking_mode":"eco"}}"#
-        )
-    };
-}
-
-/// A `201` answer to `POST /api/v1/telemetry/batch` as the backend shapes
-/// it (key order included), long enough to need several `AT+SHREAD` chunks.
-const CREATED_RESPONSE: &str = concat!(
-    r#"{"accepted":1,"duplicates":0,"telemetry":["#,
-    echoed_row!(),
-    ",",
-    echoed_row!(),
-    ",",
-    echoed_row!(),
-    r#"],"geofence_status":[{"zone":"Home Yard","inside":true}],"alerts_triggered":[],"#,
-    r#""config":{"device_id":"3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b","config_version":2,"#,
-    r#""tracking_mode":"live","normal_interval_s":300,"live_interval_s":30,"#,
-    r#""eco_interval_s":900,"stationary_max_interval_s":1800,"stationary_radius_m":25,"#,
-    r#""gnss_timeout_warm_s":75,"gnss_timeout_cold_s":90,"max_batches_per_wake":8}}"#
-);
-
-const _: () = assert!(
-    CREATED_RESPONSE.len() > 2 * SHREAD_CHUNK_BYTES,
-    "the self-test answer must span at least three AT+SHREAD chunks"
-);
-
-/// `true` for the configuration [`CREATED_RESPONSE`] carries.
-fn is_expected_config(config: &DeviceConfig) -> bool {
-    config.device_id == SELF_TEST_DEVICE_ID
-        && config.config_version == 2
-        && config.tracking_mode == TrackingMode::Live
-        && config.live_interval_s == 30
-        && config.validate().is_ok()
-}
-
-/// Streams [`CREATED_RESPONSE`] through [`ConfigExtractor`] in 97-byte
-/// chunks. Returns the bytes scanned before the root object closed.
+/// The sleep-time PMU interrupt setup on the simulated AXP2101. Returns the
+/// register writes it made.
 ///
 /// # Errors
 ///
-/// The first mismatch.
-pub fn config_downlink() -> Result<usize, &'static str> {
-    let mut extractor = ConfigExtractor::new();
-    for chunk in CREATED_RESPONSE.as_bytes().chunks(97) {
-        extractor.feed(chunk);
+/// The violated expectation.
+pub async fn pmu_irq() -> Result<usize, &'static str> {
+    let mut pmu = Axp2101::new(SimPmu::new());
+    pmu.set_irq_enable(IrqMask::SLEEP_WAKE_DEFAULTS)
+        .await
+        .map_err(|_| "IRQ enable failed")?;
+    if pmu.irq_enabled().await != Ok(IrqMask::SLEEP_WAKE_DEFAULTS) {
+        return Err("IRQ enable read-back mismatch");
     }
-    if !extractor.is_finished() {
-        return Err("root object not closed");
+    let mut bus = pmu.release();
+    // A charger plug-in (enabled) and a fuel-gauge warning (not enabled).
+    let pending = IrqMask::VBUS_INSERT.union(IrqMask::WARNING_LEVEL1);
+    bus.raise_irq(pending);
+    if !bus.irq_line_asserted() {
+        return Err("enabled event does not assert the IRQ line");
     }
-    let config = extractor
-        .finish()
-        .map_err(|_| "root \"config\" not extracted")?;
-    if !is_expected_config(&config) {
-        return Err("wrong config (decoy taken?)");
+    bus.clear_log();
+
+    let mut pmu = Axp2101::new(bus);
+    if pmu.clear_irq_status().await != Ok(pending) {
+        return Err("clear did not return the pending events");
     }
-    Ok(extractor.scanned())
+    let bus = pmu.release();
+    if bus.irq_status() != IrqMask::NONE || bus.irq_line_asserted() {
+        return Err("events still pending after the clear");
+    }
+    // Two status registers had bits pending; each got exactly those bits.
+    let [first, second, _] = pending.to_registers();
+    let expected = [
+        (axp2101::Register::IrqStatus1.addr(), first),
+        (axp2101::Register::IrqStatus2.addr(), second),
+    ];
+    let writes = bus.writes();
+    if writes.len() != expected.len()
+        || writes
+            .iter()
+            .zip(expected)
+            .any(|(write, (addr, bits))| write.addr != addr || write.after != bits)
+    {
+        return Err("write-1-to-clear wrote other bits or registers");
+    }
+    if bus.dc1_violated() {
+        return Err("DC1 touched");
+    }
+    Ok(bus.write_count())
 }
 
 /// Outcome of [`session_round_trip`].
@@ -563,214 +571,7 @@ pub async fn session_round_trip() -> Result<SessionRun, &'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// Milestone 4
-// ---------------------------------------------------------------------------
-
-/// [`RtcState::reconcile_sleep`] in every direction, and a [`SleepMeta`]
-/// round trip with single-bit-flip rejection.
-///
-/// # Errors
-///
-/// The first mismatch.
-pub fn reconcile() -> Result<(), &'static str> {
-    // The controller projected the clock to 1_000 + 300 before sleeping.
-    let projected = RtcState {
-        monotonic_secs: 1_300,
-        ..RtcState::DEFAULT
-    };
-    let reconciled = |planned: u32, actual: u32, start: RtcState| {
-        let mut state = start;
-        state.reconcile_sleep(planned, actual);
-        state.monotonic_secs
-    };
-    if reconciled(300, 300, projected) != 1_300 {
-        return Err("on-time wake changed the clock");
-    }
-    if reconciled(300, 40, projected) != 1_040 {
-        return Err("early wake not subtracted");
-    }
-    if reconciled(300, 0, projected) != 1_000 {
-        return Err("early wake went below the pre-sleep clock");
-    }
-    if reconciled(300, 360, projected) != 1_360 {
-        return Err("late wake not added");
-    }
-    let near_max = RtcState {
-        monotonic_secs: u32::MAX - 10,
-        ..RtcState::DEFAULT
-    };
-    if reconciled(0, 100, near_max) != u32::MAX {
-        return Err("late wake did not saturate");
-    }
-    let short = RtcState {
-        monotonic_secs: 5,
-        ..RtcState::DEFAULT
-    };
-    if reconciled(300, 0, short) != 0 {
-        return Err("early wake did not saturate at zero");
-    }
-
-    let meta = SleepMeta::before_sleep(300, 86_400);
-    let bytes = meta.encode();
-    if SleepMeta::decode(&bytes) != Ok(meta) {
-        return Err("sleep meta round trip mismatch");
-    }
-    for bit in 0..SleepMeta::ENCODED_LEN * 8 {
-        let mut corrupted = bytes;
-        if let Some(byte) = corrupted.get_mut(bit / 8) {
-            *byte ^= 1 << (bit % 8);
-        }
-        if SleepMeta::decode(&corrupted).is_ok() {
-            return Err("sleep meta single-bit flip not detected");
-        }
-    }
-    Ok(())
-}
-
-/// [`panic_location_code`] stays out of the reserved range and tells
-/// neighbouring lines of one file apart.
-///
-/// # Errors
-///
-/// The first violation.
-pub fn panic_codes() -> Result<(), &'static str> {
-    let reserved = [
-        panic_code::NONE,
-        panic_code::PANIC_GENERIC,
-        panic_code::WDT_RESET,
-        panic_code::BROWNOUT_RESET,
-    ];
-    if reserved.iter().any(|&code| code > panic_code::RESERVED_MAX) {
-        return Err("reserved code outside the reserved range");
-    }
-    let files = ["src/main.rs", "src/sleep.rs", "", file!()];
-    for file in files {
-        let mut previous = None;
-        for line in [0, 1, 2, 42, line!(), u32::MAX] {
-            let code = panic_location_code(file, line);
-            if code < panic_code::FIRST_LOCATION_CODE {
-                return Err("location code in the reserved range");
-            }
-            if previous == Some(code) {
-                return Err("neighbouring lines share a code");
-            }
-            previous = Some(code);
-        }
-    }
-    Ok(())
-}
-
-/// Three crashes recorded the way the panic handler records them (5 s into
-/// three consecutive boots) trip the breaker; the cooldown sleep and its
-/// reconciled deep-sleep wake clear it.
-///
-/// # Errors
-///
-/// The step that misbehaved.
-pub fn boot_loop_breaker() -> Result<(), &'static str> {
-    let mut state = RtcState {
-        monotonic_secs: 10_000,
-        ..RtcState::DEFAULT
-    };
-    let code = panic_location_code(file!(), line!());
-    for crash in 1..=3_u8 {
-        if state.is_boot_looping(state.monotonic_secs) {
-            return Err("breaker open before the third crash");
-        }
-        if state.record_panic_at_uptime(5, code) != crash {
-            return Err("panic count mismatch");
-        }
-        // The software reset that follows: nothing to reconcile, no fault.
-        let effects = state.apply_boot(true, Some(SleepMeta::EMPTY), ResetCause::Software, 0);
-        if effects.reconciled_sleep.is_some() || effects.hw_fault_recorded.is_some() {
-            return Err("software reset treated as a sleep or a fault");
-        }
-    }
-    if !state.is_boot_looping(state.monotonic_secs) || state.last_panic_code != code {
-        return Err("three quick crashes did not trip the breaker");
-    }
-
-    let boots = state.boot_count;
-    let sleep_s = state.begin_boot_loop_cooldown();
-    if sleep_s != BOOT_LOOP_SLEEP_S || state.boot_count != boots.wrapping_add(1) {
-        return Err("cooldown mismatch");
-    }
-    // The cooldown sleep, entered at RTC 50 s, wakes on time.
-    let meta = SleepMeta::before_sleep(sleep_s, 50);
-    let effects = state.apply_boot(
-        true,
-        Some(meta),
-        ResetCause::DeepSleepWake,
-        50 + BOOT_LOOP_SLEEP_S,
-    );
-    if effects.reconciled_sleep != Some((BOOT_LOOP_SLEEP_S, BOOT_LOOP_SLEEP_S)) {
-        return Err("cooldown sleep not reconciled");
-    }
-    if state.is_boot_looping(state.monotonic_secs)
-        || state.monotonic_secs
-            < state
-                .panic_window_start_s
-                .saturating_add(BOOT_LOOP_WINDOW_S)
-    {
-        return Err("breaker still open after the cooldown");
-    }
-    Ok(())
-}
-
-/// The sleep-time PMU interrupt setup on the simulated AXP2101. Returns the
-/// register writes it made.
-///
-/// # Errors
-///
-/// The violated expectation.
-pub async fn pmu_irq() -> Result<usize, &'static str> {
-    let mut pmu = Axp2101::new(SimPmu::new());
-    pmu.set_irq_enable(IrqMask::SLEEP_WAKE_DEFAULTS)
-        .await
-        .map_err(|_| "IRQ enable failed")?;
-    if pmu.irq_enabled().await != Ok(IrqMask::SLEEP_WAKE_DEFAULTS) {
-        return Err("IRQ enable read-back mismatch");
-    }
-    let mut bus = pmu.release();
-    // A charger plug-in (enabled) and a fuel-gauge warning (not enabled).
-    let pending = IrqMask::VBUS_INSERT.union(IrqMask::WARNING_LEVEL1);
-    bus.raise_irq(pending);
-    if !bus.irq_line_asserted() {
-        return Err("enabled event does not assert the IRQ line");
-    }
-    bus.clear_log();
-
-    let mut pmu = Axp2101::new(bus);
-    if pmu.clear_irq_status().await != Ok(pending) {
-        return Err("clear did not return the pending events");
-    }
-    let bus = pmu.release();
-    if bus.irq_status() != IrqMask::NONE || bus.irq_line_asserted() {
-        return Err("events still pending after the clear");
-    }
-    // Two status registers had bits pending; each got exactly those bits.
-    let [first, second, _] = pending.to_registers();
-    let expected = [
-        (axp2101::Register::IrqStatus1.addr(), first),
-        (axp2101::Register::IrqStatus2.addr(), second),
-    ];
-    let writes = bus.writes();
-    if writes.len() != expected.len()
-        || writes
-            .iter()
-            .zip(expected)
-            .any(|(write, (addr, bits))| write.addr != addr || write.after != bits)
-    {
-        return Err("write-1-to-clear wrote other bits or registers");
-    }
-    if bus.dc1_violated() {
-        return Err("DC1 touched");
-    }
-    Ok(bus.write_count())
-}
-
-// ---------------------------------------------------------------------------
-// Milestone 5
+// Provisioning
 // ---------------------------------------------------------------------------
 
 /// The whole [`RamFlash`] as one `config` partition (room for a chunked
@@ -1052,7 +853,7 @@ pub async fn ca_sync() -> Result<usize, &'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// Milestone 6
+// OTA
 // ---------------------------------------------------------------------------
 
 /// RAM stand-in for the two app slots: two 4 KiB sectors each.
@@ -1089,7 +890,7 @@ fn generated_image_sha(len: u32, seed: u32) -> [u8; DIGEST_LEN] {
 }
 
 /// Streams the generated image into `writer` in 256-byte pieces.
-async fn write_generated_image<F: embedded_storage_async::nor_flash::NorFlash>(
+async fn write_generated_image<F: NorFlash>(
     writer: &mut OtaWriter<F>,
     len: u32,
     seed: u32,
@@ -1241,7 +1042,7 @@ pub struct HttpGetRun {
 /// # Errors
 ///
 /// The violated expectation.
-pub async fn session_http_get(watchdogs: &Watchdogs) -> Result<HttpGetRun, &'static str> {
+pub async fn session_http_get(progress: &impl Progress) -> Result<HttpGetRun, &'static str> {
     let sim = SimModem::new(SimConfig {
         http_get_body: SimBody::Image {
             len: SELF_TEST_IMAGE_LEN,
@@ -1277,15 +1078,12 @@ pub async fn session_http_get(watchdogs: &Watchdogs) -> Result<HttpGetRun, &'sta
         running: OtaSlot::App0,
     };
     let sha = generated_image_sha(SELF_TEST_IMAGE_LEN, SELF_TEST_IMAGE_SEED);
-    let installed = apply_ota_from_modem(
-        &session,
-        "/api/v1/firmware/self-test.bin",
-        &sha,
-        target,
-        watchdogs,
-    )
-    .await
-    .map_err(|_| "download, verification or activation failed")?;
+    let mut sink =
+        OtaInstaller::new(target, progress).map_err(|_| "installer construction failed")?;
+    let path = "/api/v1/firmware/self-test.bin";
+    let installed = apply_ota_from_modem(&session, path, &sha, &mut sink)
+        .await
+        .map_err(|_| "download, verification or activation failed")?;
     if installed.slot != OtaSlot::App1 || installed.len != SELF_TEST_IMAGE_LEN {
         return Err("wrong image installed");
     }
@@ -1296,10 +1094,7 @@ pub async fn session_http_get(watchdogs: &Watchdogs) -> Result<HttpGetRun, &'sta
     if usize::from(stats.last_reads) != expected_reads || stats.last_status != Some(200) {
         return Err("image not read in AT+SHREAD blocks");
     }
-    if slot.try_borrow().ok().and_then(|slot| slot.state())
-        != Some(sim7080g::state::StateKind::Idle)
-        || sim.snapshot().pdp_active
-    {
+    if session.state() != Some(StateKind::Idle) || sim.snapshot().pdp_active {
         return Err("modem not left idle and detached");
     }
     let boot = OtaDataStore::new(&mut otadata, 0..OTADATA_LEN)

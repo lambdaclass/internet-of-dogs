@@ -1,15 +1,13 @@
 //! Milestone 6: a dual-slot OTA update end to end over the simulators, and
 //! the persistent state across watchdog and brown-out resets.
 //!
-//! The update path is the board's `ota::apply_ota_from_modem`, repeated
-//! step by step with the same crates: the simulated SIM7080G serves the
-//! image to `GET`, [`ModemSession::http_get_stream`] streams it block by
-//! block into an [`OtaWriter`] on the inactive slot, the writer checks the
-//! stream and read-back SHA-256, [`OtaDataStore::select_next_slot`]
-//! activates it, and [`OtaDataStore::simulate_bootloader_boot`] plays the
-//! ESP-IDF bootloader (rollback enabled) on the next reset. The boot gate
+//! The update path is the board's own: `collar_app::ota`'s
+//! [`apply_ota_from_modem`] into an [`OtaInstaller`]. The simulated SIM7080G
+//! serves the image to `GET`, and
+//! [`OtaDataStore::simulate_bootloader_boot`] plays the ESP-IDF bootloader
+//! (rollback enabled) on the next reset. The boot gate
 //! ([`OtaDataStore::confirm_boot`]) then confirms the image or rolls it
-//! back, as `ota::OtaBootGate` does after the self-tests.
+//! back, as the board's `ota::OtaBootGate` does after the self-tests.
 
 #![allow(
     clippy::unwrap_used,
@@ -22,13 +20,16 @@
 use std::cell::RefCell;
 use std::ops::Range;
 
+use collar_app::ota::{
+    OtaApplyError, OtaInstalled, OtaInstaller, OtaSink, OtaTarget, apply_ota_from_modem,
+};
 use embassy_futures::block_on;
 use host_sim::deep_sleep::{Backend, Collar};
 use sim7080g::sim::{SimBody, SimConfig, SimControl, SimModem, SimUart, sim_image_byte};
 use sim7080g::state::StateKind;
 use sim7080g::{
-    CellularConfig, DownloadSink, HttpEndpoint, Modem, ModemError, ModemSession, ModemSlot,
-    SessionError, SessionSettings, TlsConfig,
+    CellularConfig, HttpEndpoint, Modem, ModemError, ModemSession, ModemSlot, SessionError,
+    SessionSettings, TlsConfig,
 };
 use storage::ota::{
     BootSelection, BootVerdict, DigestCheck, OTADATA_LEN, OtaDataStore, OtaError, OtaImageState,
@@ -88,36 +89,7 @@ fn session<'a>(slot: &'a Slot<'a>) -> ModemSession<'a, SimUart<'a>, SimControl<'
     )
 }
 
-/// The board's download sink: every block straight into the writer.
-struct OtaSink<'w, 'f> {
-    writer: &'w mut OtaWriter<&'f mut Apps>,
-    error: Option<OtaError>,
-}
-
-impl DownloadSink for OtaSink<'_, '_> {
-    fn begin(&mut self, status: u16, content_length: usize) -> usize {
-        if status == 200 { content_length } else { 0 }
-    }
-
-    async fn write_block(&mut self, block: &[u8]) -> bool {
-        match self.writer.write_chunk(block).await {
-            Ok(()) => true,
-            Err(error) => {
-                self.error = Some(error);
-                false
-            }
-        }
-    }
-}
-
-/// Why [`Flash::apply_update`] installed nothing.
-#[derive(Debug, PartialEq, Eq)]
-enum UpdateError {
-    Session(SessionError),
-    Status(u16),
-    Incomplete { got: usize, of: u32 },
-    Ota(OtaError),
-}
+type Installer<'f> = OtaInstaller<&'f mut Apps, &'f mut Otadata, ()>;
 
 /// The collar's flash: `otadata` and both app slots.
 struct Flash {
@@ -160,41 +132,31 @@ impl Flash {
         block_on(self.store().simulate_bootloader_boot()).unwrap()
     }
 
-    /// `ota::apply_ota_from_modem`: refused while `running` is unconfirmed;
-    /// otherwise download into the slot `running` is not, verify on the
-    /// stream and on the flash, activate.
+    /// The board's installer for the slot `running` is not.
+    fn installer(&mut self, running: OtaSlot) -> Installer<'_> {
+        let target = OtaTarget {
+            app_flash: &mut self.apps,
+            app_range: slot_range(running.other()),
+            otadata: OtaDataStore::new(&mut self.otadata, OTADATA).unwrap(),
+            running,
+        };
+        OtaInstaller::new(target, ()).unwrap()
+    }
+
+    /// Downloads, verifies and activates the image, as the board does.
     fn apply_update(
         &mut self,
         session: &ModemSession<'_, SimUart<'_>, SimControl<'_>>,
         running: OtaSlot,
         sha256: &[u8; DIGEST_LEN],
-    ) -> Result<(OtaWrittenImage, u32), UpdateError> {
-        let target = running.other();
-        block_on(self.store().check_update_allowed(running)).map_err(UpdateError::Ota)?;
-        let mut writer = OtaWriter::new(&mut self.apps, slot_range(target), running, target)
-            .map_err(UpdateError::Ota)?;
-        let capacity = writer.capacity() as usize;
-        let mut sink = OtaSink {
-            writer: &mut writer,
-            error: None,
-        };
-        let response = block_on(session.http_get_stream(FIRMWARE_PATH, capacity, &mut sink));
-        if let Some(error) = sink.error {
-            return Err(UpdateError::Ota(error));
-        }
-        let response = response.map_err(UpdateError::Session)?;
-        if response.status != 200 {
-            return Err(UpdateError::Status(response.status));
-        }
-        if response.body_len != response.content_length as usize {
-            return Err(UpdateError::Incomplete {
-                got: response.body_len,
-                of: response.content_length,
-            });
-        }
-        let image = block_on(writer.finish_and_verify(sha256)).map_err(UpdateError::Ota)?;
-        let seq = block_on(self.store().select_next_slot(target)).map_err(UpdateError::Ota)?;
-        Ok((image, seq))
+    ) -> Result<OtaInstalled, OtaApplyError> {
+        let mut sink = self.installer(running);
+        block_on(apply_ota_from_modem(
+            session,
+            FIRMWARE_PATH,
+            sha256,
+            &mut sink,
+        ))
     }
 
     fn slot_bytes(&self, slot: OtaSlot, len: usize) -> &[u8] {
@@ -220,10 +182,13 @@ fn an_update_is_downloaded_verified_activated_and_confirmed() {
     let slot = modem_slot(&sim);
     let session = session(&slot);
     let sha = image_sha(40_000, 6);
-    let (image, seq) = flash.apply_update(&session, OtaSlot::App0, &sha).unwrap();
     assert_eq!(
-        (image.slot, image.len, image.sha256, seq),
-        (OtaSlot::App1, 40_000, sha, 2)
+        flash.apply_update(&session, OtaSlot::App0, &sha),
+        Ok(OtaInstalled {
+            slot: OtaSlot::App1,
+            len: 40_000,
+            seq: 2
+        })
     );
     let expected: Vec<u8> = (0..40_000).map(|index| sim_image_byte(6, index)).collect();
     assert!(flash.slot_bytes(OtaSlot::App1, 40_000) == expected.as_slice());
@@ -247,7 +212,7 @@ fn an_update_is_downloaded_verified_activated_and_confirmed() {
     let factory: Vec<u8> = (0..20_000).map(|index| sim_image_byte(1, index)).collect();
     assert_eq!(
         flash.apply_update(&session, OtaSlot::App1, &sha),
-        Err(UpdateError::Ota(OtaError::RunningUnconfirmed(
+        Err(OtaApplyError::Ota(OtaError::RunningUnconfirmed(
             OtaSlot::App1
         )))
     );
@@ -299,10 +264,10 @@ fn a_failed_health_gate_rolls_back_to_the_previous_image() {
     );
 
     // The next update goes to app1 again, above the rejected sequence.
-    let (_, seq) = flash
+    let installed = flash
         .apply_update(&session, OtaSlot::App0, &image_sha(12_345, 2))
         .unwrap();
-    assert_eq!(seq, 4);
+    assert_eq!(installed.seq, 4);
     assert_eq!(flash.boot().slot, OtaSlot::App1);
 }
 
@@ -343,7 +308,7 @@ fn bad_downloads_never_touch_otadata() {
     let mut wrong = good;
     wrong[31] ^= 1;
     let image = SimBody::Image { len, seed: 5 };
-    let cases: [(&str, SimConfig, [u8; DIGEST_LEN], UpdateError); 6] = [
+    let cases: [(&str, SimConfig, [u8; DIGEST_LEN], OtaApplyError); 6] = [
         (
             "byte corrupted in transit",
             SimConfig {
@@ -352,7 +317,7 @@ fn bad_downloads_never_touch_otadata() {
                 ..SimConfig::DEFAULT
             },
             good,
-            UpdateError::Ota(OtaError::DigestMismatch(DigestCheck::Stream)),
+            OtaApplyError::Ota(OtaError::DigestMismatch(DigestCheck::Stream)),
         ),
         (
             "wrong expected SHA-256",
@@ -361,7 +326,7 @@ fn bad_downloads_never_touch_otadata() {
                 ..SimConfig::DEFAULT
             },
             wrong,
-            UpdateError::Ota(OtaError::DigestMismatch(DigestCheck::Stream)),
+            OtaApplyError::Ota(OtaError::DigestMismatch(DigestCheck::Stream)),
         ),
         (
             "not an ESP image",
@@ -370,7 +335,7 @@ fn bad_downloads_never_touch_otadata() {
                 ..SimConfig::DEFAULT
             },
             good,
-            UpdateError::Ota(OtaError::BadImageMagic(b'<')),
+            OtaApplyError::Ota(OtaError::BadImageMagic(b'<')),
         ),
         (
             "larger than the slot",
@@ -382,7 +347,7 @@ fn bad_downloads_never_touch_otadata() {
                 ..SimConfig::DEFAULT
             },
             good,
-            UpdateError::Session(SessionError::Modem(ModemError::BodyTooLarge {
+            OtaApplyError::Session(SessionError::Modem(ModemError::BodyTooLarge {
                 len: SLOT_LEN + 1,
                 max: SLOT_LEN,
             })),
@@ -395,7 +360,7 @@ fn bad_downloads_never_touch_otadata() {
                 ..SimConfig::DEFAULT
             },
             good,
-            UpdateError::Session(SessionError::Modem(ModemError::PdpDeactivated)),
+            OtaApplyError::Session(SessionError::Modem(ModemError::PdpDeactivated)),
         ),
         (
             "no such image",
@@ -404,7 +369,7 @@ fn bad_downloads_never_touch_otadata() {
                 ..SimConfig::DEFAULT
             },
             good,
-            UpdateError::Status(404),
+            OtaApplyError::Status(404),
         ),
     ];
     for (what, config, sha, expected) in cases {
@@ -427,6 +392,33 @@ fn bad_downloads_never_touch_otadata() {
     }
 }
 
+/// The board's installer, over a flash where a weak cell loses a bit once
+/// the image is programmed.
+struct WeakCell<'f>(Installer<'f>);
+
+impl OtaSink for WeakCell<'_> {
+    fn slot(&self) -> OtaSlot {
+        self.0.slot()
+    }
+
+    async fn prepare(&mut self) -> Result<u32, OtaError> {
+        self.0.prepare().await
+    }
+
+    async fn write_block(&mut self, block: &[u8]) -> Result<(), OtaError> {
+        self.0.write_block(block).await
+    }
+
+    async fn verify(&mut self, sha256: &[u8; DIGEST_LEN]) -> Result<OtaWrittenImage, OtaError> {
+        self.0.app_flash_mut().image_mut()[SLOT_LEN + 2_048] ^= 0x08;
+        self.0.verify(sha256).await
+    }
+
+    async fn activate(&mut self) -> Result<u32, OtaError> {
+        self.0.activate().await
+    }
+}
+
 #[test]
 fn a_bit_flipped_in_flash_fails_the_read_back() {
     let mut flash = Flash::factory();
@@ -438,26 +430,41 @@ fn a_bit_flipped_in_flash_fails_the_read_back() {
     });
     let slot = modem_slot(&sim);
     let session = session(&slot);
-    let mut writer = OtaWriter::new(
-        &mut flash.apps,
-        slot_range(OtaSlot::App1),
-        OtaSlot::App0,
-        OtaSlot::App1,
-    )
-    .unwrap();
-    let mut sink = OtaSink {
-        writer: &mut writer,
-        error: None,
-    };
-    let response = block_on(session.http_get_stream(FIRMWARE_PATH, SLOT_LEN, &mut sink)).unwrap();
-    assert_eq!(response.body_len, 5_000);
-    // A weak cell loses a bit after programming.
-    writer.flash_mut().image_mut()[SLOT_LEN + 2_048] ^= 0x08;
+    let mut sink = WeakCell(flash.installer(OtaSlot::App0));
     assert_eq!(
-        block_on(writer.finish_and_verify(&image_sha(5_000, 9))),
-        Err(OtaError::DigestMismatch(DigestCheck::Readback))
+        block_on(apply_ota_from_modem(
+            &session,
+            FIRMWARE_PATH,
+            &image_sha(5_000, 9),
+            &mut sink
+        )),
+        Err(OtaApplyError::Ota(OtaError::DigestMismatch(
+            DigestCheck::Readback
+        )))
     );
+    assert_eq!(sim.stats().http_get_bytes, 5_000);
     assert_eq!(flash.otadata.image(), &otadata);
+}
+
+#[test]
+fn an_unusable_slot_is_refused_before_any_flash_access() {
+    let mut flash = Flash::factory();
+    flash.boot();
+    let reads = (flash.apps.stats().reads, flash.otadata.stats().reads);
+    let target = OtaTarget {
+        app_flash: &mut flash.apps,
+        app_range: 0..100,
+        otadata: OtaDataStore::new(&mut flash.otadata, OTADATA).unwrap(),
+        running: OtaSlot::App0,
+    };
+    assert_eq!(
+        OtaInstaller::new(target, ()).err(),
+        Some(OtaError::InvalidRegion)
+    );
+    assert_eq!(
+        (flash.apps.stats().reads, flash.otadata.stats().reads),
+        reads
+    );
 }
 
 #[test]

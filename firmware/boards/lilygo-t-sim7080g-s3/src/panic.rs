@@ -10,7 +10,7 @@
 //!    below, [`tracker_core::panic_code`]); [`panic_code::PANIC_GENERIC`]
 //!    without a location.
 //! 3. Records it in the RTC slow-memory state
-//!    ([`rtc_mem::record_panic_in_rtc`]): the panic count of the boot-loop
+//!    ([`collar_app::rtc_image::record_panic`]): the panic count of the boot-loop
 //!    window, the code, the clock advanced to the crash, and the
 //!    `panic_recorded` flag. This comes **before** any output, so a hang in
 //!    the console cannot lose the record.
@@ -34,13 +34,14 @@
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use collar_app::rtc_image::record_panic;
 use esp_backtrace::Backtrace;
 use esp_hal::system::software_reset;
 use esp_hal::time::Instant;
 use esp_println::println;
 use tracker_core::{panic_code, panic_location_code};
 
-use crate::rtc_mem;
+use crate::rtc_mem::RtcMemory;
 
 /// Set by the first entry into [`panic`].
 static PANICKING: AtomicBool = AtomicBool::new(false);
@@ -60,7 +61,7 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         });
     let elapsed_boot_s =
         u32::try_from(Instant::now().duration_since_epoch().as_secs()).unwrap_or(u32::MAX);
-    let in_window = rtc_mem::record_panic_in_rtc(elapsed_boot_s, code);
+    let in_window = record_panic(&mut RtcMemory, elapsed_boot_s, code);
 
     println!();
     println!("====================== PANIC ======================");
@@ -77,30 +78,3 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 
     software_reset()
 }
-
-/// `bench-panic-test`: panics once `button` is released, to exercise the
-/// panic handler and the boot-loop breaker on a bench board.
-///
-/// Waits for the release (GPIO0 is a strapping pin: the chip must not reset
-/// while it is held low). Gives up after [`RELEASE_TIMEOUT_MS`] without
-/// panicking.
-#[cfg(feature = "bench-panic-test")]
-#[allow(clippy::panic)]
-pub async fn panic_after_release(button: &esp_hal::gpio::Input<'_>) {
-    use embassy_time::{Duration, Instant as EmbassyInstant, Timer};
-
-    log::warn!("bench-panic-test: user button pressed; panicking once it is released");
-    let deadline = EmbassyInstant::now() + Duration::from_millis(RELEASE_TIMEOUT_MS);
-    while button.is_low() {
-        if EmbassyInstant::now() >= deadline {
-            log::warn!("bench-panic-test: button still held; no panic");
-            return;
-        }
-        Timer::after(Duration::from_millis(20)).await;
-    }
-    panic!("bench-panic-test: user button");
-}
-
-/// How long [`panic_after_release`] waits for the button to be released.
-#[cfg(feature = "bench-panic-test")]
-pub const RELEASE_TIMEOUT_MS: u64 = 10_000;

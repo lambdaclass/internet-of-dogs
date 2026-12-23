@@ -9,7 +9,8 @@
 //!    is re-checked against the modem driver's own rules
 //!    (`HttpEndpoint::validate`, the APN quoting) before use.
 //! 2. **Build time** ([`ProvisioningSource::BuildTimeFallback`]): the
-//!    `INTERNET_OF_DOGS_*` variables of the build environment (`option_env!`),
+//!    `INTERNET_OF_DOGS_*` variables of the build environment
+//!    ([`BuildTimeEnv`], which the board crate fills with `option_env!`),
 //!    used only when flash holds no record, the record cannot be read, or it
 //!    is unusable. Every failure is logged; none panics.
 //! 3. Neither: bench mode, the radio stays off.
@@ -41,14 +42,26 @@ use log::{error, info, warn};
 use sim7080g::cellular::MAX_APN_LEN as MODEM_MAX_APN_LEN;
 use sim7080g::{HttpEndpoint, ModemError, TlsConfig};
 use storage::{ConfigStore, ProvisioningData, ProvisioningField};
-use tracker_core::parse_uuid;
+use tracker_core::{DeviceConfig, parse_uuid};
 
-/// The build environment, read once at compile time.
-const DEVICE_ID: Option<&str> = option_env!("INTERNET_OF_DOGS_DEVICE_ID");
-const DEVICE_TOKEN: Option<&str> = option_env!("INTERNET_OF_DOGS_DEVICE_TOKEN");
-const BACKEND_URL: Option<&str> = option_env!("INTERNET_OF_DOGS_BACKEND_URL");
-const CA_CERT_NAME: Option<&str> = option_env!("INTERNET_OF_DOGS_CA_CERT_NAME");
-const APN: Option<&str> = option_env!("INTERNET_OF_DOGS_APN");
+/// The build environment: each variable as `option_env!` found it when the
+/// firmware was compiled. Unset and empty mean the same.
+///
+/// The board crate fills it, because Cargo tracks an `option_env!` variable
+/// for the crate that names it. No `Debug`: it holds the token.
+#[derive(Clone, Copy, Default)]
+pub struct BuildTimeEnv<'a> {
+    /// `INTERNET_OF_DOGS_DEVICE_ID`.
+    pub device_id: Option<&'a str>,
+    /// `INTERNET_OF_DOGS_DEVICE_TOKEN` (a secret).
+    pub device_token: Option<&'a str>,
+    /// `INTERNET_OF_DOGS_BACKEND_URL`.
+    pub backend_url: Option<&'a str>,
+    /// `INTERNET_OF_DOGS_CA_CERT_NAME`.
+    pub ca_cert_name: Option<&'a str>,
+    /// `INTERNET_OF_DOGS_APN`.
+    pub apn: Option<&'a str>,
+}
 
 // The stored limits are the modem driver's, so every provisioning record can
 // be handed to the modem (the two crates do not depend on each other).
@@ -93,6 +106,7 @@ pub enum Provisioning {
 
 impl Provisioning {
     /// The credentials, if provisioned.
+    #[must_use]
     pub const fn credentials(&self) -> Option<&RuntimeCredentials> {
         match self {
             Self::Provisioned(credentials) => Some(credentials),
@@ -159,30 +173,33 @@ impl RuntimeCredentials {
     }
 
     /// The device UUID (RFC 9562 byte order).
+    #[must_use]
     pub const fn device_id(&self) -> [u8; 16] {
         self.data.device_id()
     }
 
     /// The access point name; empty means network-assigned.
+    #[must_use]
     pub fn apn(&self) -> &str {
         self.data.apn()
     }
 
-    /// Where the credentials came from (`bench-modem-test` logs it next to
-    /// the APN it uses).
-    #[cfg(feature = "bench-modem-test")]
+    /// Where the credentials came from.
+    #[must_use]
     pub const fn source(&self) -> ProvisioningSource {
         self.source
     }
 
     /// The CA certificate file name the modem verifies the backend with
     /// (`None` for a plain `http://` development backend).
+    #[must_use]
     pub fn ca_cert_name(&self) -> Option<&str> {
-        Some(self.data.ca_cert_name()).filter(|_| self.data.is_https())
+        self.data.is_https().then(|| self.data.ca_cert_name())
     }
 
     /// The backend URL, TLS settings and bearer token, borrowed from the
     /// record.
+    #[must_use]
     pub fn endpoint(&self) -> HttpEndpoint<'_> {
         HttpEndpoint {
             base_url: self.data.backend_url(),
@@ -204,9 +221,12 @@ impl fmt::Display for RuntimeCredentials {
 }
 
 /// Resolves the collar's provisioning: the flash record first (if the
-/// config store is mounted), then the build-time credentials. Logs which
-/// source won and why the flash record was not used; never panics.
-pub async fn resolve<F: NorFlash>(store: Option<&mut ConfigStore<F>>) -> Provisioning {
+/// config store is mounted), then the build-time credentials in `env`. Logs
+/// why the flash record was not used; never panics.
+pub async fn resolve<F: NorFlash>(
+    store: Option<&mut ConfigStore<F>>,
+    env: &BuildTimeEnv<'_>,
+) -> Provisioning {
     match store {
         Some(store) => match store.load_provisioning().await {
             Ok(Some(data)) => match RuntimeCredentials::new(data, ProvisioningSource::Flash) {
@@ -222,37 +242,35 @@ pub async fn resolve<F: NorFlash>(store: Option<&mut ConfigStore<F>>) -> Provisi
         },
         None => warn!("provisioning: config store not mounted; trying build time"),
     }
-    build_time()
+    build_time(env)
 }
 
 /// The build-time credentials alone.
-pub fn build_time() -> Provisioning {
-    let (id, token, url) = (set(DEVICE_ID), set(DEVICE_TOKEN), set(BACKEND_URL));
-    if id.is_none() && token.is_none() && url.is_none() {
+fn build_time(env: &BuildTimeEnv<'_>) -> Provisioning {
+    let required = [env.device_id, env.device_token, env.backend_url];
+    if required.into_iter().all(|value| set(value).is_none()) {
         return Provisioning::Unprovisioned;
     }
-    match build_time_credentials(id, token, url) {
+    match build_time_credentials(env) {
         Ok(credentials) => Provisioning::Provisioned(credentials),
         Err(error) => Provisioning::Invalid(error),
     }
 }
 
 /// An empty variable counts as unset.
-fn set(value: Option<&'static str>) -> Option<&'static str> {
+fn set(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.is_empty())
 }
 
-fn build_time_credentials(
-    id: Option<&'static str>,
-    token: Option<&'static str>,
-    url: Option<&'static str>,
-) -> Result<RuntimeCredentials, ProvisioningError> {
-    let id = id.ok_or(ProvisioningError::Missing("INTERNET_OF_DOGS_DEVICE_ID"))?;
-    let token = token.ok_or(ProvisioningError::Missing("INTERNET_OF_DOGS_DEVICE_TOKEN"))?;
-    let url = url.ok_or(ProvisioningError::Missing("INTERNET_OF_DOGS_BACKEND_URL"))?;
+fn build_time_credentials(env: &BuildTimeEnv<'_>) -> Result<RuntimeCredentials, ProvisioningError> {
+    let required = |value, name: &'static str| set(value).ok_or(ProvisioningError::Missing(name));
+    let id = required(env.device_id, "INTERNET_OF_DOGS_DEVICE_ID")?;
+    let token = required(env.device_token, "INTERNET_OF_DOGS_DEVICE_TOKEN")?;
+    let url = required(env.backend_url, "INTERNET_OF_DOGS_BACKEND_URL")?;
+    // An unparsable UUID becomes the nil one, which `new` refuses.
     let device_id = parse_uuid(id).unwrap_or([0; 16]);
-    let ca_cert_name = set(CA_CERT_NAME).unwrap_or("");
-    let data = ProvisioningData::new(device_id, token, url, APN.unwrap_or(""), ca_cert_name)
+    let ca_cert_name = env.ca_cert_name.unwrap_or("");
+    let data = ProvisioningData::new(device_id, token, url, env.apn.unwrap_or(""), ca_cert_name)
         .map_err(|reason| {
             let variable = match field(reason) {
                 ProvisioningField::DeviceId => "INTERNET_OF_DOGS_DEVICE_ID",
@@ -275,6 +293,28 @@ const fn field(error: storage::ProvisioningError) -> ProvisioningField {
         storage::ProvisioningError::Missing(field)
         | storage::ProvisioningError::Invalid(field)
         | storage::ProvisioningError::TokenLike(field) => field,
+    }
+}
+
+/// The configuration to boot with: the stored one if it belongs to the
+/// provisioned device, otherwise the defaults for that device.
+#[must_use]
+pub fn boot_config(stored: Option<DeviceConfig>, credentials: &RuntimeCredentials) -> DeviceConfig {
+    let device_id = credentials.device_id();
+    let fresh = DeviceConfig {
+        device_id,
+        ..DeviceConfig::DEFAULT
+    };
+    match stored {
+        Some(config) if config.device_id == device_id => config,
+        Some(config) => {
+            warn!(
+                "stored config belongs to device {}, not the provisioned one: using defaults",
+                config.device_uuid()
+            );
+            fresh
+        }
+        None => fresh,
     }
 }
 

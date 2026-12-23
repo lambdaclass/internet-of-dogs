@@ -722,7 +722,9 @@ Acceptance criteria:
     Home on LTE Cat-M1 (`722-07`, band 28, `-51 dBm`) in 36.6 s, and a PDP
     context with `internet.gprs.unifon.com.ar` became active in 369 ms.
     With cellular RF off, BLDO2 and the GNSS engine started (0 satellites
-    indoors). The diagnostic runs its own AT loop, not `ModemSession`.
+    indoors). The diagnostic does not run `ModemSession`, and at
+    the time of these runs it had its own AT loop (it now uses the driver's
+    `AtEngine`).
   - *First real GNSS fix:* a second run of the merged build (`a575dc1`),
     outdoors on the same day, registered in 1.73 s, activated the PDP
     context in 442 ms, and saw the first real fix 28.0 s after
@@ -948,8 +950,8 @@ disabled before deep sleep and before an intentional reset; a portable
 dual-slot OTA engine in the ESP-IDF `otadata` format (`storage::ota`), whose
 writer checks the image's SHA-256 on the stream and on a full flash
 read-back and whose activation rewrites only the inactive `otadata` copy;
-a boot gate that confirms a new image only after every self-test passed,
-or marks it `Invalid` and resets into the previous one; a streaming HTTPS
+a boot gate that confirms a new image only after its self-tests passed,
+the PMU came up and the stores mounted, or marks it `Invalid` and resets into the previous one; a streaming HTTPS
 `GET` in `sim7080g`; `host-sim` tests of an update end to end and of
 watchdog and brown-out resets; a stack high-water monitor; and the
 `bench-wdt-test` and `bench-ota-rollback-test` features. Details are in
@@ -977,8 +979,15 @@ apart from the hardware:
   but an image that hangs or panics before the gate is booted again.
 - The backend has no firmware manifest or download endpoint, and the
   protocol cannot deliver the expected SHA-256, so no production wake calls
-  `apply_ota_from_modem` yet. It runs only in an on-target self-test (over
-  the simulated modem and RAM flash) and in `host-sim`.
+  `apply_ota_from_modem` yet. It runs only in a self-test (over the
+  simulated modem and RAM flash) and in `host-sim`.
+- **The rollback semantics changed after M6 landed, and must be revalidated on
+  hardware.** The fleet image no longer contains the driver simulators, so
+  its boot gate no longer requires the simulated self-tests or the wake-cycle
+  dry run: only the pure self-tests, a PMU that takes its configuration, and
+  stores that mount. The board feature `self-test` (off by default, on in
+  every `bench-*` build) restores the full gate for qualification builds. See
+  [what the boot gate proves](firmware/README.md#what-the-boot-gate-proves-and-what-changed).
 - Flash encryption stays off: with it on, `flash::locate` refuses `app0`
   and `app1`, and the OTA writer, `otadata`, and the `config` store (which
   holds the collar token) would first need `esp-storage`'s encrypted reads
@@ -1031,15 +1040,16 @@ Acceptance criteria:
     unconfirmed and activates a slot by rewriting only the inactive
     `otadata` copy. On the board, `OtaBootGate` forces a full boot for an
     image awaiting verification and marks it `Valid` only if every
-    self-test passed, or `Invalid` before a reset into the previous slot,
+    self-test in the build passed, or `Invalid` before a reset into the previous slot,
     and `apply_ota_from_modem` downloads through
     `ModemSession::http_get_stream`. `bench-ota-rollback-test` forces the
     rollback. `storage/tests/ota_power_loss.rs` cuts power at every
     `otadata` write and erase (84 replays), and `host-sim`'s `tests/ota.rs`
     runs an update end to end over `SimModem`, a failed boot gate, a hang
     before the gate, and bad downloads.
-  - *Open:* both demonstrations on hardware, the bootloader's rollback
-    support confirmed on the bench, and a backend endpoint that serves the
+  - *Open:* both demonstrations on hardware, with the default image, whose
+    gate is lighter than the one M6 landed (see the gaps above); the
+    bootloader's rollback support confirmed on the bench; and a backend endpoint that serves the
     image and its SHA-256.
 - A 72 h soak on at least one board with a real SIM ends with zero lost fixes
   (flash queue reconciled against backend rows) and zero unexplained resets.

@@ -20,8 +20,8 @@
 //!   `127.0.0.1:0`, so `cargo test` and `check-host.sh` run the same
 //!   end-to-end flow without Docker (`host-sim e2e --mock`).
 //! - [`deep_sleep`]: the milestone 4 boot path over simulated RTC memory.
-//!   The board's boot, panic and sleep steps, repeated with the same
-//!   `tracker-core` calls on byte images, around the real wake cycle: an
+//!   The board's own boot, panic and sleep bookkeeping
+//!   (`collar_app::rtc_image`) on byte images, around the real wake cycle: an
 //!   early wake inside an upload backoff, a crash loop that trips the
 //!   breaker and recovers after the cooldown, an unannounced watchdog reset
 //!   and a power loss.

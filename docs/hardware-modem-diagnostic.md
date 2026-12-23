@@ -339,7 +339,8 @@ What the comparison shows:
   are updated once against a complete set.
 - **The diagnostic is not the production driver.** It reuses the driver's
   timings, the board's modem power control (`BoardModemControl`), and the
-  driver's `+CSQ` and `+CGNSINF` parsers. Its AT loop, however, is its own.
+  driver's `+CSQ` and `+CGNSINF` parsers. Its AT loop, however, was its own
+  when these runs were made (it now uses the driver's `AtEngine`).
   The `sim7080g::Modem` typestate and `ModemSession` had not driven the
   real modem by these runs (they have since, on the
   [field walk](hardware-field-walk.md), without a serial log).

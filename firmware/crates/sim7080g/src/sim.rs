@@ -9,7 +9,9 @@
 //! engine's constellation setting (`AT+CGNSMOD`, refusing more extra
 //! constellations than configured) and its XTRA state (`AT+CGNSXTRA`, and
 //! the stalled `+CGNSXTRA: -2` of firmware `1951B17SIM7080`, which outlives
-//! `AT+CGNSCOLD` and power cycles). `GET` requests
+//! `AT+CGNSCOLD` and power cycles). It reports a serving cell and neighbors
+//! (`AT+CENG`, `AT+CPSI?`) when configured, and `NO SERVICE` otherwise.
+//! `GET` requests
 //! serve a configurable status and body ([`SimBody`]: fixed bytes, or a
 //! generated binary ESP app image of any length that never sits in RAM),
 //! with a PDP drop part-way through the download or a corrupted byte on
@@ -228,6 +230,17 @@ pub struct SimConfig {
     /// `AT+CFUN=0`. Models a fast warm attach on `1951B17SIM7080`, which
     /// answered `99,99` right after registering. `0`: known at once.
     pub csq_unknown_polls: u32,
+    /// The lines of `AT+CENG?` (after `+CENG: `), header included, in
+    /// engineering mode with cellular RF on. `None`:
+    /// `+CENG: 1,1,0,NO SERVICE`.
+    pub cell_ceng: Option<&'static [&'static str]>,
+    /// The line of `AT+CPSI?` (after `+CPSI: `) with cellular RF on. `None`:
+    /// `+CPSI: NO SERVICE,Online`.
+    pub cell_cpsi: Option<&'static str>,
+    /// How many `AT+CENG?` queries, and how many `AT+CPSI?` ones, answer
+    /// `NO SERVICE` before the lines above, counted from each boot and each
+    /// `AT+CFUN=0`. `0`: known at once.
+    pub cell_unknown_polls: u32,
     /// `+CGNSINF` bodies returned in turn once GNSS runs with the antenna
     /// powered and cellular RF off (`AT+CFUN=0`); the last one repeats.
     pub gnss_reports: &'static [&'static str],
@@ -288,6 +301,9 @@ impl SimConfig {
         registration_stat: 1,
         csq: 20,
         csq_unknown_polls: 0,
+        cell_ceng: None,
+        cell_cpsi: None,
+        cell_unknown_polls: 0,
         gnss_reports: &[SAMPLE_CGNSINF],
         http_status: 201,
         http_body: b"{\"status\":\"stored\"}",
@@ -377,6 +393,8 @@ pub struct SimSnapshot {
     pub pdp_active: bool,
     /// HTTP session open.
     pub http_connected: bool,
+    /// Engineering mode on (`AT+CENG=1,1`).
+    pub engineering_mode: bool,
     /// The GNSS engine's constellation setting (`AT+CGNSMOD`).
     pub gnss_constellations: GnssConstellations,
     /// The XTRA file in the GNSS engine.
@@ -486,6 +504,12 @@ struct SimCore {
     cereg_polls: u32,
     /// `AT+CSQ` queries since the last boot or `AT+CFUN=0`.
     csq_polls: u32,
+    /// Engineering mode (`AT+CENG=1,1`).
+    ceng_on: bool,
+    /// `AT+CENG?` queries since the last boot or `AT+CFUN=0`.
+    ceng_polls: u32,
+    /// `AT+CPSI?` queries since the last boot or `AT+CFUN=0`.
+    cpsi_polls: u32,
     gnss_index: usize,
     input: Input,
     rx: RxQueue,
@@ -530,6 +554,9 @@ impl SimCore {
             http_method: None,
             cereg_polls: 0,
             csq_polls: 0,
+            ceng_on: false,
+            ceng_polls: 0,
+            cpsi_polls: 0,
             gnss_index: 0,
             input: Input::Command,
             rx: RxQueue::new(),
@@ -577,6 +604,7 @@ impl SimCore {
             cfun: self.cfun,
             pdp_active: self.pdp_active,
             http_connected: self.http_connected,
+            engineering_mode: self.ceng_on,
             gnss_constellations: self.gnss_mode,
             xtra_file: self.xtra_file,
             xtra_stalled: self.xtra_stalled,
@@ -601,6 +629,9 @@ impl SimCore {
         self.http_connected = false;
         self.cereg_polls = 0;
         self.csq_polls = 0;
+        self.ceng_on = false;
+        self.ceng_polls = 0;
+        self.cpsi_polls = 0;
         self.input = Input::Command;
         self.cmd_len = 0;
         self.cmd_overflow = false;
@@ -919,6 +950,26 @@ impl SimCore {
                 self.info(format_args!("+CSQ: {csq},99"));
                 self.ok();
             }
+            "AT+CENG=1,1" => {
+                self.ceng_on = true;
+                self.ok();
+            }
+            "AT+CENG=0" => {
+                self.ceng_on = false;
+                self.ok();
+            }
+            "AT+CENG?" => self.ceng(),
+            "AT+CPSI?" => {
+                let known = self.cpsi_polls >= self.config.cell_unknown_polls;
+                self.cpsi_polls = self.cpsi_polls.saturating_add(1);
+                let line = self
+                    .config
+                    .cell_cpsi
+                    .filter(|_| known && self.cfun != 0)
+                    .unwrap_or("NO SERVICE,Online");
+                self.info(format_args!("+CPSI: {line}"));
+                self.ok();
+            }
             "AT+CNACT?" => {
                 let (status, ip) = if self.pdp_active {
                     (1, "10.64.12.7")
@@ -1024,6 +1075,24 @@ impl SimCore {
         }
     }
 
+    /// `AT+CENG?`: the configured lines, or no service.
+    fn ceng(&mut self) {
+        let known = self.ceng_polls >= self.config.cell_unknown_polls;
+        self.ceng_polls = self.ceng_polls.saturating_add(1);
+        match self.config.cell_ceng {
+            Some(lines) if known && self.ceng_on && self.cfun != 0 => {
+                for line in lines {
+                    self.info(format_args!("+CENG: {line}"));
+                }
+            }
+            _ => {
+                let mode = u8::from(self.ceng_on);
+                self.info(format_args!("+CENG: {mode},1,0,NO SERVICE"));
+            }
+        }
+        self.ok();
+    }
+
     /// `AT+CFUN=0`: cellular RF off. The SIM is powered down (a real
     /// SIM7080G prints `+CPIN: NOT READY` before `OK`), registration is
     /// lost and an active PDP context is dropped. Already off: `OK` alone.
@@ -1035,6 +1104,8 @@ impl SimCore {
         self.cfun = 0;
         self.cereg_polls = 0;
         self.csq_polls = 0;
+        self.ceng_polls = 0;
+        self.cpsi_polls = 0;
         self.http_connected = false;
         let pdp_was_active = core::mem::replace(&mut self.pdp_active, false);
         self.info(format_args!("+CPIN: NOT READY"));
@@ -1309,6 +1380,7 @@ impl SimModem {
                 cfun: 0,
                 pdp_active: false,
                 http_connected: false,
+                engineering_mode: false,
                 gnss_constellations: GnssConstellations::GPS_ONLY,
                 xtra_file: None,
                 xtra_stalled: false,

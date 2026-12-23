@@ -27,11 +27,12 @@ defmodule InternetOfDogs.Domain.TelemetryBatchTest do
       accuracy_m: 4.5,
       speed_mps: nil,
       battery_pct: 80,
-      signal_rssi: nil
+      signal_rssi: nil,
+      cell: nil
     }
   end
 
-  defp batch(points), do: %{device_id: @device_id, points: points}
+  defp batch(points), do: %{device_id: @device_id, points: points, cell: nil}
 
   defp parse(body), do: body |> Jason.decode!() |> TelemetryBatch.decode_request()
 
@@ -58,7 +59,8 @@ defmodule InternetOfDogs.Domain.TelemetryBatchTest do
                   accuracy_m: nil,
                   speed_mps: nil,
                   battery_pct: 85,
-                  signal_rssi: nil
+                  signal_rssi: nil,
+                  cell: nil
                 },
                 %{
                   device_id: @device_id,
@@ -69,7 +71,8 @@ defmodule InternetOfDogs.Domain.TelemetryBatchTest do
                   accuracy_m: nil,
                   speed_mps: nil,
                   battery_pct: nil,
-                  signal_rssi: nil
+                  signal_rssi: nil,
+                  cell: nil
                 }
               ])}
   end
@@ -125,7 +128,7 @@ defmodule InternetOfDogs.Domain.TelemetryBatchTest do
   end
 
   test "validate rejects bad device id" do
-    assert TelemetryBatch.validate(%{device_id: "collar-001", points: [point(0)]}, now()) ==
+    assert TelemetryBatch.validate(%{batch([point(0)]) | device_id: "collar-001"}, now()) ==
              {:error, "device_id must be a valid UUID"}
   end
 
@@ -149,13 +152,38 @@ defmodule InternetOfDogs.Domain.TelemetryBatchTest do
   # The device id is checked before the point count, and the first invalid
   # point (by index) is the one reported.
   test "validate check order" do
-    assert TelemetryBatch.validate(%{device_id: "collar-001", points: []}, now()) ==
+    assert TelemetryBatch.validate(%{batch([]) | device_id: "collar-001"}, now()) ==
              {:error, "device_id must be a valid UUID"}
 
     assert TelemetryBatch.validate(
              batch([point(1), %{point(2) | battery_pct: 101}, %{point(3) | latitude: 95.0}]),
              now()
            ) == {:error, "points[1]: battery_pct must be between 0 and 100"}
+  end
+
+  # The cell itself is covered by `InternetOfDogs.Domain.CellObservationTest`.
+  test "the cell belongs to the envelope, not to the points" do
+    cell = %{"rat" => "nb_iot", "mcc" => 722, "mnc" => 7, "tac" => 4660, "cell_id" => 12_345_678}
+    item = %{"latitude" => 1, "longitude" => 2, "cell" => cell}
+    body = %{"device_id" => @device_id, "points" => [item]}
+
+    assert {:ok, %{cell: nil, points: [%{cell: nil}]}} = TelemetryBatch.decode_request(body)
+
+    assert {:ok, %{cell: %{rat: "nb_iot"}, points: [%{cell: nil}]} = request} =
+             TelemetryBatch.decode_request(Map.put(body, "cell", cell))
+
+    assert {:ok, %{cell: %{tac: 4660}}} = TelemetryBatch.validate(request, now())
+
+    assert TelemetryBatch.validate(put_in(request.cell.rat, "5g"), now()) ==
+             {:error, "cell: rat must be one of: lte_cat_m, nb_iot, lte, gsm"}
+
+    # Every point is checked first.
+    bad_point = %{point(1) | latitude: 95.0}
+
+    assert TelemetryBatch.validate(
+             %{put_in(request.cell.rat, "5g") | points: [bad_point]},
+             now()
+           ) == {:error, "points[0]: latitude must be between -90.0 and 90.0"}
   end
 
   # Chronological order -------------------------------------------------------------
@@ -172,7 +200,8 @@ defmodule InternetOfDogs.Domain.TelemetryBatchTest do
       accuracy_m: nil,
       speed_mps: nil,
       battery_pct: nil,
-      signal_rssi: nil
+      signal_rssi: nil,
+      cell: nil
     }
   end
 

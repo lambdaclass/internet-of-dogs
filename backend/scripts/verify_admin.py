@@ -444,7 +444,7 @@ def setup_fixtures(run, alpha, bravo, receiver_endpoint):
 
 
 def admin_routes(owner_id, device_id, delivery_id):
-    """(method, path, allow, body) for the 11 admin routes."""
+    """(method, path, allow, body) for the 12 admin routes."""
     return [
         ("GET", f"{ADMIN}/overview", "GET", None),
         ("GET", f"{ADMIN}/owners", "GET", None),
@@ -453,6 +453,7 @@ def admin_routes(owner_id, device_id, delivery_id):
         ("POST", f"{ADMIN}/owners/{owner_id}/revoke-sessions", "POST", None),
         ("GET", f"{ADMIN}/devices", "GET", None),
         ("GET", f"{ADMIN}/devices/{device_id}", "GET", None),
+        ("GET", f"{ADMIN}/devices/{device_id}/cells", "GET", None),
         ("DELETE", f"{ADMIN}/devices/{device_id}/lost", "DELETE", None),
         ("GET", f"{ADMIN}/deliveries", "GET", None),
         ("POST", f"{ADMIN}/deliveries/{delivery_id}/retry", "POST", None),
@@ -796,8 +797,15 @@ def check_device_details(run, admin, rows):
         [alert["alert_type"] for alert in details["Toby"]["recent_alerts"]] == ["critical_battery"],
         f"Toby: {details['Toby']['recent_alerts']}",
     )
-    admin.api.expect_error(404, "GET", f"{ADMIN}/devices/{'0' * 8}-0000-4000-8000-{'0' * 12}", "Device not found")
-    admin.api.expect_error(400, "GET", f"{ADMIN}/devices/nope", "Device id must be a valid UUID")
+    luna_cells = admin.api.expect(200, "GET", f"{ADMIN}/devices/{luna['id']}/cells")
+    check(
+        luna_cells == {"device_id": luna["id"], "count": 0, "observations": []},
+        f"Luna reported no cell: {luna_cells}",
+    )
+    for suffix in ("", "/cells"):
+        unknown = f"{ADMIN}/devices/{'0' * 8}-0000-4000-8000-{'0' * 12}{suffix}"
+        admin.api.expect_error(404, "GET", unknown, "Device not found")
+        admin.api.expect_error(400, "GET", f"{ADMIN}/devices/nope{suffix}", "Device id must be a valid UUID")
     statuses = {name: detail["operational_status"] for name, detail in details.items()}
     ok(f"statuses {statuses}; telemetry, config, zones and alerts present; no secrets")
 

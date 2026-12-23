@@ -245,6 +245,11 @@ defmodule InternetOfDogsWeb.Router do
   match :*, "/api/v1/devices/:id/history", ErrorController, :method_not_allowed,
     assigns: %{allow: "GET"}
 
+  get "/api/v1/devices/:id/cells", TelemetryController, :cells
+
+  match :*, "/api/v1/devices/:id/cells", ErrorController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
   get "/api/v1/devices/:id/alerts", AlertsController, :index
 
   match :*, "/api/v1/devices/:id/alerts", ErrorController, :method_not_allowed,
@@ -337,6 +342,11 @@ defmodule InternetOfDogsWeb.Router do
   get "/api/v1/admin/devices/:id", AdminController, :device
 
   match :*, "/api/v1/admin/devices/:id", AdminController, :method_not_allowed,
+    assigns: %{allow: "GET"}
+
+  get "/api/v1/admin/devices/:id/cells", AdminController, :device_cells
+
+  match :*, "/api/v1/admin/devices/:id/cells", AdminController, :method_not_allowed,
     assigns: %{allow: "GET"}
 
   delete "/api/v1/admin/devices/:id/lost", AdminController, :clear_device_lost

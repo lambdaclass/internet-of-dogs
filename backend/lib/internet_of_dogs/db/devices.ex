@@ -96,6 +96,17 @@ defmodule InternetOfDogs.DB.Devices do
          do: {:ok, decode_device(row)}
   end
 
+  @doc "`:ok` if the device exists, whoever owns it (admin reads)."
+  @spec ensure_exists(String.t()) :: :ok | {:error, DB.error()}
+  def ensure_exists(id) do
+    with {:ok, _row} <-
+           DB.one(
+             DB.query("SELECT 1 FROM devices WHERE id = $1", [DB.uuid_param(id)]),
+             :not_found
+           ),
+         do: :ok
+  end
+
   @doc """
   Fetch a device and lock its row until the surrounding transaction ends.
 

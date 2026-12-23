@@ -18,6 +18,7 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
   alias InternetOfDogs.Domain.{
     Alert,
     Battery,
+    CellObservation,
     DeviceConfig,
     Telemetry,
     TelemetryBatch,
@@ -139,7 +140,8 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
       accuracy_m: nil,
       speed_mps: nil,
       battery_pct: nil,
-      signal_rssi: nil
+      signal_rssi: nil,
+      cell: nil
     }
   end
 
@@ -260,7 +262,7 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
     point = %{base_request() | latitude: -34.6037}
 
     valid? = fn count ->
-      batch = %{device_id: @telemetry_device, points: List.duplicate(point, count)}
+      batch = %{device_id: @telemetry_device, points: List.duplicate(point, count), cell: nil}
       match?({:ok, _}, TelemetryBatch.validate(batch, ts(1_797_258_600)))
     end
 
@@ -351,6 +353,156 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
         {_prefix, {:error, _}} ->
           flunk(name <> ": did not decode")
       end
+    end
+  end
+
+  # The optional `cell` of both telemetry requests (section 3.3) ------------------
+
+  @cell_files [
+    {"telemetry_single.json", Telemetry},
+    {"telemetry_batch.json", TelemetryBatch}
+  ]
+
+  # Decodes and validates a request vector with `module`; the vectors list
+  # every optional field, so a missing or extra one shows.
+  defp accepted_request(module, vector, key) do
+    name = vector["name"]
+    now = ts(vector["reference_now_unix"])
+    assert {:ok, request} = parse(vector[key], &module.decode_request/1), name
+    assert {:ok, valid} = module.validate(request, now), name
+    valid
+  end
+
+  # A cell with the vectors' string keys (`null` for `nil`).
+  defp cell_to_vector(nil), do: nil
+
+  defp cell_to_vector(cell) do
+    string_keys = &Map.new(&1, fn {key, value} -> {Atom.to_string(key), value} end)
+    cell |> string_keys.() |> Map.update!("neighbors", fn list -> Enum.map(list, string_keys) end)
+  end
+
+  test "cell constants" do
+    for {file, _module} <- @cell_files do
+      constants = load(file)["constants"]
+      assert constants["cell_rats"] == CellObservation.rats(), file
+      assert constants["cell_max_neighbors"] == CellObservation.max_neighbors(), file
+
+      assert constants["cell_bounds"] ==
+               Map.new(CellObservation.bounds(), fn {field, {min, max}} ->
+                 {Atom.to_string(field), [min, max]}
+               end),
+             file
+    end
+  end
+
+  test "cell_firmware_encoded: the backend decodes the cell the firmware sent" do
+    for {file, module} <- @cell_files do
+      cases = load(file)["cell_firmware_encoded"]
+      assert length(cases) >= 2, file
+
+      for vector <- cases do
+        name = file <> ": " <> vector["name"]
+        valid = accepted_request(module, vector, "expected_json")
+        assert cell_to_vector(valid.cell) == vector["expected_decoded_cell"], name
+
+        # What the firmware was given is what the backend decodes: nothing
+        # was trimmed, and only the identity is guaranteed to be present.
+        decoded = vector["expected_decoded_cell"]
+
+        for {field, value} <- vector["cell"], field != "neighbors" do
+          assert decoded[field] == value, name <> ": " <> field
+        end
+
+        assert length(vector["cell"]["neighbors"] || []) == length(decoded["neighbors"]), name
+        # The cell comes last, and the firmware never writes null.
+        refute vector["expected_json"] =~ "null", name
+        %Jason.OrderedObject{values: members} = ordered(vector["expected_json"])
+        assert {"cell", _} = List.last(members), name
+      end
+    end
+  end
+
+  defp ordered(json), do: Jason.decode!(json, objects: :ordered_objects)
+
+  test "telemetry_single.json cell_firmware_encoded: the point is unchanged by the cell" do
+    for vector <- load("telemetry_single.json")["cell_firmware_encoded"] do
+      point = accepted_request(Telemetry, vector, "expected_json")
+      assert to_point(point) == vector_point(vector["expected_decoded"]), vector["name"]
+
+      assert_matches_fix(to_point(point), vector_fix(vector["fix"]), vector["name"])
+    end
+  end
+
+  test "telemetry_batch.json cell_firmware_encoded: the points are unchanged by the cell" do
+    for vector <- load("telemetry_batch.json")["cell_firmware_encoded"] do
+      name = vector["name"]
+      now = ts(vector["reference_now_unix"])
+      batch = accepted_request(TelemetryBatch, vector, "expected_json")
+      packed = vector["expected_packed"]
+
+      assert batch.device_id == vector["device_id"], name
+      assert length(batch.points) == packed, name
+
+      assert Enum.map(batch.points, &to_point/1) ==
+               Enum.map(vector["expected_decoded_points"], &vector_point/1),
+             name
+
+      batch.points
+      |> Enum.zip(vector["fixes"])
+      |> Enum.each(fn {point, fix} ->
+        assert_matches_fix(to_point(point), vector_fix(fix), name)
+      end)
+
+      sorted = assert_order(batch.points, vector["expected_chronological_order_index"], now, name)
+
+      assert Enum.map(sorted, &Time.to_unix_seconds(&1.recorded_at)) ==
+               vector["expected_chronological_order_unix"],
+             name
+    end
+  end
+
+  test "cell_null_equivalents: null, [] and absent are the same" do
+    for {file, module} <- @cell_files do
+      cases = load(file)["cell_null_equivalents"]
+      assert length(cases) >= 4, file
+
+      for vector <- cases do
+        name = file <> ": " <> vector["name"]
+        with_nulls = accepted_request(module, vector, "request_json")
+        assert with_nulls == accepted_request(module, vector, "equivalent_omitted_json"), name
+        assert cell_to_vector(with_nulls.cell) == vector["expected_decoded_cell"], name
+      end
+    end
+  end
+
+  test "invalid_cells are rejected at the recorded stage, naming the cell" do
+    for {file, module} <- @cell_files do
+      cases = load(file)["invalid_cells"]
+      assert length(cases) >= 10, file
+
+      for vector <- cases do
+        name = file <> ": " <> vector["name"]
+        now = ts(vector["reference_now_unix"])
+        decoded = parse(vector["request_json"], &module.decode_request/1)
+        assert rejection_stage(decoded, &module.validate(&1, now)) == vector["rejected_by"], name
+
+        case decoded do
+          {:error, {_expected, _found, path}} ->
+            assert hd(path) == "cell", name
+
+          {:ok, request} ->
+            assert {:error, message} = module.validate(request, now), name
+            assert String.starts_with?(message, vector["expected_error_prefix"]), name
+        end
+      end
+    end
+  end
+
+  test "every cell bound has an invalid vector on each side" do
+    names = MapSet.new(load("telemetry_batch.json")["invalid_cells"], & &1["name"])
+
+    for {field, _bounds} <- CellObservation.bounds(), side <- ["below_min", "above_max"] do
+      assert "cell_#{field}_#{side}" in names
     end
   end
 
@@ -756,6 +908,11 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
     assert batch["firmware_safe_batch_body_bytes"] == single["safe_batch_body_bytes"]
     assert batch["firmware_safe_batch_body_bytes"] <= JsonBody.max_body_bytes()
     assert batch["firmware_min_point_json_len"] <= batch["firmware_max_point_json_len"]
+
+    # The widest cell always leaves room for the widest point.
+    assert batch["firmware_batch_envelope_len"] + batch["firmware_max_point_json_len"] +
+             byte_size(~s(,"cell":)) + batch["firmware_max_cell_json_len"] <=
+             batch["firmware_safe_batch_body_bytes"]
   end
 
   test "upload_responses.json outcomes, firmware_errors and the firmware-only invalid responses" do

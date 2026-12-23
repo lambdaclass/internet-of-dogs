@@ -19,8 +19,18 @@ defmodule InternetOfDogsWeb.AdminController do
 
   alias InternetOfDogs.{Context, DeliveryWorker, Events}
   alias InternetOfDogs.DB.Admin, as: AdminDB
-  alias InternetOfDogs.DB.CommunityReports
-  alias InternetOfDogs.Domain.{Admin, CommunityReport, Device, Owner, Time}
+  alias InternetOfDogs.DB.{CellObservations, CommunityReports, Devices}
+
+  alias InternetOfDogs.Domain.{
+    Admin,
+    CellObservation,
+    CommunityReport,
+    Device,
+    Owner,
+    QueryParams,
+    Time
+  }
+
   alias InternetOfDogsWeb.{Auth, Guards, JsonBody, LinkedReports, Responses}
 
   @doc "`GET /api/v1/admin/overview`"
@@ -180,6 +190,28 @@ defmodule InternetOfDogsWeb.AdminController do
          {:ok, id} <- Guards.uuid(conn, raw_id, "Device id") do
       case AdminDB.get_device_detail(id, Time.now()) do
         {:ok, detail} -> Responses.json(conn, 200, Admin.device_detail_to_json(detail))
+        {:error, :not_found} -> Responses.not_found(conn, "Device not found")
+        {:error, error} -> Responses.database_error(conn, error)
+      end
+    else
+      {:halt, conn} -> conn
+    end
+  end
+
+  @doc """
+  `GET /api/v1/admin/devices/:id/cells?from=&to=&limit=`: the cells any
+  device reported, newest first.
+  """
+  def device_cells(conn, %{"id" => raw_id}) do
+    conn = Responses.no_store(conn)
+
+    with {:ok, _admin} <- Auth.require_admin(conn),
+         {:ok, id} <- Guards.uuid(conn, raw_id, "Device id"),
+         {:ok, query} <- Guards.valid(conn, QueryParams.parse_history(Guards.query_params(conn))) do
+      with :ok <- Devices.ensure_exists(id),
+           {:ok, observations} <- CellObservations.list(id, query) do
+        Responses.json(conn, 200, CellObservation.list_to_json(id, observations))
+      else
         {:error, :not_found} -> Responses.not_found(conn, "Device not found")
         {:error, error} -> Responses.database_error(conn, error)
       end

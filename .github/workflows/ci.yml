@@ -124,7 +124,7 @@ jobs:
             009_oauth_identities 010_mobile_push_tokens \
             011_raise_gnss_timeout_warm_default 012_mobile_oauth_handoff \
             013_device_favorites_and_ring 014_oauth_app_return_to \
-            015_community_reports_and_photos; do
+            015_community_reports_and_photos 016_cell_tower_observations; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -267,6 +267,22 @@ jobs:
           expect "admin_audit_logs allows removing a community report" \
             "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'admin_audit_logs'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%community_report%'")" 2
 
+          # 016: the cells collars were attached to, private to the owner and
+          # the admins (the privacy probe below checks that none leaks).
+          expect "cell_observations exists with its columns" \
+            "$(q "SELECT string_agg(column_name || '=' || data_type || '=' || is_nullable, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'cell_observations'")" \
+            "id=uuid=NO,device_id=uuid=NO,observed_at=timestamp with time zone=NO,received_at=timestamp with time zone=NO,rat=text=NO,mcc=smallint=NO,mnc=smallint=NO,tac=integer=NO,cell_id=integer=NO,pci=smallint=YES,earfcn=integer=YES,rsrp=smallint=YES,rsrq=smallint=YES,rssi=smallint=YES,sinr=smallint=YES,neighbors=jsonb=NO"
+          expect "cell_observations is a hypertable partitioned by observed_at" \
+            "$(q "SELECT string_agg(column_name, ',') FROM timescaledb_information.dimensions WHERE hypertable_name = 'cell_observations'")" \
+            "observed_at"
+          expect "cell_observations checks rat, the ten bounds and neighbors" \
+            "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cell_observations'::regclass AND contype = 'c'")" 12
+          expect "cell_observations is keyed by (device_id, observed_at, id)" \
+            "$(q "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'cell_observations'::regclass AND contype = 'p'")" \
+            "PRIMARY KEY (device_id, observed_at, id)"
+          expect "cell_observations.device_id cascades from devices" \
+            "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cell_observations'::regclass AND contype = 'f' AND confrelid = 'devices'::regclass AND confdeltype = 'c'")" 1
+
       - name: Dashboard endpoints require an owner session
         run: |
           for path in /api/v1/devices /api/v1/community/pets /api/v1/auth/me /api/v1/admin/overview; do
@@ -313,8 +329,9 @@ jobs:
       # section 5.2): the SQL LIMIT oracle must not depend on the real fix
       # (T1a byte-identical responses, T1b binary-search attack converges to
       # the published anchor), tracking_mode=live publishes nothing (T5), new
-      # devices are lost_only (T6), and a pet resting in one cell sends one
-      # frame (T7).
+      # devices are lost_only (T6), a pet resting in one cell sends one frame
+      # (T7), and the serving cell of an upload reaches nobody but the owner's
+      # own cells endpoint (T8).
       - name: Run the community privacy probe
         run: python3 scripts/privacy_probe.py --verify
 

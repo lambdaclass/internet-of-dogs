@@ -399,6 +399,6 @@ defmodule InternetOfDogs.Domain.DecodeTest do
     assert point.device_id == @device_id
 
     # An empty list decodes; the 1..100 rule is a validation error.
-    assert batch(batch_with("[]")) == {:ok, %{device_id: @device_id, points: []}}
+    assert batch(batch_with("[]")) == {:ok, %{device_id: @device_id, points: [], cell: nil}}
   end
 end

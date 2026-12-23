@@ -11,8 +11,8 @@ use crate::at::Info;
 use crate::cellular::{ATTACH_CSQ_RETRY_MS, CellularConfig, NetworkMode};
 use crate::error::ModemError;
 use crate::http::{
-    DownloadSink, HttpEndpoint, MAX_HTTP_BODY_BYTES, MAX_RESPONSE_SCAN_BYTES, SHREAD_CHUNK_BYTES,
-    SliceSink, TlsConfig,
+    DownloadSink, HttpEndpoint, LateReads, MAX_HTTP_BODY_BYTES, MAX_RESPONSE_SCAN_BYTES,
+    SHREAD_CHUNK_BYTES, SliceSink, TlsConfig,
 };
 use crate::modem::{Modem, RecoveryLevel};
 use crate::sim::{
@@ -963,8 +963,13 @@ fn a_late_encoded_body_that_fails_is_not_posted_and_the_session_is_closed() {
         let result = block_on(modem.http_post_json_encoded_with(
             &TLS,
             "/api/v1/telemetry/batch",
-            |rssi_dbm| {
-                assert_eq!(rssi_dbm, Some(-73), "read before encoding");
+            LateReads {
+                rssi: true,
+                cell: false,
+            },
+            |late| {
+                assert_eq!(late.rssi_dbm, Some(-73), "read before encoding");
+                assert_eq!(late.cell, None, "not asked");
                 encoded
             },
             &mut SliceSink::new(&mut []),
@@ -993,6 +998,10 @@ fn a_late_encoded_post_validates_first_and_maps_a_dropped_pdp_context() {
         block_on(modem.http_post_json_encoded_with(
             &TLS,
             path,
+            LateReads {
+                rssi: true,
+                cell: true,
+            },
             |_| Ok(BODY),
             &mut SliceSink::new(&mut []),
         ))

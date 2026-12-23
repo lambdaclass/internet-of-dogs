@@ -21,12 +21,13 @@ setting is for, so look for the closest match if a label differs.
 
 Both providers use the OpenID Connect authorization code flow with PKCE:
 
-1. The sign-in page (`/` or `/admin`) asks `GET /api/v1/auth/providers`
+1. The sign-in page (`/app` or `/admin`) asks `GET /api/v1/auth/providers`
    which providers are configured and shows a **Continue with Google** or
    **Continue with Apple** button for each.
-2. The button opens `GET /api/v1/auth/oauth/<provider>/start?return_to=/`
+2. The button opens `GET /api/v1/auth/oauth/<provider>/start?return_to=/app`
    (or `return_to=/admin`, or `return_to=mobile` from the mobile app, see
-   [The mobile app](#the-mobile-app); any other value is `400`). The API stores a
+   [The mobile app](#the-mobile-app); `/`, the dashboard's former address, is
+   taken as `/app`, and any other value is `400`). The API stores a
    single-use sign-in transaction for 10 minutes (the SHA-256 of a random
    `state`, a `nonce`, and the PKCE code verifier) and redirects (`302`) to
    the provider.
@@ -43,7 +44,7 @@ Both providers use the OpenID Connect authorization code flow with PKCE:
    `nonce`), resolves the account (below), and starts a session.
 5. It sets the HttpOnly `pt_session` cookie and redirects to `return_to`
    (`302` for Google; `303 See Other` for Apple, which turns the `POST`
-   into a `GET`). A failed sign-in redirects to `return_to` (or `/` when
+   into a `GET`). A failed sign-in redirects to `return_to` (or `/app` when
    the transaction is unknown) with `?auth_error=<code>` instead, and the
    page shows a fixed message for it (see
    [Troubleshooting](#troubleshooting)). The reason is only written to the
@@ -344,8 +345,8 @@ so test locally through a tunnel (see
    - **Domain verification:** if the portal asks you to prove you control
      the domain by serving an `apple-developer-domain-association.txt` file
      under `/.well-known/`, serve that file from your reverse proxy: the API
-     only serves `/`, `/admin`, `/static/*`, `/health` and `/api/*`, and
-     answers `404` for every other path.
+     only serves `/`, `/app`, `/admin`, `/static/*`, `/health` and `/api/*`,
+     and answers `404` for every other path.
 4. **Create a key**: **Keys** → **+**. Name it, enable **Sign in with
    Apple**, **Configure** it with the primary App ID from step 2, then
    **Continue** and **Register**. Download the key file
@@ -417,7 +418,7 @@ Then:
      docker compose up --build -d --wait
    ```
 
-3. Open `https://<tunnel-host>/`, not `http://localhost:8080`: the sign-in
+3. Open `https://<tunnel-host>/app`, not `http://localhost:8080`: the sign-in
    cookies belong to the host the browser uses.
 
 Quick tunnels get a new hostname on every start, so a named tunnel or a
@@ -432,7 +433,9 @@ must pass the browser's `Host` header through unchanged (see
 The API listens on plain HTTP (port 8080 in the container). Put a TLS
 reverse proxy (Caddy, nginx, a cloud load balancer) in front of it that:
 
-- serves `https://pets.example.com` and forwards to the API;
+- serves `https://pets.example.com` and forwards `/app`, `/admin`,
+  `/static/*`, `/api/*` and `/health` to the API (`/` too, which redirects to
+  `/app`, unless the proxy serves the [website](../website/README.md) there);
 - passes the original `Host` header through (cookie-authenticated writes
   and WebSocket upgrades compare the browser's `Origin` with `Host`);
 - allows `POST` bodies of at least 64 KiB on the Apple callback and
@@ -522,7 +525,7 @@ is [docs/live-demo.md](live-demo.md).
 
 1. `curl -s http://localhost:8080/api/v1/auth/providers` lists the
    configured providers.
-2. `curl -si 'http://localhost:8080/api/v1/auth/oauth/google/start?return_to=/'`
+2. `curl -si 'http://localhost:8080/api/v1/auth/oauth/google/start?return_to=/app'`
    answers `302` with a `location` at the provider whose `redirect_uri`
    parameter must be exactly a redirect URI registered with the provider.
 3. Sign in from the browser: the page returns signed in, and
@@ -563,7 +566,7 @@ docstring has the exact commands, and CI runs it on every pull request.
 | Log: `{:id_token, :expired}` or `:issued_in_future` | The server clock is off by more than a minute: enable NTP on the host. |
 | Log: `{:id_token, :unknown_kid}` or a `{:jwks, ...}` / `:jwks_unavailable` reason | The API could not get the provider's current signing keys. Check outbound HTTPS from the API container to `www.googleapis.com` / `appleid.apple.com`. After a key rotation the API refreshes the keys once, at most once every 10 seconds per provider; a sign-in within those 10 seconds of a failed refresh gets `provider_error`, so retry a little later. |
 | `404 {"error": "OAuth provider is not configured"}` from `/start` or a callback | That provider's variables are not set (or the API was not restarted). Check `GET /api/v1/auth/providers`. |
-| `400 {"error": "return_to must be /, /admin or mobile"}` | `/start` only returns to the dashboard, the admin console, or the mobile app. |
+| `400 {"error": "return_to must be /app, /admin or mobile"}` | `/start` only returns to the dashboard, the admin console, or the mobile app. |
 | The mobile app says "Invalid or expired sign-in code" (`401` from `mobile-exchange`) | The code was already exchanged or is older than 120 seconds: start the sign-in again. |
 | Signed in, but the page shows the sign-in screen again | The browser did not keep the `pt_session` cookie: `COOKIE_SECURE=true` on a plain-HTTP origin (use HTTPS, or `COOKIE_SECURE=false` for local HTTP), or the page is opened on another host than `PUBLIC_BASE_URL`. |
 | `403 {"error": "Cross-origin request rejected"}` on every change behind a proxy or tunnel | The proxy rewrites the `Host` header. Forward the original `Host` (nginx: `proxy_set_header Host $host;`). |

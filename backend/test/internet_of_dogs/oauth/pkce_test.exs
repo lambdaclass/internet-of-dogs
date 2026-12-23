@@ -36,13 +36,20 @@ defmodule InternetOfDogs.OAuth.PkceTest do
     refute Pkce.hash_state(state) == Pkce.hash_state(state <> "x")
   end
 
-  test "return_to accepts only /, /admin and mobile, defaulting to /" do
-    assert Pkce.validate_return_to(nil) == {:ok, "/"}
-    assert Pkce.validate_return_to("") == {:ok, "/"}
-    assert Pkce.validate_return_to("/") == {:ok, "/"}
+  test "return_to accepts only /app, /admin and mobile, defaulting to /app" do
+    assert Pkce.validate_return_to(nil) == {:ok, "/app"}
+    assert Pkce.validate_return_to("") == {:ok, "/app"}
+    assert Pkce.validate_return_to("/app") == {:ok, "/app"}
     assert Pkce.validate_return_to("/admin") == {:ok, "/admin"}
     assert Pkce.validate_return_to("mobile") == {:ok, "mobile"}
-    assert Pkce.return_to_values() == ["/", "/admin", "mobile"]
+    assert Pkce.return_to_values() == ["/app", "/admin", "mobile"]
+  end
+
+  test "return_to=/, from a page loaded before the move to /app, means /app" do
+    # "/" itself is never a destination: it is the website, and the database
+    # refuses it since migration 014.
+    assert Pkce.validate_return_to("/") == {:ok, "/app"}
+    refute "/" in Pkce.return_to_values()
   end
 
   test "return_to refuses everything that could redirect elsewhere" do
@@ -51,13 +58,36 @@ defmodule InternetOfDogs.OAuth.PkceTest do
           "///evil.com",
           "/\\evil.com",
           "https://evil.com",
+          "https://evil.example",
+          "https://evil.example/app",
           "http://localhost:8080/",
+          "http://localhost:8080/app",
           "javascript:alert(1)",
           "/other",
+          "/app/",
+          "/app/evil",
+          "//app",
+          "///app",
+          "/\\app",
+          "/app//evil.example",
+          "/app/../admin",
+          "/app?x=1",
+          "/app?auth_error=x",
+          "/app#x",
+          "/app\n",
+          "/app@evil.example",
+          "/application",
+          " /app",
+          "/app ",
+          "app",
+          "%2Fapp",
+          "/APP",
           "/admin/",
           "/admin?x=1",
           "/admin#x",
           "/?auth_error=x",
+          "//",
+          "/.",
           " /",
           "/ ",
           "admin",

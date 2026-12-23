@@ -115,30 +115,45 @@ body.landing {
   background: var(--text);
   color: var(--bg);
   margin-inline: 0.6rem;
+  white-space: nowrap;
 }
-/* The way to the build page: an outlined pill, second to the solid one after it. */
+/* The same hover as .btn--dark; a pill needs no underline. */
+.landing .site-nav a.nav-cta:hover {
+  background: var(--teal-strong);
+  border-color: var(--teal-strong);
+  color: #fff;
+  text-decoration: none;
+}
+/* The way to the build page: an outlined pill, second to the solid one after it
+   (Sign in, the way to the web app). */
 .landing .site-nav a.nav-cta--outline {
   background: transparent;
   color: var(--text);
   margin-inline-end: 0;
-  white-space: nowrap;
 }
 .landing .site-nav a.nav-cta--outline:hover {
   background: color-mix(in srgb, var(--text) 10%, transparent);
-  text-decoration: none;
+  border-color: var(--text);
+  color: var(--text);
 }
 /* Six items, two of them buttons, need more room than the rest of the site's
-   nav: the row tightens until the container reaches its full width, and becomes
-   the menu at 960px. The Spanish row is the longer one; what is left over is
-   margin for wider system UI fonts. */
-@media (min-width: 961px) and (max-width: 1200px) {
+   nav: the row is a little tighter at full width, tightens more until the
+   container reaches that width, and becomes the menu at 1020px. The Spanish row
+   is the longer one; what is left over is margin for wider system UI fonts (it
+   still fits in Verdana, about the width of DejaVu Sans on Linux). */
+@media (min-width: 1201px) {
+  .landing .site-nav a { padding-inline: 0.5rem; font-size: 0.9rem; }
+  .landing .site-nav a.nav-cta { padding-inline: 1rem; margin-inline: 0.4rem; }
+  .landing .site-nav a.nav-cta--outline { margin-inline-end: 0; }
+}
+@media (min-width: 1021px) and (max-width: 1200px) {
   .landing .site-nav a { padding-inline: 0.38rem; font-size: 0.83rem; }
   .landing .site-nav a.nav-cta { padding-inline: 0.65rem; margin-inline: 0.2rem; }
   .landing .site-nav a.nav-cta--outline { margin-inline-end: 0.2rem; }
   .landing .lang-switch .flag { display: none; }
 }
-/* style.css collapses the nav at 720px; these rules repeat that menu up to 960px. */
-@media (max-width: 960px) {
+/* style.css collapses the nav at 720px; these rules repeat that menu up to 1020px. */
+@media (max-width: 1020px) {
   .landing .site-header__inner { flex-wrap: wrap; padding-block: 0.6rem; }
   .landing .site-nav { order: 3; flex-basis: 100%; margin-left: 0; }
   .landing .site-nav__list { flex-wrap: wrap; }

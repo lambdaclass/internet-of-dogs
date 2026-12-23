@@ -5,7 +5,7 @@
 // Signing in is a plain link to `GET /api/v1/auth/oauth/:provider/start`:
 // the browser leaves for Google or Apple and comes back through the
 // server's callback, which sets the HttpOnly `pt_session` cookie and
-// redirects to `/` (or `/admin`), or adds `?auth_error=<code>` when the
+// redirects to `/app` (or `/admin`), or adds `?auth_error=<code>` when the
 // sign-in failed. A first sign-in creates the account. No password and no
 // session token is ever handled here.
 //
@@ -85,7 +85,7 @@ export function consumeAuthError() {
   return describeAuthError(code);
 }
 
-/** Where a sign-in with `provider` starts; the server allows `/` and `/admin`. */
+/** Where a sign-in with `provider` starts; the server allows `/app` and `/admin`. */
 function oauthStartUrl(provider, returnTo) {
   return `/api/v1/auth/oauth/${encodeURIComponent(provider)}/start?return_to=${encodeURIComponent(returnTo)}`;
 }
@@ -114,7 +114,7 @@ export function setOAuthButtonsBusy(container, busy) {
  * `emptyNote`, the hint for a server without any provider configured.
  * `busy` renders the links disabled.
  */
-export function renderOAuthButtons(container, emptyNote, { providers = null, returnTo = "/", busy = false } = {}) {
+export function renderOAuthButtons(container, emptyNote, { providers = null, returnTo = "/app", busy = false } = {}) {
   const configured = Array.isArray(providers)
     ? OAUTH_PROVIDERS.filter(([provider]) => providers.includes(provider))
     : [];
@@ -292,7 +292,7 @@ export function createAuth({ api, elements: el, onAuthenticated, onSwitchUser, o
   const oauth = createOAuthButtons({
     container: el.providers,
     emptyNote: el.providersEmpty,
-    returnTo: "/",
+    returnTo: "/app",
     load: () => api.providers(),
     onError: (error) => {
       s.providersError = error ? providersErrorMessage(error) : null;

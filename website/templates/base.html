@@ -32,7 +32,7 @@
   {%- endif -%}
 {%- endif -%}
 {#- Site-relative paths for the language auto-detection script, which adds the
-    deployment's base path at run time (`/` locally, `/internet-of-dogs/` on Pages). -#}
+    deployment's base path at run time (`/` in production and locally). -#}
 {%- set auto_path = "" -%}
 {%- set auto_alt_path = "" -%}
 {%- if alt_exact and current_path and alt_url is starting_with(pat=config.base_url) -%}

@@ -15,7 +15,7 @@ collar = "El collar"
 privacy = "Privacidad"
 faq = "Preguntas"
 developers = "Para desarrolladores"
-updates = "Novedades"
+sign_in = "Ingreso usuarios"
 tagline = "Que explore. Que disfrute. Que vuelva a casa."
 
 [extra.hero]
@@ -24,7 +24,6 @@ alt = "Luna, una golden retriever con un collar naranja y un módulo GPS negro. 
 pet = "Luna"
 chip_live = "En vivo"
 chip_zone = "Volviendo a casa"
-join = "Lista de espera"
 watch_demo = "Ver el paseo"
 
 [extra.strip]

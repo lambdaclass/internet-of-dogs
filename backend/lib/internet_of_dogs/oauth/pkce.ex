@@ -19,7 +19,7 @@ defmodule InternetOfDogs.OAuth.Pkce do
   """
 
   @random_bytes 32
-  @return_to_values ["/", "/admin", "mobile"]
+  @return_to_values ["/app", "/admin", "mobile"]
 
   @doc "A fresh `state`: 32 random bytes, unpadded base64url."
   @spec generate_state() :: String.t()
@@ -43,17 +43,21 @@ defmodule InternetOfDogs.OAuth.Pkce do
     do: Base.url_encode64(:crypto.hash(:sha256, verifier), padding: false)
 
   @doc """
-  Where a sign-in may return to: only `/` (the dashboard), `/admin` (the
+  Where a sign-in may return to: only `/app` (the dashboard), `/admin` (the
   admin console) and `mobile` (the mobile app, which gets a single-use
   code on `internetofdogs://auth/callback` instead of a session cookie:
   `InternetOfDogs.OAuth.MobileCode`). Anything else, absolute or
   protocol-relative URLs and other app schemes included, is refused, so the
-  callback can never become an open redirect. A missing or empty value
-  means `/`.
+  callback can never become an open redirect.
+
+  A missing or empty value means `/app`. So does exactly `/`, where the
+  dashboard used to be: a page loaded before the move still asks for it.
+  It maps to the constant `/app` and is never stored or redirected to.
   """
   @spec validate_return_to(String.t() | nil) :: {:ok, String.t()} | :error
-  def validate_return_to(nil), do: {:ok, "/"}
-  def validate_return_to(""), do: {:ok, "/"}
+  def validate_return_to(nil), do: {:ok, "/app"}
+  def validate_return_to(""), do: {:ok, "/app"}
+  def validate_return_to("/"), do: {:ok, "/app"}
   def validate_return_to(value) when value in @return_to_values, do: {:ok, value}
   def validate_return_to(_value), do: :error
 

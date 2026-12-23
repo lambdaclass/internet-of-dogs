@@ -74,7 +74,7 @@ From the repository root:
    (Coco stays lost for about a minute; Lola needs `--cycle` of at least
    `--found-at` + 12).
 
-3. Open <http://localhost:8080/>.
+3. Open <http://localhost:8080/app>.
 
 ## Demo accounts
 
@@ -367,7 +367,7 @@ second simulator rotating the demo tokens breaks the predictions.
 
 | Symptom | Fix |
 | --- | --- |
-| `docker compose up` fails because port `8080` or `5432` is already allocated | Use other host ports: `API_PORT=18080 DB_EXTERNAL_PORT=15432 DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up --build -d --wait`, then `python3 scripts/simulate_community.py --base-url http://localhost:18080`, and open <http://localhost:18080/>. |
+| `docker compose up` fails because port `8080` or `5432` is already allocated | Use other host ports: `API_PORT=18080 DB_EXTERNAL_PORT=15432 DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up --build -d --wait`, then `python3 scripts/simulate_community.py --base-url http://localhost:18080`, and open <http://localhost:18080/app>. |
 | The sign-in screen says "No demo accounts yet" | Start `python3 scripts/simulate_community.py` first, then reload the page (the list loads when the sign-in screen opens). |
 | No **Demo accounts** section and no **Switch user** picker | The API runs without `DEMO_MODE`, so the web pages only offer Google and Apple sign-in: restart with `DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up -d --wait`. |
 | The simulator fails with `POST /api/v1/auth/dev-session returned 404: development sign-in is off` | The API runs without `DEV_AUTH_ENABLED=true`: restart with `DEMO_MODE=true DEV_AUTH_ENABLED=true docker compose up -d --wait`. |

@@ -92,12 +92,16 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
     assert conn.resp_body == ~s({"providers":["apple"],"demo_mode":false,"dev_auth_enabled":true})
   end
 
-  test "start refuses any return_to but /, /admin and mobile, before the database" do
+  test "start refuses any return_to but /app, /admin and mobile, before the database" do
     for provider <- ["google", "apple"],
         return_to <- [
           "https://evil.example",
           "//evil.example",
+          "//app",
           "/other",
+          "/app/",
+          "/app/evil",
+          "/app?x=1",
           "/admin/x",
           "%2Fadmin",
           "MOBILE",
@@ -108,17 +112,28 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
       path = "/api/v1/auth/oauth/#{provider}/start?return_to=" <> URI.encode_www_form(return_to)
       conn = get(build_conn(), path)
       assert conn.status == 400, path
-      assert error_message(conn) == "return_to must be /, /admin or mobile"
+      assert error_message(conn) == "return_to must be /app, /admin or mobile"
       assert get_resp_header(conn, "cache-control") == ["no-store"]
       assert get_resp_header(conn, "set-cookie") == []
     end
   end
 
-  test "start accepts return_to=mobile: the sign-in reaches the transaction store" do
-    for provider <- ["google", "apple"] do
+  test "start accepts every allowed return_to: the sign-in reaches the transaction store" do
+    # The last three are the default (/app): none, empty, and the / that a
+    # page loaded before the move to /app still sends.
+    for provider <- ["google", "apple"],
+        query <- [
+          "?return_to=/app",
+          "?return_to=%2Fapp",
+          "?return_to=/admin",
+          "?return_to=mobile",
+          "",
+          "?return_to=",
+          "?return_to=/"
+        ] do
       # The database is next: with none running, the request crashes.
       assert_error_sent(500, fn ->
-        get(build_conn(), "/api/v1/auth/oauth/#{provider}/start?return_to=mobile")
+        get(build_conn(), "/api/v1/auth/oauth/#{provider}/start" <> query)
       end)
     end
   end
@@ -132,7 +147,7 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
   test "a Google callback without a state is invalid, and clears the transaction cookie" do
     for query <- ["", "?code=abc", "?state=&code=abc", "?error=access_denied"] do
       conn = get(build_conn(), "/api/v1/auth/oauth/google/callback" <> query)
-      assert_redirect(conn, 302, "/?auth_error=invalid_state")
+      assert_redirect(conn, 302, "/app?auth_error=invalid_state")
       assert get_resp_header(conn, "set-cookie") == [@google_clear]
     end
   end
@@ -151,7 +166,7 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
         ] do
       conn = if cookie, do: with_cookie(build_conn(), cookie), else: build_conn()
       conn = get(conn, path)
-      assert_redirect(conn, 302, "/?auth_error=invalid_state")
+      assert_redirect(conn, 302, "/app?auth_error=invalid_state")
       assert get_resp_header(conn, "set-cookie") == [@google_clear], inspect(cookie)
     end
   end
@@ -190,7 +205,7 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
           "/api/v1/auth/oauth/google/callback?state=" <> URI.encode_www_form(other)
         )
 
-      assert_redirect(conn, 302, "/?auth_error=invalid_state")
+      assert_redirect(conn, 302, "/app?auth_error=invalid_state")
     end
 
     # The marker never skips the cookie check: with it, the state goes on to
@@ -210,7 +225,7 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
   test "an Apple callback without a state is invalid (303, so the browser GETs)" do
     for body <- ["", "code=abc", "state=", "error=user_cancelled_authorize", "%zz=%zz"] do
       conn = apple_post(build_conn(), body)
-      assert_redirect(conn, 303, "/?auth_error=invalid_state")
+      assert_redirect(conn, 303, "/app?auth_error=invalid_state")
       # Without COOKIE_SECURE there is no SameSite=None cookie to clear.
       assert get_resp_header(conn, "set-cookie") == [], body
     end
@@ -233,7 +248,7 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
     for cookie <- [nil, "pt_oauth_tx=" <> Pkce.hash_state("other")] do
       conn = if cookie, do: with_cookie(build_conn(), cookie), else: build_conn()
       conn = apple_post(conn, "code=abc&state=" <> state)
-      assert_redirect(conn, 303, "/?auth_error=invalid_state")
+      assert_redirect(conn, 303, "/app?auth_error=invalid_state")
       assert get_resp_header(conn, "set-cookie") == [clear]
     end
 

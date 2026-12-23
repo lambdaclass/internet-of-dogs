@@ -136,6 +136,7 @@ defmodule InternetOfDogsWeb.RouterTest do
   test "every route answers 405 with an allow header for other methods" do
     for {path, methods, allow} <- [
           {"/", [:post, :put, :patch, :delete, :options], "GET"},
+          {"/app", [:post, :put, :patch, :delete, :options], "GET"},
           {"/admin", [:post, :put, :patch, :delete, :options], "GET"},
           {"/static/app.js", [:post, :put, :patch, :delete], "GET"},
           {"/health", [:post, :put, :patch, :delete, :options], "GET"},
@@ -158,6 +159,8 @@ defmodule InternetOfDogsWeb.RouterTest do
           "/api/v1",
           "/api/v1/telemetry/batch/extra",
           "/healthz",
+          "/app/nope",
+          "/application",
           "/admin/nope",
           "/administrator"
         ],
@@ -194,7 +197,8 @@ defmodule InternetOfDogsWeb.RouterTest do
   end
 
   test "HEAD is answered as GET" do
-    assert head(build_conn(), "/").status == 200
+    assert head(build_conn(), "/").status == 302
+    assert head(build_conn(), "/app").status == 200
     assert head(build_conn(), "/admin").status == 200
     assert head(build_conn(), "/static/styles.css").status == 200
     assert head(build_conn(), "/health").status == 503
@@ -398,8 +402,8 @@ defmodule InternetOfDogsWeb.RouterTest do
     assert send_request(:post, "/api/v1/telemetry").status == 400
     assert send_request(:post, "/api/v1/telemetry/batch").status == 400
 
-    # The live map stays public.
-    assert send_request(:get, "/").status == 200
+    # The web app page stays public.
+    assert send_request(:get, "/app").status == 200
   end
 
   test "password registration and login are gone: 404 for every method" do
@@ -773,14 +777,73 @@ defmodule InternetOfDogsWeb.RouterTest do
     assert conn.resp_body == ~s({"status":"degraded","database":"disconnected"})
   end
 
-  # Live map ----------------------------------------------------------------------
+  # Web app -----------------------------------------------------------------------
 
-  test "GET / serves index.html" do
-    conn = get(build_conn(), "/")
+  test "GET / redirects to the web app at /app, with an empty body" do
+    for conn <- [get(build_conn(), "/"), head(build_conn(), "/")] do
+      assert conn.status == 302
+      assert get_resp_header(conn, "location") == ["/app"]
+      assert conn.resp_body == ""
+    end
+
+    # The target is a constant: nothing of the request ends up in it.
+    conn = get(build_conn(), "/?return_to=https://evil.example")
+    assert conn.status == 302
+    assert get_resp_header(conn, "location") == ["/app"]
+
+    conn = post(build_conn(), "/")
+    assert conn.status == 405
+    assert get_resp_header(conn, "allow") == ["GET"]
+    assert get_resp_header(conn, "location") == []
+  end
+
+  test "GET /app serves index.html" do
+    # A trailing slash resolves to the same page.
+    for path <- ["/app", "/app/"] do
+      conn = get(build_conn(), path)
+      assert conn.status == 200, path
+      assert get_resp_header(conn, "content-type") == ["text/html; charset=utf-8"], path
+      assert [etag] = get_resp_header(conn, "etag")
+      assert etag =~ ~r/^[0-9A-F]+-[0-9A-F]+$/, path
+      assert conn.resp_body =~ "<html", path
+      assert conn.resp_body =~ ~s(src="/static/app.js"), path
+      # The page is the same bytes as /static/index.html.
+      assert conn.resp_body == get(build_conn(), "/static/index.html").resp_body, path
+    end
+  end
+
+  test "HEAD /app answers like GET without a body; other methods are 405" do
+    conn = head(build_conn(), "/app")
     assert conn.status == 200
+    assert conn.resp_body == ""
     assert get_resp_header(conn, "content-type") == ["text/html; charset=utf-8"]
-    assert conn.resp_body =~ "<html"
-    assert [_etag] = get_resp_header(conn, "etag")
+
+    conn = post(build_conn(), "/app")
+    assert conn.status == 405
+    assert get_resp_header(conn, "allow") == ["GET"]
+    assert error_message(conn) == "Method not allowed"
+  end
+
+  test "the web app and the admin console link to /app, never to /" do
+    # In production / is the website, so a link to it would leave the app.
+    sources =
+      for path <- Path.wildcard(Path.join(InternetOfDogs.Context.get().static_dir, "*.{html,js}")) do
+        {Path.basename(path), File.read!(path)}
+      end
+
+    for {name, source} <- sources do
+      refute source =~ ~s(href="/"), name
+      refute source =~ ~s(returnTo: "/"), name
+      refute source =~ ~s(returnTo = "/"), name
+    end
+
+    {_, admin} = List.keyfind(sources, "admin.html", 0)
+    assert length(Regex.scan(~r/href="\/app"/, admin)) == 3
+
+    manifest = Jason.decode!(get(build_conn(), "/static/manifest.webmanifest").resp_body)
+    assert %{"start_url" => "/app", "scope" => "/app"} = manifest
+    # The id stays: it is what makes an installed app the same app after the move.
+    assert manifest["id"] == "/"
   end
 
   test "GET /admin serves the admin console page" do
@@ -792,9 +855,9 @@ defmodule InternetOfDogsWeb.RouterTest do
     assert conn.resp_body =~ "<html"
     assert conn.resp_body =~ ~s(http-equiv="Content-Security-Policy")
     assert conn.resp_body =~ ~s(src="/static/admin.js")
-    # The page is the same bytes as /static/admin.html, and is not the live map.
+    # The page is the same bytes as /static/admin.html, and is not the web app.
     assert conn.resp_body == get(build_conn(), "/static/admin.html").resp_body
-    refute conn.resp_body == get(build_conn(), "/").resp_body
+    refute conn.resp_body == get(build_conn(), "/app").resp_body
     # Trailing and duplicate slashes resolve to the same page.
     assert get(build_conn(), "/admin/").status == 200
   end
@@ -808,7 +871,7 @@ defmodule InternetOfDogsWeb.RouterTest do
   # tile.openstreetmap.org answers 403 "Access blocked" to tile requests with
   # no Referer, so neither page may use same-origin or no-referrer.
   test "both map pages send an origin-only Referer cross-origin" do
-    for path <- ["/", "/admin"] do
+    for path <- ["/app", "/admin"] do
       page = get(build_conn(), path).resp_body
       assert page =~ ~s(<meta name="referrer" content="strict-origin-when-cross-origin" />), path
       refute page =~ ~s(content="same-origin"), path
@@ -818,7 +881,7 @@ defmodule InternetOfDogsWeb.RouterTest do
 
   test "the sign-in pages offer only Google, Apple and demo sign-in, under the strict CSP" do
     for {path, providers, gone} <- [
-          {"/", ~w(auth-providers auth-providers-empty auth-error auth-demo),
+          {"/app", ~w(auth-providers auth-providers-empty auth-error auth-demo),
            ~w(auth-login auth-register auth-tab-login auth-tab-register login-email login-password register-password)},
           {"/admin", ~w(gate-providers gate-providers-empty gate-error gate-demo),
            ~w(gate-login gate-email gate-password gate-submit)}
@@ -840,7 +903,7 @@ defmodule InternetOfDogsWeb.RouterTest do
   end
 
   test "the web app is pet-first: My Pets, then the map and alerts" do
-    page = get(build_conn(), "/").resp_body
+    page = get(build_conn(), "/app").resp_body
     assert page =~ "<title>Internet of Dogs · My Pets</title>"
 
     # My Pets is the view the page starts on; the map and alerts are one tap away.
@@ -870,7 +933,7 @@ defmodule InternetOfDogsWeb.RouterTest do
     # Nothing delivers a ring request to the collar yet (POST .../ring answers
     # 202 with delivery "queued").
     sources =
-      for path <- ["/", "/static/app.js", "/static/pets-view.js", "/static/pet-status.js"] do
+      for path <- ["/app", "/static/app.js", "/static/pets-view.js", "/static/pet-status.js"] do
         get(build_conn(), path).resp_body
       end
 

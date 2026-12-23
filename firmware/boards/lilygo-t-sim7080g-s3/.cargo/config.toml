@@ -10,6 +10,8 @@ rustflags = [
     "-C", "link-arg=-nostartfiles",
     # esp-hal's top-level linker script.
     "-C", "link-arg=-Tlinkall.x",
+    # Rolled SHA-256 rounds: the default unrolled backend adds 12 KB of .text.
+    "--cfg", "sha2_backend_soft=\"compact\"",
 ]
 
 [env]

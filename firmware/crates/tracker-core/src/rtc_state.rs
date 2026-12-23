@@ -43,8 +43,8 @@ use core::fmt;
 
 use crate::backoff::BackoffState;
 use crate::battery::BatteryTier;
-use crate::telemetry::{Coordinates, MicroDegrees, UnixTime};
-use crate::wire::{ByteReader, ByteWriter};
+use crate::telemetry::{Coordinates, UnixTime};
+use crate::wire::{ByteReader, ByteWriter, crc32_update};
 
 /// Magic opening an encoded [`RtcState`] (`"PTRT"`: RTC state, `PT` from the
 /// project's former name `pet-tracker`; unchanged for wire compatibility).
@@ -117,24 +117,9 @@ pub const fn panic_location_code(file: &str, line: u32) -> u16 {
 
 /// IEEE 802.3 CRC32 (reflected polynomial `0xEDB8_8320`, init and final XOR
 /// `0xFFFF_FFFF`), the same CRC as zlib, PNG and Ethernet.
-///
-/// Bitwise and table-free: the state is ~60 bytes, so speed is irrelevant and
-/// 1 KiB of lookup table in flash is not worth it.
 #[must_use]
 pub const fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFF_u32;
-    let mut rest = bytes;
-    while let [byte, tail @ ..] = rest {
-        crc ^= *byte as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            bit += 1;
-        }
-        rest = tail;
-    }
-    !crc
+    !crc32_update(0xFFFF_FFFF, bytes)
 }
 
 /// State carried from one wake to the next.
@@ -381,7 +366,7 @@ impl RtcState {
         let longitude = reader.i32().ok_or(field("last_fix longitude"))?;
         let last_fix = if fix_present {
             Some(
-                Coordinates::new(MicroDegrees::new(latitude), MicroDegrees::new(longitude))
+                Coordinates::from_microdegrees(latitude, longitude)
                     .map_err(|_| field("last_fix"))?,
             )
         } else if latitude == 0 && longitude == 0 {
@@ -519,13 +504,7 @@ mod tests {
             panic_window_start_s: 86_000,
             last_panic_code: 0xBEEF,
             last_battery_tier: BatteryTier::Low,
-            last_fix: Some(
-                Coordinates::new(
-                    MicroDegrees::new(-34_603_700),
-                    MicroDegrees::new(-58_381_600),
-                )
-                .unwrap(),
-            ),
+            last_fix: Some(Coordinates::from_microdegrees(-34_603_700, -58_381_600).unwrap()),
             stationary_streak: 7,
             backoff: BackoffState::from_parts(3, 90_000),
             last_known_utc: Some(UnixTime::from_secs(1_767_225_600)),

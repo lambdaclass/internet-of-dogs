@@ -399,12 +399,11 @@ impl<'a> Cursor<'a> {
             }
             1 => config.config_version = self.uint(name)?,
             2 => {
-                config.tracking_mode = match self.string_field(name)? {
-                    b"normal" => TrackingMode::Normal,
-                    b"live" => TrackingMode::Live,
-                    b"eco" => TrackingMode::Eco,
-                    _ => return Err(ConfigParseError::InvalidTrackingMode),
-                };
+                let text = self.string_field(name)?;
+                config.tracking_mode = core::str::from_utf8(text)
+                    .ok()
+                    .and_then(TrackingMode::from_name)
+                    .ok_or(ConfigParseError::InvalidTrackingMode)?;
             }
             3 => config.normal_interval_s = self.uint(name)?,
             4 => config.live_interval_s = self.uint(name)?,

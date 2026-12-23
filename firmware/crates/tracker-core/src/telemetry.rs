@@ -92,6 +92,15 @@ impl Coordinates {
         })
     }
 
+    /// [`Self::new`] from raw microdegrees.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::new`].
+    pub const fn from_microdegrees(latitude: i32, longitude: i32) -> Result<Self, FixError> {
+        Self::new(MicroDegrees(latitude), MicroDegrees(longitude))
+    }
+
     /// Latitude, positive north.
     #[must_use]
     pub const fn latitude(&self) -> MicroDegrees {
@@ -171,6 +180,9 @@ pub struct TelemetryFix {
 }
 
 impl TelemetryFix {
+    /// Inert value that fills batch buffers before they are overwritten.
+    pub const PLACEHOLDER: Self = Self::new(Coordinates::ORIGIN, UnixTime::from_secs(0));
+
     /// A fix with only the mandatory fields set.
     #[must_use]
     pub const fn new(coordinates: Coordinates, recorded_at: UnixTime) -> Self {
@@ -298,7 +310,7 @@ mod tests {
     }
 
     fn buenos_aires() -> Coordinates {
-        Coordinates::new(deg(-34_603_700), deg(-58_381_600)).unwrap()
+        Coordinates::from_microdegrees(-34_603_700, -58_381_600).unwrap()
     }
 
     #[test]
@@ -308,22 +320,22 @@ mod tests {
             (-90_000_000, -180_000_000),
             (0, 0),
         ] {
-            assert!(Coordinates::new(deg(lat), deg(lon)).is_ok());
+            assert!(Coordinates::from_microdegrees(lat, lon).is_ok());
         }
     }
 
     #[test]
     fn coordinates_reject_out_of_range_values() {
         assert_eq!(
-            Coordinates::new(deg(90_000_001), deg(0)),
+            Coordinates::from_microdegrees(90_000_001, 0),
             Err(FixError::LatitudeOutOfRange)
         );
         assert_eq!(
-            Coordinates::new(deg(i32::MIN), deg(0)),
+            Coordinates::from_microdegrees(i32::MIN, 0),
             Err(FixError::LatitudeOutOfRange)
         );
         assert_eq!(
-            Coordinates::new(deg(0), deg(-180_000_001)),
+            Coordinates::from_microdegrees(0, -180_000_001),
             Err(FixError::LongitudeOutOfRange)
         );
     }

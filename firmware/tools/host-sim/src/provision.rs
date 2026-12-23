@@ -37,6 +37,15 @@ use tracker_core::{DeviceConfig, TrackingMode, format_uuid, parse_uuid};
 
 use crate::partitions::{self, BOARD_PARTITIONS_CSV};
 
+// The stored limits are the modem driver's, so every provisioning record can
+// be handed to the modem. The two crates do not depend on each other; the board
+// makes the same check, but CI only builds this one.
+const _: () = {
+    assert!(storage::MAX_BACKEND_URL_LEN == sim7080g::http::MAX_URL_LEN);
+    assert!(storage::provisioning::MAX_APN_TEXT_LEN == sim7080g::cellular::MAX_APN_LEN);
+    assert!(storage::MAX_CA_CERT_NAME_LEN == sim7080g::http::MAX_CERT_NAME_LEN);
+};
+
 /// Size of the board's `config` partition (checked against `partitions.csv`
 /// by [`config_partition`]).
 pub const CONFIG_IMAGE_SIZE: usize = 64 * 1024;
@@ -159,13 +168,9 @@ pub fn parse_provision_args(
         (Some(token), _) | (None, Some(token)) => token,
         (None, None) => return Err(format!("the token is required: --token or {TOKEN_ENV}")),
     };
-    let mode = match mode.as_deref() {
-        None => None,
-        Some("normal") => Some(TrackingMode::Normal),
-        Some("live") => Some(TrackingMode::Live),
-        Some("eco") => Some(TrackingMode::Eco),
-        Some(_) => return Err("--mode must be normal, live or eco".to_owned()),
-    };
+    let mode = mode
+        .map(|name| TrackingMode::from_name(&name).ok_or("--mode must be normal, live or eco"))
+        .transpose()?;
     Ok(ProvisionParams {
         device_id: device_id.ok_or("--device-id is required")?,
         token,

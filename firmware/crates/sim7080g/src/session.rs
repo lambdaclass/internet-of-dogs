@@ -111,7 +111,7 @@ use core::fmt;
 
 use tracker_core::cycle::MAX_BATCH_FIXES as CYCLE_MAX_BATCH_FIXES;
 use tracker_core::ports::{PositionSource, TelemetryUplink, UplinkResponse};
-use tracker_core::{Coordinates, TelemetryFix, UnixTime, UploadOutcome};
+use tracker_core::{TelemetryFix, UploadOutcome};
 
 use crate::cellular::{AttachInfo, CellularConfig};
 use crate::config_json::{ConfigExtractor, ConfigParseError};
@@ -265,10 +265,6 @@ impl<T, C> fmt::Debug for ModemSession<'_, T, C> {
 
 /// Modem state after an operation, and its result.
 type Outcome<T, C, R> = (ModemSlot<T, C>, Result<R, ModemError>);
-
-/// Inert value filling the stamped batch buffer before it is overwritten.
-const PLACEHOLDER_FIX: TelemetryFix =
-    TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(0));
 
 /// `fix` as the uplink sends it: with `session_rssi_dbm` (the signal
 /// strength of the data session that carries it) if it has no signal
@@ -694,7 +690,7 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             Err((slot, error)) => return (slot, Err(error)),
         };
         let session_rssi_dbm = self.session_rssi(&mut cellular).await;
-        let mut stamped = [PLACEHOLDER_FIX; CYCLE_MAX_BATCH_FIXES];
+        let mut stamped = [TelemetryFix::PLACEHOLDER; CYCLE_MAX_BATCH_FIXES];
         let mut count = 0;
         for (out, fix) in stamped.iter_mut().zip(batch) {
             *out = with_session_rssi(*fix, session_rssi_dbm);

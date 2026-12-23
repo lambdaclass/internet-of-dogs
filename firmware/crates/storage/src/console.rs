@@ -48,6 +48,7 @@
 
 use core::fmt;
 
+use arrayvec::ArrayString;
 use embedded_storage_async::nor_flash::MultiwriteNorFlash;
 use tracker_core::{format_uuid, parse_uuid};
 
@@ -89,42 +90,15 @@ const HELP: [&str; 12] = [
     "  reboot               restart the collar (applies saved values)",
 ];
 
-/// A staged text value in a fixed buffer.
-#[derive(Clone, Copy)]
-struct StrBuf<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StrBuf<N> {
-    fn new(text: &str) -> Option<Self> {
-        let mut bytes = [0_u8; N];
-        bytes
-            .get_mut(..text.len())?
-            .copy_from_slice(text.as_bytes());
-        Some(Self {
-            bytes,
-            len: text.len(),
-        })
-    }
-
-    fn as_str(&self) -> &str {
-        self.bytes
-            .get(..self.len)
-            .and_then(|bytes| core::str::from_utf8(bytes).ok())
-            .unwrap_or_default()
-    }
-}
-
 /// Values entered but not saved yet. `Some("")` for the APN and the CA
 /// name means "explicitly cleared".
 #[derive(Clone, Copy)]
 struct Staged {
     device_id: Option<[u8; 16]>,
     token: Option<[u8; DEVICE_TOKEN_LEN]>,
-    url: Option<StrBuf<MAX_BACKEND_URL_LEN>>,
-    apn: Option<StrBuf<MAX_APN_LEN>>,
-    ca_name: Option<StrBuf<MAX_CA_CERT_NAME_LEN>>,
+    url: Option<ArrayString<MAX_BACKEND_URL_LEN>>,
+    apn: Option<ArrayString<MAX_APN_LEN>>,
+    ca_name: Option<ArrayString<MAX_CA_CERT_NAME_LEN>>,
 }
 
 impl Staged {
@@ -471,7 +445,7 @@ impl<'b> ProvisioningConsole<'b> {
                 ProvisioningError::Invalid(ProvisioningField::BackendUrl),
             );
         };
-        match validate_backend_url(url).map(|()| StrBuf::new(url)) {
+        match validate_backend_url(url).map(|()| ArrayString::from(url).ok()) {
             Ok(Some(buf)) => {
                 self.staged.url = Some(buf);
                 line(out, format_args!("OK: backend_url staged ({url})"));
@@ -496,7 +470,7 @@ impl<'b> ProvisioningConsole<'b> {
             Some(apn) => apn,
             None => return reject(out, ProvisioningError::Invalid(ProvisioningField::Apn)),
         };
-        match validate_apn(apn).map(|()| StrBuf::new(apn)) {
+        match validate_apn(apn).map(|()| ArrayString::from(apn).ok()) {
             Ok(Some(buf)) => {
                 self.staged.apn = Some(buf);
                 if apn.is_empty() {
@@ -526,7 +500,7 @@ impl<'b> ProvisioningConsole<'b> {
         } else {
             validate_ca_cert_name(name)
         };
-        match checked.map(|()| StrBuf::new(name)) {
+        match checked.map(|()| ArrayString::from(name).ok()) {
             Ok(Some(buf)) => {
                 self.staged.ca_name = Some(buf);
                 if name.is_empty() {
@@ -669,14 +643,14 @@ impl<'b> ProvisioningConsole<'b> {
         };
         line(out, format_args!(""));
         let apn = staged.apn.as_ref().map_or("-", |apn| {
-            if apn.len == 0 {
+            if apn.is_empty() {
                 "(network-assigned)"
             } else {
                 apn.as_str()
             }
         });
         let ca_name = staged.ca_name.as_ref().map_or("-", |name| {
-            if name.len == 0 {
+            if name.is_empty() {
                 "(cleared)"
             } else {
                 name.as_str()
@@ -686,7 +660,7 @@ impl<'b> ProvisioningConsole<'b> {
             out,
             format_args!(
                 "           backend_url {}, apn {apn}, ca_cert_name {ca_name}",
-                staged.url.as_ref().map_or("-", StrBuf::as_str),
+                staged.url.as_ref().map_or("-", ArrayString::as_str),
             ),
         );
         match self.pem_state {
@@ -742,18 +716,18 @@ impl<'b> ProvisioningConsole<'b> {
         let url = staged
             .url
             .as_ref()
-            .map(StrBuf::as_str)
+            .map(ArrayString::as_str)
             .or(stored.as_ref().map(ProvisioningData::backend_url));
         let apn = staged
             .apn
             .as_ref()
-            .map(StrBuf::as_str)
+            .map(ArrayString::as_str)
             .or(stored.as_ref().map(ProvisioningData::apn))
             .unwrap_or("");
         let ca_name = staged
             .ca_name
             .as_ref()
-            .map(StrBuf::as_str)
+            .map(ArrayString::as_str)
             .or(stored.as_ref().map(ProvisioningData::ca_cert_name))
             .unwrap_or("");
 

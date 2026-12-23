@@ -51,11 +51,11 @@ use sim7080g::{
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash, Tear};
 use storage::{ConfigStore, StorageError, TelemetryQueue};
 use tracker_core::cycle::{FlushStatus, GnssOutcome, QueueWrite};
-use tracker_core::ports::{BatteryReader, TelemetryUplink, UplinkResponse, WakeClock};
+use tracker_core::ports::{TelemetryUplink, UplinkResponse, WakeClock};
+use tracker_core::sim::FixedBattery;
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, BatteryTier, DeviceConfig, MicroDegrees, RtcState,
-    TelemetryFix, TrackingMode, UnixTime, UploadOutcome, WakePorts, WakeSummary, parse_uuid,
-    run_wake_cycle,
+    BatteryPercent, BatteryTier, DeviceConfig, MicroDegrees, RtcState, TelemetryFix, TrackingMode,
+    UnixTime, UploadOutcome, WakePorts, WakeSummary, parse_uuid, run_wake_cycle,
 };
 
 use crate::backend_api::{AlertRecord, ApiError, BackendApi, DeviceToken, HistoryPoint};
@@ -892,14 +892,9 @@ impl Device {
             exchanges: Vec::new(),
             fatal: None,
         };
-        let mut battery = PlanBattery(BatterySnapshot {
-            level: BatteryPercent::saturating(step.battery_pct),
-            charging: step.charging,
-        });
-        let mut clock = SimClock {
-            sim: &sim,
-            last: Cell::new(0),
-        };
+        let mut battery =
+            FixedBattery::new(BatteryPercent::saturating(step.battery_pct), step.charging);
+        let mut clock = ModemClock::new(&sim);
         let summary = block_on(run_wake_cycle(
             &mut rtc,
             &config,
@@ -985,25 +980,14 @@ pub(crate) fn cgnsinf(north_m: i32, utc: u32) -> String {
     )
 }
 
-/// A battery reader that reports a fixed snapshot.
-pub(crate) struct PlanBattery(pub(crate) BatterySnapshot);
-
-impl BatteryReader for PlanBattery {
-    type Error = std::convert::Infallible;
-
-    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, Self::Error> {
-        Ok(Some(self.0))
-    }
-}
-
 /// Wake clock on the simulated modem's virtual time (every AT command,
 /// registration poll and GNSS poll advances it).
-pub(crate) struct SimClock<'a> {
+pub(crate) struct ModemClock<'a> {
     sim: &'a SimModem,
     last: Cell<u32>,
 }
 
-impl<'a> SimClock<'a> {
+impl<'a> ModemClock<'a> {
     /// A clock reading `sim`'s virtual time from 0.
     pub(crate) const fn new(sim: &'a SimModem) -> Self {
         Self {
@@ -1013,7 +997,7 @@ impl<'a> SimClock<'a> {
     }
 }
 
-impl WakeClock for SimClock<'_> {
+impl WakeClock for ModemClock<'_> {
     fn elapsed_s(&mut self) -> u32 {
         let now = u32::try_from(self.sim.snapshot().now_ms / 1000).unwrap_or(u32::MAX);
         let now = now.max(self.last.get());

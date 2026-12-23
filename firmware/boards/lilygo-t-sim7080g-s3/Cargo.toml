@@ -26,13 +26,15 @@ doctest = false
 bench = false
 
 [dependencies]
-tracker-core = { path = "../../crates/tracker-core" }
-# `sim`: the in-memory SIM7080G and AXP2101 used by the on-target
-# self-tests. The real modem and PMU go through the same drivers
+# `sim`: the in-memory ports, NOR flash, SIM7080G and AXP2101 used by the
+# on-target self-tests. The real modem and PMU go through the same drivers
 # (`modem_hw`, `init_t_sim7080g_s3`).
+tracker-core = { path = "../../crates/tracker-core", features = ["sim"] }
 sim7080g = { path = "../../crates/sim7080g", features = ["sim"] }
 axp2101 = { path = "../../crates/axp2101", features = ["sim"] }
-storage = { path = "../../crates/storage" }
+storage = { path = "../../crates/storage", features = ["sim"] }
+# Fixed-capacity text for logs and AT commands (the version `storage` uses).
+arrayvec = { version = "0.7", default-features = false }
 # The async NOR flash traits `storage` is generic over; `flash` implements
 # them for the `config` and `telemetry` partitions.
 embedded-storage-async = "0.4.2"

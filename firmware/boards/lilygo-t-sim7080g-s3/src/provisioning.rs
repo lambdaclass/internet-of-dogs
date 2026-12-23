@@ -50,6 +50,14 @@ const BACKEND_URL: Option<&str> = option_env!("INTERNET_OF_DOGS_BACKEND_URL");
 const CA_CERT_NAME: Option<&str> = option_env!("INTERNET_OF_DOGS_CA_CERT_NAME");
 const APN: Option<&str> = option_env!("INTERNET_OF_DOGS_APN");
 
+// The stored limits are the modem driver's, so every provisioning record can
+// be handed to the modem (the two crates do not depend on each other).
+const _: () = {
+    assert!(storage::MAX_BACKEND_URL_LEN == sim7080g::http::MAX_URL_LEN);
+    assert!(storage::provisioning::MAX_APN_TEXT_LEN == MODEM_MAX_APN_LEN);
+    assert!(storage::MAX_CA_CERT_NAME_LEN == sim7080g::http::MAX_CERT_NAME_LEN);
+};
+
 /// Where the credentials in use came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProvisioningSource {

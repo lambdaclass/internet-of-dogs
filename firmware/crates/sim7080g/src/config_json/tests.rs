@@ -512,11 +512,7 @@ fn config_json(config: &DeviceConfig) -> Value {
     json!({
         "device_id": format_uuid(&config.device_id).as_str(),
         "config_version": config.config_version,
-        "tracking_mode": match config.tracking_mode {
-            TrackingMode::Normal => "normal",
-            TrackingMode::Live => "live",
-            TrackingMode::Eco => "eco",
-        },
+        "tracking_mode": config.tracking_mode.as_str(),
         "normal_interval_s": config.normal_interval_s,
         "live_interval_s": config.live_interval_s,
         "eco_interval_s": config.eco_interval_s,

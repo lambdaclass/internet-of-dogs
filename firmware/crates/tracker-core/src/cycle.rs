@@ -14,7 +14,7 @@ use crate::ports::{
     BatteryReader, PositionSource, QueuePushOutcome, TelemetryQueuePort, TelemetryUplink, WakeClock,
 };
 use crate::rtc_state::{BOOT_LOOP_SLEEP_S, RtcState};
-use crate::telemetry::{Coordinates, TelemetryFix, UnixTime};
+use crate::telemetry::TelemetryFix;
 
 /// User-selected tracking mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -26,6 +26,27 @@ pub enum TrackingMode {
     Live,
     /// Maximum battery life: sparse fixes and infrequent uploads.
     Eco,
+}
+
+impl TrackingMode {
+    /// Every mode.
+    pub const ALL: [Self; 3] = [Self::Normal, Self::Live, Self::Eco];
+
+    /// The mode's name in the backend protocol (`tracking_mode`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Live => "live",
+            Self::Eco => "eco",
+        }
+    }
+
+    /// The mode named `name` ([`Self::as_str`]; case-sensitive).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == name)
+    }
 }
 
 /// Applies battery protection on top of the user-selected mode.
@@ -56,10 +77,6 @@ pub const MAX_BATCH_FIXES: usize = 8;
 /// the wake, so a wake with no request left for it would send the same batch
 /// again on the next one, forever.
 const MAX_EXTRA_ISOLATION_REQUESTS: usize = MAX_BATCH_FIXES;
-
-/// Inert value used to fill batch buffers before they are overwritten.
-const PLACEHOLDER_FIX: TelemetryFix =
-    TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(0));
 
 /// The ports one wake cycle needs, borrowed for its duration.
 #[derive(Debug)]
@@ -516,7 +533,7 @@ async fn flush_queue<U, Q, C>(
     // that still do not.
     let mut counted: u8 = 0;
     let mut extra_left = MAX_EXTRA_ISOLATION_REQUESTS;
-    let mut buffer = [PLACEHOLDER_FIX; MAX_BATCH_FIXES];
+    let mut buffer = [TelemetryFix::PLACEHOLDER; MAX_BATCH_FIXES];
 
     loop {
         let limit = if isolating > 0 { 1 } else { full_batch };
@@ -627,9 +644,6 @@ async fn flush_queue<U, Q, C>(
 mod tests {
     use super::*;
 
-    const MODES: [TrackingMode; 3] = [TrackingMode::Normal, TrackingMode::Live, TrackingMode::Eco];
-    const TIERS: [BatteryTier; 3] = [BatteryTier::Normal, BatteryTier::Low, BatteryTier::Critical];
-
     /// Relative energy cost of a mode; higher is hungrier.
     fn cost(mode: TrackingMode) -> u8 {
         match mode {
@@ -645,8 +659,18 @@ mod tests {
     }
 
     #[test]
+    fn mode_names_round_trip_and_match_exactly() {
+        for mode in TrackingMode::ALL {
+            assert_eq!(TrackingMode::from_name(mode.as_str()), Some(mode));
+        }
+        for name in ["", "Normal", "LIVE", "eco ", "turbo"] {
+            assert_eq!(TrackingMode::from_name(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
     fn healthy_battery_honours_request() {
-        for mode in MODES {
+        for mode in TrackingMode::ALL {
             assert_eq!(effective_mode(mode, BatteryTier::Normal), mode);
         }
     }
@@ -669,7 +693,7 @@ mod tests {
 
     #[test]
     fn critical_battery_forces_eco() {
-        for mode in MODES {
+        for mode in TrackingMode::ALL {
             assert_eq!(
                 effective_mode(mode, BatteryTier::Critical),
                 TrackingMode::Eco
@@ -679,8 +703,8 @@ mod tests {
 
     #[test]
     fn protection_never_raises_energy_budget() {
-        for mode in MODES {
-            for tier in TIERS {
+        for mode in TrackingMode::ALL {
+            for tier in BatteryTier::ALL {
                 assert!(cost(effective_mode(mode, tier)) <= cost(mode));
             }
         }

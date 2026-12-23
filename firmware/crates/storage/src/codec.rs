@@ -44,7 +44,7 @@
 
 use tracker_core::wire::{ByteReader, ByteWriter};
 use tracker_core::{
-    BatteryPercent, Coordinates, DeviceConfig, MicroDegrees, TelemetryFix, TrackingMode, UnixTime,
+    BatteryPercent, Coordinates, DeviceConfig, TelemetryFix, TrackingMode, UnixTime,
 };
 
 use crate::{RecordKind, StorageError, StoredRecordHeader};
@@ -156,6 +156,12 @@ pub(crate) fn end_record(writer: ByteWriter<'_>, total: usize) -> Result<usize, 
     }
 }
 
+/// Appends a text field: its length in one byte, then its bytes.
+pub(crate) fn put_text(writer: &mut ByteWriter<'_>, text: &str) {
+    writer.put_u8(u8::try_from(text.len()).unwrap_or(u8::MAX));
+    writer.put(text.as_bytes());
+}
+
 /// Splits a record into its validated header's payload, checking kind and
 /// exact length.
 pub(crate) fn open_record(bytes: &[u8], kind: RecordKind) -> Result<&[u8], StorageError> {
@@ -176,48 +182,6 @@ pub(crate) fn open_record(bytes: &[u8], kind: RecordKind) -> Result<&[u8], Stora
         });
     }
     Ok(payload)
-}
-
-/// A reader over a payload with variable-length fields (the fixed-layout
-/// records use [`ByteReader`]). Every read is bounds-checked.
-pub(crate) struct Cursor<'a> {
-    rest: &'a [u8],
-}
-
-impl<'a> Cursor<'a> {
-    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
-        Self { rest: bytes }
-    }
-
-    /// The next `len` bytes, or `None` if fewer remain.
-    pub(crate) fn bytes(&mut self, len: usize) -> Option<&'a [u8]> {
-        let (head, rest) = self.rest.split_at_checked(len)?;
-        self.rest = rest;
-        Some(head)
-    }
-
-    /// The next `N` bytes as an array.
-    pub(crate) fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
-        let (head, rest) = self.rest.split_first_chunk::<N>()?;
-        self.rest = rest;
-        Some(*head)
-    }
-
-    pub(crate) fn u8(&mut self) -> Option<u8> {
-        self.array::<1>().map(|[byte]| byte)
-    }
-
-    pub(crate) fn u16(&mut self) -> Option<u16> {
-        self.array::<2>().map(u16::from_le_bytes)
-    }
-
-    pub(crate) const fn remaining(&self) -> usize {
-        self.rest.len()
-    }
-
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.rest.is_empty()
-    }
 }
 
 /// Encodes `fix` as a telemetry record into `out`. Returns the record length
@@ -295,7 +259,7 @@ pub fn decode_fix(bytes: &[u8]) -> Result<TelemetryFix, StorageError> {
     let recorded_at = reader.u32().ok_or(short)?;
     let _flags = reader.u8().ok_or(short)?;
 
-    let coordinates = Coordinates::new(MicroDegrees::new(latitude), MicroDegrees::new(longitude))?;
+    let coordinates = Coordinates::from_microdegrees(latitude, longitude)?;
     let mut fix = TelemetryFix::new(coordinates, UnixTime::from_secs(recorded_at));
     if flags & fix_flags::ALTITUDE != 0 {
         fix = fix.with_altitude_m(reader.f32().ok_or(short)?)?;
@@ -414,11 +378,7 @@ mod tests {
     use tracker_core::FixError;
 
     fn full_fix() -> TelemetryFix {
-        let coordinates = Coordinates::new(
-            MicroDegrees::new(-34_603_700),
-            MicroDegrees::new(-58_381_600),
-        )
-        .unwrap();
+        let coordinates = Coordinates::from_microdegrees(-34_603_700, -58_381_600).unwrap();
         TelemetryFix::new(coordinates, UnixTime::from_secs(1_767_225_600))
             .with_altitude_m(25.5)
             .and_then(|fix| fix.with_accuracy_m(4.0))

@@ -55,6 +55,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
+use sim7080g::civil::CivilDateTime;
+use tracker_core::UnixTime;
 
 use crate::backend_api::{SessionToken, parse_rfc3339};
 
@@ -355,30 +357,8 @@ fn now_s() -> u64 {
 }
 
 fn rfc3339(secs: u64) -> String {
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let rem = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
-}
-
-/// Inverse of [`crate::backend_api::days_from_civil`].
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let mp = (5 * day_of_year + 2) / 153;
-    let day = u32::try_from(day_of_year - (153 * mp + 2) / 5 + 1).unwrap_or(1);
-    let month = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
+    let time = UnixTime::from_secs(u32::try_from(secs).unwrap_or(u32::MAX));
+    CivilDateTime::from_unix(time).to_string()
 }
 
 /// Great-circle distance on a sphere of the WGS84 mean radius, metres.
@@ -1200,7 +1180,7 @@ mod tests {
     use std::fmt;
 
     use super::*;
-    use crate::backend_api::{ApiError, BackendApi, days_from_civil};
+    use crate::backend_api::{ApiError, BackendApi};
     use crate::http_client::HttpClient;
 
     /// The status of a call that must fail with an HTTP status.
@@ -1602,11 +1582,7 @@ mod tests {
     }
 
     #[test]
-    fn civil_round_trip() {
-        for days in [-1, 0, 1, 10_957, 19_723, 20_801, 60_000] {
-            let (year, month, day) = civil_from_days(days);
-            assert_eq!(days_from_civil(year, month, day), days);
-        }
+    fn rfc3339_round_trip() {
         assert_eq!(rfc3339(1_797_258_600), "2026-12-14T14:30:00Z");
         assert_eq!(parse_rfc3339(&rfc3339(1_797_258_600)), Some(1_797_258_600));
     }

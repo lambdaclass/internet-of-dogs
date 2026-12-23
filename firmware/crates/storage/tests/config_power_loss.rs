@@ -50,8 +50,7 @@ enum Op {
 fn config(version: u32) -> DeviceConfig {
     DeviceConfig {
         config_version: version,
-        tracking_mode: [TrackingMode::Normal, TrackingMode::Live, TrackingMode::Eco]
-            [usize::try_from(version % 3).unwrap()],
+        tracking_mode: TrackingMode::ALL[usize::try_from(version % 3).unwrap()],
         device_id: [0xC0; 16],
         ..DeviceConfig::DEFAULT
     }

@@ -19,7 +19,6 @@
 )]
 
 use std::cell::RefCell;
-use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -40,10 +39,8 @@ use storage::{
     StorageError, TelemetryQueue,
 };
 use tracker_core::cycle::FlushStatus;
-use tracker_core::ports::{BatteryReader, WakeClock};
-use tracker_core::{
-    BatteryPercent, BatterySnapshot, RtcState, TrackingMode, WakePorts, run_wake_cycle,
-};
+use tracker_core::sim::{FixedBattery, SimClock};
+use tracker_core::{BatteryPercent, RtcState, TrackingMode, WakePorts, run_wake_cycle};
 
 /// The secret under test: a well-formed token that must never come back.
 const RAW_TOKEN: &str = concat!(
@@ -357,28 +354,6 @@ fn parsed_parameters_and_reports_redact_the_token() {
     );
 }
 
-/// Battery stand-in: 80 %, not charging.
-struct Battery;
-
-impl BatteryReader for Battery {
-    type Error = Infallible;
-
-    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, Infallible> {
-        Ok(Some(BatterySnapshot {
-            level: BatteryPercent::saturating(80),
-            charging: false,
-        }))
-    }
-}
-
-struct Clock;
-
-impl WakeClock for Clock {
-    fn elapsed_s(&mut self) -> u32 {
-        0
-    }
-}
-
 /// The endpoint the board builds from a flash record
 /// (`RuntimeCredentials::endpoint`).
 fn endpoint(data: &ProvisioningData) -> HttpEndpoint<'_> {
@@ -443,8 +418,8 @@ fn a_flash_provisioned_collar_syncs_its_ca_once_and_uploads_with_the_flash_token
             gnss: &mut session.position_source(),
             uplink: &mut session.uplink(),
             queue: &mut queue,
-            battery: &mut Battery,
-            clock: &mut Clock,
+            battery: &mut FixedBattery::new(BatteryPercent::saturating(80), false),
+            clock: &mut &SimClock::new(),
         },
     ));
     assert_eq!(summary.flush.status, FlushStatus::Drained);

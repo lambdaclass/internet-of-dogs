@@ -61,26 +61,13 @@ const MAX_MEASUREMENT_MAGNITUDE: f32 = 1.0e7;
 /// Formats `time` as `YYYY-MM-DDTHH:MM:SSZ`.
 #[must_use]
 pub fn format_rfc3339_utc(time: UnixTime) -> [u8; RFC3339_LEN] {
-    let civil = CivilDateTime::from_unix(time);
-    let mut out = *b"0000-00-00T00:00:00Z";
-    let fields: [(usize, u16, usize); 6] = [
-        (0, civil.year, 4),
-        (5, civil.month.into(), 2),
-        (8, civil.day.into(), 2),
-        (11, civil.hour.into(), 2),
-        (14, civil.minute.into(), 2),
-        (17, civil.second.into(), 2),
-    ];
-    for (start, value, width) in fields {
-        let mut value = value;
-        for index in (start..start + width).rev() {
-            if let Some(slot) = out.get_mut(index) {
-                // `value % 10` is a single digit.
-                *slot = b'0' + (value % 10) as u8;
-            }
-            value /= 10;
-        }
-    }
+    let mut out = [0; RFC3339_LEN];
+    // Always fits: every `UnixTime` has a four-digit year.
+    let _ = write!(
+        JsonWriter::new(&mut out, RFC3339_LEN),
+        "{}",
+        CivilDateTime::from_unix(time)
+    );
     out
 }
 
@@ -197,12 +184,11 @@ fn write_optional_measurement(out: &mut JsonWriter<'_>, key: &str, value: Option
 /// starting with `"recorded_at"`.
 fn write_point_fields(out: &mut JsonWriter<'_>, fix: &TelemetryFix) {
     let coordinates = fix.coordinates();
-    out.put(b"\"recorded_at\":\"");
-    out.put(&format_rfc3339_utc(fix.recorded_at()));
     // `MicroDegrees` displays as decimal degrees with exactly 6 decimals.
     let _ = write!(
         out,
-        "\",\"latitude\":{},\"longitude\":{}",
+        "\"recorded_at\":\"{}\",\"latitude\":{},\"longitude\":{}",
+        CivilDateTime::from_unix(fix.recorded_at()),
         coordinates.latitude(),
         coordinates.longitude()
     );

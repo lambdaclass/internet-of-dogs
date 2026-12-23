@@ -33,8 +33,8 @@ use sim7080g::{
 };
 use tracker_core::config::ConfigError;
 use tracker_core::{
-    BatteryPercent, Coordinates, DeviceConfig, MicroDegrees, TelemetryFix, TrackingMode, UnixTime,
-    UploadOutcome, parse_uuid,
+    BatteryPercent, Coordinates, DeviceConfig, TelemetryFix, TrackingMode, UnixTime, UploadOutcome,
+    parse_uuid,
 };
 
 fn vectors_dir() -> PathBuf {
@@ -107,8 +107,8 @@ fn telemetry_fix(fix: &Value) -> TelemetryFix {
         format_rfc3339_utc(recorded_at).as_slice(),
         str_of(fix, "recorded_at_rfc3339").as_bytes()
     );
-    let coordinates = Coordinates::new(MicroDegrees::new(latitude), MicroDegrees::new(longitude))
-        .expect("vector coordinates are valid");
+    let coordinates =
+        Coordinates::from_microdegrees(latitude, longitude).expect("vector coordinates are valid");
     let mut out = TelemetryFix::new(coordinates, recorded_at);
     let measurement = |key: &str| fix.get(key).map(|value| value.as_f64().unwrap() as f32);
     if let Some(altitude) = measurement("altitude_m") {
@@ -188,12 +188,7 @@ fn error_name(error: ConfigParseError) -> (&'static str, Option<&'static str>) {
 }
 
 fn tracking_mode(name: &str) -> TrackingMode {
-    match name {
-        "normal" => TrackingMode::Normal,
-        "live" => TrackingMode::Live,
-        "eco" => TrackingMode::Eco,
-        other => panic!("unknown tracking_mode {other:?}"),
-    }
+    TrackingMode::from_name(name).unwrap_or_else(|| panic!("unknown tracking_mode {name:?}"))
 }
 
 /// A vector `config` object (all 11 wire fields) as a `DeviceConfig`.
@@ -297,14 +292,12 @@ fn firmware_cannot_build_fixes_the_backend_rejects() {
         let name = str_of(case, "name");
         let request: Value = serde_json::from_str(str_of(case, "request_json")).unwrap();
         let degrees = |key: &str| (request[key].as_f64().unwrap() * 1e6).round() as i32;
-        let base = Coordinates::new(MicroDegrees::new(0), MicroDegrees::new(0)).unwrap();
+        let base = Coordinates::from_microdegrees(0, 0).unwrap();
         let fix = TelemetryFix::new(base, UnixTime::from_secs(0));
         let rejected = match error.as_str().unwrap() {
-            "latitude_out_of_range" | "longitude_out_of_range" => Coordinates::new(
-                MicroDegrees::new(degrees("latitude")),
-                MicroDegrees::new(degrees("longitude")),
-            )
-            .is_err(),
+            "latitude_out_of_range" | "longitude_out_of_range" => {
+                Coordinates::from_microdegrees(degrees("latitude"), degrees("longitude")).is_err()
+            }
             "invalid_accuracy" => fix
                 .with_accuracy_m(request["accuracy_m"].as_f64().unwrap() as f32)
                 .is_err(),

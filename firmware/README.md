@@ -1269,12 +1269,12 @@ The script runs, in order:
 
 `host-sim` exits non-zero if a driver run fails, a power-safety invariant
 breaks, the deep-sleep timeline breaks an invariant, an end-to-end check
-fails, or a VOPR invariant breaks. The test suites (645 tests, 58 of them
-`proptest` properties, and 10 doctests in total):
+fails, or a VOPR invariant breaks. The test suites (650 tests, 58 of them
+`proptest` properties, and 11 doctests in total):
 
 | Suite | Covers | Tests |
 | --- | --- | --- |
-| `tracker-core` unit tests | Config bounds, UUID text round trip, hysteresis, backoff, policy, RTC state codec and CRC (incl. a clock before the boot-loop window start), wire helpers; M4: panic location codes, `reconcile_sleep` (on time, early, late, saturating), crashes recorded at uptime, the `SleepMeta` codec, `ResetCause` faults and `apply_boot` | 91 |
+| `tracker-core` unit tests | Config bounds, UUID text round trip, hysteresis, backoff, policy, RTC state codec and CRC (incl. a clock before the boot-loop window start), wire helpers; M4: panic location codes, `reconcile_sleep` (on time, early, late, saturating), crashes recorded at uptime, the `SleepMeta` codec, `ResetCause` faults and `apply_boot` | 97 + 1 doctest |
 | `tracker-core/tests/wake_cycle.rs` | Controller over scripted ports: step order, every upload outcome, malformed-fix isolation, backoff, critical battery and its last-gasp fix, boot loop, hysteresis and stationary stretch across wakes, port failures, partial batches (`fixes_sent`), config fallback, updates and echoes; M4: a reconciled early wake keeps the backoff, a crash loop recorded by the panic handler parks the next wake; M5: a downlinked Live/Eco mode or interval sizes the very same sleep (Live demoted on a Low battery, Critical still an hour, rejected updates ignored) | 36 |
 | `tracker-core/tests/protocol_vectors.rs` | The shared protocol vectors ([../protocol/README.md](../protocol/README.md)): `DeviceConfig` bounds, defaults, every validation and update case; battery thresholds, every transition, charging and chatter sequence; every status row and every backend status through `UploadOutcome::from_http_status` | 11 |
 | `tracker-core/tests/properties.rs` | `proptest`: hysteresis bands and stability, backoff and jitter bounds, RTC state round trip and all 472 single-bit flips, re-signed garbage, boot-loop window, distance vs. haversine, sleep bounds and monotonicity, `validate()` vs. an independent spec, UUID text; M4: reconciled clock = pre-sleep + actual sleep, early wakes never expire a backoff or a window early, location codes outside the reserved range and distinct per line, three quick crashes trip and the cooldown clears, `SleepMeta` bit flips and garbage, deep-sleep wakes land on real time, faults counted once | 29 |
@@ -1287,7 +1287,7 @@ fails, or a VOPR invariant breaks. The test suites (645 tests, 58 of them
 | `sim7080g/tests/protocol_vectors.rs` | The shared protocol vectors: exact bytes of every single and batch request vector (and the packed count), batch constants, the empty batch; `ConfigExtractor` on every upload response (whole, 7- and 1-byte chunks) and the exact `ConfigParseError` of every refused one; `parse_device_config_json` on every config and tracking mode; out-of-range fixes the firmware cannot even construct | 11 |
 | `axp2101` unit tests | Register helpers (exhaustive single-bit RMW), every write guard and reserved-bit mask, BLDO1 disable without bus traffic, BLDO1 pinned at 1800 mV (3300 mV refused), bring-up sequence and idempotence; `IrqMask` bits, registers and `Display`; interrupt enable bytes, status reads, write-1-to-clear of only the pending bytes, the `IRQ` line, bus errors; the bring-up readback (read-only, DC3 and LDO decoders against the encoders, every baseline check, the register values read from a real board); `proptest` over random operation sequences including interrupt calls (DC1 never touched) | 53 + 1 doctest |
 | `host-sim` tests | Library units (partition table, HTTP client framing over a real socket, token redaction, mock backend battery and distance rules, `+CGNSINF` scripting), multi-wake fault scenario (`tests/scenario.rs`), summary smoke tests, the full end-to-end flow against the mock backend plus an unreachable-backend failure (`tests/e2e_mock.rs`), the M4 boot path over simulated RTC memory (`tests/deep_sleep.rs`), and M5 provisioning (`tests/provisioning.rs`: the `provision` and `inspect-config` binary, every argument error, a flash-provisioned collar syncing its CA once and uploading with the flash token, a full console session, and every rendering, each asserting that neither the token nor any piece of it is printed); M6 (`tests/ota.rs`): an update downloaded over the simulated modem, verified, activated, confirmed and kept, and refused while the running image is unconfirmed; a failed gate rolled back; an image that hangs before its gate aborted after the watchdog reset; bad downloads (a `404`, bad magic, wrong SHA-256, oversized, a PDP drop, a byte corrupted in transit) never touching `otadata`; a bit flipped in flash failing the read-back; watchdog and brown-out resets keeping the `RtcState`, the queue and the `ConfigStore`; a brown-out torn into a queue write | 23 + 8 + 5 + 2 + 10 + 6 + 7 |
-| `host-sim` VOPR (`src/vopr/`, `tests/vopr_mock.rs`) | Library units (cargo reports them together with the 23 above, 43 in all): SHA-256 against the NIST vectors (empty, `abc`, 448-bit, one million `a`), xoshiro256** determinism and ranges, schedule determinism, geofence clearance, battery threshold crossings, patch validity, the proxy's batch parsing and passthrough, storm and drop actions over a real socket, oracle rules (stale points raise no alert, every transition one alert, unexplained disappearance and config regressions caught), CLI parsing. Integration (`tests/vopr_mock.rs`): all five profiles pass against the mock with their fault classes exercised; same seed, same trace hash; different seeds, different hashes; the oracle rejects injected violations (missing, fabricated and duplicate rows, a changed payload, a stored malformed fix, a regressed `config_version`, missing, duplicate and retyped alerts); the concurrency smoke; a failure prints its seed and replay command | 20 + 8 |
+| `host-sim` VOPR (`src/vopr/`, `tests/vopr_mock.rs`) | Library units (cargo reports them together with the 23 above, 42 in all): xoshiro256** determinism and ranges, schedule determinism, geofence clearance, battery threshold crossings, patch validity, the proxy's batch parsing and passthrough, storm and drop actions over a real socket, oracle rules (stale points raise no alert, every transition one alert, unexplained disappearance and config regressions caught), CLI parsing. Integration (`tests/vopr_mock.rs`): all five profiles pass against the mock with their fault classes exercised; same seed, same trace hash; different seeds, different hashes; the oracle rejects injected violations (missing, fabricated and duplicate rows, a changed payload, a stored malformed fix, a regressed `config_version`, missing, duplicate and retyped alerts); the concurrency smoke; a failure prints its seed and replay command | 19 + 8 |
 
 The `host-sim` scenario drives the real controller, queue and config store
 over `SimNorFlash` through ten wakes:
@@ -1482,8 +1482,8 @@ with one of these invariants:
   counts and status codes match the model.
 - `gnss-pipeline`, `token-redaction`: harness consistency checks.
 
-Every run also hashes a logical trace with SHA-256 (`vopr/trace.rs`, with
-its own SHA-256 and xoshiro256** so no dependency is added). The trace holds
+Every run also hashes a logical trace with `storage`'s SHA-256
+(`vopr/trace.rs`; the xoshiro256** generator is its own). The trace holds
 wake numbers, time offsets from the epoch, statuses, actions and stored
 rows, never ids, tokens or wall-clock time, so the same seed gives the same
 hash against the mock and against the real backend.
@@ -1886,6 +1886,8 @@ port (USB-Serial-JTAG). The boot log shows, in order:
 | `serde_json` | 1 | Host dev-dependency only: JSON schema checks in `sim7080g` tests |
 | `sequential-storage` | 8.0.2 | `default-features = false`; MSRV 1.87 |
 | `embedded-storage-async` / `embedded-storage` | 0.4.2 / 0.3.2 | `NorFlash` traits (MSRV 1.87) |
+| `sha2` | 0.11.3 | `default-features = false`; behind the `storage::sha256` facade. The board builds it with `--cfg sha2_backend_soft="compact"` (`.cargo/config.toml`): the default backend adds 12 KB of `.text` |
+| `arrayvec` | 0.7.9 | `default-features = false`; `ArrayString` for the fixed-capacity text in `storage` and the board |
 | `proptest` | 1.12.0 | Host dev-dependency only: `default-features = false`, `std` |
 | `embassy-futures` | 0.1.2 | `block_on` in host tests and `host-sim` |
 | `espflash` (in image) | 4.4.0 | |

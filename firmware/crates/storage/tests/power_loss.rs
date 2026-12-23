@@ -34,7 +34,7 @@ use embassy_futures::block_on;
 use storage::sim_flash::{SECTOR_SIZE, SimNorFlash, Tear};
 use storage::{ConfigStore, TelemetryQueue};
 use tracker_core::{
-    BatteryPercent, Coordinates, DeviceConfig, MicroDegrees, TelemetryFix, TrackingMode, UnixTime,
+    BatteryPercent, Coordinates, DeviceConfig, TelemetryFix, TrackingMode, UnixTime,
 };
 
 /// Two 4 KiB pages: the smallest legal region, so eviction and page
@@ -52,11 +52,7 @@ enum Op {
 fn fix(n: u32) -> TelemetryFix {
     let micro = i32::try_from(n).unwrap() * 37;
     TelemetryFix::new(
-        Coordinates::new(
-            MicroDegrees::new(-34_000_000 - micro),
-            MicroDegrees::new(-58_000_000 + micro),
-        )
-        .unwrap(),
+        Coordinates::from_microdegrees(-34_000_000 - micro, -58_000_000 + micro).unwrap(),
         UnixTime::from_secs(1_767_225_600 + n * 300),
     )
     .with_altitude_m(25.0 + n as f32)
@@ -70,8 +66,7 @@ fn fix(n: u32) -> TelemetryFix {
 fn config(version: u32) -> DeviceConfig {
     DeviceConfig {
         config_version: version,
-        tracking_mode: [TrackingMode::Normal, TrackingMode::Live, TrackingMode::Eco]
-            [usize::try_from(version % 3).unwrap()],
+        tracking_mode: TrackingMode::ALL[usize::try_from(version % 3).unwrap()],
         normal_interval_s: 300 + version % 100,
         device_id: [0xC0; 16],
         ..DeviceConfig::DEFAULT

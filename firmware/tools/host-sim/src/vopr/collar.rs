@@ -26,15 +26,16 @@ use storage::sim_flash::{SECTOR_SIZE, SimNorFlash};
 use storage::{ConfigStore, StorageError, TelemetryQueue};
 use tracker_core::cycle::QueueWrite;
 use tracker_core::ports::{QueuePushOutcome, TelemetryUplink, UplinkResponse};
+use tracker_core::sim::FixedBattery;
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, Coordinates, DeviceConfig, RtcState, TelemetryFix, UnixTime,
-    UploadOutcome, WakePorts, WakeSummary, run_wake_cycle,
+    BatteryPercent, DeviceConfig, RtcState, TelemetryFix, UploadOutcome, WakePorts, WakeSummary,
+    run_wake_cycle,
 };
 
 use super::proxy::{BATCH_PATH, ProxyController, ProxyExchange};
 use super::workload::{FUTURE_FIX_BASE, FlashTarget, Gnss, WakePlan};
 use crate::backend_api::DeviceToken;
-use crate::e2e::{APN, PlanBattery, REBOOT_S, SimClock, cgnsinf};
+use crate::e2e::{APN, ModemClock, REBOOT_S, cgnsinf};
 use crate::http_client::HttpClient;
 
 /// Largest telemetry partition modelled, 4 KiB sectors.
@@ -46,7 +47,6 @@ type QueueFlash = SimNorFlash<QUEUE_FLASH_BYTES>;
 type ConfigFlash = SimNorFlash<CONFIG_FLASH_BYTES>;
 /// Most fixes a scan reads (a full 8-sector queue holds 1023).
 const SCAN_LIMIT: usize = 1200;
-const PLACEHOLDER: TelemetryFix = TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(0));
 
 /// A harness failure of the simulated collar.
 #[derive(Debug)]
@@ -237,7 +237,7 @@ impl Collar {
     /// A storage failure.
     pub fn scan(&self) -> Result<Vec<TelemetryFix>, CollarError> {
         let mut queue = TelemetryQueue::new(self.queue_flash(), self.queue_region.clone())?;
-        let mut out = vec![PLACEHOLDER; SCAN_LIMIT];
+        let mut out = vec![TelemetryFix::PLACEHOLDER; SCAN_LIMIT];
         let count = block_on(queue.peek_batch(&mut out))?;
         out.truncate(count);
         Ok(out)
@@ -351,11 +351,9 @@ impl Collar {
             exchanges: Vec::new(),
             fatal: None,
         };
-        let mut battery = PlanBattery(BatterySnapshot {
-            level: BatteryPercent::saturating(plan.battery_pct),
-            charging: plan.charging,
-        });
-        let mut clock = SimClock::new(&sim);
+        let mut battery =
+            FixedBattery::new(BatteryPercent::saturating(plan.battery_pct), plan.charging);
+        let mut clock = ModemClock::new(&sim);
         let summary = block_on(run_wake_cycle(
             &mut rtc,
             &config,

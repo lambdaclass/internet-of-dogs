@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 use embassy_futures::block_on;
 use proptest::prelude::*;
-use tracker_core::{Coordinates, MicroDegrees, UnixTime};
+use tracker_core::{Coordinates, UnixTime};
 
 use super::*;
 use crate::modem::Modem;
@@ -41,13 +41,7 @@ fn parses_a_21_field_fix_exactly() {
     assert_eq!(sample.utc, Some(UnixTime::from_secs(SAMPLE_TIME)));
     assert_eq!(
         sample.coordinates,
-        Some(
-            Coordinates::new(
-                MicroDegrees::new(-34_603_700),
-                MicroDegrees::new(-58_381_600)
-            )
-            .unwrap()
-        )
+        Some(Coordinates::from_microdegrees(-34_603_700, -58_381_600).unwrap())
     );
     assert_eq!(sample.altitude_m, Some(25.5));
     assert_eq!(sample.speed_mps, Some(1.25), "4.5 km/h");
@@ -298,11 +292,7 @@ const REAL_FIX_32S: &str =
 const REAL_FIX_TIME: u32 = 1_797_602_926;
 
 fn sample_point() -> Coordinates {
-    Coordinates::new(
-        MicroDegrees::new(-34_603_700),
-        MicroDegrees::new(-58_381_600),
-    )
-    .unwrap()
+    Coordinates::from_microdegrees(-34_603_700, -58_381_600).unwrap()
 }
 
 fn field_count(body: &str) -> usize {
@@ -338,13 +328,7 @@ fn real_sim7080g_before_the_fix() {
     assert_eq!(pre_fix.utc, None);
     assert_eq!(
         pre_fix.coordinates,
-        Some(
-            Coordinates::new(
-                MicroDegrees::new(-38_419_999),
-                MicroDegrees::new(-63_580_000)
-            )
-            .unwrap()
-        ),
+        Some(Coordinates::from_microdegrees(-38_419_999, -63_580_000).unwrap()),
         "the engine's coarse default"
     );
     assert_eq!(pre_fix.hdop, Some(0.1));

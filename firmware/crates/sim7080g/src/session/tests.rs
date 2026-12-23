@@ -1,16 +1,15 @@
 //! Port-adapter tests: the adapters over the simulated SIM7080G, alone and
 //! driven by the real `tracker_core::run_wake_cycle`.
 
-use std::collections::VecDeque;
 use std::string::String;
 use std::vec::Vec;
 
 use embassy_futures::block_on;
 use tracker_core::cycle::{FlushStatus, GnssOutcome};
-use tracker_core::ports::{BatteryReader, QueuePushOutcome, TelemetryQueuePort, WakeClock};
+use tracker_core::sim::{FixedBattery, RamQueue, SimClock};
 use tracker_core::{
-    BatteryPercent, BatterySnapshot, Coordinates, DeviceConfig, MicroDegrees, RtcState,
-    TrackingMode, UnixTime, WakePorts, run_wake_cycle,
+    BatteryPercent, Coordinates, DeviceConfig, RtcState, TrackingMode, UnixTime, WakePorts,
+    run_wake_cycle,
 };
 
 use super::*;
@@ -74,11 +73,7 @@ fn created(rows: usize, config: &str) -> String {
 
 fn fix(secs: u32) -> TelemetryFix {
     TelemetryFix::new(
-        Coordinates::new(
-            MicroDegrees::new(-34_603_700),
-            MicroDegrees::new(-58_381_600),
-        )
-        .unwrap(),
+        Coordinates::from_microdegrees(-34_603_700, -58_381_600).unwrap(),
         UnixTime::from_secs(secs),
     )
     .with_altitude_m(25.5)
@@ -847,62 +842,16 @@ fn debug_output_redacts_the_token() {
 // The real wake cycle over the adapters.
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct RamQueue(VecDeque<TelemetryFix>);
-
-impl TelemetryQueuePort for RamQueue {
-    type Error = ();
-
-    async fn push(&mut self, fix: &TelemetryFix) -> Result<QueuePushOutcome, ()> {
-        self.0.push_back(*fix);
-        Ok(QueuePushOutcome::Stored)
-    }
-
-    async fn peek_batch(&mut self, out: &mut [TelemetryFix]) -> Result<usize, ()> {
-        let mut copied = 0;
-        for (slot, fix) in out.iter_mut().zip(&self.0) {
-            *slot = *fix;
-            copied += 1;
-        }
-        Ok(copied)
-    }
-
-    async fn pop_batch(&mut self, count: usize) -> Result<usize, ()> {
-        Ok(self.0.drain(..count.min(self.0.len())).count())
-    }
-}
-
-struct Battery(u8);
-
-impl BatteryReader for Battery {
-    type Error = ();
-
-    async fn read_battery(&mut self) -> Result<Option<BatterySnapshot>, ()> {
-        Ok(Some(BatterySnapshot {
-            level: BatteryPercent::new(self.0).unwrap(),
-            charging: false,
-        }))
-    }
-}
-
-struct Clock;
-
-impl WakeClock for Clock {
-    fn elapsed_s(&mut self) -> u32 {
-        0
-    }
-}
-
 #[test]
 fn run_wake_cycle_drives_the_modem_end_to_end() {
     let sim = SimModem::new(SimConfig::DEFAULT);
     assert!(sim.set_http_response(201, created(7, &config_json(2, "live")).as_bytes()));
     let slot = slot(&sim);
     let session = ModemSession::new(&slot, settings());
-    let mut queue = RamQueue::default();
+    let mut queue = RamQueue::<8>::new();
     // Six fixes buffered while offline, plus the one this wake acquires.
     for i in 0..6 {
-        queue.0.push_back(fix(1_797_250_000 + i));
+        queue.insert(fix(1_797_250_000 + i));
     }
     let config = DeviceConfig {
         device_id: DEVICE,
@@ -917,15 +866,15 @@ fn run_wake_cycle_drives_the_modem_end_to_end() {
             gnss: &mut session.position_source(),
             uplink: &mut session.uplink(),
             queue: &mut queue,
-            battery: &mut Battery(64),
-            clock: &mut Clock,
+            battery: &mut FixedBattery::new(BatteryPercent::new(64).unwrap(), false),
+            clock: &mut &SimClock::new(),
         },
     ));
     assert!(matches!(summary.gnss, GnssOutcome::Fixed { .. }));
     assert_eq!(summary.flush.status, FlushStatus::Drained);
     assert_eq!(summary.flush.accepted, 7);
     assert_eq!(summary.flush.requests, 2, "5 fixes, then 2");
-    assert!(queue.0.is_empty());
+    assert!(queue.fixes().is_empty());
     let update = summary.config_update.unwrap();
     assert_eq!(
         (update.config_version, update.tracking_mode),

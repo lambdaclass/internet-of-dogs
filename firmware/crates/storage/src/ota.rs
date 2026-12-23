@@ -61,6 +61,7 @@ use core::fmt;
 use core::ops::Range;
 
 use embedded_storage_async::nor_flash::{NorFlash, NorFlashError, NorFlashErrorKind};
+use tracker_core::wire::crc32_update;
 
 use crate::AlignedBuf;
 use crate::sha256::{DIGEST_LEN, Sha256};
@@ -95,9 +96,6 @@ pub const OTA_READBACK_CHUNK: usize = 256;
 /// `ota_seq` of an erased entry.
 const UNINITIALIZED_SEQ: u32 = u32::MAX;
 
-/// Reflected CRC-32 polynomial (`0x04C1_1DB7` bit-reversed).
-const CRC32_POLY_REFLECTED: u32 = 0xEDB8_8320;
-
 /// The CRC the ESP-IDF bootloader stores in an [`OtaSelectEntry`]: CRC-32
 /// of the four little-endian `ota_seq` bytes with ESP-IDF's
 /// `ALGO_CRC32_NORMAL` parameters (reflected polynomial `0xEDB8_8320`,
@@ -115,18 +113,7 @@ const CRC32_POLY_REFLECTED: u32 = 0xEDB8_8320;
 /// ```
 #[must_use]
 pub fn otadata_crc32(ota_seq: u32) -> u32 {
-    let mut crc: u32 = 0;
-    for byte in ota_seq.to_le_bytes() {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 == 0 {
-                crc >> 1
-            } else {
-                (crc >> 1) ^ CRC32_POLY_REFLECTED
-            };
-        }
-    }
-    !crc
+    !crc32_update(0, &ota_seq.to_le_bytes())
 }
 
 // ---------------------------------------------------------------------------

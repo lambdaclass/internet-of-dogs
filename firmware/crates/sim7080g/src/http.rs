@@ -54,7 +54,7 @@
 
 use tracker_core::UploadOutcome;
 
-use crate::at::{CmdBuf, Prompt, check_quoted_arg};
+use crate::at::{CMD_BUF_LEN, CmdBuf, Prompt, check_quoted_arg};
 use crate::error::ModemError;
 use crate::modem::Modem;
 use crate::platform::{ModemControl, Transport};
@@ -88,6 +88,14 @@ pub const MAX_TOKEN_LEN: usize = 200;
 
 /// Longest certificate file name accepted.
 pub const MAX_CERT_NAME_LEN: usize = 32;
+
+// The longest command that carries each of these fits the command buffer.
+const _: () = {
+    assert!("AT+SHCONF=\"URL\",\"\"".len() + MAX_URL_LEN <= CMD_BUF_LEN);
+    assert!("AT+SHREQ=\"\",3".len() + MAX_PATH_LEN <= CMD_BUF_LEN);
+    assert!("AT+SHAHEAD=\"Authorization\",\"Bearer \"".len() + MAX_TOKEN_LEN <= CMD_BUF_LEN);
+    assert!("AT+CFSWFILE=3,\"\",0,10240,10000".len() + MAX_CERT_NAME_LEN <= CMD_BUF_LEN);
+};
 
 /// Largest certificate `AT+CFSWFILE` writes in one go.
 pub const MAX_CA_CERT_BYTES: usize = 10_240;
@@ -772,13 +780,14 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
             config,
             ..
         } = self;
-        control
+        let result = control
             .with_timeout(
                 config.command_timeout_ms,
                 at.read_http_body_with(transport, command, on_data),
             )
             .await
-            .unwrap_or(Err(ModemError::Timeout))
+            .unwrap_or(Err(ModemError::Timeout));
+        self.classify_failure(result)
     }
 }
 

@@ -67,13 +67,20 @@ const PWRKEY_ON_MS: u64 = 1_000;
 const PWRKEY_OFF_MS: u64 = 1_200;
 
 /// A `+CGNSINF` body (after `+CGNSINF: `) with a good 3D fix in Buenos
-/// Aires on 2026-12-14T14:30:00Z: 4.5 km/h, HDOP 1.1, 9 satellites used.
+/// Aires on 2026-12-14T14:30:00Z: 4.5 km/h, HDOP 1.1, 12 satellites in view,
+/// HPA 15.9 m. Like every body the simulator sends by itself, it has the 18
+/// fields of a real SIM7080G (see [`crate::gnss`]).
 pub const SAMPLE_CGNSINF: &str =
-    "1,1,20261214143000.000,-34.603700,-58.381600,25.500,4.500,90.0,1,,1.1,1.6,1.2,,12,9,,,38,,";
+    "1,1,20261214143000.000,-34.603700,-58.381600,25.500,4.500,90.0,0,,1.1,1.6,1.2,,12,,15.9,19.3";
 
-/// A `+CGNSINF` body of a running engine without a fix (cold start; the
-/// UTC is the 1980 GPS epoch).
-pub const NO_FIX_CGNSINF: &str = "1,0,19800106000050.000,,,,,,,,,,,,0,0,,,,,";
+/// A `+CGNSINF` body of a running engine without a fix, as a real SIM7080G
+/// sends it after a cold start: a coarse default position and an HPA of
+/// about 1,004 km.
+pub const NO_FIX_CGNSINF: &str =
+    "1,,,-38.419999,-63.580000,-13.009,,,1,,0.1,0.1,0.1,,,,1004447.8,6000.0";
+
+/// The `+CGNSINF` body of a switched-off engine.
+pub(crate) const ENGINE_OFF_CGNSINF: &str = "0,,,,,,,,,,,,,,,,,";
 
 /// Validity, hours, of the XTRA file `AT+CGNSCPY` loads into the simulated
 /// engine (a simulator choice: Qualcomm publishes files of several
@@ -178,6 +185,8 @@ pub enum SimReply {
     LongLine,
     /// This information line, then `OK` (e.g. `+CGNSCPY: 1`).
     Answer(&'static str),
+    /// `NORMAL POWER DOWN` instead of an answer: the modem switches off.
+    PowerDown,
 }
 
 /// Hung-firmware fault.
@@ -675,9 +684,13 @@ impl SimCore {
         } else if !self.running {
             self.boot();
         } else if held_ms >= PWRKEY_OFF_MS {
-            self.rx.push(b"\r\nNORMAL POWER DOWN\r\n");
-            self.running = false;
+            self.power_down();
         }
+    }
+
+    fn power_down(&mut self) {
+        self.rx.push(b"\r\nNORMAL POWER DOWN\r\n");
+        self.running = false;
     }
 
     fn set_modem_power(&mut self, enabled: bool) {
@@ -837,6 +850,7 @@ impl SimCore {
                     self.info(format_args!("{line}"));
                     self.ok();
                 }
+                SimReply::PowerDown => self.power_down(),
             }
             return;
         }
@@ -853,10 +867,7 @@ impl SimCore {
                 self.echo = true;
                 self.ok();
             }
-            "AT+CPOWD=1" => {
-                self.rx.push(b"\r\nNORMAL POWER DOWN\r\n");
-                self.running = false;
-            }
+            "AT+CPOWD=1" => self.power_down(),
             "AT+CGNSPWR=1" => {
                 self.gnss_on = true;
                 self.ok();
@@ -1142,7 +1153,7 @@ impl SimCore {
             self.stats.starved_gnss_polls += 1;
         }
         let body = if !self.gnss_on {
-            "0,,,,,,,,,,,,,,,,,,,,"
+            ENGINE_OFF_CGNSINF
         } else if !self.antenna || starved {
             // No antenna, or cellular RF holding the shared RF front end:
             // the engine runs but never fixes.

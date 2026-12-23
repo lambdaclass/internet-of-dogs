@@ -68,6 +68,12 @@ pub enum CycleAction {
 /// is `min(TelemetryUplink::MAX_BATCH_FIXES, MAX_BATCH_FIXES)`).
 pub const MAX_BATCH_FIXES: usize = 8;
 
+/// Isolation requests one wake may send on top of its request limit: enough
+/// to retry every fix of one rejected full batch. Isolation does not survive
+/// the wake, so a wake with no request left for it would send the same batch
+/// again on the next one, forever.
+const MAX_EXTRA_ISOLATION_REQUESTS: usize = MAX_BATCH_FIXES;
+
 /// Inert value used to fill batch buffers before they are overwritten.
 const PLACEHOLDER_FIX: TelemetryFix =
     TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(0));
@@ -140,7 +146,8 @@ pub enum FlushStatus {
     QueueEmpty,
     /// Every queued fix was acknowledged or dropped.
     Drained,
-    /// `max_batches_per_wake` requests were sent; fixes remain queued.
+    /// The wake sent every request it may (`max_batches_per_wake`, plus the
+    /// isolation of a rejected batch); fixes remain queued.
     BatchLimit,
     /// The backend rejected the device or its credentials: long backoff.
     AuthRejected,
@@ -270,8 +277,9 @@ impl WakeSummary {
 /// 3. Reads the battery and applies tier hysteresis
 ///    ([`classify_battery_tier_with_hysteresis`]) against
 ///    [`RtcState::last_battery_tier`]. A failed read keeps the previous tier.
-/// 4. [`BatteryTier::Critical`]: allows a single upload request, then
-///    sleeps [`crate::policy::CRITICAL_SLEEP_S`] (or until the backoff
+/// 4. [`BatteryTier::Critical`]: allows a single upload request (plus the
+///    isolation of a rejected batch, below), then sleeps
+///    [`crate::policy::CRITICAL_SLEEP_S`] (or until the backoff
 ///    expires, if later). GNSS is skipped, except on the wake that *enters*
 ///    the critical tier: that one takes a single **last-gasp fix**, so the
 ///    backend receives the critical battery level (and raises its
@@ -295,7 +303,9 @@ impl WakeSummary {
 ///      - `MalformedRejected`: a multi-fix batch is retried one fix at a
 ///        time to isolate the offender; a rejected single fix is popped and
 ///        counted in [`RtcState::dropped_malformed`]. Nothing blocks the
-///        queue and no backoff is applied.
+///        queue and no backoff is applied. The first [`MAX_BATCH_FIXES`] of
+///        these retries do not count against `max_batches_per_wake`, so
+///        even a wake limited to one request gets past a malformed fix.
 ///      - `AuthOrDeviceRejected`: keep the data, long backoff, stop.
 ///      - `TransientFailure` or a transport error: keep the data,
 ///        exponential backoff, stop.
@@ -390,8 +400,9 @@ where
     summary.mode = mode;
 
     let max_requests = if tier == BatteryTier::Critical {
-        // 4. Survival: a single upload request at most, and no GNSS except
-        //    one last-gasp fix on entering the tier.
+        // 4. Survival: a single upload request (and the isolation of a
+        //    rejected batch) at most, and no GNSS except one last-gasp fix
+        //    on entering the tier.
         if previous_tier == BatteryTier::Critical {
             summary.gnss = GnssOutcome::Skipped(SkipReason::CriticalBattery);
         } else {
@@ -526,6 +537,10 @@ async fn flush_queue<U, Q, C>(
     let full_batch = U::MAX_BATCH_FIXES.clamp(1, MAX_BATCH_FIXES);
     // Fixes of a rejected multi-fix batch still to be retried one at a time.
     let mut isolating: usize = 0;
+    // Requests that count against `max_requests`, and isolation requests
+    // that still do not.
+    let mut counted: u8 = 0;
+    let mut extra_left = MAX_EXTRA_ISOLATION_REQUESTS;
     let mut buffer = [PLACEHOLDER_FIX; MAX_BATCH_FIXES];
 
     loop {
@@ -546,7 +561,11 @@ async fn flush_queue<U, Q, C>(
             };
             return;
         }
-        if report.requests >= max_requests {
+        if isolating > 0 && extra_left > 0 {
+            extra_left -= 1;
+        } else if counted < max_requests {
+            counted += 1;
+        } else {
             report.status = FlushStatus::BatchLimit;
             return;
         }

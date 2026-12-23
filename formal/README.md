@@ -347,7 +347,10 @@ and `SettledIsStable` supports `EventuallyStored`.
 | --- | --- | --- | --- | --- | --- |
 | `gap6_one_request_per_wake.cfg` | `MaxRequestsPerWake = 1` | `Temporal property EventuallyStored was violated.` | 156,276 | 24 | 10.0 s |
 
-This is gap 6 in [ROADMAP.md](../ROADMAP.md), found by V4 and not fixed. With
+This is gap 6 in [ROADMAP.md](../ROADMAP.md), found by V4. The firmware has
+fixed it since: up to 8 isolation requests per wake do not count against
+`max_batches_per_wake`. The model does not follow yet, so this section
+describes the firmware before the fix. With
 one upload request per wake (`max_batches_per_wake = 1`, or the Critical
 battery tier, for which `run_wake_cycle` passes `max_requests = 1`), a `400`
 for a two-fix batch sets `isolating`, but the wake has no request left to
@@ -359,11 +362,10 @@ The configuration keeps every guard enabled (`check.sh` rejects a gap
 configuration that disables one) and checks every safety invariant, and all
 of them hold: nothing is discarded or duplicated, the queue just stalls. Its
 only property is `EventuallyStored`. The
-failure is therefore a liveness violation of `EventuallyStored`, in the real
-firmware design rather than in a deliberately broken guard. Once the
-firmware keeps isolating across wakes and the model follows, this
-configuration will pass, `check.sh` will fail on it, and the file can be
-removed to close the gap.
+failure is therefore a liveness violation of `EventuallyStored`, in what was
+the real firmware design rather than in a deliberately broken guard. Once the
+model follows the fix, this configuration will pass, `check.sh` will fail on
+it, and the file can be removed to close the gap.
 
 ## Scope and limitations
 

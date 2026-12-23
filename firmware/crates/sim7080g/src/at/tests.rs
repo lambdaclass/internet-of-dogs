@@ -409,7 +409,11 @@ fn exhausted_transport_is_a_transport_error() {
 #[test]
 fn command_buffer_rejects_overflow_and_quoted_args_are_checked() {
     let long = "x".repeat(CMD_BUF_LEN);
-    assert!(CmdBuf::format(format_args!("AT+{long}")).is_err());
+    let error = CmdBuf::format(format_args!("AT+{long}")).err().unwrap();
+    assert_eq!(
+        std::string::ToString::to_string(&error),
+        "AT command longer than the 320-byte buffer"
+    );
     let cmd = CmdBuf::format(format_args!("AT+CSQ")).unwrap();
     assert_eq!(cmd.as_bytes(), b"AT+CSQ");
     assert_eq!(check_quoted_arg("x", "abc.def-1", 16), Ok(()));

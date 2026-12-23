@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use crate::at::CMD_BUF_LEN;
 use crate::gnss::FixRejection;
 
 /// Failures reported by the SIM7080G layer.
@@ -23,6 +24,10 @@ pub enum ModemError {
     /// in (quotes, CR/LF, non-printable bytes) or is too long. Names the
     /// offending argument; nothing was sent to the modem.
     InvalidArgument(&'static str),
+    /// A formatted AT command does not fit [`CMD_BUF_LEN`]; nothing was sent
+    /// to the modem. The limits on the arguments are checked against that
+    /// size at compile time, so this is a driver bug.
+    CommandTooLong,
     /// The modem did not answer within the deadline.
     Timeout,
     /// The UART transport failed (or reported end of stream).
@@ -71,6 +76,9 @@ impl fmt::Display for ModemError {
             Self::BufferTooSmall => f.write_str("output buffer too small"),
             Self::InvalidArgument(name) => {
                 write!(f, "argument `{name}` is not safe to embed in an AT command")
+            }
+            Self::CommandTooLong => {
+                write!(f, "AT command longer than the {CMD_BUF_LEN}-byte buffer")
             }
             Self::Timeout => f.write_str("modem response timed out"),
             Self::Transport => f.write_str("modem UART transport failure"),

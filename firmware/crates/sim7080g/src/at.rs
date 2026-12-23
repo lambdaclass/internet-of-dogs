@@ -597,7 +597,7 @@ impl CmdBuf {
         };
         let written = fmt::write(&mut cmd, args);
         if written.is_err() || cmd.overflow {
-            return Err(ModemError::InvalidArgument("command too long"));
+            return Err(ModemError::CommandTooLong);
         }
         Ok(cmd)
     }

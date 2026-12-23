@@ -148,7 +148,8 @@ port error is recorded in the returned `WakeSummary` and handled in place.
    this branch of the controller is a second line of defence.
 3. **Battery tier** with hysteresis (below). A failed read keeps the
    previous tier.
-4. **Critical battery:** skip GNSS, send at most one upload request, then
+4. **Critical battery:** skip GNSS, send at most one upload request (plus
+   the isolation of a malformed fix, see step 5), then
    sleep 3600 s (longer if the upload backoff needs more). The wake that
    *enters* the critical tier takes one **last-gasp fix**. That fix carries
    the critical battery level and the last position to the backend, which
@@ -168,7 +169,7 @@ port error is recorded in the returned `WakeSummary` and handled in place.
    | --- | --- | --- |
    | `2xx` | `Accepted` | Pop the batch, reset the backoff, continue. |
    | `409` | `DuplicateAccepted` | Same as `Accepted`: an idempotent re-upload after a lost acknowledgement. |
-   | `400`, `413`, `415`, `422` | `MalformedRejected` | Retry the batch one fix at a time to isolate the bad fix; drop it and count it (`RtcState::dropped_malformed`). No backoff. |
+   | `400`, `413`, `415`, `422` | `MalformedRejected` | Retry the batch one fix at a time to isolate the bad fix; drop it and count it (`RtcState::dropped_malformed`). No backoff. The first 8 of these retries in a wake do not count against `max_batches_per_wake`, so a wake limited to one request still gets past the bad fix. |
    | `401`, `403`, `404`, `410` | `AuthOrDeviceRejected` | Keep the data; back off 1 h (±15 %). |
    | anything else, or no status | `TransientFailure` | Keep the data; exponential backoff. |
 
@@ -1452,11 +1453,11 @@ last sleep and the next boot reopens both stores from the torn flash image.
 
 | Profile (`--profile`, `auto` = seed % 5) | Emphasis |
 | --- | --- |
-| `mix` (seed % 5 = 4) | Every fault class at a low rate, malformed fixes included. |
-| `storm` (0) | Two or three `5xx`/`429` storms of 6 to 12 wakes, drops, owner and proxy patches. |
-| `flash-cuts` (1) | Queue-flash cuts armed on 40 % of wakes, config-save cuts on 70 % of the wakes with an owner patch, in all three tear modes; frequent owner patches. |
-| `reorder-config` (2) | Held, relayed and late-duplicated requests, patches before and between uploads; produces stale geofence and battery points. |
-| `eviction-malformed` (3) | A 2-sector queue (204 fixes) pre-filled to 3 below capacity, then a 6 to 9 wake outage: the queue evicts a whole page (102 fixes). 15 % malformed fixes. |
+| `mix` (seed % 5 = 0) | Every fault class at a low rate, malformed fixes included. |
+| `storm` (1) | Two or three `5xx`/`429` storms of 6 to 12 wakes, drops, owner and proxy patches. |
+| `flash-cuts` (2) | Queue-flash cuts armed on 40 % of wakes, config-save cuts on 70 % of the wakes with an owner patch, in all three tear modes; frequent owner patches. |
+| `reorder-config` (3) | Held, relayed and late-duplicated requests, patches before and between uploads; produces stale geofence and battery points. |
+| `eviction-malformed` (4) | A 2-sector queue (204 fixes) pre-filled to 3 below capacity, then a 6 to 9 wake outage: the queue evicts a whole page (102 fixes). 15 % malformed fixes. |
 
 An oracle (`vopr/oracle.rs`) replays every response the backend committed
 through its own model of deduplication and the alert rules (written
@@ -1547,14 +1548,7 @@ every seed, trace hash and failure block.
 What VOPR does not cover: the modem's real network, TLS and timing (the
 bridge, as in `host-sim e2e`); physical flash and RTC memory (`SimNorFlash`
 and byte images); concurrency inside the trace (proxy patches are sequenced
-deterministically; only the separate smoke test races requests). One
-firmware finding is reported rather than fixed: with
-`max_batches_per_wake = 1`, or in the Critical tier (one request per
-wake), a malformed fix in the oldest batch stalls the queue for as long as
-the setting or the tier lasts. The wake cycle isolates a rejected batch one
-fix at a time only within one wake, so every wake re-sends the same full
-batch and gets `400` again. Generated patches keep `max_batches_per_wake`
-in 2 to 6 for that reason.
+deterministically; only the separate smoke test races requests).
 
 ### Provisioning
 

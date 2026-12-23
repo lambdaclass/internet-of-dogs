@@ -291,16 +291,16 @@ const SELF_TEST_DEVICE_ID: [u8; 16] = [
     0x3f, 0x2a, 0x6c, 0x1e, 0x9b, 0x4d, 0x4f, 0x8a, 0xa1, 0x52, 0x0e, 0x7c, 0x45, 0xd3, 0x90, 0x6b,
 ];
 
-/// A 3D fix as the SIM7080G reports it (HDOP 1.1, 9 satellites used).
+/// A 3D fix as the SIM7080G reports it: 18 fields, HDOP 1.1, HPA 15.9 m.
 const CGNSINF_LINE: &str = "+CGNSINF: 1,1,20261214143000.000,-34.603700,-58.381600,25.500,\
-                            4.500,90.0,1,,1.1,1.6,1.2,,12,9,,,38,,";
+                            4.500,90.0,0,,1.1,1.6,1.2,,12,,15.9,19.3";
 
 /// The `POST /api/v1/telemetry` body expected for [`CGNSINF_LINE`].
 const EXPECTED_JSON: &str = concat!(
     r#"{"device_id":"3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b","#,
     r#""recorded_at":"2026-12-14T14:30:00Z","#,
     r#""latitude":-34.603700,"longitude":-58.381600,"#,
-    r#""altitude_m":25.5,"accuracy_m":5.5,"speed_mps":1.25}"#
+    r#""altitude_m":25.5,"accuracy_m":15.9,"speed_mps":1.25}"#
 );
 
 /// Endpoint used against the simulated modem (nothing leaves the board).
@@ -460,7 +460,7 @@ macro_rules! echoed_row {
         concat!(
             r#"{"device_id":"3f2a6c1e-9b4d-4f8a-a152-0e7c45d3906b","#,
             r#""recorded_at":"2026-12-14T14:30:00Z","received_at":"2026-12-14T14:30:01.204Z","#,
-            r#""latitude":-34.6037,"longitude":-58.3816,"altitude_m":25.5,"accuracy_m":5.5,"#,
+            r#""latitude":-34.6037,"longitude":-58.3816,"altitude_m":25.5,"accuracy_m":15.9,"#,
             r#""speed_mps":1.25,"battery_pct":null,"signal_rssi":null,"#,
             r#""config":{"config_version":99,"tracking_mode":"eco"}}"#
         )

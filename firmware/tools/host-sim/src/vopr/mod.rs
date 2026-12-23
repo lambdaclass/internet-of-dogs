@@ -36,13 +36,6 @@
 //! time, thread scheduling, ids the backend assigns, or the owner account
 //! (its session token never leaves [`BackendApi`] and the proxy's
 //! `Authorization` header).
-//!
-//! `max_batches_per_wake` is kept at `2..=6` in generated patches: with
-//! `1`, a malformed fix in the oldest batch stalls the queue, because the
-//! wake cycle's one-fix-at-a-time isolation does not persist across wakes
-//! and the single allowed request is always the full batch again (a
-//! liveness gap in `tracker-core::cycle::flush_queue`, reported with the
-//! V4 work rather than fixed here).
 
 pub mod cli;
 pub mod collar;

@@ -34,7 +34,7 @@
 //! firmware `1951B17SIM7080` it broke GNSS on the bench (see its docs and
 //! [`crate::gnss`]).
 
-use crate::at::{Info, check_quoted_arg};
+use crate::at::{CMD_BUF_LEN, Info, check_quoted_arg};
 use crate::error::ModemError;
 use crate::modem::{Modem, TransitionError};
 use crate::parse;
@@ -70,6 +70,14 @@ pub const MAX_XTRA_URL_LEN: usize = 255;
 
 /// `<timeout>` range of `AT+HTTPTOFS`, seconds (manual: 10-1000).
 const HTTPTOFS_TIMEOUT_S: (u32, u32) = (10, 1_000);
+
+// The longest command that carries each of these fits the command buffer.
+const _: () = {
+    assert!("AT+CNCFG=0,1,\"\"".len() + MAX_APN_LEN <= CMD_BUF_LEN);
+    assert!(
+        "AT+HTTPTOFS=\"\",\"\",1000".len() + MAX_XTRA_URL_LEN + XTRA_FILE_PATH.len() <= CMD_BUF_LEN
+    );
+};
 
 /// Radio access technology preference (`AT+CMNB`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

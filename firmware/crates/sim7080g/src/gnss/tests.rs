@@ -11,8 +11,8 @@ use tracker_core::{Coordinates, MicroDegrees, UnixTime};
 use super::*;
 use crate::modem::Modem;
 use crate::sim::{
-    NO_FIX_CGNSINF, SAMPLE_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimConfig, SimModem, SimReply,
-    SimXtraFile,
+    ENGINE_OFF_CGNSINF, NO_FIX_CGNSINF, SAMPLE_CGNSINF, SIM_TRANSCRIPT_CAPACITY, SimConfig,
+    SimModem, SimReply, SimXtraFile,
 };
 use crate::state::StateKind;
 
@@ -23,9 +23,20 @@ fn line(body: &str) -> String {
 /// 2026-12-14T14:30:00Z.
 const SAMPLE_TIME: u32 = 1_797_258_600;
 
+// `+CGNSINF` bodies in the full, 21-field layout. The simulator answers with
+// the 18 fields of a real SIM7080G, so the parser gets these directly.
+const FULL_ENGINE_OFF: &str = "0,,,,,,,,,,,,,,,,,,,,";
+const FULL_NO_FIX: &str = "1,0,19800106000050.000,,,,,,,,,,,,0,0,,,,,";
+const FULL_FIX: &str =
+    "1,1,20261214143000.000,-34.603700,-58.381600,25.500,4.500,90.0,1,,1.1,1.6,1.2,,12,9,,,38,,";
+
 #[test]
-fn parses_a_full_fix_exactly() {
-    let sample = parse_cgnsinf(&line(SAMPLE_CGNSINF)).unwrap();
+fn parses_a_21_field_fix_exactly() {
+    for body in [FULL_ENGINE_OFF, FULL_NO_FIX, FULL_FIX] {
+        assert_eq!(field_count(body), 21, "{body}");
+        assert_eq!(Layout::of(field_count(body)), Layout::Full);
+    }
+    let sample = parse_cgnsinf(&line(FULL_FIX)).unwrap();
     assert!(sample.running && sample.fix);
     assert_eq!(sample.utc, Some(UnixTime::from_secs(SAMPLE_TIME)));
     assert_eq!(
@@ -85,7 +96,7 @@ fn hpa_takes_precedence_over_hdop() {
 
 #[test]
 fn no_fix_and_engine_off_are_not_errors() {
-    let cold = parse_cgnsinf(&line(NO_FIX_CGNSINF)).unwrap();
+    let cold = parse_cgnsinf(&line(FULL_NO_FIX)).unwrap();
     assert!(cold.running && !cold.fix);
     assert_eq!(
         cold.utc, None,
@@ -94,7 +105,7 @@ fn no_fix_and_engine_off_are_not_errors() {
     assert_eq!(cold.coordinates, None);
     assert_eq!(cold.to_fix(), Err(FixRejection::NoFix));
 
-    let off = parse_cgnsinf("+CGNSINF: 0,,,,,,,,,,,,,,,,,,,,").unwrap();
+    let off = parse_cgnsinf(&line(FULL_ENGINE_OFF)).unwrap();
     assert!(!off.running);
     assert_eq!(off.to_fix(), Err(FixRejection::NotRunning));
 }
@@ -842,11 +853,11 @@ fn transcript(sim: &SimModem) -> String {
 }
 
 const POOR_HDOP: &str =
-    "1,1,20261214143001.000,-34.600000,-58.300000,25.000,0.000,0.0,1,,4.5,5.0,3.0,,12,9,,,38,,";
+    "1,1,20261214143001.000,-34.600000,-58.300000,25.000,0.000,0.0,0,,4.5,5.0,3.0,,12,,35.8,43.4";
 const GOOD_1: &str =
-    "1,1,20261214143002.000,-34.603700,-58.381600,25.500,4.500,0.0,1,,1.1,1.6,1.2,,12,9,,,38,,";
+    "1,1,20261214143002.000,-34.603700,-58.381600,25.500,4.500,0.0,0,,1.1,1.6,1.2,,12,,22.3,26.9";
 const GOOD_2: &str =
-    "1,1,20261214143003.000,-34.603702,-58.381601,25.400,4.500,0.0,1,,1.0,1.6,1.2,,12,9,,,38,,";
+    "1,1,20261214143003.000,-34.603702,-58.381601,25.400,4.500,0.0,0,,1.0,1.6,1.2,,12,,15.9,19.3";
 
 #[test]
 fn start_gnss_turns_cellular_rf_off_then_powers_the_antenna_and_the_engine() {
@@ -1737,6 +1748,25 @@ fn assert_fix(result: Result<TelemetryFix, ModemError>, offset: u32, accuracy: f
     );
     assert_eq!(fix.accuracy_m(), Some(accuracy));
     assert_eq!(fix.coordinates(), sample_point());
+}
+
+#[test]
+fn the_simulator_answers_like_a_real_sim7080g() {
+    for body in [ENGINE_OFF_CGNSINF, NO_FIX_CGNSINF, SAMPLE_CGNSINF] {
+        assert_eq!(field_count(body), 18, "{body}");
+    }
+    let criteria = GnssCriteria::DEFAULT;
+    let (result, polls) = acquire(SimConfig::DEFAULT.gnss_reports, &criteria, 30_000);
+    assert_eq!(
+        result.unwrap().accuracy_m(),
+        Some(15.9),
+        "HPA, not 5 m per HDOP"
+    );
+    assert_eq!(
+        polls,
+        u32::from(criteria.min_consecutive_fixes) + u32::from(criteria.settle_polls),
+        "15.9 m misses the target, so the settle window runs to its end"
+    );
 }
 
 #[test]

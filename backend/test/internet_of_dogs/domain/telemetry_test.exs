@@ -28,7 +28,8 @@ defmodule InternetOfDogs.Domain.TelemetryTest do
       accuracy_m: nil,
       speed_mps: nil,
       battery_pct: nil,
-      signal_rssi: nil
+      signal_rssi: nil,
+      cell: nil
     }
   end
 
@@ -68,7 +69,8 @@ defmodule InternetOfDogs.Domain.TelemetryTest do
                 accuracy_m: 5.0,
                 speed_mps: 1.2,
                 battery_pct: 87,
-                signal_rssi: -71
+                signal_rssi: -71,
+                cell: nil
               }}
   end
 
@@ -103,8 +105,40 @@ defmodule InternetOfDogs.Domain.TelemetryTest do
                 accuracy_m: nil,
                 speed_mps: nil,
                 battery_pct: nil,
-                signal_rssi: nil
+                signal_rssi: nil,
+                cell: nil
               }}
+  end
+
+  # The cell itself is covered by `InternetOfDogs.Domain.CellObservationTest`.
+  test "the optional cell is decoded and validated with the request" do
+    cell = %{
+      "rat" => "lte_cat_m",
+      "mcc" => 722,
+      "mnc" => 7,
+      "tac" => 12_345,
+      "cell_id" => 1_000_001
+    }
+
+    body = %{"device_id" => @device_id, "latitude" => 1, "longitude" => 2}
+
+    assert {:ok, %{cell: %{tac: 12_345, neighbors: []}} = request} =
+             Telemetry.decode_request(Map.put(body, "cell", cell))
+
+    assert {:ok, %{cell: %{cell_id: 1_000_001}}} = Telemetry.validate(request, now())
+
+    assert Telemetry.validate(put_in(request.cell.tac, 65_536), now()) ==
+             {:error, "cell: tac must be between 0 and 65535"}
+
+    assert {:error, {_expected, "Nothing", ["cell", "tac"]}} =
+             Telemetry.decode_request(Map.put(body, "cell", Map.delete(cell, "tac")))
+
+    # It is reported after every problem of the point itself.
+    assert Telemetry.validate(%{put_in(request.cell.tac, 65_536) | battery_pct: 101}, now()) ==
+             {:error, "battery_pct must be between 0 and 100"}
+
+    # A point of a batch has no cell of its own.
+    assert {:ok, %{cell: nil}} = Telemetry.decode_point(Map.put(body, "cell", cell), @device_id)
   end
 
   test "validate rejects invalid device id" do

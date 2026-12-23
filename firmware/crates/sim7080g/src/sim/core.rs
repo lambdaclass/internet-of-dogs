@@ -114,6 +114,12 @@ pub(super) struct SimCore<'a> {
     pub(super) cereg_polls: u32,
     /// `AT+CSQ` queries since the last boot or `AT+CFUN=0`.
     pub(super) csq_polls: u32,
+    /// Engineering mode (`AT+CENG=1,1`).
+    pub(super) ceng_on: bool,
+    /// `AT+CENG?` queries since the last boot or `AT+CFUN=0`.
+    pub(super) ceng_polls: u32,
+    /// `AT+CPSI?` queries since the last boot or `AT+CFUN=0`.
+    pub(super) cpsi_polls: u32,
     pub(super) gnss_index: usize,
     pub(super) input: Input,
     pub(super) rx: RxQueue,
@@ -158,6 +164,9 @@ impl<'a> SimCore<'a> {
             http_method: None,
             cereg_polls: 0,
             csq_polls: 0,
+            ceng_on: false,
+            ceng_polls: 0,
+            cpsi_polls: 0,
             gnss_index: 0,
             input: Input::Command,
             rx: RxQueue::new(),
@@ -205,6 +214,7 @@ impl<'a> SimCore<'a> {
             cfun: self.cfun,
             pdp_active: self.pdp_active,
             http_connected: self.http_connected,
+            engineering_mode: self.ceng_on,
             gnss_constellations: self.gnss_mode,
             xtra_file: self.xtra_file,
             xtra_stalled: self.xtra_stalled,
@@ -229,6 +239,9 @@ impl<'a> SimCore<'a> {
         self.http_connected = false;
         self.cereg_polls = 0;
         self.csq_polls = 0;
+        self.ceng_on = false;
+        self.ceng_polls = 0;
+        self.cpsi_polls = 0;
         self.input = Input::Command;
         self.cmd_len = 0;
         self.cmd_overflow = false;

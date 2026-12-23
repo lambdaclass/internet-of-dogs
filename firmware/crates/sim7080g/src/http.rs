@@ -55,6 +55,7 @@
 use tracker_core::UploadOutcome;
 
 use crate::at::{CMD_BUF_LEN, CmdBuf, Info, Prompt, check_quoted_arg};
+use crate::cell::CellInfo;
 use crate::error::ModemError;
 use crate::modem::{Drain, Modem, run};
 use crate::platform::{ModemControl, Transport};
@@ -412,6 +413,25 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
     }
 }
 
+/// What [`Modem::http_post_json_encoded_with`] asks the modem once the HTTP
+/// session is open, because the attach could not tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LateReads {
+    /// The signal strength.
+    pub(crate) rssi: bool,
+    /// The serving cell.
+    pub(crate) cell: bool,
+}
+
+/// The answers to [`LateReads`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LateAnswers {
+    /// `AT+CSQ`, dBm.
+    pub(crate) rssi_dbm: Option<i16>,
+    /// The serving cell.
+    pub(crate) cell: Option<CellInfo>,
+}
+
 impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     /// POSTs `body` (`application/json`) to `endpoint` + `path` and returns
     /// the status, copying up to `response.len()` bytes of the response body
@@ -476,9 +496,11 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     }
 
     /// As [`Self::http_post_json_with`], for a body that needs the signal
-    /// strength of the session that carries it: opens the session first,
-    /// asks `AT+CSQ` once, then calls `encode` with the answer (`None`: not
-    /// known, or the read failed) and POSTs the body it returns.
+    /// strength or the serving cell of the session that carries it: opens
+    /// the session first, asks once for what `late` names (`AT+CSQ`, then
+    /// [`Self::read_cell_info`]), then calls `encode` with the answers
+    /// (`None`: not asked, not known, or the read failed) and POSTs the body
+    /// it returns.
     ///
     /// `AT+SHCONN` keeps the LTE bearer busy for seconds (2.8 s for DNS, TCP
     /// and TLS on hardware, `docs/hardware-modem-upload-log.md`), so a modem
@@ -494,11 +516,12 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         &mut self,
         endpoint: &HttpEndpoint<'_>,
         path: &str,
+        late: LateReads,
         encode: F,
         sink: &mut B,
     ) -> Result<Result<HttpResponse, ModemError>, ModemError>
     where
-        F: FnOnce(Option<i16>) -> Result<&'b [u8], ModemError>,
+        F: FnOnce(LateAnswers) -> Result<&'b [u8], ModemError>,
         B: BodySink + ?Sized,
     {
         endpoint.validate()?;
@@ -508,7 +531,9 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         }
 
         let _ = self.exec_ok(b"AT+SHDISC").await;
-        let result = self.encoded_post_steps(endpoint, path, encode, sink).await;
+        let result = self
+            .encoded_post_steps(endpoint, path, late, encode, sink)
+            .await;
         let _ = self.exec_ok(b"AT+SHDISC").await;
         match result {
             Err(_) if self.pdp_dropped() => Err(ModemError::PdpDeactivated),
@@ -659,18 +684,28 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
         &mut self,
         endpoint: &HttpEndpoint<'_>,
         path: &str,
+        late: LateReads,
         encode: F,
         sink: &mut B,
     ) -> Result<Result<HttpResponse, ModemError>, ModemError>
     where
-        F: FnOnce(Option<i16>) -> Result<&'b [u8], ModemError>,
+        F: FnOnce(LateAnswers) -> Result<&'b [u8], ModemError>,
         B: BodySink + ?Sized,
     {
         self.open_session(endpoint, Some("application/json"))
             .await?;
         // Diagnostic: a failed read never fails the request.
-        let rssi_dbm = self.signal_quality().await.ok().flatten();
-        match encode(rssi_dbm) {
+        let rssi_dbm = if late.rssi {
+            self.signal_quality().await.ok().flatten()
+        } else {
+            None
+        };
+        let cell = if late.cell {
+            self.read_cell_info().await
+        } else {
+            None
+        };
+        match encode(LateAnswers { rssi_dbm, cell }) {
             Ok(body) if body.len() > MAX_HTTP_BODY_BYTES => Ok(Err(ModemError::BodyTooLarge {
                 len: body.len(),
                 max: MAX_HTTP_BODY_BYTES,

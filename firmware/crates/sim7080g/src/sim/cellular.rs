@@ -1,4 +1,5 @@
-//! Cellular RF, the SIM, registration, signal quality and the PDP context.
+//! Cellular RF, the SIM, registration, signal quality, the serving cell and
+//! the PDP context.
 
 use super::core::SimCore;
 
@@ -16,6 +17,16 @@ impl SimCore<'_> {
             "AT+CPIN?" => self.cpin(),
             "AT+CEREG?" => self.cereg(),
             "AT+CSQ" => self.csq(),
+            "AT+CENG=1,1" => {
+                self.ceng_on = true;
+                self.ok();
+            }
+            "AT+CENG=0" => {
+                self.ceng_on = false;
+                self.ok();
+            }
+            "AT+CENG?" => self.ceng(),
+            "AT+CPSI?" => self.cpsi(),
             "AT+CNACT?" => {
                 let (status, ip) = if self.pdp_active {
                     (1, "10.64.12.7")
@@ -56,6 +67,8 @@ impl SimCore<'_> {
         self.cfun = 0;
         self.cereg_polls = 0;
         self.csq_polls = 0;
+        self.ceng_polls = 0;
+        self.cpsi_polls = 0;
         self.http_connected = false;
         let pdp_was_active = core::mem::replace(&mut self.pdp_active, false);
         self.answer(format_args!("+CPIN: NOT READY"));
@@ -106,6 +119,36 @@ impl SimCore<'_> {
         };
         self.csq_polls = self.csq_polls.saturating_add(1);
         self.answer(format_args!("+CSQ: {csq},99"));
+    }
+
+    /// `AT+CENG?`: the configured lines, or no service.
+    fn ceng(&mut self) {
+        let known = self.ceng_polls >= self.config.cell_unknown_polls;
+        self.ceng_polls = self.ceng_polls.saturating_add(1);
+        match self.config.cell_ceng {
+            Some(lines) if known && self.ceng_on && self.cfun != 0 => {
+                for line in lines {
+                    self.info(format_args!("+CENG: {line}"));
+                }
+            }
+            _ => {
+                let mode = u8::from(self.ceng_on);
+                self.info(format_args!("+CENG: {mode},1,0,NO SERVICE"));
+            }
+        }
+        self.ok();
+    }
+
+    /// `AT+CPSI?`: the configured line, or no service.
+    fn cpsi(&mut self) {
+        let known = self.cpsi_polls >= self.config.cell_unknown_polls;
+        self.cpsi_polls = self.cpsi_polls.saturating_add(1);
+        let line = self
+            .config
+            .cell_cpsi
+            .filter(|_| known && self.cfun != 0)
+            .unwrap_or("NO SERVICE,Online");
+        self.answer(format_args!("+CPSI: {line}"));
     }
 
     /// `AT+CNACT=0,1`: `ERROR` if already active or not registered.

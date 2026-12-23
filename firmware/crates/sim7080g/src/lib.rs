@@ -6,12 +6,13 @@
 //!   command engine that captures interleaved URCs.
 //! - [`gnss`]: the `+CGNSINF` parser, fix quality gates and acquisition.
 //! - [`cellular`]: LTE-M / NB-IoT attach, signal quality, PDP context.
+//! - [`cell`]: the serving cell and its neighbors (`AT+CENG?`, `AT+CPSI?`).
 //! - [`http`]: HTTPS (TLS 1.2) POST and GET through the modem's `AT+SH*`
 //!   client, with the response streamed in `AT+SHREAD=<offset>,<len>`
 //!   chunks into a [`http::BodySink`] (or, for downloads of any size such as
 //!   a firmware image, a [`http::DownloadSink`]).
 //! - [`json`]: the backend telemetry JSON encoders (single fix and the
-//!   `POST /api/v1/telemetry/batch` envelope).
+//!   `POST /api/v1/telemetry/batch` envelope), with or without the cell.
 //! - [`config_json`]: the streaming extractor and strict parser of the
 //!   `"config"` object the backend piggybacks on upload responses.
 //! - [`session`]: [`ModemSession`], the `tracker_core::ports` adapters
@@ -110,6 +111,7 @@
 extern crate std;
 
 pub(crate) mod at;
+pub mod cell;
 pub mod cellular;
 pub mod civil;
 pub mod config_json;
@@ -129,6 +131,7 @@ pub mod trace;
 pub(crate) mod urc;
 
 pub use at::{FinalResult, check_quoted_arg};
+pub use cell::{CellInfo, CellNeighbor, CellRat, CellSignal, CellSummary, MAX_CELL_NEIGHBORS};
 pub use cellular::{AttachInfo, CellularConfig, NetworkMode};
 pub use civil::MIN_VALID_UNIX_TIME;
 pub use config_json::{ConfigExtractor, ConfigParseError, parse_device_config_json};
@@ -141,7 +144,10 @@ pub use http::{
     MAX_RESPONSE_SCAN_BYTES, SAFE_BATCH_BODY_BYTES, SHREAD_CHUNK_BYTES, SliceSink,
     TELEMETRY_BATCH_PATH, TELEMETRY_PATH, TlsConfig,
 };
-pub use json::{encode_telemetry_batch_json, encode_telemetry_json, format_rfc3339_utc};
+pub use json::{
+    encode_telemetry_batch_json, encode_telemetry_batch_json_with_cell, encode_telemetry_json,
+    encode_telemetry_json_with_cell, format_rfc3339_utc,
+};
 pub use modem::{Modem, RecoveryLevel, RecoveryReport, ShutdownReport, TransitionError};
 pub use platform::{AsyncTimeout, ModemControl, TimedOut, Transport};
 pub use session::{ModemSession, ModemSlot, SessionError, SessionSettings, with_session_rssi};

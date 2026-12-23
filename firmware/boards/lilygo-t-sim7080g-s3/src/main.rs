@@ -839,7 +839,7 @@ fn log_wake(summary: &WakeSummary, stats: &sim7080g::session::SessionStats, queu
     );
     info!(
         "  modem: power_ons={} gnss={} attaches={} http={} last_status={:?} shread={} \
-         hard_resets={} rssi={:?}",
+         hard_resets={} rssi={:?} cell={}",
         stats.power_ons,
         stats.gnss_sessions,
         stats.attaches,
@@ -848,6 +848,7 @@ fn log_wake(summary: &WakeSummary, stats: &sim7080g::session::SessionStats, queu
         stats.last_reads,
         stats.hard_resets,
         stats.last_attach.and_then(|attach| attach.rssi_dbm),
+        CellDisplay(stats.last_cell),
     );
     if let Some(error) = stats.last_error {
         warn!("  modem: last error: {error}");
@@ -1627,6 +1628,19 @@ impl core::fmt::Display for SnapshotDisplay<'_> {
             ),
             (None, true) => f.write_str("read failed"),
             (None, false) => f.write_str("unknown"),
+        }
+    }
+}
+
+/// `Display` adapter for the serving cell of the last attach. Its identity
+/// (`tac`, `cell_id`) is a coarse position and never reaches the log.
+struct CellDisplay(Option<sim7080g::CellSummary>);
+
+impl core::fmt::Display for CellDisplay {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(cell) => write!(f, "{cell}"),
+            None => f.write_str("unknown"),
         }
     }
 }

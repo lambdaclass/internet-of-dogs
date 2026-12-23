@@ -81,6 +81,7 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:post, @base <> "/rotate-token"},
       {:get, @base <> "/latest"},
       {:get, @base <> "/history"},
+      {:get, @base <> "/cells"},
       {:get, @base <> "/alerts"},
       {:post, @base <> "/alerts/" <> @other <> "/ack"},
       # A malformed id is not even validated before authentication.
@@ -91,6 +92,7 @@ defmodule InternetOfDogsWeb.RouterTest do
       # Neither are query parameters.
       {:get, "/api/v1/community/pets?limit=nope"},
       {:get, @base <> "/history?limit=0"},
+      {:get, @base <> "/cells?limit=0"},
       {:post, "/api/v1/auth/logout"},
       {:get, "/api/v1/auth/me"},
       {:patch, "/api/v1/auth/me"}
@@ -246,6 +248,7 @@ defmodule InternetOfDogsWeb.RouterTest do
           {@base <> "/rotate-token", [:get, :put, :patch, :delete], "POST"},
           {@base <> "/latest", [:post, :put, :patch, :delete], "GET"},
           {@base <> "/history", [:post, :put, :patch, :delete], "GET"},
+          {@base <> "/cells", [:post, :put, :patch, :delete], "GET"},
           {@base <> "/alerts", [:post, :put, :patch, :delete], "GET"},
           {@base <> "/alerts/" <> @other <> "/ack", [:get, :put, :patch, :delete], "POST"}
         ],
@@ -257,6 +260,12 @@ defmodule InternetOfDogsWeb.RouterTest do
       assert get_resp_header(conn, "allow") == [allow], label
       if method != :head, do: assert(error_message(conn) == "Method not allowed", label)
     end
+  end
+
+  test "the cells of a device are never cacheable, not even their 401" do
+    conn = send_request(:get, @base <> "/cells")
+    assert conn.status == 401
+    assert get_resp_header(conn, "cache-control") == ["no-store"]
   end
 
   test "the delivery routes answer 405 with their allow header for other methods" do
@@ -590,7 +599,7 @@ defmodule InternetOfDogsWeb.RouterTest do
 
   @admin "/api/v1/admin"
 
-  # The 13 admin routes: method, path and the allow header of the path.
+  # The 14 admin routes: method, path and the allow header of the path.
   defp admin_routes do
     [
       {:get, @admin <> "/overview", "GET"},
@@ -600,6 +609,7 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:post, @admin <> "/owners/" <> @other <> "/revoke-sessions", "POST"},
       {:get, @admin <> "/devices", "GET"},
       {:get, @admin <> "/devices/" <> @device, "GET"},
+      {:get, @admin <> "/devices/" <> @device <> "/cells", "GET"},
       {:delete, @admin <> "/devices/" <> @device <> "/lost", "DELETE"},
       {:get, @admin <> "/deliveries", "GET"},
       {:post, @admin <> "/deliveries/" <> @other <> "/retry", "POST"},
@@ -615,6 +625,8 @@ defmodule InternetOfDogsWeb.RouterTest do
       {:get, @admin <> "/owners/not-a-uuid"},
       {:patch, @admin <> "/owners/not-a-uuid/role"},
       {:delete, @admin <> "/devices/not-a-uuid/lost"},
+      {:get, @admin <> "/devices/not-a-uuid/cells"},
+      {:get, @admin <> "/devices/" <> @device <> "/cells?limit=0"},
       {:get, @admin <> "/owners?limit=0&role=root"},
       {:get, @admin <> "/devices?status=lost&owner_id=nope"},
       {:get, @admin <> "/deliveries?channel=email"},

@@ -13,7 +13,8 @@
 //!   [`CellularActive`] (through [`Idle`]: from GNSS it stops GNSS first),
 //!   stamps the session's signal strength on every fix that has none
 //!   ([`with_session_rssi`]), encodes the batch body
-//!   (`{"device_id":...,"points":[...]}`, as many fixes as fit in 960 B),
+//!   (`{"device_id":...,"points":[...],"cell":{...}}`, as many fixes as fit
+//!   in 960 B),
 //!   POSTs it to `/api/v1/telemetry/batch`, streams the response through
 //!   [`ConfigExtractor`] and reports the backend verdict, the number of
 //!   fixes sent and the piggybacked `"config"`.
@@ -32,6 +33,19 @@
 //! kept the radio busy for seconds. Until the first field walk (2026-12-21)
 //! the body was encoded before the attach, and all 9 fixes were stored with
 //! `signal_rssi = NULL`.
+//!
+//! # Serving cell
+//!
+//! Right after each attach the session asks which cell it is on
+//! ([`Modem::read_cell_info`]) and sends it as the `"cell"` of every batch of
+//! that attach, until the modem detaches. An attach that could not tell is
+//! asked again between `AT+SHCONN` and `AT+SHBOD`, like the signal strength.
+//! If `AT+CSQ` is still unknown by then, the fixes are stamped with the RSSI
+//! of the cell instead: on the bench `AT+CENG?` knew it while `AT+CSQ` still
+//! answered `99,99`. The cell never fails an upload, and
+//! [`SessionStats`] only keeps its non-identifying [`CellSummary`].
+//!
+//! # Outside the wake cycle
 //!
 //! [`ModemSession::park_idle`] brings the modem back to [`Idle`] with its
 //! supply on, between two wake cycles of one boot (Live mode, see
@@ -116,15 +130,16 @@ use tracker_core::cycle::MAX_BATCH_FIXES as CYCLE_MAX_BATCH_FIXES;
 use tracker_core::ports::{PositionSource, TelemetryUplink, UplinkResponse};
 use tracker_core::{TelemetryFix, UploadOutcome};
 
+use crate::cell::{CellInfo, CellSummary};
 use crate::cellular::{AttachInfo, CellularConfig};
 use crate::config_json::{ConfigExtractor, ConfigParseError};
 use crate::error::ModemError;
 use crate::gnss::GnssCriteria;
 use crate::http::{
-    DownloadSink, HttpEndpoint, HttpResponse, MAX_CA_CERT_BYTES, SAFE_BATCH_BODY_BYTES,
+    DownloadSink, HttpEndpoint, HttpResponse, LateReads, MAX_CA_CERT_BYTES, SAFE_BATCH_BODY_BYTES,
     TELEMETRY_BATCH_PATH, check_file_name, check_path,
 };
-use crate::json::encode_telemetry_batch_json;
+use crate::json::encode_telemetry_batch_json_with_cell;
 use crate::modem::{Modem, ShutdownReport};
 use crate::platform::{ModemControl, Transport};
 use crate::state::{CellularActive, GnssActive, Idle, ModemState, PoweredOff, StateKind};
@@ -240,6 +255,9 @@ pub struct SessionStats {
     pub hard_resets: u16,
     /// Last network attach.
     pub last_attach: Option<AttachInfo>,
+    /// The serving cell of the last network attach, without its identity
+    /// (`None`: not known).
+    pub last_cell: Option<CellSummary>,
     /// Last HTTP status.
     pub last_status: Option<u16>,
     /// Last `AT+SHREAD` commands issued for one response.
@@ -256,6 +274,9 @@ pub struct ModemSession<'a, T, C> {
     slot: &'a RefCell<ModemSlot<T, C>>,
     settings: SessionSettings<'a>,
     stats: Cell<SessionStats>,
+    /// The serving cell of the current attach. Private, and not part of
+    /// `Debug`: it is a coarse position.
+    cell: Cell<Option<CellInfo>>,
 }
 
 impl<T, C> fmt::Debug for ModemSession<'_, T, C> {
@@ -292,6 +313,7 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             slot,
             settings,
             stats: Cell::default(),
+            cell: Cell::new(None),
         }
     }
 
@@ -517,6 +539,8 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
 
     /// Brings the modem to [`Idle`] through the legal transitions.
     async fn to_idle(&self, slot: ModemSlot<T, C>) -> Reached<T, C, Idle> {
+        // Whatever comes next, a data session does not survive it.
+        self.cell.set(None);
         match slot {
             ModemSlot::Off(off) => match off.power_on().await {
                 Ok(idle) => {
@@ -546,11 +570,12 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
         };
         let idle = self.to_idle(slot).await?;
         match idle.attach_cellular(&self.settings.cellular).await {
-            Ok((cellular, info)) => {
+            Ok((mut cellular, info)) => {
                 self.update(|stats| {
                     stats.attaches = stats.attaches.saturating_add(1);
                     stats.last_attach = Some(info);
                 });
+                self.note_cell(cellular.read_cell_info().await);
                 Ok(cellular)
             }
             Err(failed) => Err((ModemSlot::Idle(failed.modem), failed.error)),
@@ -620,6 +645,7 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
                 stats.last_reads = response.reads;
             });
         }
+        self.cell.set(None);
         // Detaching tolerates a context the network already dropped.
         let idle = match cellular.detach_cellular().await {
             Ok(idle) => Ok(idle),
@@ -629,10 +655,13 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
     }
 
     /// Attaches, stamps the session's signal strength on the fixes without
-    /// one, encodes as many of the oldest as fit and POSTs them. The signal
-    /// strength is the last attach's. If that attach could not read one (or
-    /// there was none), it is read once the HTTP session is open, and kept in
-    /// [`SessionStats::last_attach`] for the next request.
+    /// one, encodes as many of the oldest as fit with the serving cell, and
+    /// POSTs them. The signal strength and the cell are the last attach's.
+    /// What that attach could not read is read once the HTTP session is open,
+    /// and kept for the next request. Without any `AT+CSQ` reading, the RSSI
+    /// of the cell stands in for it, on the fixes only:
+    /// [`SessionStats::last_attach`] keeps saying that `AT+CSQ` is unknown,
+    /// and the next request asks again.
     ///
     /// The outer result is the modem's; the inner one an encoding failure
     /// (the modem is fine and stays attached).
@@ -654,8 +683,13 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
         let mut packed = 0;
         let mut extractor = ConfigExtractor::new();
         let attach_rssi_dbm = self.stats.get().last_attach.and_then(|info| info.rssi_dbm);
-        let result = if attach_rssi_dbm.is_some() {
-            match self.encode_batch(batch, attach_rssi_dbm, &mut body) {
+        let attach_cell = self.cell.get();
+        let late = LateReads {
+            rssi: attach_rssi_dbm.is_none(),
+            cell: attach_cell.is_none(),
+        };
+        let result = if !late.rssi && !late.cell {
+            match self.encode_batch(batch, attach_rssi_dbm, attach_cell.as_ref(), &mut body) {
                 Ok((body, count)) => {
                     packed = count;
                     cellular
@@ -670,9 +704,18 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
                 .http_post_json_encoded_with(
                     endpoint,
                     batch_path,
-                    |rssi_dbm| {
-                        self.note_session_rssi(rssi_dbm);
-                        let (body, count) = self.encode_batch(batch, rssi_dbm, &mut body)?;
+                    late,
+                    |answers| {
+                        self.note_session_rssi(answers.rssi_dbm);
+                        if late.cell {
+                            self.note_cell(answers.cell);
+                        }
+                        let cell = attach_cell.or(answers.cell);
+                        let rssi_dbm = attach_rssi_dbm
+                            .or(answers.rssi_dbm)
+                            .or_else(|| cell.and_then(|cell| cell.signal().rssi()));
+                        let (body, count) =
+                            self.encode_batch(batch, rssi_dbm, cell.as_ref(), &mut body)?;
                         packed = count;
                         Ok(body)
                     },
@@ -690,12 +733,13 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
 
     /// Encodes as many of the oldest fixes of `batch` (at most
     /// [`CYCLE_MAX_BATCH_FIXES`]) as fit into `body`, with `session_rssi_dbm`
-    /// on those without a signal strength. Returns the encoded bytes and how
-    /// many fixes they carry.
+    /// on those without a signal strength, and with `cell` in the envelope.
+    /// Returns the encoded bytes and how many fixes they carry.
     fn encode_batch<'b>(
         &self,
         batch: &[TelemetryFix],
         session_rssi_dbm: Option<i16>,
+        cell: Option<&CellInfo>,
         body: &'b mut [u8; SAFE_BATCH_BODY_BYTES],
     ) -> Result<(&'b [u8], usize), ModemError> {
         let mut stamped = [TelemetryFix::PLACEHOLDER; CYCLE_MAX_BATCH_FIXES];
@@ -705,7 +749,8 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
             count += 1;
         }
         let fixes = stamped.get(..count).unwrap_or_default();
-        let (len, packed) = encode_telemetry_batch_json(&self.settings.device_id, fixes, body)?;
+        let (len, packed) =
+            encode_telemetry_batch_json_with_cell(&self.settings.device_id, fixes, cell, body)?;
         let encoded = body.get(..len).ok_or(ModemError::BufferTooSmall)?;
         Ok((encoded, packed))
     }
@@ -718,6 +763,12 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
                 info.rssi_dbm = rssi_dbm;
             }
         });
+    }
+
+    /// Keeps the serving cell of the current attach.
+    fn note_cell(&self, cell: Option<CellInfo>) {
+        self.cell.set(cell);
+        self.update(|stats| stats.last_cell = cell.map(|cell| cell.summary()));
     }
 
     /// Counts an answered batch and takes the piggybacked `"config"`.

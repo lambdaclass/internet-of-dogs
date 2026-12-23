@@ -28,7 +28,8 @@
 //! of a token, or of a marker, can expose the rest.
 //!
 //! Nothing else is hidden. A trace contains positions, the device id, the
-//! APN and the backend host.
+//! APN, the backend host and the identity of the serving cell (`+CENG`,
+//! `+CPSI`), which is a coarse position: redact it before sharing a log.
 //!
 //! [`Transport`]: crate::platform::Transport
 

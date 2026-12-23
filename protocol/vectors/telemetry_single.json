@@ -1,5 +1,5 @@
 {
-  "description": "Single-fix telemetry (POST /api/v1/telemetry). See protocol/README.md, 'Single telemetry request'. firmware_encoded: the firmware encodes 'fix' to exactly 'expected_json'; the backend decodes and validates 'expected_json' (with 'reference_now_unix' as its clock) to 'expected_decoded'. optional_null_equivalents and invalid_requests are backend-side only (the firmware never emits null).",
+  "description": "Single-fix telemetry (POST /api/v1/telemetry). See protocol/README.md, 'Single telemetry request'. firmware_encoded: the firmware encodes 'fix' to exactly 'expected_json'; the backend decodes and validates 'expected_json' (with 'reference_now_unix' as its clock) to 'expected_decoded'. optional_null_equivalents and invalid_requests are backend-side only (the firmware never emits null). cell_firmware_encoded, cell_null_equivalents and invalid_cells cover the optional 'cell' member (section 3.3) the same way; every cell identity is synthetic.",
   "constants": {
     "max_clock_skew_minutes": 5,
     "battery_pct_min": 0,
@@ -12,7 +12,56 @@
     "longitude_max": 180.0,
     "coordinate_decimals": 6,
     "measurement_max_decimals": 2,
-    "safe_batch_body_bytes": 960
+    "safe_batch_body_bytes": 960,
+    "cell_rats": [
+      "lte_cat_m",
+      "nb_iot",
+      "lte",
+      "gsm"
+    ],
+    "cell_max_neighbors": 6,
+    "cell_bounds": {
+      "mcc": [
+        0,
+        999
+      ],
+      "mnc": [
+        0,
+        999
+      ],
+      "tac": [
+        0,
+        65535
+      ],
+      "cell_id": [
+        0,
+        268435455
+      ],
+      "pci": [
+        0,
+        503
+      ],
+      "earfcn": [
+        0,
+        262143
+      ],
+      "rsrp": [
+        -156,
+        -40
+      ],
+      "rsrq": [
+        -34,
+        3
+      ],
+      "rssi": [
+        -120,
+        -20
+      ],
+      "sinr": [
+        -30,
+        40
+      ]
+    }
   },
   "firmware_encoded": [
     {
@@ -489,6 +538,313 @@
       "reference_now_unix": 1797258600,
       "request_json": "{\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
       "rejected_by": "decode"
+    }
+  ],
+  "cell_firmware_encoded": [
+    {
+      "name": "cell_serving_only",
+      "description": "The serving cell is the last member of the object.",
+      "reference_now_unix": 1797258600,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797258600,
+        "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+        "latitude_microdeg": -34603700,
+        "longitude_microdeg": -58381600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": 25.5,
+        "accuracy_m": 4.0,
+        "speed_mps": 1.25,
+        "battery_pct": 87,
+        "signal_rssi": -85
+      },
+      "cell": {
+        "rat": "lte_cat_m",
+        "mcc": 722,
+        "mnc": 7,
+        "tac": 12345,
+        "cell_id": 1000001,
+        "pci": 69,
+        "earfcn": 9260,
+        "rsrp": -103,
+        "rsrq": -20,
+        "rssi": -67,
+        "sinr": -11
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"altitude_m\":25.5,\"accuracy_m\":4.0,\"speed_mps\":1.25,\"battery_pct\":87,\"signal_rssi\":-85,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11}}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": 25.5,
+        "accuracy_m": 4.0,
+        "speed_mps": 1.25,
+        "battery_pct": 87,
+        "signal_rssi": -85
+      },
+      "expected_decoded_cell": {
+        "rat": "lte_cat_m",
+        "mcc": 722,
+        "mnc": 7,
+        "tac": 12345,
+        "cell_id": 1000001,
+        "pci": 69,
+        "earfcn": 9260,
+        "rsrp": -103,
+        "rsrq": -20,
+        "rssi": -67,
+        "sinr": -11,
+        "neighbors": []
+      }
+    },
+    {
+      "name": "cell_with_neighbors",
+      "description": "The serving cell and two neighbors (one full, one minimal).",
+      "reference_now_unix": 1797258600,
+      "fix": {
+        "device_id": "6f1e3c52-9a4b-4c2d-8e7f-0123456789ab",
+        "recorded_at_unix": 1797258600,
+        "recorded_at_rfc3339": "2026-12-14T14:30:00Z",
+        "latitude_microdeg": -34603700,
+        "longitude_microdeg": -58381600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": 25.5,
+        "accuracy_m": 4.0,
+        "speed_mps": 1.25,
+        "battery_pct": 87,
+        "signal_rssi": -85
+      },
+      "cell": {
+        "rat": "lte_cat_m",
+        "mcc": 722,
+        "mnc": 7,
+        "tac": 12345,
+        "cell_id": 1000001,
+        "pci": 69,
+        "earfcn": 9260,
+        "rsrp": -103,
+        "rsrq": -20,
+        "rssi": -67,
+        "sinr": -11,
+        "neighbors": [
+          {
+            "earfcn": 9260,
+            "pci": 70,
+            "rsrp": -108,
+            "rsrq": -22,
+            "rssi": -72,
+            "sinr": -14
+          },
+          {
+            "earfcn": 2175,
+            "pci": 301
+          }
+        ]
+      },
+      "expected_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.603700,\"longitude\":-58.381600,\"altitude_m\":25.5,\"accuracy_m\":4.0,\"speed_mps\":1.25,\"battery_pct\":87,\"signal_rssi\":-85,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11,\"neighbors\":[{\"earfcn\":9260,\"pci\":70,\"rsrp\":-108,\"rsrq\":-22,\"rssi\":-72,\"sinr\":-14},{\"earfcn\":2175,\"pci\":301}]}}",
+      "expected_decoded": {
+        "recorded_at_unix": 1797258600,
+        "latitude": -34.6037,
+        "longitude": -58.3816,
+        "altitude_m": 25.5,
+        "accuracy_m": 4.0,
+        "speed_mps": 1.25,
+        "battery_pct": 87,
+        "signal_rssi": -85
+      },
+      "expected_decoded_cell": {
+        "rat": "lte_cat_m",
+        "mcc": 722,
+        "mnc": 7,
+        "tac": 12345,
+        "cell_id": 1000001,
+        "pci": 69,
+        "earfcn": 9260,
+        "rsrp": -103,
+        "rsrq": -20,
+        "rssi": -67,
+        "sinr": -11,
+        "neighbors": [
+          {
+            "earfcn": 9260,
+            "pci": 70,
+            "rsrp": -108,
+            "rsrq": -22,
+            "rssi": -72,
+            "sinr": -14
+          },
+          {
+            "earfcn": 2175,
+            "pci": 301,
+            "rsrp": null,
+            "rsrq": null,
+            "rssi": null,
+            "sinr": null
+          }
+        ]
+      }
+    }
+  ],
+  "cell_null_equivalents": [
+    {
+      "name": "cell_null",
+      "description": "cell null is the same as no cell.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":null}",
+      "equivalent_omitted_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816}",
+      "expected_decoded_cell": null
+    },
+    {
+      "name": "cell_neighbors_null",
+      "description": "neighbors null is the same as no neighbors.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"nb_iot\",\"mcc\":722,\"mnc\":7,\"tac\":4660,\"cell_id\":12345678,\"neighbors\":null}}",
+      "equivalent_omitted_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"nb_iot\",\"mcc\":722,\"mnc\":7,\"tac\":4660,\"cell_id\":12345678}}",
+      "expected_decoded_cell": {
+        "rat": "nb_iot",
+        "mcc": 722,
+        "mnc": 7,
+        "tac": 4660,
+        "cell_id": 12345678,
+        "pci": null,
+        "earfcn": null,
+        "rsrp": null,
+        "rsrq": null,
+        "rssi": null,
+        "sinr": null,
+        "neighbors": []
+      }
+    },
+    {
+      "name": "cell_neighbors_empty",
+      "description": "An empty neighbors array is the same as no neighbors.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"nb_iot\",\"mcc\":722,\"mnc\":7,\"tac\":4660,\"cell_id\":12345678,\"neighbors\":[]}}",
+      "equivalent_omitted_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"nb_iot\",\"mcc\":722,\"mnc\":7,\"tac\":4660,\"cell_id\":12345678}}",
+      "expected_decoded_cell": {
+        "rat": "nb_iot",
+        "mcc": 722,
+        "mnc": 7,
+        "tac": 4660,
+        "cell_id": 12345678,
+        "pci": null,
+        "earfcn": null,
+        "rsrp": null,
+        "rsrq": null,
+        "rssi": null,
+        "sinr": null,
+        "neighbors": []
+      }
+    },
+    {
+      "name": "cell_optional_fields_null",
+      "description": "Null optional fields, in the serving cell and in a neighbor, are the same as absent ones.",
+      "reference_now_unix": 1797258600,
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"nb_iot\",\"mcc\":722,\"mnc\":7,\"tac\":4660,\"cell_id\":12345678,\"pci\":null,\"earfcn\":null,\"rsrp\":null,\"rsrq\":null,\"rssi\":null,\"sinr\":null,\"neighbors\":[{\"earfcn\":2175,\"pci\":301,\"rsrp\":null,\"rsrq\":null,\"rssi\":null,\"sinr\":null}]}}",
+      "equivalent_omitted_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"nb_iot\",\"mcc\":722,\"mnc\":7,\"tac\":4660,\"cell_id\":12345678,\"neighbors\":[{\"earfcn\":2175,\"pci\":301}]}}",
+      "expected_decoded_cell": {
+        "rat": "nb_iot",
+        "mcc": 722,
+        "mnc": 7,
+        "tac": 4660,
+        "cell_id": 12345678,
+        "pci": null,
+        "earfcn": null,
+        "rsrp": null,
+        "rsrq": null,
+        "rssi": null,
+        "sinr": null,
+        "neighbors": [
+          {
+            "earfcn": 2175,
+            "pci": 301,
+            "rsrp": null,
+            "rsrq": null,
+            "rssi": null,
+            "sinr": null
+          }
+        ]
+      }
+    }
+  ],
+  "invalid_cells": [
+    {
+      "name": "cell_not_an_object",
+      "description": "cell must be an object.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":\"722-7\"}",
+      "rejected_by": "decode",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "cell_rat_unknown",
+      "description": "rat is not one of the four names.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"5g\",\"mcc\":722,\"mnc\":7,\"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11}}",
+      "rejected_by": "validate",
+      "expected_error_prefix": "cell: rat ",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "cell_missing_tac",
+      "description": "tac is required.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11}}",
+      "rejected_by": "decode",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "cell_mcc_float",
+      "description": "mcc must be a JSON integer.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722.5,\"mnc\":7,\"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11}}",
+      "rejected_by": "decode",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "cell_mcc_above_max",
+      "description": "mcc one above its maximum.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":1000,\"mnc\":7,\"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11}}",
+      "rejected_by": "validate",
+      "expected_error_prefix": "cell: mcc ",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "cell_cell_id_above_max",
+      "description": "cell_id one above its maximum.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\"tac\":12345,\"cell_id\":268435456,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11}}",
+      "rejected_by": "validate",
+      "expected_error_prefix": "cell: cell_id ",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "cell_rsrp_above_max",
+      "description": "rsrp one above its maximum.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-39,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11}}",
+      "rejected_by": "validate",
+      "expected_error_prefix": "cell: rsrp ",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "cell_too_many_neighbors",
+      "description": "At most 6 neighbors.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11,\"neighbors\":[{\"earfcn\":9260,\"pci\":1},{\"earfcn\":9260,\"pci\":2},{\"earfcn\":9260,\"pci\":3},{\"earfcn\":9260,\"pci\":4},{\"earfcn\":9260,\"pci\":5},{\"earfcn\":9260,\"pci\":6},{\"earfcn\":9260,\"pci\":7}]}}",
+      "rejected_by": "validate",
+      "expected_error_prefix": "cell: neighbors ",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "cell_neighbor_missing_earfcn",
+      "description": "A neighbor needs its earfcn.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11,\"neighbors\":[{\"pci\":70}]}}",
+      "rejected_by": "decode",
+      "reference_now_unix": 1797258600
+    },
+    {
+      "name": "cell_neighbor_pci_above_max",
+      "description": "The error names the zero-based index of the bad neighbor.",
+      "request_json": "{\"device_id\":\"6f1e3c52-9a4b-4c2d-8e7f-0123456789ab\",\"recorded_at\":\"2026-12-14T14:30:00Z\",\"latitude\":-34.6037,\"longitude\":-58.3816,\"cell\":{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\"tac\":12345,\"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\"sinr\":-11,\"neighbors\":[{\"earfcn\":2175,\"pci\":301},{\"earfcn\":9260,\"pci\":504}]}}",
+      "rejected_by": "validate",
+      "expected_error_prefix": "cell: neighbors[1]: pci ",
+      "reference_now_unix": 1797258600
     }
   ]
 }

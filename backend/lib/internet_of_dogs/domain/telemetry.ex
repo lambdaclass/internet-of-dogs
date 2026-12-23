@@ -7,7 +7,7 @@ defmodule InternetOfDogs.Domain.Telemetry do
   (ranges, UUID, timestamp); both stages reject with `400`.
   """
 
-  alias InternetOfDogs.Domain.{Decode, Time, Uuid, Validation}
+  alias InternetOfDogs.Domain.{CellObservation, Decode, Time, Uuid, Validation}
 
   @max_clock_skew_minutes 5
   # Range of the PostgreSQL `SMALLINT` column backing `signal_rssi`.
@@ -16,7 +16,9 @@ defmodule InternetOfDogs.Domain.Telemetry do
 
   @typedoc """
   A decoded request, before validation. `device_id` and `recorded_at` are
-  raw strings; absent and `null` optional fields are both `nil`.
+  raw strings; absent and `null` optional fields are both `nil`. `cell` is
+  always `nil` in a point of a batch, whose cell is in the envelope
+  (`InternetOfDogs.Domain.TelemetryBatch`).
   """
   @type request :: %{
           device_id: String.t(),
@@ -27,12 +29,14 @@ defmodule InternetOfDogs.Domain.Telemetry do
           accuracy_m: float() | nil,
           speed_mps: float() | nil,
           battery_pct: integer() | nil,
-          signal_rssi: integer() | nil
+          signal_rssi: integer() | nil,
+          cell: CellObservation.request() | nil
         }
 
   @typedoc """
   A validated point. A `recorded_at` of `nil` means "use the database clock
-  at ingestion time".
+  at ingestion time". `cell` is stored apart, privately, and is not part of
+  the stored point (`t:t/0`).
   """
   @type new_point :: %{
           device_id: Uuid.t(),
@@ -43,7 +47,8 @@ defmodule InternetOfDogs.Domain.Telemetry do
           accuracy_m: float() | nil,
           speed_mps: float() | nil,
           battery_pct: integer() | nil,
-          signal_rssi: integer() | nil
+          signal_rssi: integer() | nil,
+          cell: CellObservation.new_observation() | nil
         }
 
   @typedoc "A stored telemetry row."
@@ -66,11 +71,16 @@ defmodule InternetOfDogs.Domain.Telemetry do
   """
   def max_clock_skew_minutes, do: @max_clock_skew_minutes
 
-  @doc "Decode a single-upload body: `device_id` plus the per-point fields."
+  @doc """
+  Decode a single-upload body: `device_id`, the per-point fields and the
+  optional `cell`.
+  """
   @spec decode_request(term()) :: Decode.result(request())
   def decode_request(body) do
-    with {:ok, device_id} <- Decode.field(body, "device_id", &Decode.string/1) do
-      decode_point(body, device_id)
+    with {:ok, device_id} <- Decode.field(body, "device_id", &Decode.string/1),
+         {:ok, point} <- decode_point(body, device_id),
+         {:ok, cell} <- Decode.nullable_field(body, "cell", &CellObservation.decode/1) do
+      {:ok, %{point | cell: cell}}
     end
   end
 
@@ -78,7 +88,8 @@ defmodule InternetOfDogs.Domain.Telemetry do
   Decode the per-point fields of a telemetry payload (everything except
   `device_id`, which the caller supplies). Batch uploads use this for each
   item of `points`. Fields are checked in a fixed order, so a payload with
-  several problems always reports the same one.
+  several problems always reports the same one. A `cell` is not a per-point
+  field: here it is an unknown key, ignored like any other.
   """
   @spec decode_point(term(), String.t()) :: Decode.result(request())
   def decode_point(data, device_id) do
@@ -100,7 +111,8 @@ defmodule InternetOfDogs.Domain.Telemetry do
          accuracy_m: accuracy_m,
          speed_mps: speed_mps,
          battery_pct: battery_pct,
-         signal_rssi: signal_rssi
+         signal_rssi: signal_rssi,
+         cell: nil
        }}
     end
   end
@@ -126,7 +138,8 @@ defmodule InternetOfDogs.Domain.Telemetry do
              "signal_rssi",
              @smallint_min,
              @smallint_max
-           ) do
+           ),
+         {:ok, cell} <- CellObservation.validate_optional(request.cell) do
       {:ok,
        %{
          device_id: device_id,
@@ -137,7 +150,8 @@ defmodule InternetOfDogs.Domain.Telemetry do
          accuracy_m: accuracy_m,
          speed_mps: speed_mps,
          battery_pct: battery_pct,
-         signal_rssi: signal_rssi
+         signal_rssi: signal_rssi,
+         cell: cell
        }}
     end
   end

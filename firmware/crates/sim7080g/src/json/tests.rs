@@ -491,3 +491,184 @@ proptest! {
         }
     }
 }
+
+// Serving cell ---------------------------------------------------------------------
+
+/// Bench values with a synthetic identity.
+fn serving_cell() -> CellInfo {
+    CellInfo::new(crate::cell::CellRat::LteCatM, 722, 7, 12_345, 1_000_001)
+        .unwrap()
+        .with_channel(Some(69), Some(9260))
+        .with_signal(CellSignal::new(Some(-103), Some(-20), Some(-67), Some(-11)))
+}
+
+/// Every field at its widest, with six neighbors.
+fn widest_cell() -> CellInfo {
+    let signal = CellSignal::new(Some(-156), Some(-34), Some(-120), Some(-30));
+    let mut cell = CellInfo::new(
+        crate::cell::CellRat::LteCatM,
+        999,
+        999,
+        u16::MAX,
+        268_435_455,
+    )
+    .unwrap()
+    .with_channel(Some(503), Some(262_143))
+    .with_signal(signal);
+    for _ in 0..crate::cell::MAX_CELL_NEIGHBORS {
+        cell.push_neighbor(CellNeighbor::new(262_143, 503, signal).unwrap());
+    }
+    cell
+}
+
+const SERVING_CELL_JSON: &str = "{\"rat\":\"lte_cat_m\",\"mcc\":722,\"mnc\":7,\"tac\":12345,\
+     \"cell_id\":1000001,\"pci\":69,\"earfcn\":9260,\"rsrp\":-103,\"rsrq\":-20,\"rssi\":-67,\
+     \"sinr\":-11}";
+
+#[test]
+fn a_cell_is_the_last_member_of_both_requests() {
+    let cell = serving_cell();
+    let mut plain = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let mut with_cell = [0_u8; SAFE_BATCH_BODY_BYTES];
+
+    let len = encode_telemetry_json(&DEVICE, &full_fix(), &mut plain).unwrap();
+    let body = std::str::from_utf8(&plain[..len]).unwrap();
+    let expected = std::format!(
+        "{},\"cell\":{SERVING_CELL_JSON}}}",
+        body.strip_suffix('}').unwrap()
+    );
+    let len =
+        encode_telemetry_json_with_cell(&DEVICE, &full_fix(), Some(&cell), &mut with_cell).unwrap();
+    assert_eq!(std::str::from_utf8(&with_cell[..len]).unwrap(), expected);
+
+    let (len, _) = encode_telemetry_batch_json(&DEVICE, &[full_fix()], &mut plain).unwrap();
+    let body = std::str::from_utf8(&plain[..len]).unwrap();
+    let expected = std::format!(
+        "{},\"cell\":{SERVING_CELL_JSON}}}",
+        body.strip_suffix('}').unwrap()
+    );
+    let (len, packed) =
+        encode_telemetry_batch_json_with_cell(&DEVICE, &[full_fix()], Some(&cell), &mut with_cell)
+            .unwrap();
+    assert_eq!(packed, 1);
+    assert_eq!(std::str::from_utf8(&with_cell[..len]).unwrap(), expected);
+}
+
+#[test]
+fn without_a_cell_the_bytes_are_those_of_the_plain_encoders() {
+    let fixes = [full_fix(); 8];
+    let mut plain = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let mut with_cell = [0_u8; SAFE_BATCH_BODY_BYTES];
+    assert_eq!(
+        encode_telemetry_batch_json(&DEVICE, &fixes, &mut plain),
+        encode_telemetry_batch_json_with_cell(&DEVICE, &fixes, None, &mut with_cell)
+    );
+    assert_eq!(plain, with_cell);
+    assert_eq!(
+        encode_telemetry_json(&DEVICE, &fixes[0], &mut plain),
+        encode_telemetry_json_with_cell(&DEVICE, &fixes[0], None, &mut with_cell)
+    );
+    assert_eq!(plain, with_cell);
+    assert_eq!(
+        encode_telemetry_batch_json_with_cell(&DEVICE, &[], Some(&serving_cell()), &mut plain),
+        Err(ModemError::InvalidArgument("fixes"))
+    );
+}
+
+#[test]
+fn the_widest_cell_fits_beside_the_widest_fix_untrimmed() {
+    let mut out = [0_u8; 2048];
+    let (len, packed) = encode_telemetry_batch_json_with_cell(
+        &DEVICE,
+        &[widest_fix(); 4],
+        Some(&widest_cell()),
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(packed, 1);
+    assert!(len <= SAFE_BATCH_BODY_BYTES);
+    let text = std::str::from_utf8(&out[..len]).unwrap();
+    let (_, cell) = text.split_once("],\"cell\":").unwrap();
+    assert_eq!(cell.len() - 1, MAX_CELL_JSON_LEN, "without the final brace");
+    let value: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(value["cell"]["neighbors"].as_array().unwrap().len(), 6);
+}
+
+/// The number of neighbors in an encoded request; `None` without a cell.
+fn sent_neighbors(body: &[u8]) -> Option<usize> {
+    let value: Value = serde_json::from_slice(body).expect("valid JSON");
+    let cell = value.get("cell")?;
+    assert_eq!(cell["tac"], 65_535, "the identity is never cut");
+    Some(match cell.get("neighbors") {
+        None => 0,
+        Some(list) => {
+            let list = list.as_array().unwrap();
+            assert!(!list.is_empty(), "an empty array is omitted");
+            list.len()
+        }
+    })
+}
+
+#[test]
+fn a_small_buffer_costs_neighbors_first_then_the_cell_never_the_fix() {
+    let (fix, cell) = (full_fix(), widest_cell());
+    let mut out = [0_u8; SAFE_BATCH_BODY_BYTES];
+    let (batch_alone, _) = encode_telemetry_batch_json(&DEVICE, &[fix], &mut out).unwrap();
+    let single_alone = encode_telemetry_json(&DEVICE, &fix, &mut out).unwrap();
+    let (whole, _) =
+        encode_telemetry_batch_json_with_cell(&DEVICE, &[fix], Some(&cell), &mut out).unwrap();
+
+    for (alone, batch) in [(batch_alone, true), (single_alone, false)] {
+        let mut seen = std::vec::Vec::new();
+        for size in alone..=whole {
+            let out = &mut out[..size];
+            let len = if batch {
+                let (len, packed) =
+                    encode_telemetry_batch_json_with_cell(&DEVICE, &[fix], Some(&cell), out)
+                        .unwrap();
+                assert_eq!(packed, 1);
+                len
+            } else {
+                encode_telemetry_json_with_cell(&DEVICE, &fix, Some(&cell), out).unwrap()
+            };
+            let neighbors = sent_neighbors(&out[..len]);
+            if seen.last() != Some(&neighbors) {
+                seen.push(neighbors);
+            }
+        }
+        let expected: std::vec::Vec<_> = core::iter::once(None).chain((0..=6).map(Some)).collect();
+        assert_eq!(seen, expected, "one step at a time as the buffer grows");
+        // The fix itself does not fit: as without a cell.
+        let short = &mut out[..alone - 1];
+        let error = if batch {
+            encode_telemetry_batch_json_with_cell(&DEVICE, &[fix], Some(&cell), short).err()
+        } else {
+            encode_telemetry_json_with_cell(&DEVICE, &fix, Some(&cell), short).err()
+        };
+        assert_eq!(error, Some(ModemError::BufferTooSmall));
+    }
+}
+
+proptest! {
+    /// Whatever the fixes and the buffer, the body is valid JSON, carries at
+    /// least the fix that would fit alone, and stays within the budget.
+    #[test]
+    fn a_batch_with_a_cell_is_valid_and_within_budget(
+        fixes in proptest::collection::vec(fix_strategy(), 1..12),
+        size in 0_usize..1_200,
+    ) {
+        let mut out = std::vec![0_u8; size];
+        let alone = encode_telemetry_batch_json(&DEVICE, &fixes, &mut out);
+        let result =
+            encode_telemetry_batch_json_with_cell(&DEVICE, &fixes, Some(&widest_cell()), &mut out);
+        prop_assert_eq!(result.is_ok(), alone.is_ok());
+        if let (Ok((len, packed)), Ok((_, packed_alone))) = (result, alone) {
+            prop_assert!(len <= size.min(SAFE_BATCH_BODY_BYTES));
+            prop_assert!((1..=packed_alone).contains(&packed));
+            let mut value: Value = serde_json::from_slice(&out[..len]).unwrap();
+            sent_neighbors(&out[..len]);
+            value.as_object_mut().unwrap().remove("cell");
+            prop_assert_eq!(check_batch(&value).len(), packed);
+        }
+    }
+}

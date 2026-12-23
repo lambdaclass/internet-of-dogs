@@ -654,6 +654,7 @@ cover the P0 parts of the adversarial verification matrix in
 | T5 | Live decoupling: `tracking_mode: "live"` without `POST /lost` sends A nothing and changes nothing A sees (a `community` pet stays approximate, a `lost_only` pet stays hidden, even after uploading). `POST /lost` shows the `lost_only` pet (one exact frame) and `DELETE /lost` removes it (one removal frame). |
 | T6 | Default visibility: a device created without `map_visibility` is `lost_only` with `approximate_location: true`, and stays invisible to A (REST and WebSocket) after uploading fixes. |
 | T7 | No duplicate frames: five fixes spread inside one cell plus a batch of three more produce exactly one `community_pet_updated`, keeping the first fix's `recorded_at`; a fix in the next cell produces exactly one more. |
+| T8 | The serving cell stays private: uploads with a marker `cell` leave no cell key or marker value in any upload response, community response (pets and reports), WebSocket frame (the owner's own included) or other device endpoint, also while the pet is lost. Only the owner reads them back, from `/cells`. |
 
 Throughout, every community pet A receives must carry only the public
 fields, no response may contain V's or S's email or display name, and A must
@@ -769,6 +770,7 @@ returns to the sign-in screen and a `403` to the access-required card.
 | `POST` | `/api/v1/admin/owners/:id/revoke-sessions` | 200 (`owner_id`, `revoked_sessions`) | 400, 401, 403, 404 |
 | `GET` | `/api/v1/admin/devices?q=&owner_id=&status=&battery_tier=&lost_only=&limit=&offset=` | 200 (`devices`, `total`, `limit`, `offset`), lost pets first, then by last fix | 400, 401, 403 |
 | `GET` | `/api/v1/admin/devices/:id` | 200: the device with `has_token`, `config`, `latest_telemetry`, `safe_zones`, and the 20 most recent alerts and deliveries | 400, 401, 403, 404 |
+| `GET` | `/api/v1/admin/devices/:id/cells?from=&to=&limit=` | 200 (`device_id`, `count`, `observations`), newest first (see [Cell observations](#cell-observations)) | 400, 401, 403, 404 |
 | `DELETE` | `/api/v1/admin/devices/:id/lost` | 200 (`device`, `changed`) | 400, 401, 403, 404 |
 | `GET` | `/api/v1/admin/deliveries?status=&channel=&limit=&offset=` | 200 (`deliveries`, `total`, `limit`, `offset`), newest first | 400, 401, 403 |
 | `POST` | `/api/v1/admin/deliveries/:id/retry` | 200 (`delivery`) | 400, 401, 403, 404, 409 (not `dead_letter`) |
@@ -1078,6 +1080,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/telemetry/batch` | 201 | 400 (any malformed point), 401, 403, 404, 409 (every point a duplicate) |
 | `GET` | `/api/v1/devices/:id/latest` | 200 | 400, 404 (unknown device or no telemetry) |
 | `GET` | `/api/v1/devices/:id/history` | 200 | 400, 404 |
+| `GET` | `/api/v1/devices/:id/cells` | 200 | 400, 404 |
 | `GET` | `/api/v1/devices/:id/alerts` | 200 | 400, 404 |
 | `POST` | `/api/v1/devices/:id/alerts/:alert_id/ack` | 200 | 400, 404 |
 | `GET` | `/api/v1/ws` | 101 (WebSocket) | 401, 403, 405, 426 |
@@ -1586,6 +1589,38 @@ curl -X POST http://localhost:8080/api/v1/telemetry/batch \
 - If every point is a duplicate, the response is `409`:
   `{"error": "All telemetry points in batch have already been received",
   "accepted": 0, "duplicates": N, "config": {...}}`.
+
+#### Cell observations
+
+Both uploads may carry a top-level `cell`: the LTE cell the collar was
+attached to and up to six neighbors
+([protocol/README.md](../protocol/README.md), section 3.3). An invalid one
+rejects the whole request with `400` (`cell: tac must be between 0 and
+65535`).
+
+```bash
+curl "http://localhost:8080/api/v1/devices/$DEVICE_ID/cells?limit=10" \
+  -H "Authorization: Bearer $SESSION_TOKEN"
+# {"device_id":"...","count":1,"observations":[
+#   {"id":"...","device_id":"...","observed_at":"...","received_at":"...",
+#    "rat":"lte_cat_m","mcc":722,"mnc":7,"tac":12345,"cell_id":1000001,"pci":69,
+#    "earfcn":9260,"rsrp":-103,"rsrq":-20,"rssi":-67,"sinr":-11,"neighbors":[]}]}
+```
+
+- **One row per upload** that stored at least one point, in the same
+  transaction. `observed_at` is the `recorded_at` of the newest point it
+  stored. An upload of duplicates only (`409`) stores nothing. A collar that
+  drains a backlog sends the cell of *that* attach with every batch, so
+  `observed_at` can be older than the moment the collar was on the cell;
+  `received_at` is the upload.
+- **Private.** A cell identity is a coarse location. It is never in an upload
+  response, a community endpoint, a WebSocket frame, a webhook or a push
+  notification (`scripts/privacy_probe.py`, T8). Only the device's owner reads
+  it here and an admin at `/api/v1/admin/devices/:id/cells`, both `no-store`.
+- `from`, `to` and `limit` are those of `/history`; the order is newest first.
+- Rows are kept until the device is deleted. Nothing resolves them to a
+  position yet
+  ([research/hybrid-positioning.md](../research/hybrid-positioning.md)).
 
 #### Collar authentication
 
@@ -2358,7 +2393,8 @@ INFO Applied migration 012_mobile_oauth_handoff
 INFO Applied migration 013_device_favorites_and_ring
 INFO Applied migration 014_oauth_app_return_to
 INFO Applied migration 015_community_reports_and_photos
-INFO Database schema is up to date: 15 migration(s) applied now, 0 already applied
+INFO Applied migration 016_cell_tower_observations
+INFO Database schema is up to date: 16 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -2540,6 +2576,12 @@ Tables:
   latest-position lookups (scanned backwards) and history lookups. Migration
   `002` dropped the redundant `idx_telemetry_device_recorded_desc` index on
   `(device_id, recorded_at DESC)`.
+- **`cell_observations`** (migration `016`): a TimescaleDB hypertable
+  partitioned by `observed_at`, with primary key `(device_id, observed_at,
+  id)`: the serving cell of an upload (`rat`, `mcc`, `mnc`, `tac`, `cell_id`,
+  nullable radio fields, all with `CHECK` bounds) and up to six `neighbors`
+  (`JSONB`, only the fields the modem reported). `ON DELETE CASCADE` from
+  `devices`. Private: see [Cell observations](#cell-observations).
 - **`safe_zones`**: circular zones defined by a `GEOGRAPHY` center and
   `radius_m`. There is a GiST index on `center` and a partial index on active
   zones per device.

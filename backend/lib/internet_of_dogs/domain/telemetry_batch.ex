@@ -3,19 +3,28 @@ defmodule InternetOfDogs.Domain.TelemetryBatch do
   Batched telemetry uploads (`POST /api/v1/telemetry/batch`, section 3.2 of
   `protocol/README.md`).
 
-  The body is an envelope, `{"device_id": ..., "points": [...]}`; a bare JSON
+  The body is an envelope, `{"device_id": ..., "points": [...]}` with an
+  optional `"cell"` (`InternetOfDogs.Domain.CellObservation`); a bare JSON
   array is not a batch. A batch is all or nothing at the validation level:
   one invalid point rejects the whole request with `400`, naming its
   zero-based index. Points the backend already holds are skipped individually
   as duplicates at ingestion.
   """
 
-  alias InternetOfDogs.Domain.{Decode, Telemetry, Time, Uuid}
+  alias InternetOfDogs.Domain.{CellObservation, Decode, Telemetry, Time, Uuid}
 
   @max_points 100
 
-  @type request :: %{device_id: String.t(), points: [Telemetry.request()]}
-  @type new_batch :: %{device_id: Uuid.t(), points: [Telemetry.new_point()]}
+  @type request :: %{
+          device_id: String.t(),
+          points: [Telemetry.request()],
+          cell: CellObservation.request() | nil
+        }
+  @type new_batch :: %{
+          device_id: Uuid.t(),
+          points: [Telemetry.new_point()],
+          cell: CellObservation.new_observation() | nil
+        }
 
   @doc "Most points one request may carry."
   def max_points, do: @max_points
@@ -28,15 +37,16 @@ defmodule InternetOfDogs.Domain.TelemetryBatch do
              body,
              "points",
              Decode.list(&Telemetry.decode_point(&1, device_id))
-           ) do
-      {:ok, %{device_id: device_id, points: points}}
+           ),
+         {:ok, cell} <- Decode.nullable_field(body, "cell", &CellObservation.decode/1) do
+      {:ok, %{device_id: device_id, points: points, cell: cell}}
     end
   end
 
   @doc """
-  Validate the device id, the number of points (`1..=100`), and every point
-  with the same rules as a single upload. Points keep the order they were
-  sent in.
+  Validate the device id, the number of points (`1..=100`), every point with
+  the same rules as a single upload, and the optional cell. Points keep the
+  order they were sent in.
   """
   @spec validate(request(), Time.t()) :: {:ok, new_batch()} | {:error, String.t()}
   def validate(request, now) do
@@ -44,8 +54,9 @@ defmodule InternetOfDogs.Domain.TelemetryBatch do
 
     with {:ok, device_id} <- Telemetry.parse_device_id(request.device_id),
          :ok <- check_count(count),
-         {:ok, points} <- validate_points(request.points, now) do
-      {:ok, %{device_id: device_id, points: points}}
+         {:ok, points} <- validate_points(request.points, now),
+         {:ok, cell} <- CellObservation.validate_optional(request.cell) do
+      {:ok, %{device_id: device_id, points: points, cell: cell}}
     end
   end
 

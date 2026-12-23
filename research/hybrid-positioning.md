@@ -2,7 +2,7 @@
 
 How the `internet-of-dogs` collar should find itself when a sky-facing GNSS antenna is not enough. This document covers a four-layer cascade (BLE proximity, Wi-Fi BSSID scanning, orientation-tolerant GNSS, and cellular positioning), what each layer costs on the dev kit and on rev 1, what it changes in the protocol, the backend and the privacy model, and three experiments that need no new PCB.
 
-> **Status:** working research document. Nothing in §3 to §6 is implemented: the firmware uses neither the ESP32-S3 radio nor `AT+CENG`, and the backend calls no geolocation service. Repository statements were read at `3435cb8`; external sources were checked on 2026-12-22 (see [Sources](#sources)).
+> **Status:** working research document. Of §3 to §6, only cell capture is implemented (2026-12-23): the firmware reads the serving cell and its neighbors with `AT+CENG?` (or `AT+CPSI?`) and sends them as `cell` on telemetry uploads ([protocol §3.3](../protocol/README.md#33-serving-cell-and-neighbors-cell)), and the backend stores them in the private table `cell_observations`. The Wi-Fi scan and the geolocation lookup are not: the firmware does not use the ESP32-S3 radio, the backend calls no geolocation service, and a wake without a fix still uploads no cell. Other repository statements were read at `3435cb8`; external sources were checked on 2026-12-22 (see [Sources](#sources)).
 >
 > **Provenance tags:**
 >
@@ -253,11 +253,11 @@ The SIM7080G is an **LTE Cat-M1 / NB-IoT** modem. It has no 2G radio, so 2G-era 
 | Global identity | `TAC`, `CellID`, `MCC`, `MNC` | **None** |
 
 - **Neighbors have no global identity.** A provider has to resolve each `EARFCN` + `PCI` pair relative to the serving cell.
-- **The manuals disagree on the number base.** V1.02 describes `<cellid>` as hexadecimal; V1.05 says decimal. Reading it wrongly yields a valid-looking but wrong cell. Experiment A cross-checks it against `AT+CEREG?` and `AT+CPSI?`.
+- **The number base is decimal,** for both `<tac>` and `<cellid>`, on firmware `1951B17SIM7080` `[Bench, no log]`. The manuals disagree: V1.02 describes `<cellid>` as hexadecimal, V1.05 as decimal. Reading it wrongly yields a valid-looking but wrong cell. `AT+CPSI?` prints the TAC in `0x` hexadecimal and the cell id in decimal.
 - **It needs cellular RF on.** Read it after GNSS, once registered. Before that, the modem reports `NO SERVICE`.
 - **No timing-advance ranging.** `AT+CGTA` exists, but the manual limits it to GSM.
 
-> **Not measured.** Whether `AT+CENG=1,1` reports *any* neighbor cell on Movistar Argentina's Cat-M1 network is unknown. The manual's only example shows `1,1,0,NO SERVICE`, no public capture with neighbors was found, and this project has never sent the command to the board. Without neighbors, layer 4 is a single-cell position. Experiment A settles it.
+> **Neighbors not seen yet.** At one indoor site on Movistar Argentina's Cat-M1 network, `AT+CENG?` reported the serving cell only `[Bench, no log]`. Outdoors is not measured, and no public capture with neighbors was found. Without neighbors, layer 4 is a single-cell position. The rest of Experiment A settles it.
 
 ### 5.2 Realistic accuracy
 
@@ -337,11 +337,13 @@ The time to read `AT+CENG` is not included, nor is the modem shutdown on today's
 ### 6.3 Firmware impact
 
 - **A new port in `tracker-core`,** next to the planned `MotionDetector`: a scanner that returns home, away or unknown, plus a bounded list of access points. `run_wake_cycle` stays testable on the host with a simulated scanner.
-- **`AT+CENG` support in `sim7080g`,** available only in the `CellularActive` typestate, with a parser that tolerates zero neighbors and both `<cellid>` bases. `SimModem` needs matching replies.
+- **`AT+CENG` support in `sim7080g`: done** (`read_cell_info` in `crates/sim7080g/src/cell.rs`), available only in the `CellularActive` typestate. The parser accepts zero to six neighbors and both number bases, and `SimModem` has matching replies.
 - **A new stored record.** The queue holds fixes of at most 40 B. An observation is several times larger, so it needs its own record type and a small quota, so that days indoors cannot evict real fixes.
 - **Network positions never move the stationary anchor.** Its 25 m radius is far smaller than their error.
 
 ### 6.4 Protocol and backend impact
+
+> **What exists today** is smaller than this proposal: one optional `cell` object per upload, beside `points` ([protocol §3.3](../protocol/README.md#33-serving-cell-and-neighbors-cell)). It describes the cell of the upload, not of each fix, and still needs at least one fix. The `observations` array below remains the proposal for wakes without a fix.
 
 **Why new optional fields on `points` are not enough** `[Code]`:
 
@@ -391,8 +393,8 @@ A BSSID is a location. Rye and Levin (IEEE S&P 2024) used Apple's Wi-Fi position
 | --- | --- |
 | **Home detection stays on the collar.** At home it reports a state, never BSSIDs, cells or coordinates | The server never receives the home fix, as proposed in [location-privacy.md §6](location-privacy.md#6-out-of-scope-threats-and-future-defense-layers) |
 | **Never upload SSIDs** | They often contain names, and nothing here needs them |
-| **Raw `wifi_aps` and `cell_towers` never leave the backend's private tables,** except to the geolocation provider | Not in the owner API, the WebSocket, webhooks, logs, or any community payload |
-| **Delete raw observations once resolved,** or after a short limit | A breach should not expose a BSSID history |
+| **Raw `wifi_aps` and `cell_towers` never leave the backend's private tables,** except to the geolocation provider | Not in the WebSocket, webhooks, logs, or any community payload. **Exception today:** the owner and administrators can read a device's cells (`GET /api/v1/devices/:id/cells` and its admin twin). Decide whether that stays before Wi-Fi data follows the same path |
+| **Delete raw observations once resolved,** or after a short limit | A breach should not expose a BSSID history. **Not implemented for cells:** `cell_observations` rows stay until the device is deleted |
 | **Network positions pass through the same materialized community projection as GNSS fixes** | There must be no second path to public data |
 | **Do not publish `source` or the at-home state** | "At home" and its absence reveal whether the household is out (V6 in [location-privacy.md §2.8](location-privacy.md#28-v6-opt-out-default-global-websocket-fan-out-cadence-leakage-multi-pet-correlation-and-absence-high-amplifier-code)) |
 | **Send providers only what they need** | No device id, owner id or token. Unwired Labs' optional `id` field stays empty |
@@ -402,7 +404,7 @@ A BSSID is a location. Rye and Levin (IEEE S&P 2024) used Apple's Wi-Fi position
 - **A lost collar would carry its home's BSSID.** Flash encryption is documented but not enabled, so anyone who reads the flash could look up the owner's address. Hashing does not fix this, because the key would sit in the same flash. Home detection should not ship on field collars before flash encryption does.
 - **The provider sees every lookup.** It can link requests by content even without identifiers. Self-hosted OpenCelliD data would remove this for cells, but not for Wi-Fi.
 
-**Verification:** extend [`privacy_probe.py`](../backend/scripts/privacy_probe.py) so that `--verify` uploads an observation with marker BSSID and cell values, then fails if any of them, or `source`, appears in a community response or frame.
+**Verification:** [`privacy_probe.py`](../backend/scripts/privacy_probe.py) `--verify` uploads marker cell values (probe T8) and fails if any of them, or a `cell` key, appears in a community response or frame. Extend it the same way for BSSIDs and `source`.
 
 ### 6.6 What this means for rev 1
 
@@ -432,6 +434,14 @@ Results go to `docs/BENCHMARKS.md` (not created yet), with the firmware commit, 
   - A median of 2 or more neighbors at 3 or more sites: include `nmr` in the protocol.
   - Otherwise: serving cell only.
   - No provider resolves the serving cell at 3 or more sites: drop layer 4 from the first release.
+
+**Bench result (2026-12-23, indoor bench site)** `[Bench, no log]`. One site of the five, Movistar AR LTE Cat-M1, modem firmware `1951B17SIM7080`:
+
+- **Commands.** `AT+CENG=1,1` and `AT+CENG=0` answer in 3 ms each, `AT+CENG?` in 28 to 37 ms.
+- **Number base.** `AT+CENG?` prints the TAC and the cell id in decimal, checked against the hexadecimal `AT+CEREG?`. `AT+CPSI?` prints the TAC in hexadecimal with a `0x` prefix and the cell id in decimal.
+- **Settling.** Right after the PDP context came up (about 2.7 s), `AT+CENG?` was already right while `AT+CSQ` still answered `99,99`. `AT+CPSI?` had the right identity but placeholder measurements (`PCI` 0, RSRQ 0, RSRP 0, RSSI 125, RSSNR 0) and the wrong band; about 3 s later it had real values.
+- **Neighbors.** None: `cell num` was 1, the serving cell alone.
+- **Still open.** The other four sites, any neighbor count outdoors, and every provider lookup. The decision above is not made; the protocol carries neighbors anyway, as an optional field.
 
 ### Experiment B: passive Wi-Fi scan on the ESP32-S3
 

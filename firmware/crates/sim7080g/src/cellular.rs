@@ -30,6 +30,9 @@
 //!    later; a known one costs no extra command. If both are unknown, the
 //!    uplink asks again once `AT+SHCONN` is done (see [`crate::session`]).
 //!    The reading is diagnostic: it never fails the attach.
+//!
+//! The session then asks which cell this is ([`Modem::read_cell_info`], see
+//! [`crate::cell`]); that is not part of the attach.
 
 use crate::at::{CMD_BUF_LEN, Info, check_quoted_arg};
 use crate::error::ModemError;

@@ -9,7 +9,9 @@
 //! engine's constellation setting (`AT+CGNSMOD`, refusing more extra
 //! constellations than configured) and its XTRA state (`AT+CGNSXTRA`, and
 //! the stalled `+CGNSXTRA: -2` of firmware `1951B17SIM7080`, which outlives
-//! `AT+CGNSCOLD` and power cycles). `GET` requests
+//! `AT+CGNSCOLD` and power cycles). It reports a serving cell and neighbors
+//! (`AT+CENG`, `AT+CPSI?`) when configured, and `NO SERVICE` otherwise.
+//! `GET` requests
 //! serve a configurable status and body ([`SimBody`]: fixed bytes, or a
 //! generated binary ESP app image of any length that never sits in RAM),
 //! with a PDP drop part-way through the download or a corrupted byte on
@@ -134,6 +136,17 @@ pub struct SimConfig<'a> {
     /// `AT+CFUN=0`. Models a fast warm attach on `1951B17SIM7080`, which
     /// answered `99,99` right after registering. `0`: known at once.
     pub csq_unknown_polls: u32,
+    /// The lines of `AT+CENG?` (after `+CENG: `), header included, in
+    /// engineering mode with cellular RF on. `None`:
+    /// `+CENG: 1,1,0,NO SERVICE`.
+    pub cell_ceng: Option<&'a [&'a str]>,
+    /// The line of `AT+CPSI?` (after `+CPSI: `) with cellular RF on. `None`:
+    /// `+CPSI: NO SERVICE,Online`.
+    pub cell_cpsi: Option<&'a str>,
+    /// How many `AT+CENG?` queries, and how many `AT+CPSI?` ones, answer
+    /// `NO SERVICE` before the lines above, counted from each boot and each
+    /// `AT+CFUN=0`. `0`: known at once.
+    pub cell_unknown_polls: u32,
     /// `+CGNSINF` bodies returned in turn once GNSS runs with the antenna
     /// powered and cellular RF off (`AT+CFUN=0`); the last one repeats.
     pub gnss_reports: &'a [&'a str],
@@ -194,6 +207,9 @@ impl SimConfig<'_> {
         registration_stat: 1,
         csq: 20,
         csq_unknown_polls: 0,
+        cell_ceng: None,
+        cell_cpsi: None,
+        cell_unknown_polls: 0,
         gnss_reports: &[SAMPLE_CGNSINF],
         http_status: 201,
         http_body: b"{\"status\":\"stored\"}",
@@ -283,6 +299,8 @@ pub struct SimSnapshot {
     pub pdp_active: bool,
     /// HTTP session open.
     pub http_connected: bool,
+    /// Engineering mode on (`AT+CENG=1,1`).
+    pub engineering_mode: bool,
     /// The GNSS engine's constellation setting (`AT+CGNSMOD`).
     pub gnss_constellations: GnssConstellations,
     /// The XTRA file in the GNSS engine.
@@ -357,6 +375,7 @@ impl<'a> SimModem<'a> {
                 cfun: 0,
                 pdp_active: false,
                 http_connected: false,
+                engineering_mode: false,
                 gnss_constellations: GnssConstellations::GPS_ONLY,
                 xtra_file: None,
                 xtra_stalled: false,

@@ -1540,9 +1540,11 @@ each estimate to the M4 or H1 measurement that replaces it. See
 [research/hybrid-positioning.md](research/hybrid-positioning.md) ([#80])
 extends this baseline beyond a sky-facing GNSS patch with a four-layer
 cascade: BLE proximity, then a passive Wi-Fi BSSID scan, then
-orientation-tolerant GNSS, then cellular positioning (LBS). It is a proposal:
-the firmware uses neither the ESP32-S3 radio nor `AT+CENG`, and the backend
-calls no geolocation service. Its three bench experiments are listed under H1.
+orientation-tolerant GNSS, then cellular positioning (LBS). It is a proposal,
+except that uploads now carry the serving cell and its neighbors, which the
+backend stores privately: the firmware does not use the ESP32-S3 radio, and the
+backend calls no geolocation service. Its three bench experiments are listed
+under H1.
 
 #### H1: Dev-kit bench validation. `Next` (gated on hardware in hand; runs alongside M3)
 
@@ -1577,8 +1579,9 @@ antennas to be bought.
 - **Experiment A (`AT+CENG=1,1`):** measure serving-cell and neighbor-cell
   reporting on Movistar Argentina's LTE Cat-M1 network at 5 or more sites, and
   test whether HERE Network Positioning and Unwired Labs resolve those cells,
-  with the serving cell alone and with neighbors. The command has never been
-  sent to the board, so whether it reports any neighbor there is unknown.
+  with the serving cell alone and with neighbors. A first indoor read
+  (2026-12-23) settled the answer's format and showed the serving cell only;
+  the other sites and the provider lookups are open.
 - **Experiment B (ESP32-S3 passive Wi-Fi BSSID scan):** measure BSSID count,
   scan duration, and current draw, indoors and outdoors, for channels 1/6/11
   (0.9 s at 300 ms per channel) versus a full 13-channel sweep (3.9 s at the

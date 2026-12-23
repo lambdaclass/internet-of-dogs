@@ -303,7 +303,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "012_mobile_oauth_handoff",
              "013_device_favorites_and_ring",
              "014_oauth_app_return_to",
-             "015_community_reports_and_photos"
+             "015_community_reports_and_photos",
+             "016_cell_tower_observations"
            ]
 
     for migration <- loaded do
@@ -333,7 +334,8 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       mobile_oauth,
       favorites_and_ring,
       app_return_to,
-      community_reports
+      community_reports,
+      cell_observations
     ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
@@ -855,12 +857,44 @@ defmodule InternetOfDogs.DB.MigrationsTest do
     alias InternetOfDogs.Domain.Admin
     assert quoted.(add_action) == Enum.map(Admin.audit_actions(), &Admin.action_to_string/1)
     assert quoted.(add_target) == ["owner", "device", "delivery", "community_report"]
+
+    # 016 adds the private cell observations, a hypertable like telemetry.
+    assert [create_cells, create_cells_hypertable] = cell_observations.statements
+
+    assert String.starts_with?(create_cells, "CREATE TABLE IF NOT EXISTS cell_observations (")
+
+    assert create_cells_hypertable ==
+             "SELECT create_hypertable('cell_observations', by_range('observed_at'), if_not_exists => TRUE)"
+
+    for fragment <- [
+          "id          UUID NOT NULL DEFAULT gen_random_uuid()",
+          "device_id   UUID NOT NULL REFERENCES devices (id) ON DELETE CASCADE",
+          "observed_at TIMESTAMPTZ NOT NULL",
+          "received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()",
+          "neighbors   JSONB NOT NULL DEFAULT '[]'::jsonb",
+          "jsonb_typeof(neighbors) = 'array'",
+          # A hypertable's unique keys must include the partitioning column.
+          "PRIMARY KEY (device_id, observed_at, id)"
+        ] do
+      assert create_cells =~ fragment, fragment
+    end
+
+    # The table allows exactly what the API validates.
+    alias InternetOfDogs.Domain.CellObservation
+    [rat_check] = Regex.run(~r/CHECK \(rat IN \(.*\)\)/, create_cells)
+    assert quoted.(rat_check) == CellObservation.rats()
+
+    for {field, {min, max}} <- CellObservation.bounds() do
+      assert create_cells =~ "#{field} >= #{min} AND #{field} <= #{max}", Atom.to_string(field)
+    end
+
+    assert create_cells =~ "jsonb_array_length(neighbors) <= #{CellObservation.max_neighbors()}"
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
     counts = Enum.map(loaded, &length(&1.statements))
-    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3, 12]
+    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3, 12, 2]
   end
 
   test "load/1 of a missing directory" do

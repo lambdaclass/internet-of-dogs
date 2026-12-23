@@ -27,24 +27,27 @@ defmodule InternetOfDogs.Domain.Url do
           fragment: String.t() | nil
         }
 
-  @doc "Parse a URI reference, or `:error` when `uri_string` rejects it."
-  @spec parse(String.t()) :: {:ok, t()} | :error
+  @doc """
+  Parse a URI reference, or `:error` when `uri_string` rejects it or the
+  input is not UTF-8 (an `Origin` header can carry any bytes, and
+  `uri_string` raises on them).
+  """
+  @spec parse(binary()) :: {:ok, t()} | :error
   def parse(string) when is_binary(string) do
-    case uri_string_parse(string) do
-      :error ->
-        :error
-
-      parsed ->
-        {:ok,
-         %{
-           scheme: optional_lowercase(parsed, :scheme),
-           userinfo: optional(parsed, :userinfo),
-           host: optional(parsed, :host),
-           port: port(parsed),
-           path: Map.get(parsed, :path, ""),
-           query: optional(parsed, :query),
-           fragment: optional(parsed, :fragment)
-         }}
+    with true <- String.valid?(string),
+         %{} = parsed <- uri_string_parse(string) do
+      {:ok,
+       %{
+         scheme: optional_lowercase(parsed, :scheme),
+         userinfo: optional(parsed, :userinfo),
+         host: optional(parsed, :host),
+         port: port(parsed),
+         path: Map.get(parsed, :path, ""),
+         query: optional(parsed, :query),
+         fragment: optional(parsed, :fragment)
+       }}
+    else
+      _ -> :error
     end
   end
 

@@ -7,9 +7,9 @@ defmodule InternetOfDogs.Domain.SessionTokenTest do
   BearerHeader))` is `{token, :bearer}`, `SessionCookie` is `:cookie` and
   `None` is `nil`.
 
-  Added: `repeated headers`, `well formed stops at invalid utf-8 like gleam`
-  and the `parse_cookies` tests, which pin `gleam/http/cookie.parse`
-  (gleam_http 4.5.0) behaviour the Gleam tests do not cover.
+  Added: `repeated headers`, the `parse_cookies` tests, and the tests of
+  header values that are not UTF-8: headers are raw bytes that anyone can
+  send, so nothing here may raise on them.
   """
 
   use ExUnit.Case, async: true
@@ -135,12 +135,46 @@ defmodule InternetOfDogs.Domain.SessionTokenTest do
     assert SessionToken.from_headers([]) === nil
   end
 
-  test "well formed stops at invalid utf-8 like gleam" do
-    # Gleam's `string.to_graphemes` stops at the first invalid UTF-8 byte, so
-    # only the bytes before it are checked; the length is still 64 bytes.
-    assert SessionToken.well_formed?("pts_" <> String.duplicate("a", 63) <> <<0xFF>>)
-    refute SessionToken.well_formed?("pts_" <> String.duplicate("g", 63) <> <<0xFF>>)
+  test "well formed checks every byte" do
+    refute SessionToken.well_formed?("pts_" <> String.duplicate("a", 63) <> <<0xFF>>)
+    refute SessionToken.well_formed?("pts_" <> <<0xFF>> <> String.duplicate("a", 63))
     refute SessionToken.well_formed?("pts_" <> String.duplicate("a", 62) <> "é")
+    # A combining mark followed by a byte that is not UTF-8.
+    refute SessionToken.well_formed?("pts_e" <> <<0xCC, 0x81, 0xFF>> <> String.duplicate("a", 60))
+    refute SessionToken.well_formed?(nil)
+  end
+
+  test "headers that are not UTF-8 carry no token and never raise" do
+    for junk <- [<<0xFF>>, <<0xE2>>, <<0xCC, 0x81, 0xFF>>, <<0xF0, 0x9F>>, "é" <> <<0xFF>>] do
+      for value <- [
+            junk,
+            "Bearer " <> junk,
+            junk <> "Bearer " <> token("a"),
+            "Bearer " <> token("a") <> junk,
+            "Bearer pts_e" <> junk <> String.duplicate("a", 63 - byte_size(junk))
+          ] do
+        assert SessionToken.from_headers([{"authorization", value}]) === nil
+      end
+
+      for value <- [
+            junk,
+            "pt_session=" <> junk,
+            junk <> "=x",
+            "pt_session=" <> token("a") <> junk
+          ] do
+        assert SessionToken.from_headers([{"cookie", value}]) === nil
+      end
+
+      # A well-formed token next to such a header or cookie still counts.
+      assert SessionToken.from_headers([
+               {"cookie", "other=" <> junk <> "; pt_session=" <> token("a")}
+             ]) === {token("a"), :cookie}
+
+      assert SessionToken.from_headers([
+               {"authorization", junk},
+               {"authorization", "Bearer " <> token("b")}
+             ]) === {token("b"), :bearer}
+    end
   end
 
   test "parse cookies splits on semicolons and commas" do
@@ -178,11 +212,14 @@ defmodule InternetOfDogs.Domain.SessionTokenTest do
     end
   end
 
-  test "parse cookies matches whole graphemes like gleam" do
-    # `string.split` and `string.contains` work on graphemes: a separator
-    # followed by a combining mark is part of another grapheme.
-    assert SessionToken.parse_cookies("a=1;\u0301b=2") === [{"a", "1;\u0301b=2"}]
-    assert SessionToken.parse_cookies("a=x \u0301y") === [{"a", "x \u0301y"}]
-    assert SessionToken.parse_cookies("a=\u0301x; b=1") === [{"b", "1"}]
+  test "parse cookies works on bytes" do
+    # A separator counts wherever it is, also right before a combining mark.
+    assert SessionToken.parse_cookies("a=1;\u0301b=2") === [{"a", "1"}, {"\u0301b", "2"}]
+    assert SessionToken.parse_cookies("a=x \u0301y") === []
+    assert SessionToken.parse_cookies("a=\u0301x; b=1") === [{"a", "\u0301x"}, {"b", "1"}]
+
+    # Bytes that are not UTF-8 are kept as they are.
+    assert SessionToken.parse_cookies(<<0xFF, "=", 0xFE, "; b=1">>) ===
+             [{<<0xFF>>, <<0xFE>>}, {"b", "1"}]
   end
 end

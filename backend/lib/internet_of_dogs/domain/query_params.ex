@@ -70,9 +70,9 @@ defmodule InternetOfDogs.Domain.QueryParams do
   value. `+` decodes to a space. A malformed query string yields no
   parameters at all.
   """
-  @spec from_query_string(String.t()) :: params()
+  @spec from_query_string(binary()) :: params()
   def from_query_string(query_string) do
-    case :uri_string.dissect_query(query_string) do
+    case dissect_query(query_string) do
       {:error, _reason, _term} ->
         []
 
@@ -82,6 +82,15 @@ defmodule InternetOfDogs.Domain.QueryParams do
           pair -> pair
         end)
     end
+  end
+
+  # `uri_string` raises on a few inputs it should refuse (`&#`, for one), and
+  # a query string is whatever the client sent.
+  defp dissect_query(query_string) do
+    :uri_string.dissect_query(query_string)
+  rescue
+    _error in [FunctionClauseError, ArgumentError] ->
+      {:error, :invalid_query, query_string}
   end
 
   # History and alerts -----------------------------------------------------

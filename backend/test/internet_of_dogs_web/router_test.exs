@@ -346,7 +346,11 @@ defmodule InternetOfDogsWeb.RouterTest do
           "pts_",
           "pts_" <> String.duplicate("a", 63),
           "pts_" <> String.duplicate("Z", 64),
-          "pts_" <> String.duplicate("a", 65)
+          "pts_" <> String.duplicate("a", 65),
+          # Bytes that are not UTF-8: a `401` like any other bad token.
+          <<0xFF>>,
+          "pts_" <> String.duplicate("a", 63) <> <<0xFF>>,
+          "pts_e" <> <<0xCC, 0x81, 0xFF>> <> String.duplicate("a", 60)
         ],
         headers <- [
           [{"authorization", "Bearer " <> token}],

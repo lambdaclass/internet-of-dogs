@@ -30,6 +30,13 @@ defmodule InternetOfDogsWeb.AuthTest do
     refute same_origin?("http://localhost:8080", nil)
   end
 
+  test "headers that are not UTF-8 are another origin, not a crash" do
+    refute same_origin?(<<0xFF>>, "localhost:8080")
+    refute same_origin?("http://localhost:8080" <> <<0xE2>>, "localhost:8080")
+    refute same_origin?("http://localhost:8080", "localhost:8080" <> <<0xFF>>)
+    refute same_origin?("http://localhost:8080", <<0xCC, 0x81, 0xFF>>)
+  end
+
   # Beyond the Gleam tests: the details of Gleam's `uri.parse` that the port
   # keeps.
 

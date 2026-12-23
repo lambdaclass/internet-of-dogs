@@ -215,6 +215,16 @@ defmodule InternetOfDogs.Domain.QueryParamsTest do
            ) === {:ok, %{from: Time.from_unix_seconds(1_767_225_600), to: nil, limit: 500}}
   end
 
+  test "a query string that cannot be parsed has no parameters, whatever its bytes" do
+    # Percent sequences that are not hex digits or do not decode to UTF-8.
+    assert QueryParams.from_query_string("limit=%zz") === []
+    assert QueryParams.from_query_string("q=%FF&limit=5") === []
+    # Inputs `uri_string:dissect_query/1` raises on instead of refusing.
+    assert QueryParams.from_query_string("&#") === []
+    assert QueryParams.from_query_string(<<"q=", 0xFF>>) === []
+    assert QueryParams.parse_alerts_limit(QueryParams.from_query_string("&#")) === {:ok, 50}
+  end
+
   test "plus decodes to a space" do
     assert QueryParams.from_query_string("a+b=c+d") === [{"a b", "c d"}]
     # So an unencoded RFC 3339 offset is rejected.

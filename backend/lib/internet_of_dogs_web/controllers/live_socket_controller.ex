@@ -104,7 +104,7 @@ defmodule InternetOfDogsWeb.LiveSocketController do
     upgrade? =
       case header(conn, "upgrade") do
         nil -> false
-        value -> String.contains?(:string.lowercase(value), "websocket")
+        value -> String.contains?(String.downcase(value, :ascii), "websocket")
       end
 
     if upgrade?,

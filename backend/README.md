@@ -2495,7 +2495,11 @@ cutover. The behaviour that keeps it a drop-in replacement:
 - **URLs and strings.** Webhook URLs, push endpoints, the VAPID `aud`, and
   the same-origin check use OTP's `uri_string` and grapheme-aware `string`
   functions, as the Gleam standard library did, so edge cases are judged the
-  same way. One OTP difference is undone in
+  same way. Request headers are the exception: `Authorization`, `Cookie`,
+  `X-Device-Token`, `Origin`, and `Host` can carry bytes that are not UTF-8,
+  on which those functions raise, so tokens, cookies, and the two sides of
+  the same-origin check are handled as bytes and such a header is simply a
+  bad credential (`401`) or another origin (`403`). One OTP difference is undone in
   [`lib/internet_of_dogs/domain/url.ex`](lib/internet_of_dogs/domain/url.ex): OTP 28.5
   rejects ports of more than five digits, which OTP 28.4 (the Gleam image)
   parsed (`https://h:000443/` is port 443).

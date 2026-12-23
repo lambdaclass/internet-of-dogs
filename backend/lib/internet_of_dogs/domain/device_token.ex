@@ -9,8 +9,6 @@ defmodule InternetOfDogs.Domain.DeviceToken do
   `X-Device-Token: <token>`.
   """
 
-  alias InternetOfDogs.Domain.Validation
-
   @prefix "ptk_"
   @token_bytes 32
 
@@ -75,16 +73,19 @@ defmodule InternetOfDogs.Domain.DeviceToken do
     end
   end
 
+  # Header values are raw bytes that anyone can send, so these work on
+  # bytes and never raise.
   defp bearer_token(value) do
-    value = :string.trim(value, :leading)
-
-    if :string.lowercase(String.slice(value, 0, 7)) == "bearer ",
-      do: non_blank(String.slice(value, 7..-1//1)),
-      else: nil
+    with <<scheme::binary-size(7), rest::binary>> <- String.trim_leading(value),
+         "bearer " <- String.downcase(scheme, :ascii) do
+      non_blank(rest)
+    else
+      _ -> nil
+    end
   end
 
   defp non_blank(value) do
-    case Validation.trim(value) do
+    case String.trim(value) do
       "" -> nil
       token -> token
     end

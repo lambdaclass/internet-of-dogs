@@ -21,9 +21,9 @@ use tracker_core::ports::{
 };
 use tracker_core::rtc_state::BOOT_LOOP_SLEEP_S;
 use tracker_core::{
-    BackoffState, BatteryPercent, BatterySnapshot, BatteryTier, Coordinates, CycleAction,
-    DeviceConfig, MicroDegrees, RtcState, TelemetryFix, TrackingMode, UnixTime, UploadOutcome,
-    WakePorts, WakeSummary, run_wake_cycle,
+    BackoffState, BatteryPercent, BatterySnapshot, BatteryTier, Coordinates, DeviceConfig,
+    MicroDegrees, RtcState, TelemetryFix, TrackingMode, UnixTime, UploadOutcome, WakePorts,
+    WakeSummary, run_wake_cycle,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -115,17 +115,6 @@ impl TelemetryQueuePort for FakeQueue {
         })
     }
 
-    async fn peek(&mut self) -> Result<Option<TelemetryFix>, ()> {
-        if self.fail_peek {
-            return Err(());
-        }
-        Ok(self.items.front().copied())
-    }
-
-    async fn pop(&mut self) -> Result<Option<TelemetryFix>, ()> {
-        Ok(self.items.pop_front())
-    }
-
     async fn peek_batch(&mut self, out: &mut [TelemetryFix]) -> Result<usize, ()> {
         if self.fail_peek {
             return Err(());
@@ -135,6 +124,10 @@ impl TelemetryQueuePort for FakeQueue {
             *slot = *fix;
         }
         Ok(count)
+    }
+
+    async fn pop_batch(&mut self, count: usize) -> Result<usize, ()> {
+        Ok(self.items.drain(..count.min(self.items.len())).count())
     }
 }
 
@@ -308,7 +301,6 @@ fn normal_wake_fixes_queues_uploads_then_sleeps() {
     assert_eq!(summary.flush.status, FlushStatus::Drained);
     assert_eq!((summary.flush.requests, summary.flush.accepted), (1, 1));
     assert_eq!(summary.next_sleep_s, 300);
-    assert_eq!(summary.next_action(), CycleAction::Sleep { seconds: 300 });
 
     // Battery first, GNSS strictly before the uplink.
     assert_eq!(

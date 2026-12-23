@@ -386,7 +386,7 @@ fn check_with_modem_rules(data: &ProvisioningData) -> Result<(), String> {
         ModemError::InvalidArgument(field) => format!("the modem driver refuses the {field}"),
         _ => "the modem driver refuses the endpoint".to_owned(),
     })?;
-    sim7080g::at::check_quoted_arg("apn", data.apn(), sim7080g::cellular::MAX_APN_LEN)
+    sim7080g::check_quoted_arg("apn", data.apn(), sim7080g::cellular::MAX_APN_LEN)
         .map_err(|_| "the modem driver refuses the apn".to_owned())
 }
 

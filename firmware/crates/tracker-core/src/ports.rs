@@ -154,50 +154,13 @@ pub trait TelemetryQueuePort {
     /// The storage error; the fix was not queued.
     async fn push(&mut self, fix: &TelemetryFix) -> Result<QueuePushOutcome, Self::Error>;
 
-    /// The oldest fix, without removing it.
-    ///
-    /// # Errors
-    ///
-    /// The storage error.
-    async fn peek(&mut self) -> Result<Option<TelemetryFix>, Self::Error>;
-
-    /// Removes and returns the oldest fix.
-    ///
-    /// # Errors
-    ///
-    /// The storage error.
-    async fn pop(&mut self) -> Result<Option<TelemetryFix>, Self::Error>;
-
-    /// `true` if no fix is queued.
-    ///
-    /// # Errors
-    ///
-    /// The storage error.
-    async fn is_empty(&mut self) -> Result<bool, Self::Error> {
-        Ok(self.peek().await?.is_none())
-    }
-
     /// Copies up to `out.len()` of the oldest fixes into `out`, oldest first,
     /// without removing them. Returns how many were copied.
     ///
-    /// The default copies at most one fix; implementations should override
-    /// it to fill the whole buffer.
-    ///
     /// # Errors
     ///
     /// The storage error.
-    async fn peek_batch(&mut self, out: &mut [TelemetryFix]) -> Result<usize, Self::Error> {
-        let Some(slot) = out.first_mut() else {
-            return Ok(0);
-        };
-        match self.peek().await? {
-            Some(fix) => {
-                *slot = fix;
-                Ok(1)
-            }
-            None => Ok(0),
-        }
-    }
+    async fn peek_batch(&mut self, out: &mut [TelemetryFix]) -> Result<usize, Self::Error>;
 
     /// Removes up to `count` of the oldest fixes. Returns how many were
     /// removed (fewer only if the queue ran empty).
@@ -205,16 +168,7 @@ pub trait TelemetryQueuePort {
     /// # Errors
     ///
     /// The storage error; fixes removed before it stay removed.
-    async fn pop_batch(&mut self, count: usize) -> Result<usize, Self::Error> {
-        let mut popped = 0;
-        while popped < count {
-            if self.pop().await?.is_none() {
-                break;
-            }
-            popped += 1;
-        }
-        Ok(popped)
-    }
+    async fn pop_batch(&mut self, count: usize) -> Result<usize, Self::Error>;
 }
 
 /// Battery fuel gauge (the AXP2101 on the board).
@@ -247,59 +201,10 @@ pub trait WakeClock {
 
 #[cfg(test)]
 mod tests {
-    extern crate std;
-
-    use std::collections::VecDeque;
-
     use embassy_futures::block_on;
 
     use super::*;
     use crate::telemetry::{Coordinates, MicroDegrees, UnixTime};
-
-    fn fix(secs: u32) -> TelemetryFix {
-        TelemetryFix::new(Coordinates::ORIGIN, UnixTime::from_secs(secs))
-    }
-
-    /// Implements only the required methods, to exercise the defaults.
-    #[derive(Default)]
-    struct MinimalQueue(VecDeque<TelemetryFix>);
-
-    impl TelemetryQueuePort for MinimalQueue {
-        type Error = ();
-
-        async fn push(&mut self, fix: &TelemetryFix) -> Result<QueuePushOutcome, ()> {
-            self.0.push_back(*fix);
-            Ok(QueuePushOutcome::Stored)
-        }
-
-        async fn peek(&mut self) -> Result<Option<TelemetryFix>, ()> {
-            Ok(self.0.front().copied())
-        }
-
-        async fn pop(&mut self) -> Result<Option<TelemetryFix>, ()> {
-            Ok(self.0.pop_front())
-        }
-    }
-
-    #[test]
-    fn default_queue_methods_are_correct() {
-        let mut queue = MinimalQueue::default();
-        block_on(async {
-            assert!(queue.is_empty().await.unwrap());
-            let mut out = [fix(0); 4];
-            assert_eq!(queue.peek_batch(&mut out).await.unwrap(), 0);
-            for secs in 1..=3 {
-                queue.push(&fix(secs)).await.unwrap();
-            }
-            assert!(!queue.is_empty().await.unwrap());
-            assert_eq!(queue.peek_batch(&mut out).await.unwrap(), 1);
-            assert_eq!(out[0], fix(1));
-            assert_eq!(queue.peek_batch(&mut []).await.unwrap(), 0);
-            assert_eq!(queue.pop_batch(2).await.unwrap(), 2);
-            assert_eq!(queue.pop_batch(5).await.unwrap(), 1);
-            assert!(queue.is_empty().await.unwrap());
-        });
-    }
 
     struct FixedPosition(TelemetryFix);
 

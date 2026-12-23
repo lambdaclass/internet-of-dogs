@@ -17,7 +17,7 @@
 //! [`CaSyncState`] records which certificate (name and hash) was last
 //! written into the modem successfully; a mismatch with the stored
 //! [`CaCertMeta`] means the next wake has to provision it
-//! ([`crate::ConfigStore::ca_needs_modem_sync`]).
+//! ([`crate::ConfigStore::ca_sync_status`]).
 //!
 //! # Record payloads
 //!

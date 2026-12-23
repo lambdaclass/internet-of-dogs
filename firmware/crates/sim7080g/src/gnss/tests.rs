@@ -934,7 +934,7 @@ fn failed_cellular_rf_off_never_powers_the_antenna() {
         if expected == ModemError::Timeout {
             assert_eq!(
                 snapshot.now_ms - before,
-                u64::from(crate::modem::CFUN_TIMEOUT_MS),
+                u64::from(timing::CFUN_TIMEOUT_MS),
                 "AT+CFUN gets the manual's 10 s, not the 5 s command deadline"
             );
         }
@@ -1116,15 +1116,9 @@ fn cgnsmod_lines_parse_and_format() {
     }
     // Only what `1951B17SIM7080` accepts: it refuses `ALL` and
     // `ALL_BUT_QZSS`, which would cost a refused write on every wake.
-    let preference = GnssConstellations::PREFERENCE;
-    assert_eq!(preference, [GnssConstellations::GPS_GLONASS]);
-    assert!(!preference.contains(&GnssConstellations::ALL));
-    assert!(!preference.contains(&GnssConstellations::ALL_BUT_QZSS));
-    // Best first, each entry strictly richer than the next.
-    assert!(
-        preference
-            .windows(2)
-            .all(|pair| pair[0].count() > pair[1].count())
+    assert_eq!(
+        GnssConstellations::PREFERRED,
+        GnssConstellations::GPS_GLONASS
     );
 }
 
@@ -1139,7 +1133,6 @@ fn cgnsxtra_validity_lines() {
         }
     );
     assert_eq!(valid.remaining_hours(), Some(166));
-    assert!(!valid.needs_refresh());
 
     for (line, expected) in [
         (
@@ -1174,16 +1167,10 @@ fn cgnsxtra_validity_lines() {
     }
     let expired = parse_cgnsxtra("+CGNSXTRA: 200,72").unwrap();
     assert_eq!(expired.remaining_hours(), None);
-    assert!(expired.needs_refresh());
     let unknown = XtraStatus::AgeUnknown {
         validity_hours: 168,
     };
     assert_eq!(unknown.remaining_hours(), None);
-    assert!(
-        !unknown.needs_refresh(),
-        "a new file would not set the clock"
-    );
-    assert!(XtraStatus::Missing.needs_refresh());
     assert_eq!(XtraStatus::Missing.remaining_hours(), None);
 
     for bad in [
@@ -1273,16 +1260,7 @@ fn start_gnss_keeps_assistance_data_without_the_stalled_answer() {
         for command in ["AT+CGNSXTRA=", "AT+CGNSCPY", "AT+HTTPTOFS", "AT+CGNSCOLD"] {
             assert!(!log.contains(command), "{command} in {log:?}");
         }
-        let stats = sim.stats();
-        assert_eq!(
-            (
-                stats.xtra_enables,
-                stats.xtra_copies,
-                stats.gnss_cold_starts
-            ),
-            (0, 0, 0)
-        );
-        assert!(!sim.snapshot().xtra_enabled, "{xtra_file:?}");
+        assert_eq!(sim.stats().gnss_cold_starts, 0);
         assert_eq!(sim.snapshot().xtra_file, xtra_file, "the file is untouched");
     }
 
@@ -1517,7 +1495,7 @@ fn configure_constellations_writes_gps_glonass_at_most_once() {
         Err(ModemError::CmeError(3))
     );
 
-    // A set outside the preference list that tracks as many is kept.
+    // Another set that tracks as many is kept.
     let gps_beidou = GnssConstellations {
         beidou: true,
         ..GnssConstellations::GPS_ONLY
@@ -1569,7 +1547,6 @@ fn refused_or_silent_engine_set_up_never_fails_start_gnss() {
     let gnss = block_on(modem.start_gnss()).unwrap();
     assert_eq!(gnss.state(), StateKind::GnssActive);
     assert!(sim.snapshot().gnss_on);
-    assert!(!sim.snapshot().xtra_enabled);
 
     // A silent read stops the search: no writes into a modem that does not
     // answer, but GNSS still starts.
@@ -1604,102 +1581,6 @@ fn a_dead_link_stops_start_gnss_before_the_antenna() {
     assert_eq!(failed.modem.state(), StateKind::Idle);
     assert_eq!(sim.stats().antenna_on_events, 0, "BLDO2 never switched on");
     assert!(!transcript(&sim).contains("AT+CGNSPWR=1"));
-}
-
-#[test]
-fn xtra_status_queries() {
-    let sim = SimModem::new(SimConfig::DEFAULT);
-    let mut modem = idle(&sim);
-    assert_eq!(
-        block_on(modem.query_xtra_status()),
-        Ok(XtraStatus::Missing),
-        "ERROR: no file"
-    );
-    // The enable flag and the ranges, as the bench diagnostic reads them.
-    assert_eq!(
-        block_on(modem.query(b"AT+CGNSXTRA?", "+CGNSXTRA:", crate::parse::u8_dec)),
-        Ok(0)
-    );
-    let mut ranges = String::new();
-    block_on(modem.exec(
-        b"AT+CGNSMOD=?",
-        1_000,
-        Info::Prefixed(CGNSMOD_PREFIX),
-        &mut |line| ranges.push_str(line),
-    ))
-    .unwrap();
-    assert_eq!(ranges, "+CGNSMOD: 1,(0-1),(0-1),(0-1),(0-1)");
-    assert_eq!(parse_cgnsmod(&ranges), None);
-
-    // Also from GNSS: the file the engine holds.
-    for (file, expected) in [
-        (
-            SimXtraFile {
-                age_hours: 2,
-                validity_hours: 168,
-            },
-            XtraStatus::Valid {
-                age_hours: 2,
-                validity_hours: 168,
-            },
-        ),
-        (
-            SimXtraFile {
-                age_hours: -1,
-                validity_hours: 72,
-            },
-            XtraStatus::AgeUnknown { validity_hours: 72 },
-        ),
-        (
-            SimXtraFile {
-                age_hours: 200,
-                validity_hours: 168,
-            },
-            XtraStatus::Expired {
-                age_hours: 200,
-                validity_hours: 168,
-            },
-        ),
-    ] {
-        let sim = SimModem::new(SimConfig {
-            xtra_file: Some(file),
-            ..SimConfig::DEFAULT
-        });
-        let mut gnss = block_on(idle(&sim).start_gnss()).unwrap();
-        assert_eq!(block_on(gnss.query_xtra_status()), Ok(expected), "{file:?}");
-        assert_eq!(
-            block_on(gnss.query(b"AT+CGNSXTRA?", "+CGNSXTRA:", crate::parse::u8_dec)),
-            Ok(0),
-            "start_gnss does not enable XTRA"
-        );
-    }
-
-    // Errors other than ERROR are errors.
-    let sim = SimModem::new(SimConfig {
-        faults: &[("AT+CGNSXTRA", SimReply::Silent)],
-        ..SimConfig::DEFAULT
-    });
-    let mut modem = idle(&sim);
-    assert_eq!(
-        block_on(modem.query_xtra_status()),
-        Err(ModemError::Timeout)
-    );
-    // A lone field, including the `+CGNSXTRA: -2` of `1951B17SIM7080`
-    // after `AT+CGNSCPY`, is no status.
-    for answer in ["+CGNSXTRA: 1", "+CGNSXTRA: -2"] {
-        let faults: &'static [(&'static str, SimReply)] =
-            Box::leak(vec![("AT+CGNSXTRA", SimReply::Answer(answer))].into_boxed_slice());
-        let sim = SimModem::new(SimConfig {
-            faults,
-            ..SimConfig::DEFAULT
-        });
-        let mut modem = idle(&sim);
-        assert_eq!(
-            block_on(modem.query_xtra_status()),
-            Err(ModemError::UnexpectedResponse),
-            "{answer}"
-        );
-    }
 }
 
 // ---------------------------------------------------------------------------

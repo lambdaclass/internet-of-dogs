@@ -10,7 +10,7 @@
 //! 1. **PMU readback:** the registers `init_t_sim7080g_s3` configures, raw
 //!    (hex) and decoded, checked against the bring-up baseline.
 //! 2. **Modem power-on:** `BLDO2` kept off, `DC3` on, a warm `AT` probe,
-//!    then the driver's PWRKEY pulse (`sim7080g::ModemConfig::DEFAULT`)
+//!    then the driver's PWRKEY pulse (`sim7080g::timing`)
 //!    and `AT` probes until `OK` (at most [`BOOT_SYNC_WINDOW`]).
 //! 3. **Cellular and SIM:** identity of the modem (model and firmware, never
 //!    IMEI, ICCID or IMSI), `AT+CPIN?`, LTE-M + NB-IoT (`AT+CNMP=38`,
@@ -70,22 +70,19 @@ use core::fmt::{self, Write as _};
 use axp2101::{BringupReadback, ControllableRail};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use log::{error, info, warn};
-use sim7080g::at::{FinalResult, check_quoted_arg};
 use sim7080g::cellular::{MAX_APN_LEN, parse_csq};
 use sim7080g::gnss::{
     GnssConstellations, XtraStatus, is_cgnsxtra_stalled, parse_cgnsmod, parse_cgnsxtra,
 };
-use sim7080g::{ModemConfig, ModemControl, RegistrationStatus, parse_cgnsinf};
+use sim7080g::{
+    FinalResult, ModemControl, RegistrationStatus, check_quoted_arg, parse_cgnsinf, timing,
+};
 
 use crate::RailName;
 use crate::board;
 use crate::modem_hw::{BoardModemControl, ModemPins, ModemUart, PMU_TIMEOUT, SharedPmu};
 use crate::provisioning::{Provisioning, ProvisioningSource};
 use crate::watchdog::{AttendedWatchdogs, Watchdogs};
-
-/// The production driver's timings: the diagnostic powers the modem the
-/// same way the collar does.
-const DRIVER: ModemConfig = ModemConfig::DEFAULT;
 
 /// Longest response line kept; longer lines are logged truncated.
 const LINE_LEN: usize = 256;
@@ -105,17 +102,20 @@ const DRAIN_QUIET: Duration = Duration::from_millis(20);
 /// Upper bound for the eight-register PMU readback.
 const READBACK_TIMEOUT: Duration = Duration::from_millis(250);
 
+// The production driver's timings (`timing::*`): the diagnostic powers the
+// modem the same way the collar does.
+
 /// Deadline of an ordinary AT command.
-const COMMAND_TIMEOUT: Duration = millis(DRIVER.command_timeout_ms);
+const COMMAND_TIMEOUT: Duration = millis(timing::COMMAND_TIMEOUT_MS);
 
 /// Deadline of one `AT` probe while the modem boots.
-const PROBE_TIMEOUT: Duration = millis(DRIVER.probe_timeout_ms);
+const PROBE_TIMEOUT: Duration = millis(timing::PROBE_TIMEOUT_MS);
 
 /// Pause between two failed `AT` probes.
-const PROBE_RETRY: Duration = millis(DRIVER.probe_retry_delay_ms);
+const PROBE_RETRY: Duration = millis(timing::PROBE_RETRY_DELAY_MS);
 
 /// Settle time after switching `DC3` on.
-const SUPPLY_SETTLE: Duration = millis(DRIVER.supply_settle_ms);
+const SUPPLY_SETTLE: Duration = millis(timing::SUPPLY_SETTLE_MS);
 
 /// `AT` probes before the PWRKEY pulse: a modem that already runs would be
 /// switched *off* by a pulse.
@@ -125,10 +125,10 @@ const WARM_PROBES: u8 = 2;
 const WARM_PROBE_WINDOW: Duration = Duration::from_secs(5);
 
 /// PWRKEY released before the pulse.
-const PWRKEY_RELEASE: Duration = millis(DRIVER.pwrkey_release_ms);
+const PWRKEY_RELEASE: Duration = millis(timing::PWRKEY_RELEASE_MS);
 
 /// PWRKEY asserted (the SIM7080G needs at least 1 s).
-const PWRKEY_PULSE: Duration = millis(DRIVER.pwrkey_pulse_ms);
+const PWRKEY_PULSE: Duration = millis(timing::PWRKEY_PULSE_MS);
 
 /// How long the modem may take to answer `AT` after the PWRKEY pulse.
 const BOOT_SYNC_WINDOW: Duration = Duration::from_secs(15);
@@ -166,10 +166,10 @@ const GNSS_POLL: Duration = Duration::from_secs(2);
 const GNSS_CONFIRM_SAMPLES: u8 = 5;
 
 /// Wait for `NORMAL POWER DOWN` after `AT+CPOWD=1`.
-const POWER_DOWN_TIMEOUT: Duration = millis(DRIVER.power_down_timeout_ms);
+const POWER_DOWN_TIMEOUT: Duration = millis(timing::POWER_DOWN_TIMEOUT_MS);
 
 /// Grace period between `NORMAL POWER DOWN` and cutting `DC3`.
-const POWER_DOWN_SETTLE: Duration = millis(DRIVER.power_down_settle_ms);
+const POWER_DOWN_SETTLE: Duration = millis(timing::POWER_DOWN_SETTLE_MS);
 
 /// Longest AT command formatted here (`AT+CNCFG` with a 63-byte APN).
 const COMMAND_LEN: usize = 96;
@@ -685,22 +685,19 @@ async fn gnss_engine_setup(link: &mut Link<'_, '_, '_>) -> bool {
     let before = constellations(link).await;
     link.exec("AT+CGNSXTRA?", COMMAND_TIMEOUT).await;
     let xtra_stalled = xtra_status(link, "before GNSS").await;
+    let wanted = GnssConstellations::PREFERRED;
     let mut accepted = None;
-    for wanted in GnssConstellations::PREFERENCE {
-        if let Some(current) = before.filter(|current| current.count() >= wanted.count()) {
-            info!(
-                "bench-modem-test: AT+CGNSMOD {current} already tracks {} constellation(s): no \
-                 write",
-                current.count()
-            );
-            break;
-        }
+    if let Some(current) = before.filter(|current| current.count() >= wanted.count()) {
+        info!(
+            "bench-modem-test: AT+CGNSMOD {current} already tracks {} constellation(s): no write",
+            current.count()
+        );
+    } else {
         let mut command = CommandBuf::new();
         if write!(command, "AT+CGNSMOD={wanted}").is_ok()
             && link.exec(command.as_str(), COMMAND_TIMEOUT).await == Status::Ok
         {
             accepted = Some(wanted);
-            break;
         }
     }
     let after = constellations(link).await;

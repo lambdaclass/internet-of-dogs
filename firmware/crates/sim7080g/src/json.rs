@@ -238,26 +238,17 @@ fn write_fix(out: &mut JsonWriter<'_>, device_id: &[u8; 16], fix: &TelemetryFix)
 ///
 /// # Errors
 ///
-/// [`ModemError::BodyTooLarge`] if the document would exceed
-/// [`SAFE_BATCH_BODY_BYTES`], [`ModemError::BufferTooSmall`] if it does not
-/// fit `out`.
+/// [`ModemError::BufferTooSmall`] if the document does not fit `out`. It
+/// always fits [`SAFE_BATCH_BODY_BYTES`].
 pub fn encode_telemetry_json(
     device_id: &[u8; 16],
     fix: &TelemetryFix,
     out: &mut [u8],
 ) -> Result<usize, ModemError> {
-    let capacity = out.len();
     let mut writer = JsonWriter::new(out, SAFE_BATCH_BODY_BYTES);
     write_fix(&mut writer, device_id, fix);
     if writer.overflow {
-        return Err(if capacity < SAFE_BATCH_BODY_BYTES {
-            ModemError::BufferTooSmall
-        } else {
-            ModemError::BodyTooLarge {
-                len: SAFE_BATCH_BODY_BYTES + 1,
-                max: SAFE_BATCH_BODY_BYTES,
-            }
-        });
+        return Err(ModemError::BufferTooSmall);
     }
     Ok(writer.len)
 }
@@ -286,6 +277,9 @@ pub const GUARANTEED_BATCH_FIXES: usize =
 pub const MAX_BATCH_FIXES: usize =
     (SAFE_BATCH_BODY_BYTES - BATCH_ENVELOPE_LEN + 1) / (MIN_POINT_JSON_LEN + 1);
 
+// A single-upload body is one point plus `"device_id":"<36-char uuid>",`.
+const _: () =
+    assert!(MAX_POINT_JSON_LEN + "\"device_id\":\"\",".len() + 36 <= SAFE_BATCH_BODY_BYTES);
 const _: () = assert!(GUARANTEED_BATCH_FIXES == 4);
 const _: () = assert!(MAX_BATCH_FIXES == 11);
 

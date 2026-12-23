@@ -251,23 +251,6 @@ impl<F: NorFlash> ConfigStore<F> {
         })
     }
 
-    /// `Some(meta)` if a certificate named `expected_name` is stored and the
-    /// modem does not hold this version of it yet
-    /// ([`CaSyncStatus::NeedsSync`]); `None` otherwise.
-    ///
-    /// # Errors
-    ///
-    /// The error of [`Self::load_ca_cert_meta`].
-    pub async fn ca_needs_modem_sync(
-        &mut self,
-        expected_name: &str,
-    ) -> Result<Option<CaCertMeta>, StorageError> {
-        Ok(match self.ca_sync_status(expected_name).await? {
-            CaSyncStatus::NeedsSync(meta) => Some(meta),
-            _ => None,
-        })
-    }
-
     /// Erases the whole region: configuration, provisioning, CA certificate
     /// and sync record. Not counted in [`Self::formats`].
     ///
@@ -500,44 +483,6 @@ impl<F: MultiwriteNorFlash> ConfigStore<F> {
             }
         }
         Ok(meta)
-    }
-
-    /// Removes the provisioning record (the collar falls back to build-time
-    /// credentials, or bench mode).
-    ///
-    /// # Errors
-    ///
-    /// The flash driver error.
-    pub async fn clear_provisioning(&mut self) -> Result<(), StorageError> {
-        self.remove_record(keys::PROVISIONING).await
-    }
-
-    /// Removes the stored CA certificate: its metadata first (so a power cut
-    /// leaves no half-removed certificate that loads), then every chunk. The
-    /// [`CaSyncState`] is kept: it describes the modem, which still holds
-    /// the file.
-    ///
-    /// # Errors
-    ///
-    /// The flash driver error.
-    pub async fn clear_ca_cert(&mut self) -> Result<(), StorageError> {
-        self.remove_record(keys::CA_META).await?;
-        for index in 0..MAX_CA_CHUNKS {
-            let index = u8::try_from(index).unwrap_or(u8::MAX);
-            self.remove_record(keys::CA_CHUNK_BASE.saturating_add(index))
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Forgets which certificate the modem holds, so the next wake
-    /// provisions it again.
-    ///
-    /// # Errors
-    ///
-    /// The flash driver error.
-    pub async fn clear_ca_sync(&mut self) -> Result<(), StorageError> {
-        self.remove_record(keys::CA_SYNC).await
     }
 
     /// Removes `key`, formatting (and carrying the other small records over)
@@ -855,20 +800,24 @@ mod tests {
     fn modem_sync_follows_the_certificate() {
         let mut store = ConfigStore::new(Partition::new(), PARTITION_RANGE).unwrap();
         block_on(async {
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(None));
+            assert_eq!(
+                store.ca_sync_status("ca.pem").await,
+                Ok(CaSyncStatus::NotStored)
+            );
             let first = store.save_ca_cert("ca.pem", &pem(900, b'D')).await.unwrap();
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(Some(first)));
+            assert_eq!(
+                store.ca_sync_status("ca.pem").await,
+                Ok(CaSyncStatus::NeedsSync(first))
+            );
             assert_eq!(
                 store.ca_sync_status("other.pem").await,
                 Ok(CaSyncStatus::OtherName(first))
             );
-            assert_eq!(store.ca_needs_modem_sync("other.pem").await, Ok(None));
 
             store
                 .save_ca_sync(&CaSyncState::from_meta(&first))
                 .await
                 .unwrap();
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(None));
             assert_eq!(
                 store.ca_sync_status("ca.pem").await,
                 Ok(CaSyncStatus::Synced(first))
@@ -881,29 +830,24 @@ mod tests {
                 Ok(first)
             );
             assert_eq!(store.storage_ops(), before);
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(None));
+            assert_eq!(
+                store.ca_sync_status("ca.pem").await,
+                Ok(CaSyncStatus::Synced(first))
+            );
 
             // A rotated certificate clears the sync record and needs a sync.
             let second = store.save_ca_cert("ca.pem", &pem(500, b'E')).await.unwrap();
             assert_ne!(second.sha256(), first.sha256());
             assert_eq!(store.load_ca_sync().await, Ok(None));
-            assert_eq!(store.ca_needs_modem_sync("ca.pem").await, Ok(Some(second)));
+            assert_eq!(
+                store.ca_sync_status("ca.pem").await,
+                Ok(CaSyncStatus::NeedsSync(second))
+            );
             // The chunks of the longer first certificate are gone.
             for index in second.chunk_count()..first.chunk_count() {
                 let key = keys::CA_CHUNK_BASE + index;
                 assert_eq!(store.fetch(key, |bytes| Ok(bytes.len())).await, Ok(None));
             }
-
-            // Clearing keeps the sync record (the modem still has the file).
-            store
-                .save_ca_sync(&CaSyncState::from_meta(&second))
-                .await
-                .unwrap();
-            store.clear_ca_cert().await.unwrap();
-            assert_eq!(store.load_ca_cert_meta().await, Ok(None));
-            assert!(store.load_ca_sync().await.unwrap().is_some());
-            store.clear_ca_sync().await.unwrap();
-            assert_eq!(store.load_ca_sync().await, Ok(None));
         });
     }
 
@@ -939,15 +883,10 @@ mod tests {
     }
 
     #[test]
-    fn clearing_and_wiping() {
+    fn wiping_erases_every_record() {
         let mut store = ConfigStore::new(Partition::new(), PARTITION_RANGE).unwrap();
         block_on(async {
             store.save(&config(4)).await.unwrap();
-            store.save_provisioning(&provisioning("a")).await.unwrap();
-            store.clear_provisioning().await.unwrap();
-            assert_eq!(store.load_provisioning().await, Ok(None));
-            assert_eq!(store.load().await, Ok(Some(config(4))));
-
             store.save_provisioning(&provisioning("b")).await.unwrap();
             store.save_ca_cert("ca.pem", &pem(700, b'G')).await.unwrap();
             store.wipe_all().await.unwrap();

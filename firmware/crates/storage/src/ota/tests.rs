@@ -110,7 +110,7 @@ fn slots_and_states() {
     assert_eq!(OtaSlot::from_seq(2), OtaSlot::App1);
     assert_eq!(OtaSlot::from_seq(3), OtaSlot::App0);
     assert_eq!(OtaSlot::from_seq(0), OtaSlot::App1, "the bootloader's wrap");
-    for slot in OtaSlot::ALL {
+    for slot in [OtaSlot::App0, OtaSlot::App1] {
         assert_eq!(slot.other().other(), slot);
         assert_ne!(slot.other(), slot);
         assert_eq!(std::format!("{slot}"), slot.label());
@@ -139,7 +139,7 @@ fn next_sequence_is_strictly_higher_with_the_target_parity() {
     assert_eq!(next_seq_for(2, OtaSlot::App0), Some(3));
     assert_eq!(next_seq_for(2, OtaSlot::App1), Some(4));
     for highest in 0..64 {
-        for slot in OtaSlot::ALL {
+        for slot in [OtaSlot::App0, OtaSlot::App1] {
             let seq = next_seq_for(highest, slot).unwrap();
             assert!(seq > highest && seq <= highest + 2);
             assert_eq!(OtaSlot::from_seq(seq), slot);
@@ -522,7 +522,7 @@ fn an_image_is_written_padded_and_verified() {
 #[test]
 fn the_running_slot_is_refused_before_any_flash_access() {
     let mut flash = AppFlash::new();
-    for slot in OtaSlot::ALL {
+    for slot in [OtaSlot::App0, OtaSlot::App1] {
         assert_eq!(
             OtaWriter::new(&mut flash, SLOT, slot, slot).err(),
             Some(OtaError::TargetIsRunning(slot))

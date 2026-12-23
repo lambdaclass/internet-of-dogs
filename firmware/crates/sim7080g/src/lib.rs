@@ -1,9 +1,9 @@
 //! Async, allocation-free driver for the SIMCom SIM7080G modem
 //! (LTE Cat-M / NB-IoT + GNSS) on the LILYGO T-SIM7080G-S3.
 //!
-//! - [`at`]: AT command engine with interleaved-URC capture ([`urc`]).
 //! - [`Modem`]: RF-exclusive typestate with fallible, ownership-preserving
-//!   transitions, power sequencing and escalating recovery.
+//!   transitions, power sequencing and escalating recovery, over an AT
+//!   command engine that captures interleaved URCs.
 //! - [`gnss`]: the `+CGNSINF` parser, fix quality gates and acquisition.
 //! - [`cellular`]: LTE-M / NB-IoT attach, signal quality, PDP context.
 //! - [`http`]: HTTPS (TLS 1.2) POST and GET through the modem's `AT+SH*`
@@ -18,6 +18,7 @@
 //!   ([`tracker_core::ports::PositionSource`] and
 //!   [`tracker_core::ports::TelemetryUplink`]) that let
 //!   `tracker_core::run_wake_cycle` drive the modem directly.
+//! - [`timing`]: the driver's deadlines and power-sequencing delays.
 //! - [`platform`]: the traits the board implements (UART, PWRKEY, rails,
 //!   delays, deadlines); [`sim`] (feature `sim`) implements them with a
 //!   deterministic simulated modem.
@@ -98,7 +99,7 @@
 #[macro_use]
 extern crate std;
 
-pub mod at;
+pub(crate) mod at;
 pub mod cellular;
 pub mod civil;
 pub mod config_json;
@@ -113,8 +114,10 @@ pub mod session;
 #[cfg(any(test, feature = "sim"))]
 pub mod sim;
 pub mod state;
-pub mod urc;
+pub mod timing;
+pub(crate) mod urc;
 
+pub use at::{FinalResult, check_quoted_arg};
 pub use cellular::{AttachInfo, CellularConfig, NetworkMode};
 pub use civil::MIN_VALID_UNIX_TIME;
 pub use config_json::{ConfigExtractor, ConfigParseError, parse_device_config_json};
@@ -126,9 +129,7 @@ pub use http::{
     TELEMETRY_BATCH_PATH, TELEMETRY_PATH, TlsConfig,
 };
 pub use json::{encode_telemetry_batch_json, encode_telemetry_json, format_rfc3339_utc};
-pub use modem::{
-    Modem, ModemConfig, RecoveryLevel, RecoveryReport, ShutdownReport, TransitionError,
-};
+pub use modem::{Modem, RecoveryLevel, RecoveryReport, ShutdownReport, TransitionError};
 pub use platform::{AsyncTimeout, ModemControl, TimedOut, Transport};
 pub use session::{ModemSession, ModemSlot, SessionError, SessionSettings, with_session_rssi};
-pub use urc::{RegistrationStatus, Urc, UrcState};
+pub use urc::RegistrationStatus;

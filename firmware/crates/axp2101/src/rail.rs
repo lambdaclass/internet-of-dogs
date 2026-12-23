@@ -209,8 +209,6 @@ impl LdoVoltageMv {
     pub const STEP_MV: u16 = 100;
     /// GNSS antenna supply (BLDO2) used by LILYGO's reference firmware.
     pub const GNSS_ANTENNA: Self = Self(3300);
-    /// microSD supply (ALDO3).
-    pub const SD_CARD: Self = Self(3300);
     /// UART level shifter supply (BLDO1): the SIM7080G's 1.8 V I/O voltage,
     /// on the modem side of the shifter (the ESP32-S3 side runs at 3.3 V).
     /// Confirmed on a LILYGO T-SIM7080G-S3 by register readback

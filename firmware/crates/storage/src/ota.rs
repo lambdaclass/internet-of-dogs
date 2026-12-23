@@ -143,9 +143,6 @@ pub enum OtaSlot {
 }
 
 impl OtaSlot {
-    /// Both slots, in index order.
-    pub const ALL: [Self; 2] = [Self::App0, Self::App1];
-
     /// The other slot.
     #[must_use]
     pub const fn other(self) -> Self {

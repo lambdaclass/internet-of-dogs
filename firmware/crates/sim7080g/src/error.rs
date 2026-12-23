@@ -24,7 +24,7 @@ pub enum ModemError {
     /// in (quotes, CR/LF, non-printable bytes) or is too long. Names the
     /// offending argument; nothing was sent to the modem.
     InvalidArgument(&'static str),
-    /// A formatted AT command does not fit [`CMD_BUF_LEN`]; nothing was sent
+    /// A formatted AT command does not fit the command buffer; nothing was sent
     /// to the modem. The limits on the arguments are checked against that
     /// size at compile time, so this is a driver bug.
     CommandTooLong,
@@ -34,8 +34,8 @@ pub enum ModemError {
     Transport,
     /// A power or antenna control line (PWRKEY GPIO, AXP2101 rail) failed.
     Control,
-    /// A response line exceeded [`crate::at::LINE_BUF_LEN`]; it was drained
-    /// up to its newline and discarded.
+    /// A response line exceeded the 512-byte line buffer; it was drained up
+    /// to its newline and discarded.
     LineTooLong,
     /// The modem answered something that does not fit the command.
     UnexpectedResponse,

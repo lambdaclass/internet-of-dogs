@@ -45,9 +45,6 @@ enum Op {
     Provisioning(Box<ProvisioningData>),
     Ca(&'static str, Vec<u8>),
     Sync(CaSyncState),
-    ClearCa,
-    ClearSync,
-    ClearProvisioning,
 }
 
 fn config(version: u32) -> DeviceConfig {
@@ -113,11 +110,8 @@ fn sequence() -> Vec<Op> {
         }
     }
     ops.extend([
-        Op::ClearSync,
         Op::Ca("other.pem", small.clone()),
-        Op::ClearCa,
         Op::Ca("ca.pem", medium),
-        Op::ClearProvisioning,
         Op::Provisioning(Box::new(provisioning(9))),
     ]);
     for _ in 0..10 {
@@ -172,9 +166,6 @@ fn apply<const R: usize>(flash: &mut SimNorFlash<SIZE, R>, op: &Op) -> Result<()
             Op::Provisioning(data) => store.save_provisioning(data).await,
             Op::Ca(name, pem) => store.save_ca_cert(name, pem).await.map(|_| ()),
             Op::Sync(sync) => store.save_ca_sync(sync).await,
-            Op::ClearCa => store.clear_ca_cert().await,
-            Op::ClearSync => store.clear_ca_sync().await,
-            Op::ClearProvisioning => store.clear_provisioning().await,
         }
     });
     assert_eq!(store.formats(), 0, "{op:?} must never need a format");
@@ -197,8 +188,6 @@ fn acceptable(pre: &Contents, post: &Contents, recovered: &Contents, op: &Op) ->
                 && ((recovered.ca.is_none() && recovered.sync == pre.sync)
                     || (recovered.ca == post.ca && recovered.sync == pre.sync))
         }
-        // Metadata removed first, then the chunks.
-        Op::ClearCa => others_kept && recovered.ca.is_none() && recovered.sync == pre.sync,
         _ => false,
     }
 }
@@ -242,9 +231,6 @@ fn run_suite<const R: usize>() -> Report {
                 }
             }
             Op::Sync(sync) => assert_eq!(post.sync, Some(*sync)),
-            Op::ClearCa => assert_eq!(post.ca, None),
-            Op::ClearSync => assert_eq!(post.sync, None),
-            Op::ClearProvisioning => assert_eq!(post.provisioning, None),
         }
         if steps == 0 {
             report.no_write_operations += 1;
@@ -308,9 +294,6 @@ fn label(op: &Op) -> String {
         Op::Provisioning(data) => format!("provisioning apn {}", data.apn()),
         Op::Ca(name, pem) => format!("CA {name} {} B", pem.len()),
         Op::Sync(sync) => format!("sync {sync}"),
-        Op::ClearCa => "clear CA".to_owned(),
-        Op::ClearSync => "clear sync".to_owned(),
-        Op::ClearProvisioning => "clear provisioning".to_owned(),
     }
 }
 

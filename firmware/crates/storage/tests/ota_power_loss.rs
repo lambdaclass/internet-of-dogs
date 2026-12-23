@@ -287,7 +287,7 @@ fn rejected_images_leave_otadata_untouched() {
 #[test]
 fn the_running_slot_is_never_written() {
     let mut apps = Apps::new();
-    for slot in OtaSlot::ALL {
+    for slot in [OtaSlot::App0, OtaSlot::App1] {
         assert_eq!(
             OtaWriter::new(&mut apps, slot_range(slot), slot, slot).err(),
             Some(OtaError::TargetIsRunning(slot))

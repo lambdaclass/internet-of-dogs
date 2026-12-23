@@ -192,7 +192,7 @@ on and off) therefore left the PMU in its bring-up state.
 - **SIM7080G power-on.** The diagnostic switched DC3 on (preset 3000 mV,
   read back enabled). Two warm `AT` probes went unanswered, as expected with
   the modem off. It then pulsed PWRKEY with the production driver's timing
-  (`ModemConfig::DEFAULT`: 100 ms released, then 1000 ms asserted). `AT`
+  (`sim7080g::timing`: 100 ms released, then 1000 ms asserted). `AT`
   answered `OK` on the 4th probe after the pulse: 2,183 ms after the PWRKEY
   release, 4,631 ms after DC3 on.
 - **AT exchange and identity.** The modem answered `ATE0`, `AT+CMEE=2`,
@@ -269,7 +269,7 @@ The columns of the table below:
 - **Measured.** The elapsed time the diagnostic logged for each step, from
   the command write to its final result, or to the URC where stated.
 - **Production driver.** The budget the `sim7080g` driver gives the same
-  step, from `ModemConfig::DEFAULT` (`sim7080g/src/modem.rs`),
+  step, from `sim7080g::timing` (`sim7080g/src/timing.rs`),
   `CellularConfig::new` (`cellular.rs`), and `GnssCriteria::DEFAULT`
   (`gnss.rs`).
 - **`SimModem` default.** What the simulator does with `SimConfig::DEFAULT`
@@ -969,7 +969,7 @@ switched off.
   USB-C and battery together, so this run does not show the modem running
   from the battery alone.
 - **SIM7080G power-on.** Two warm `AT` probes went unanswered, PWRKEY was
-  pulsed with `ModemConfig::DEFAULT`'s timing, and `AT` answered on the
+  pulsed with the driver's timing (`sim7080g::timing`), and `AT` answered on the
   4th probe: 2,186 ms after the PWRKEY release, 4,636 ms after DC3 on
   (Run 1: 2,183 ms and 4,631 ms).
 - **Identity and SIM.** `SIMCOM_SIM7080`, `Revision:1951B17SIM7080`;

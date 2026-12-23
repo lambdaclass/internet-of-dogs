@@ -7,10 +7,9 @@
 //! registration, a signal strength not known yet right after registration
 //! (`+CSQ: 99,99`), a missing SIM and a PDP drop mid-request. It keeps the GNSS
 //! engine's constellation setting (`AT+CGNSMOD`, refusing more extra
-//! constellations than configured), its XTRA state (`AT+CGNSXTRA`,
-//! `AT+CGNSCPY`, the stalled `+CGNSXTRA: -2` of firmware `1951B17SIM7080`,
-//! and the `AT+CGNSCOLD` that purges it) and `AT+HTTPTOFS` downloads to its
-//! file system. `GET` requests
+//! constellations than configured) and its XTRA state (`AT+CGNSXTRA`, the
+//! stalled `+CGNSXTRA: -2` of firmware `1951B17SIM7080`, and the
+//! `AT+CGNSCOLD` that purges it). `GET` requests
 //! serve a configurable status and body ([`SimBody`]: fixed bytes, or a
 //! generated binary ESP app image of any length that never sits in RAM),
 //! with a PDP drop part-way through the download or a corrupted byte on
@@ -43,7 +42,6 @@ use core::task::Poll;
 
 use embedded_io_async::{ErrorKind, ErrorType, Read, Write};
 
-use crate::cellular::XTRA_FILE_PATH;
 use crate::gnss::{GnssConstellations, cgnsmod_fields};
 use crate::http::HttpMethod;
 use crate::platform::{AsyncTimeout, ModemControl, TimedOut};
@@ -81,11 +79,6 @@ pub const NO_FIX_CGNSINF: &str =
 
 /// The `+CGNSINF` body of a switched-off engine.
 pub(crate) const ENGINE_OFF_CGNSINF: &str = "0,,,,,,,,,,,,,,,,,";
-
-/// Validity, hours, of the XTRA file `AT+CGNSCPY` loads into the simulated
-/// engine (a simulator choice: Qualcomm publishes files of several
-/// lifetimes).
-pub const SIM_XTRA_VALIDITY_HOURS: u32 = 168;
 
 /// An XTRA file in the simulated GNSS engine, as `AT+CGNSXTRA` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -183,7 +176,7 @@ pub enum SimReply {
     Silent,
     /// A 600-byte line, then `OK`.
     LongLine,
-    /// This information line, then `OK` (e.g. `+CGNSCPY: 1`).
+    /// This information line, then `OK` (e.g. `+CGNSXTRA: -2`).
     Answer(&'static str),
     /// `NORMAL POWER DOWN` instead of an answer: the modem switches off.
     PowerDown,
@@ -243,9 +236,7 @@ pub struct SimConfig {
     pub http_status: u16,
     /// Body of every HTTP response (unless overridden likewise).
     pub http_body: &'static [u8],
-    /// `AT+SHREQ` drops the PDP context instead of answering, and
-    /// `AT+HTTPTOFS` answers `OK`, then drops it instead of ending the
-    /// download.
+    /// `AT+SHREQ` drops the PDP context instead of answering.
     pub drop_pdp_on_request: bool,
     /// Status of every `GET` request.
     pub http_get_status: u16,
@@ -280,17 +271,6 @@ pub struct SimConfig {
     /// it. Both are simulator choices: the bench has shown neither whether
     /// the state survives a power cycle nor whether a cold start clears it.
     pub xtra_stalled: bool,
-    /// The `+HTTPTOFS` status every `AT+HTTPTOFS` download ends with, after
-    /// its `OK`; `None`: the download never ends (no result line). Without
-    /// an active PDP context the result is `601` (network error) instead.
-    pub file_download_status: Option<u16>,
-    /// Bytes a download that ends in `200` reports.
-    pub file_download_len: u32,
-    /// A successful `AT+CGNSCPY` reports `+CGNSCPY: 0` before `OK`, as
-    /// SIMCom's GNSS application note shows. `false`: a bare `OK`.
-    /// Firmware `1951B17SIM7080` has answered both ways. A failed copy
-    /// reports its code either way.
-    pub cgnscpy_reports_success: bool,
 }
 
 impl SimConfig {
@@ -326,9 +306,6 @@ impl SimConfig {
         gnss_max_extra_constellations: 1,
         xtra_file: None,
         xtra_stalled: false,
-        file_download_status: Some(200),
-        file_download_len: 34_335,
-        cgnscpy_reports_success: true,
     };
 }
 
@@ -373,12 +350,6 @@ pub struct SimStats {
     /// `AT+CGNSMOD=` writes accepted (each one an NVRAM write on a real
     /// modem).
     pub gnss_mode_writes: u32,
-    /// `AT+CGNSXTRA=1` commands accepted.
-    pub xtra_enables: u32,
-    /// `AT+HTTPTOFS` downloads that ended in `200`.
-    pub file_downloads: u32,
-    /// `AT+CGNSCPY` copies that loaded an XTRA file (`+CGNSCPY: 0`).
-    pub xtra_copies: u32,
     /// `AT+CGNSCOLD` cold starts accepted.
     pub gnss_cold_starts: u32,
     /// The modem-to-host queue overflowed (a test bug).
@@ -409,8 +380,6 @@ pub struct SimSnapshot {
     pub http_connected: bool,
     /// The GNSS engine's constellation setting (`AT+CGNSMOD`).
     pub gnss_constellations: GnssConstellations,
-    /// XTRA enabled (`AT+CGNSXTRA=1`) since the last boot.
-    pub xtra_enabled: bool,
     /// The XTRA file in the GNSS engine.
     pub xtra_file: Option<SimXtraFile>,
     /// `AT+CGNSXTRA` answers the stalled `+CGNSXTRA: -2`
@@ -509,14 +478,10 @@ struct SimCore {
     http_connected: bool,
     /// `AT+CGNSMOD` setting (persistent).
     gnss_mode: GnssConstellations,
-    /// `AT+CGNSXTRA=<enable>` (volatile: `NO_SAVE`).
-    xtra_enabled: bool,
     /// The XTRA file in the GNSS engine (persistent).
     xtra_file: Option<SimXtraFile>,
     /// The stalled `+CGNSXTRA: -2` state (persistent until `AT+CGNSCOLD`).
     xtra_stalled: bool,
-    /// [`XTRA_FILE_PATH`] was downloaded (persistent).
-    xtra_downloaded: bool,
     /// Method of the last answered `AT+SHREQ`.
     http_method: Option<HttpMethod>,
     cereg_polls: u32,
@@ -561,10 +526,8 @@ impl SimCore {
             pdp_active: false,
             http_connected: false,
             gnss_mode: config.gnss_constellations,
-            xtra_enabled: false,
             xtra_file: config.xtra_file,
             xtra_stalled: config.xtra_stalled,
-            xtra_downloaded: false,
             http_method: None,
             cereg_polls: 0,
             csq_polls: 0,
@@ -598,9 +561,6 @@ impl SimCore {
                 http_get_requests: 0,
                 http_get_bytes: 0,
                 gnss_mode_writes: 0,
-                xtra_enables: 0,
-                file_downloads: 0,
-                xtra_copies: 0,
                 gnss_cold_starts: 0,
                 rx_overflow: false,
             },
@@ -619,7 +579,6 @@ impl SimCore {
             pdp_active: self.pdp_active,
             http_connected: self.http_connected,
             gnss_constellations: self.gnss_mode,
-            xtra_enabled: self.xtra_enabled,
             xtra_file: self.xtra_file,
             xtra_stalled: self.xtra_stalled,
             now_ms: self.now_ms,
@@ -639,7 +598,6 @@ impl SimCore {
         self.cfun = 1;
         self.sim_ready_at_ms = 0;
         self.sim_busy_polls = 0;
-        self.xtra_enabled = false;
         self.pdp_active = false;
         self.http_connected = false;
         self.cereg_polls = 0;
@@ -887,22 +845,6 @@ impl SimCore {
                 self.info(format_args!("+CGNSMOD: 1,(0-1),(0-1),(0-1),(0-1)"));
                 self.ok();
             }
-            "AT+CGNSXTRA=?" => {
-                self.info(format_args!("+CGNSXTRA: (0-1)"));
-                self.ok();
-            }
-            "AT+CGNSXTRA?" => {
-                let enabled = u8::from(self.xtra_enabled);
-                self.info(format_args!("+CGNSXTRA: {enabled}"));
-                self.ok();
-            }
-            "AT+CGNSXTRA=0" | "AT+CGNSXTRA=1" => {
-                self.xtra_enabled = command.ends_with('1');
-                if self.xtra_enabled {
-                    self.stats.xtra_enables += 1;
-                }
-                self.ok();
-            }
             "AT+CGNSXTRA" if self.xtra_stalled => {
                 // As `1951B17SIM7080` answered after `AT+CGNSCPY`.
                 self.info(format_args!("+CGNSXTRA: -2"));
@@ -926,8 +868,7 @@ impl SimCore {
                 // Accepted only with the engine on (a simulator choice that
                 // pins the order the bench used: right after
                 // `AT+CGNSPWR=1`). It purges the engine's assistance data:
-                // the XTRA file in the engine and the stalled state. The
-                // downloaded file stays in the file system.
+                // the XTRA file in the engine and the stalled state.
                 if self.gnss_on {
                     self.xtra_file = None;
                     self.xtra_stalled = false;
@@ -936,22 +877,6 @@ impl SimCore {
                 } else {
                     self.error();
                 }
-            }
-            "AT+CGNSCPY" => {
-                let code = if self.xtra_downloaded {
-                    self.xtra_file = Some(SimXtraFile {
-                        age_hours: 0,
-                        validity_hours: SIM_XTRA_VALIDITY_HOURS,
-                    });
-                    self.stats.xtra_copies += 1;
-                    0
-                } else {
-                    1
-                };
-                if code != 0 || self.config.cgnscpy_reports_success {
-                    self.info(format_args!("+CGNSCPY: {code}"));
-                }
-                self.ok();
             }
             "AT+CFUN=0" => self.cellular_rf_off(),
             "AT+CFUN=1" => {
@@ -1078,8 +1003,6 @@ impl SimCore {
             }
         } else if let Some(args) = command.strip_prefix("AT+CGNSMOD=") {
             self.cgnsmod(args);
-        } else if let Some(args) = command.strip_prefix("AT+HTTPTOFS=") {
-            self.httptofs(args);
         } else if let Some(args) = command.strip_prefix("AT+SHREQ=") {
             self.shreq(args);
         } else if let Some(args) = command.strip_prefix("AT+SHREAD=") {
@@ -1190,53 +1113,6 @@ impl SimCore {
         }
     }
 
-    /// `AT+HTTPTOFS="<url>","<path>"[,<timeout>[,<retrycnt>]]`: `OK`, then
-    /// the `+HTTPTOFS: <status>,<len>` result (see
-    /// [`SimConfig::file_download_status`]).
-    fn httptofs(&mut self, args: &str) {
-        fn quoted(field: Option<&str>) -> Option<&str> {
-            field
-                .and_then(|field| field.strip_prefix('"'))
-                .and_then(|field| field.strip_suffix('"'))
-                .filter(|inner| !inner.is_empty() && !inner.contains('"'))
-        }
-        let mut fields = args.split(',');
-        let (url, path) = (quoted(fields.next()), quoted(fields.next()));
-        let numbers_ok = fields.all(|field| field.parse::<u32>().is_ok());
-        let (Some(url), Some(path)) = (url, path) else {
-            self.error();
-            return;
-        };
-        if !numbers_ok || url.len() > 255 || path.len() > 127 {
-            self.error();
-            return;
-        }
-        self.ok();
-        if self.pdp_active && self.config.drop_pdp_on_request {
-            self.pdp_active = false;
-            self.http_connected = false;
-            self.info(format_args!("+APP PDP: 0,DEACTIVE"));
-            return;
-        }
-        let status = if self.pdp_active {
-            self.config.file_download_status
-        } else {
-            Some(601)
-        };
-        match status {
-            Some(200) => {
-                let len = self.config.file_download_len;
-                if path == XTRA_FILE_PATH {
-                    self.xtra_downloaded = true;
-                }
-                self.stats.file_downloads += 1;
-                self.info(format_args!("+HTTPTOFS: 200,{len}"));
-            }
-            Some(status) => self.info(format_args!("+HTTPTOFS: {status},0")),
-            None => {}
-        }
-    }
-
     /// `AT+SHREQ="<path>",<type>`: `GET` (1) and `POST` (3).
     fn shreq(&mut self, args: &str) {
         let method = match args
@@ -1265,9 +1141,7 @@ impl SimCore {
                 self.stats.http_get_requests += 1;
                 self.config.http_get_status
             }
-            HttpMethod::Post | HttpMethod::Put => {
-                self.response_status.unwrap_or(self.config.http_status)
-            }
+            HttpMethod::Post => self.response_status.unwrap_or(self.config.http_status),
         };
         let len = self.body_len();
         let name = method.as_str();
@@ -1437,7 +1311,6 @@ impl SimModem {
                 pdp_active: false,
                 http_connected: false,
                 gnss_constellations: GnssConstellations::GPS_ONLY,
-                xtra_enabled: false,
                 xtra_file: None,
                 xtra_stalled: false,
                 now_ms: 0,
@@ -1669,7 +1542,7 @@ mod tests {
 
     use super::*;
     use crate::error::ModemError;
-    use crate::gnss::{CGNSXTRA_PREFIX, XtraStatus};
+    use crate::gnss::CGNSXTRA_PREFIX;
     use crate::modem::Modem;
 
     #[test]
@@ -1692,10 +1565,6 @@ mod tests {
             Ok(())
         );
         assert_eq!(block_on(modem.query_xtra_stalled()), Ok(true));
-        assert_eq!(
-            block_on(modem.query_xtra_status()),
-            Err(ModemError::UnexpectedResponse)
-        );
 
         // Refused while the engine is off; the state survives a power cycle.
         assert_eq!(
@@ -1716,7 +1585,6 @@ mod tests {
         assert!(!snapshot.xtra_stalled && snapshot.gnss_on);
         assert_eq!(snapshot.xtra_file, None);
         assert_eq!(block_on(modem.query_xtra_stalled()), Ok(false));
-        assert_eq!(block_on(modem.query_xtra_status()), Ok(XtraStatus::Missing));
     }
 
     #[test]

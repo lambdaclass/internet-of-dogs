@@ -937,7 +937,7 @@ defmodule InternetOfDogsWeb.RouterTest do
           {"/static/admin.js", "text/javascript; charset=utf-8"},
           {"/static/admin-api.js", "text/javascript; charset=utf-8"},
           {"/static/admin.css", "text/css; charset=utf-8"},
-          {"/static/manifest.webmanifest", "application/octet-stream"}
+          {"/static/manifest.webmanifest", "application/manifest+json"}
         ] do
       conn = get(build_conn(), path)
       assert conn.status == 200, path

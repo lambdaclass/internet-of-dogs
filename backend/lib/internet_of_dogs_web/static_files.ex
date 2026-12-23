@@ -6,8 +6,8 @@ defmodule InternetOfDogsWeb.StaticFiles do
   - the path is taken from the raw request path, percent-decoded, with every
     `..` removed, and joined onto the static directory;
   - `content-type` comes from the extension with marceau's table (text types
-    and JSON get `; charset=utf-8`, unknown extensions such as
-    `.webmanifest` are `application/octet-stream`);
+    and JSON get `; charset=utf-8`, unknown extensions are
+    `application/octet-stream`), plus `.webmanifest`, which marceau lacks;
   - `etag` is `<size hex>-<mtime hex>`; a matching `if-none-match` gets `304`;
   - `range: bytes=...` is honoured with `206`, `416` or `400`.
 
@@ -20,7 +20,8 @@ defmodule InternetOfDogsWeb.StaticFiles do
 
   @prefix "static"
 
-  # The subset of marceau's extension table a static web app plausibly uses.
+  # The subset of marceau's extension table a static web app plausibly uses,
+  # and the web app manifest's registered type.
   @mime_types %{
     "avif" => "image/avif",
     "css" => "text/css",
@@ -45,6 +46,7 @@ defmodule InternetOfDogsWeb.StaticFiles do
     "txt" => "text/plain",
     "wasm" => "application/wasm",
     "webm" => "video/webm",
+    "webmanifest" => "application/manifest+json",
     "webp" => "image/webp",
     "woff" => "font/woff",
     "woff2" => "font/woff2",

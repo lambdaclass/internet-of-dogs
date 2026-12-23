@@ -300,7 +300,11 @@ defmodule InternetOfDogs.DB.OAuth do
       {:ok, %{rows: []}} ->
         {:error, :account_conflict}
 
-      {:error, {:query_failed, %Postgrex.Error{postgres: %{code: :check_violation}}}} ->
+      # Only the email check: a display name or role that PostgreSQL rejects
+      # is a bug here, not something wrong with the provider's email.
+      {:error,
+       {:query_failed,
+        %Postgrex.Error{postgres: %{code: :check_violation, constraint: "owners_email_check"}}}} ->
         {:error, :invalid_email}
 
       {:error, _} = error ->

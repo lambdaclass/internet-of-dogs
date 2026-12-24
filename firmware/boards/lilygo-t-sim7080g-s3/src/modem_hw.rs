@@ -16,18 +16,16 @@
 //!   - `embassy_time` for delays and deadlines, feeding the phase watchdog
 //!     ([`crate::watchdog`]) in every delay and every
 //!     [`crate::watchdog::FEED_PERIOD`] while a command waits on its
-//!     deadline (an HTTP request may legitimately wait 60 s, longer than
-//!     the 45 s phase timeout, as long as the executor keeps running).
-//!
-//! Once the drivers are dropped (the modem powered off),
-//! [`ModemPins::isolate`] takes the four pins back and leaves them
-//! high-impedance for deep sleep: output driver off, input buffer off, no
-//! pull resistor. esp-hal isolates GPIO41/42 (digital pads) at sleep entry by
-//! itself, but GPIO4/5 are RTC-capable pads that it leaves alone, and a UART
-//! TX left driving high into an unpowered modem's level shifter can leak.
+//!     deadline (an HTTP request may wait longer than the phase timeout).
 //!
 //! Attaching touches only the GPIOs and the UART. Power reaches the modem
 //! only when the driver's `Modem::power_on` switches `DC3` on.
+//!
+//! Once the drivers are dropped, [`ModemPins::isolate`] takes the four pins
+//! back and leaves them high-impedance for deep sleep. esp-hal isolates
+//! GPIO41/42 at sleep entry by itself, but leaves the RTC-capable GPIO4/5
+//! alone, and a UART TX left driving high into an unpowered modem's level
+//! shifter can leak.
 //!
 //! Feature `bench-at-trace` wraps the UART in `TracedUart`, which logs the
 //! AT traffic of whatever drives the modem.

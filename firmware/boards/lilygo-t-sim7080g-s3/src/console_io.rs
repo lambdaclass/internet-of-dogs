@@ -2,23 +2,11 @@
 //! the ESP32-S3's built-in USB-Serial-JTAG: the same USB-C port and serial
 //! device `espflash monitor` and the log use.
 //!
-//! - **Bench mode** (no usable credentials, or a precondition of the radio
-//!   failed): [`ConsoleIo::poll`] runs every [`POLL_PERIOD`] between the
-//!   heartbeat lines, for as long as the collar is on.
-//! - **Maintenance window** ([`maintenance_window`]): on a provisioned collar,
-//!   only after a wake by the user button with USB power present, before
-//!   the radio is used. It closes after [`MAINTENANCE_IDLE_TIMEOUT`] without
-//!   input, and the wake continues.
-//!
-//! Both end in [`esp_hal::system::software_reset`] on `reboot`, or once the
-//! window closes after a successful `save`/`wipe`, so the new provisioning is
-//! resolved from scratch (a software reset is not counted as a crash). Both
-//! run for as long as someone is typing, so they feed both watchdog layers
-//! on every poll ([`AttendedWatchdogs`]), and [`reboot`] disables them
-//! before the reset.
-//!
-//! `status` also shows the firmware line (version, OTA slot and `otadata`
-//! state) the board hands the console; the console only prints it.
+//! Bench mode polls it ([`ConsoleIo::poll`]) between heartbeats, and a
+//! provisioned collar serves it in a [`maintenance_window`] before the radio
+//! is used. `firmware/README.md` ("Workflow 1: the USB console") has the
+//! commands and when each opens. Both run for as long as someone is typing,
+//! so they feed both watchdog layers on every poll ([`AttendedWatchdogs`]).
 //!
 //! # Never blocks the collar
 //!
@@ -28,9 +16,6 @@
 //! [`TX_STALL_TIMEOUT`]; once stalled, output is dropped (never blocked on)
 //! until input arrives again, which proves a host is attached. Input is
 //! drained without blocking.
-//!
-//! The console never echoes input, and replies never contain the token (see
-//! `storage::console`).
 
 use core::fmt;
 

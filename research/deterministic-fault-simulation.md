@@ -4,7 +4,7 @@ Design rationale for `host-sim vopr`, the seeded end-to-end fault simulator of m
 
 > **Status:** design-rationale document for a delivered milestone. V4 is `Done` in [ROADMAP.md](../ROADMAP.md). This document records why the simulator looks the way it does; it is not a user guide.
 >
-> **Verification:** code facts are read from `main` at `345ec91` (`firmware/tools/host-sim/src/vopr/`, `tests/vopr_mock.rs`, `.github/workflows/ci.yml`, `.github/workflows/vopr-nightly.yml`). V4 landed in [PR #23](https://github.com/lambdaclass/internet-of-dogs/pull/23) (merge `5f8f646`). [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) (`178098a`) gave `host-sim` an owner session after the owner-authentication work of [PR #20](https://github.com/lambdaclass/internet-of-dogs/pull/20) and turned CI `vopr-e2e` green. V5 landed in [PR #28](https://github.com/lambdaclass/internet-of-dogs/pull/28). Timings, hashes and sweep counts are quoted from [CHANGELOG.md](../CHANGELOG.md), where they were measured locally; they are not re-measured here. The proxy was a TCP server on 127.0.0.1 at that commit; Phase 6 of the firmware simplification moved it in process without changing any trace, and sections 1, 2.4 and 4 describe it as it is now.
+> **Verification:** code facts are read from `main` at `345ec91` (`firmware/tools/host-sim/src/vopr/`, `tests/vopr_mock.rs`, `.github/workflows/ci.yml`, `.github/workflows/vopr-nightly.yml`). V4 landed in [PR #23](https://github.com/lambdaclass/internet-of-dogs/pull/23) (merge `5f8f646`). [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) (`178098a`) gave `host-sim` an owner session after the owner-authentication work of [PR #20](https://github.com/lambdaclass/internet-of-dogs/pull/20) and turned CI `vopr-e2e` green. V5 landed in [PR #28](https://github.com/lambdaclass/internet-of-dogs/pull/28). Timings, hashes and sweep counts are quoted from [CHANGELOG.md](../CHANGELOG.md), where they were measured locally; they are not re-measured here. The proxy was a TCP server on 127.0.0.1 at that commit; Phase 6 of the firmware simplification moved it in process without changing any trace. Sections 1, 2.2, 2.3, 2.4 and 4 describe the simulator as it is now.
 >
 > **Related documents:**
 >
@@ -76,14 +76,14 @@ Measured consequences (CHANGELOG):
 - [PR #26](https://github.com/lambdaclass/internet-of-dogs/pull/26) (harness-only auth change) left the hashes unchanged.
 - [PR #22](https://github.com/lambdaclass/internet-of-dogs/pull/22) changed the firmware under test (sleep after an adopted config, multi-record `ConfigStore`) and produced new hashes.
 
-The hash therefore works as a fingerprint of firmware and backend behavior under a seed, not of the environment. The hashes are not pinned in the repository: CI gates only on the determinism re-run, so a changed hash is information for the reviewer, not a failure.
+The hash therefore works as a fingerprint of firmware and backend behavior under a seed, not of the environment. Since Phase 6 of the firmware simplification, the hashes of the five curated seeds at 50 wakes are pinned in `GOLDEN_TRACE_HASHES` (`tests/vopr_mock.rs`), so `cargo test` fails when one changes. A pure refactor must leave them alone; the table is updated only when the new behavior is intended. The hashes of other seeds are gated only by the determinism re-run.
 
-### 2.3 Deterministic primitives with no dependencies
+### 2.3 Deterministic primitives
 
-`vopr/prng.rs` (`#![forbid(unsafe_code)]`) implements SplitMix64 seeding, `xoshiro256**`, Lemire's unbiased bounded integers, and FIPS 180-4 SHA-256 (checked against the NIST vectors and SplitMix64 reference outputs). Two choices matter:
+`vopr/prng.rs` (`#![forbid(unsafe_code)]`) implements SplitMix64 seeding (checked against reference outputs), `xoshiro256**`, and Lemire's unbiased bounded integers. The trace is hashed with `storage::sha256`, the firmware's own SHA-256 (the `sha2` crate, checked against the NIST vectors). Two choices matter:
 
 - **Independent decision streams.** `Rng::derive(seed, stream, index)` builds a fresh generator per decision (`SCHEDULE`, `PROXY` per request sequence number, `BACKLOG`). Changing how many numbers one consumer draws, for example by adding a proxy action, never shifts the schedule another consumer sees.
-- **No external crates.** A general-purpose RNG crate does not promise a stable output stream across versions (`rand`'s `StdRng` documents that it is not reproducible across releases), so a dependency bump could silently change every seed's run. Writing about 400 lines in-tree pins the stream to the repository's own history. #23 changed no `Cargo.toml` and neither `firmware/Cargo.lock` nor the board crate's own `boards/lilygo-t-sim7080g-s3/Cargo.lock`.
+- **No external crate for the random numbers.** A general-purpose RNG crate does not promise a stable output stream across versions (`rand`'s `StdRng` documents that it is not reproducible across releases), so a dependency bump could silently change every seed's run. Writing the generator in-tree (under 200 lines) pins the stream to the repository's own history. SHA-256 is a fixed function, so a crate is safe there. `host-sim` as a whole is not dependency-free: it uses `serde` and `serde_json` for the backend's JSON and `ureq` for HTTP, and neither affects what a seed means.
 
 Along the same line, `src/vopr/` uses only `BTreeMap` and `BTreeSet`, never `HashMap` or `HashSet`, whose iteration order is randomized per process.
 

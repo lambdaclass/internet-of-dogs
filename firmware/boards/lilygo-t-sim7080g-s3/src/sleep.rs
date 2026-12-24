@@ -2,46 +2,25 @@
 //!
 //! Every boot of the collar ends in [`enter_deep_sleep`] (or, in a boot
 //! loop, [`enter_boot_loop_sleep`]), and every boot starts with
-//! [`inspect_boot`]:
+//! [`inspect_boot`], which reduces the reset reason to a [`ResetCause`] and
+//! lets `collar_app::rtc_image` apply it to the images in RTC slow memory
+//! ([`crate::rtc_mem`]). `firmware/README.md` ("Deep sleep, panics and wake
+//! sources") describes the whole path. What the code here relies on:
 //!
-//! - **Boot**: the ESP32-S3 reset reason is reduced to a [`ResetCause`],
-//!   and `collar_app::rtc_image` applies it to the images in RTC slow memory
-//!   ([`crate::rtc_mem`]): the clock reconciled with the RTC timer after a
-//!   deep sleep, an unannounced watchdog or brown-out reset counted.
-//! - **Wake sources** ([`WakePins`], all active low, `Pull::Up`, armed as
-//!   `LowLevel` on the RTC (ext1) path):
-//!   - GPIO0, the user button (external pull-up);
-//!   - GPIO6, the AXP2101 `IRQ` output (open drain): charger plugged in or
-//!     out, and a short press of the power key
-//!     (`IrqMask::SLEEP_WAKE_DEFAULTS`);
-//!   - GPIO3, the SIM7080G ring indicator;
-//!   - and the RTC timer, always.
-//! - **Anti-wake-storm guard**: a pin that is already low when the collar
-//!   goes to sleep is **not** armed (and logged), because a level wake on a
-//!   stuck line would end every sleep at once and drain the battery in a
-//!   reboot loop. The timer still wakes the collar, and the next sleep
-//!   re-checks the pin. The PMU's pending interrupts are cleared first
-//!   (write-1-to-clear), so its `IRQ` line is released before the check.
-//! - **Boot loop**: after [`tracker_core::rtc_state::BOOT_LOOP_PANIC_THRESHOLD`]
-//!   panics within [`tracker_core::rtc_state::BOOT_LOOP_WINDOW_S`], the boot
-//!   sleeps [`tracker_core::rtc_state::BOOT_LOOP_SLEEP_S`] on the timer
-//!   alone, before any other peripheral is touched.
-//!
-//! Both hardware watchdogs ([`crate::watchdog`]) are disabled immediately
-//! before `LowPower::sleep_deep`, the last call of every boot: the RTC
-//! watchdog would otherwise reset the chip in the middle of a long sleep.
-//! The stack high-water mark ([`StackMonitor`]) is logged just before.
-//!
-//! Deep sleep keeps RTC slow memory powered: the sleep configuration clears
-//! `rtc_slowmem_pd_en` explicitly (esp-hal 1.2.3's ESP32-S3 sleep code does
-//! not act on that flag, so this is belt and braces; the 1,000-wake bench
-//! soak confirms it on hardware).
-//!
-//! BLDO1 (the ESP32-S3 <-> SIM7080G level shifter) is intentionally left
-//! **on** during deep sleep: the driver refuses to switch it off at all, and
-//! it keeps the ring-indicator wake line and the UART lines at defined
-//! levels while the modem (`DC3`) and the GNSS antenna (`BLDO2`) are off.
-//! Its quiescent current is part of the sleep budget to measure.
+//! - **Anti-wake-storm guard**: a wake pin ([`WakePins`]) that is already
+//!   low when the collar goes to sleep is **not** armed (and logged),
+//!   because a level wake on a stuck line would end every sleep at once and
+//!   drain the battery in a reboot loop. The timer still wakes the collar,
+//!   and the next sleep re-checks the pin. The PMU's pending interrupts are
+//!   cleared first, so its `IRQ` line is released before the check.
+//! - **Watchdogs**: both ([`crate::watchdog`]) are disabled immediately
+//!   before `LowPower::sleep_deep`, the last call of every boot.
+//! - **RTC slow memory stays powered**: the sleep configuration clears
+//!   `rtc_slowmem_pd_en` explicitly. esp-hal 1.2.3's ESP32-S3 sleep code
+//!   does not act on that flag, so this is belt and braces.
+//! - **BLDO1 stays on** (the ESP32-S3 <-> SIM7080G level shifter): it keeps
+//!   the ring-indicator wake line and the UART lines at defined levels while
+//!   the modem (`DC3`) and the GNSS antenna (`BLDO2`) are off.
 
 use collar_app::rtc_image::{self, BootRecord, MIN_SLEEP_S, save_before_sleep};
 use esp_hal::delay::Delay;

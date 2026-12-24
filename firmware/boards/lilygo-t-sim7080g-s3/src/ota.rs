@@ -1,42 +1,23 @@
-//! Dual-slot over-the-air updates with automatic rollback (milestone 6).
+//! The board side of dual-slot updates with automatic rollback.
 //!
-//! The engine is portable (`storage::ota`); this module wires its boot side
-//! to the board: the `otadata`, `app0` and `app1` partitions
+//! The engine is portable (`storage::ota`), and so is installing an update
+//! (`collar_app::ota`). This module wires the boot verification gate
+//! ([`OtaBootGate`]) to the `otadata`, `app0` and `app1` partitions
 //! ([`crate::flash::locate`]), the slot the bootloader booted and the
-//! watchdogs.
+//! watchdogs. `firmware/README.md` ("Dual-slot OTA with automatic rollback")
+//! has the life of an update and what the gate proves in each build.
 //!
-//! # Boot verification gate ([`OtaBootGate`])
+//! 1. [`OtaBootGate::inspect`] runs right after the flash is mounted. An
+//!    image that has not confirmed itself yet
+//!    ([`OtaBootGate::awaiting_verification`]) forces a full boot, even on a
+//!    provisioned deep-sleep wake: the self-tests are among its health gates.
+//! 2. [`OtaBootGate::confirm`] runs after them: with every gate passed
+//!    ([`BootHealth`]) the image is marked `Valid`; otherwise it is marked
+//!    `Invalid` and the chip resets into the previous image.
 //!
-//! 1. [`OtaBootGate::inspect`], right after the flash is mounted, reads
-//!    `otadata` and logs the running slot, its sequence and state, and the
-//!    fallback.
-//! 2. A running image the bootloader marked `PendingVerify` (or still
-//!    `New`) forces a full boot, even on a provisioned deep-sleep wake: the
-//!    self-tests are among its health gates
-//!    ([`OtaBootGate::awaiting_verification`]).
-//! 3. After them, [`OtaBootGate::confirm`] runs
-//!    `OtaDataStore::confirm_boot`: if every self-test passed, the PMU came
-//!    up and the stores mounted ([`BootHealth`]), the image is marked
-//!    `Valid` (`OTA: image on appX verified and marked Valid`); otherwise it
-//!    is marked `Invalid` and the chip resets into the previous image. An
-//!    image that hangs or
-//!    crashes before the gate is never confirmed: the phase watchdog (or
-//!    the panic handler) resets the chip, and the bootloader turns the
-//!    unconfirmed `PendingVerify` entry into `Aborted` and boots the
-//!    previous image.
-//!
-//! Without feature `self-test` (the fleet image) the self-tests are the pure
-//! ones alone (`collar_app::self_test`): the gate then proves that this
-//! toolchain's code computes right, that the PMU answers and takes its
-//! configuration, and that the flash stores mount. It does not run the
-//! drivers or a wake cycle over their simulators first.
-//!
-//! Feature `bench-ota-rollback-test` fails the gate on purpose
-//! (`bench::fail_ota_gate`): the running image is marked `Invalid`
-//! (whatever its state) and the chip resets into the other slot, if
-//! `otadata` holds a bootable entry for it.
-//!
-//! Installing an update is portable: `collar_app::ota`.
+//! An image that hangs or crashes before the gate is never confirmed: the
+//! phase watchdog (or the panic handler) resets the chip, and a bootloader
+//! built with rollback support boots the previous image.
 
 use core::fmt;
 

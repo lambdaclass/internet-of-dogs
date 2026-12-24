@@ -30,9 +30,7 @@
 //! earlier request has none), the uplink opens the HTTP session first and
 //! asks one best-effort `AT+CSQ` between `AT+SHCONN` and `AT+SHBOD`: a fast
 //! warm attach can still answer `+CSQ: 99,99`, and by then the handshake has
-//! kept the radio busy for seconds. Until the first field walk (2026-12-21)
-//! the body was encoded before the attach, and all 9 fixes were stored with
-//! `signal_rssi = NULL`.
+//! kept the radio busy for seconds (`docs/hardware-modem-quirks.md`).
 //!
 //! # Serving cell
 //!
@@ -41,9 +39,9 @@
 //! that attach, until the modem detaches. An attach that could not tell is
 //! asked again between `AT+SHCONN` and `AT+SHBOD`, like the signal strength.
 //! If `AT+CSQ` is still unknown by then, the fixes are stamped with the RSSI
-//! of the cell instead: on the bench `AT+CENG?` knew it while `AT+CSQ` still
-//! answered `99,99`. The cell never fails an upload, and
-//! [`SessionStats`] only keeps its non-identifying [`CellSummary`].
+//! of the cell instead, which settles sooner. The cell never fails an
+//! upload, and [`SessionStats`] only keeps its non-identifying
+//! [`CellSummary`].
 //!
 //! # Outside the wake cycle
 //!

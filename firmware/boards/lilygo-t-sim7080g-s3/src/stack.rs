@@ -1,24 +1,16 @@
-//! A sampling stack high-water monitor (milestone 6).
+//! A sampling stack high-water monitor.
 //!
 //! The stack grows downwards on the ESP32-S3. [`StackMonitor::init`], at the
 //! very start of `main`, records the address of a local variable as the
-//! top; [`StackMonitor::sample`] records the address of a fresh local
-//! variable in a non-inlined frame whenever it runs, keeping the lowest
-//! one. The difference is the deepest stack use observed. It is plain
-//! address arithmetic on references (`core::ptr::addr`), with no `unsafe`,
-//! no stack painting and no linker symbols.
+//! top; [`StackMonitor::sample`], at every phase-watchdog feed, records the
+//! address of a fresh local in a non-inlined frame, keeping the lowest one.
+//! The difference is the deepest stack use observed, with no `unsafe`, no
+//! stack painting and no linker symbols.
 //!
-//! What it measures: the depth of the poll call chain of the main task at
-//! the sampling points. Locals of `async fn`s live in the task's future,
-//! which esp-rtos keeps in static memory, not on this stack; the stack only
-//! holds the synchronous frames of the current poll (driver code, ROM flash
-//! calls, formatting). Samples are taken at every phase-watchdog feed
-//! (`watchdog::Watchdogs::feed`): between boot phases, after every flash
-//! operation, in every modem delay and command deadline, and per OTA block,
-//! which covers the deepest synchronous chains the firmware has. It is a
-//! lower bound of the true peak (an interrupt handler or a frame between
-//! two samples can go deeper), logged before every sleep as
-//! `stack high-water observed: N B`.
+//! It is a lower bound of the true peak, and it covers the synchronous
+//! frames of the main task's polls only: the locals of `async fn`s live in
+//! the task's future, in static memory. See `firmware/README.md` ("Stack
+//! high-water mark").
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 

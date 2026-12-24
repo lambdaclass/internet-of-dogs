@@ -17,19 +17,13 @@
 //!    active is reused; otherwise `AT+CNCFG=0,1,"<apn>"` and
 //!    `AT+CNACT=0,1`, confirmed by `+APP PDP: 0,ACTIVE` (or `AT+CNACT?`);
 //! 6. `AT+CSQ` for the signal strength the session stamps on the fixes it
-//!    uploads ([`AttachInfo::rssi_dbm`]). It comes last because right after
-//!    registration a fast warm attach is not done settling: on the bench
-//!    (firmware `1951B17SIM7080`, LTE Cat-M1 registered in about 1.7 s,
-//!    `docs/hardware-modem-diagnostic.md`, Run 2) `AT+CSQ` asked straight
-//!    after `AT+CEREG?` answered `+CSQ: 99,99` (not known), and on the
-//!    first field walk all 9 fixes were stored without a signal strength.
-//!    Asked after the PDP context came up, following an 8.0 s registration,
-//!    the same firmware answered `+CSQ: 23,99`, -67 dBm
-//!    (`docs/hardware-modem-upload-log.md`). A 1.7 s attach can still be too
-//!    fast. An unknown answer is asked once more [`ATTACH_CSQ_RETRY_MS`]
-//!    later; a known one costs no extra command. If both are unknown, the
-//!    uplink asks again once `AT+SHCONN` is done (see [`crate::session`]).
-//!    The reading is diagnostic: it never fails the attach.
+//!    uploads ([`AttachInfo::rssi_dbm`]). It comes last because the modem
+//!    still answers `+CSQ: 99,99` (not known) right after a fast
+//!    registration (`docs/hardware-modem-quirks.md`). An unknown answer is
+//!    asked once more [`ATTACH_CSQ_RETRY_MS`] later; a known one costs no
+//!    extra command. If both are unknown, the uplink asks again once
+//!    `AT+SHCONN` is done (see [`crate::session`]). The reading is
+//!    diagnostic: it never fails the attach.
 //!
 //! The session then asks which cell this is ([`Modem::read_cell_info`], see
 //! [`crate::cell`]); that is not part of the attach.

@@ -502,11 +502,10 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     /// (`None`: not asked, not known, or the read failed) and POSTs the body
     /// it returns.
     ///
-    /// `AT+SHCONN` keeps the LTE bearer busy for seconds (2.8 s for DNS, TCP
-    /// and TLS on hardware, `docs/hardware-modem-upload-log.md`), so a modem
-    /// that answered `+CSQ: 99,99` during a fast attach gets that long to
-    /// measure the signal, at no extra wait. That the answer is known by then
-    /// is expected, not yet captured on hardware.
+    /// `AT+SHCONN` keeps the LTE bearer busy for seconds (DNS, TCP and TLS),
+    /// so a modem that answered `+CSQ: 99,99` during a fast attach gets that
+    /// long to measure the signal, at no extra wait
+    /// (`docs/hardware-modem-quirks.md`).
     ///
     /// The outer result is the modem's, with the errors of
     /// [`Self::http_post_json_with`]. The inner one is a failure of `encode`,

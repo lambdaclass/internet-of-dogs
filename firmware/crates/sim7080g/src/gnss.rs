@@ -44,108 +44,62 @@
 //!   count, never an accuracy;
 //! - **20 or more:** full: HPA from field 19; fields after 20 are ignored.
 //!
-//! VPA (field 17 or 20) and C/N0 max are not decoded.
+//! VPA (field 17 or 20) and C/N0 max are not decoded. Empty fields are
+//! `None`. Every number is parsed with exact integer arithmetic
+//! (`crate::parse::fixed_point`, at most 9 integer digits); coordinates go
+//! straight to microdegrees without passing through a float.
 //!
-//! # Observed on a real SIM7080G (`1951B17SIM7080`)
+//! # Quirks of a real SIM7080G (`1951B17SIM7080`)
 //!
-//! From the outdoor run in `docs/hardware-modem-diagnostic.md`:
+//! The bench runs behind each of these, and behind the engine set-up and the
+//! settle window below, are in `docs/hardware-modem-quirks.md`.
 //!
-//! - every line has 18 fields, and field 15 is always empty, so satellites
-//!   used are never reported: [`GnssCriteria::evaluate`] gates on
-//!   satellites in view instead;
-//! - fix mode (field 8) reads `1` while searching and `0` with a fix;
-//! - course over ground can be negative (`-5.4`), outside the manual's
-//!   `[0,360]`;
-//! - before a fix, the engine reports a coarse default position
-//!   (`-38.419999,-63.580000`), HDOP `0.1`, and an HPA of about 1,004 km
-//!   (`1004447.8`) that grows with every poll, far outside the manual's HPA
-//!   range of `[0,9999.9]` m. `fix=0` rejects these samples
-//!   ([`FixRejection::NoFix`]);
-//! - over the first three fixes, HPA fell from 35.8 m to 22.3 m to 15.9 m
-//!   while HDOP stayed at `1.9`. `HDOP * HDOP_TO_METRES` would have claimed
-//!   9.5 m for all three, so HPA, when present, is the accuracy that counts.
+//! - Field 15 is always empty, so satellites used are never reported:
+//!   [`GnssCriteria::evaluate`] gates on satellites in view instead.
+//! - Fix mode (field 8) reads `1` while searching and `0` with a fix.
+//! - Course over ground can be negative.
+//! - Before a fix, the engine reports a default position, HDOP `0.1` and an
+//!   HPA of about 1,004 km. The fix flag rejects these samples
+//!   ([`FixRejection::NoFix`]).
+//! - HDOP can hide a poor first fix, so HPA, when present, is the accuracy
+//!   that counts ([`GnssSample::accuracy_m`]).
 //!
-//! Empty fields are `None`. Every number is parsed with exact integer
-//! arithmetic ([`crate::parse::fixed_point`], at most 9 integer digits);
-//! coordinates go straight to microdegrees without passing through a float.
-//!
-//! # Engine set-up: constellations, the stalled-XTRA recovery, and why not XTRA
+//! # Engine set-up, once per modem power-on
 //!
 //! On the first GNSS start after each modem power-on, after `AT+CFUN=0`
 //! (cellular RF off, which must succeed) and before `AT+CGNSPWR=1`,
 //! [`Modem::start_gnss`] makes two best-effort requests. Either may be
 //! refused or time out; GNSS then runs with the modem's own settings, and
-//! `start_gnss` does not fail because of it. Later starts skip both (see
-//! [Once per power-on](#once-per-power-on-so-warm-cycles-can-hot-start)).
+//! `start_gnss` does not fail because of it.
 //!
 //! - **Constellations (`AT+CGNSMOD`).** [`Modem::configure_constellations`]
-//!   asks for [`GnssConstellations::PREFERRED`]: GPS and GLONASS. The
-//!   SIM7080 manual V1.02 (section 8.2.6) says that only one of GLONASS,
-//!   BeiDou, Galileo and QZSS can be enabled at a time, and firmware
-//!   `1951B17SIM7080` confirms it on the bench: `AT+CGNSMOD=?` answers
-//!   `1,(0-1),(0-1),(0-1),(0-1)`, `AT+CGNSMOD?` answers `1,1,0,0,0`, and
-//!   both `1,1,1,1,1` and `1,1,1,1,0` are refused with `+CME ERROR:
-//!   operation not allowed`. Richer sets are not tried, so a modem already
-//!   on GPS + GLONASS costs one read and no write. The setting is saved in
-//!   the modem's NVRAM (`AUTO_SAVE_REBOOT`, which the manual says takes
-//!   effect after a reboot), so it is read first and rewritten only if it
-//!   tracks fewer constellations.
-//! - **The stalled-XTRA check (`AT+CGNSXTRA`).**
-//!   [`Modem::query_xtra_stalled`] reads the XTRA status. Only a lone
-//!   `+CGNSXTRA: -2` ([`is_cgnsxtra_stalled`]), the answer firmware
-//!   `1951B17SIM7080` gave after loading an XTRA file (see below), makes
-//!   `start_gnss` send `AT+CGNSCOLD` right after `AT+CGNSPWR=1` succeeds.
-//!   That cold start purges the engine's assistance data, and it is
-//!   best-effort too: whatever it answers, `start_gnss` succeeds. `ERROR`
+//!   asks for [`GnssConstellations::PREFERRED`]: GPS and GLONASS, the most
+//!   this firmware accepts. The setting is saved in the modem's NVRAM, so it
+//!   is read first and rewritten only if it tracks fewer constellations.
+//! - **The stalled-XTRA check (`AT+CGNSXTRA`).** Only a lone
+//!   `+CGNSXTRA: -2` ([`is_cgnsxtra_stalled`]), the state this firmware
+//!   reaches after loading an XTRA file, makes `start_gnss` send
+//!   `AT+CGNSCOLD` right after `AT+CGNSPWR=1` succeeds. That cold start
+//!   purges the engine's assistance data, and it is best-effort too. `ERROR`
 //!   (no file) and a validity line (valid, expired or of unknown age) send
 //!   no `AT+CGNSCOLD`.
 //!
-//! ## Once per power-on, so warm cycles can hot start
+//! `+CGNSXTRA: -2` survives both `AT+CGNSCOLD` and a power cycle, so a check
+//! on every start would turn every start into a cold one. The first start
+//! that gets `AT+CGNSPWR=1` accepted therefore completes the set-up, whatever
+//! `AT+CGNSCOLD` answered. While `DC3` stays on, later starts send only
+//! `AT+CFUN=0` and `AT+CGNSPWR=1`: nothing that discards the engine's
+//! ephemeris, almanac and time. A power-off, a PWRKEY recovery or a `DC3`
+//! cycle loses them anyway, so the next start prepares again.
 //!
-//! `+CGNSXTRA: -2` does not go away. On 2026-12-22 a traced
-//! `1951B17SIM7080` (`docs/hardware-modem-upload-log.md`) still answered it
-//! after an accepted `AT+CGNSCOLD`, and after an `AT+CPOWD=1` power cycle on
-//! top of one. Until then `start_gnss` checked it on every start, so on that
-//! modem every start was a cold start. In the capture, a warm Live cycle
-//! that began 5 s after the previous one, which had a fix with 6 satellites
-//! in view and an HPA of 24.7 m, spent 2,487 ms on `AT+CGNSXTRA` and
-//! 1,109 ms on `AT+CGNSCOLD`. The engine then reported its default position,
-//! no satellites for 36 s, and no fix in the 45 s left of the capture.
-//!
-//! The set-up therefore runs once per modem power-on. The first start that
-//! gets `AT+CGNSPWR=1` accepted completes it, whatever `AT+CGNSCOLD`
-//! answered. While `DC3` stays on, later starts send only `AT+CFUN=0` and
-//! `AT+CGNSPWR=1`: nothing that discards the engine's ephemeris, almanac and
-//! time. A power-off, a PWRKEY recovery or a `DC3` cycle loses them anyway,
-//! so the next start prepares again. The hot-start TTFF this should give has
-//! not been measured yet.
-//!
-//! If the one cold start failed to clear a stall, later starts do not retry
-//! it. The wake cycle covers that case: only a cycle with a fix keeps the
-//! modem powered (`tracker_core::policy::live_warm_decision`).
-//!
-//! ## Why not XTRA
-//!
-//! `start_gnss` does **not** send `AT+CGNSXTRA=1`, which would enable
-//! Qualcomm's predicted-orbit (XTRA) assistance data. On the bench,
-//! firmware `1951B17SIM7080` refused it with `+CME ERROR: operation not
-//! allowed` every time, with the engine off and with it on. Loading the
-//! file did worse. Each of two runs had a successful download
-//! (`+HTTPTOFS: 200,34335`) and `AT+CGNSCPY` (a bare `OK` in one,
-//! `+CGNSCPY: 0` in the other). After both, `AT+CGNSXTRA` reported
-//! `+CGNSXTRA: -2`, even with the modem clock set by network time
-//! (`AT+CLTS=1`). Outdoors, the engine then saw 0 satellites for 120 s,
-//! although it decoded UTC time. The next run skipped XTRA and sent
-//! `AT+CGNSCOLD`, which purges the engine's assistance data, right after
-//! `AT+CGNSPWR=1`. It had a first fix in 24.0 s.
-//!
-//! The driver has no XTRA download. [`parse_cgnsxtra`] ([`XtraStatus`])
-//! decodes the read-only status for `bench-modem-test`.
+//! **XTRA is never enabled or loaded.** This firmware refuses
+//! `AT+CGNSXTRA=1`, and `AT+CGNSCPY` leaves the engine stalled. The driver
+//! has no XTRA download; [`parse_cgnsxtra`] ([`XtraStatus`]) decodes the
+//! read-only status for `bench-modem-test`.
 //!
 //! # Settle window
 //!
-//! On a real SIM7080G, HPA drops quickly after the first fix (35.8 m, then
-//! 22.3 m, then 15.9 m over 4 s outdoors). Once
+//! HPA drops quickly after the first fix. Once
 //! [`GnssCriteria::min_consecutive_fixes`] qualifying fixes are in, a fix of
 //! [`GnssCriteria::target_accuracy_m`] or better ends the acquisition at
 //! once. Otherwise [`Modem::acquire_fix`] polls up to
@@ -234,7 +188,7 @@ pub struct GnssSample {
     /// Speed over ground, metres per second (converted from km/h).
     pub speed_mps: Option<f32>,
     /// Course over ground, degrees. A real SIM7080G also reports negative
-    /// courses (`-5.4`).
+    /// courses.
     pub course_deg: Option<f32>,
     /// Fix mode, as reported. Informational only: the SIM7080 manual's
     /// parameter table gives just the range `0`/`1`/`2`, and a real SIM7080G
@@ -409,18 +363,10 @@ impl GnssCriteria {
     /// 12 m or better.
     ///
     /// The HDOP and accuracy ceilings tolerate the 4-satellite geometry of
-    /// the board's small ceramic patch. On the terrace run of a real
-    /// SIM7080G (Run 5 in `research/hardware-research.md`: 4 satellites in
-    /// view, HDOP 2.8, HPA 46.0, 41.2, 37.4, 34.7, 32.5, then 30.9 m, 2 s
-    /// apart), every fix qualifies: the 2-fix streak ends at 41.2 m, and the
-    /// settle window returns 30.9 m. The earlier ceilings (HDOP 2.5, 25 m)
-    /// rejected all six, so `acquire_fix` found no fix at all. The ceilings
-    /// only decide what counts as a fix; the settle window still returns the
-    /// most accurate one it sees.
-    ///
-    /// On the outdoor run with 6 satellites in view (Run 2: HPA 35.8 m,
-    /// 22.3 m, then 15.9 m, 2 s apart), the first fix now qualifies too, the
-    /// 2-fix streak ends at 22.3 m, and the first settle poll brings 15.9 m.
+    /// the board's small ceramic patch, which tighter ones (HDOP 2.5, 25 m)
+    /// reject (`docs/hardware-modem-quirks.md`). They only decide what counts
+    /// as a fix: the settle window still returns the most accurate one it
+    /// sees.
     pub const DEFAULT: Self = Self {
         max_hdop: 3.5,
         max_accuracy_m: 50.0,
@@ -502,8 +448,8 @@ impl GnssConstellations {
     };
 
     /// GPS and GLONASS (`1,1,0,0,0`): one constellation besides GPS, the
-    /// most the SIM7080 manual V1.02 allows. Firmware `1951B17SIM7080`
-    /// reports it as the current setting and refuses anything richer.
+    /// most the SIM7080 manual V1.02 (section 8.2.6) allows and firmware
+    /// `1951B17SIM7080` accepts.
     pub const GPS_GLONASS: Self = Self {
         glonass: true,
         ..Self::GPS_ONLY
@@ -583,12 +529,9 @@ pub(crate) fn cgnsmod_fields(rest: &str) -> Option<GnssConstellations> {
 /// The XTRA (assisted GNSS) file in the GNSS engine, per `AT+CGNSXTRA`.
 ///
 /// Read by `bench-modem-test` only: the driver never enables XTRA (see the
-/// module docs). Firmware `1951B17SIM7080` answered `AT+CGNSXTRA` with a
-/// lone `+CGNSXTRA: -2` after `AT+CGNSCPY`. That answer is neither of the
-/// manual's forms, so it maps to no variant here and [`parse_cgnsxtra`]
-/// returns `None`. On that modem it meant the engine was stuck, not that
-/// the file had expired. [`is_cgnsxtra_stalled`] recognises it, and
-/// [`Modem::start_gnss`] answers it with `AT+CGNSCOLD`.
+/// module docs). The stalled state, a lone `+CGNSXTRA: -2`, is neither of
+/// the manual's forms: it maps to no variant here, [`parse_cgnsxtra`]
+/// returns `None` for it, and [`is_cgnsxtra_stalled`] recognises it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum XtraStatus {
     /// No XTRA file: `AT+CGNSXTRA` answered `ERROR`. It was never
@@ -636,8 +579,7 @@ impl XtraStatus {
 /// Only the first two fields are read: the manual does not give the
 /// format of the download time, which may itself contain commas. `None`
 /// for anything else, including the one-field `AT+CGNSXTRA?` answer and
-/// the lone `+CGNSXTRA: -2` that `1951B17SIM7080` reported after
-/// `AT+CGNSCPY` (see [`XtraStatus`] and [`is_cgnsxtra_stalled`]).
+/// the lone `+CGNSXTRA: -2` of [`is_cgnsxtra_stalled`].
 #[must_use]
 pub fn parse_cgnsxtra(line: &str) -> Option<XtraStatus> {
     let rest = line.trim().strip_prefix(CGNSXTRA_PREFIX)?;
@@ -662,9 +604,9 @@ pub fn parse_cgnsxtra(line: &str) -> Option<XtraStatus> {
     })
 }
 
-/// Whether `line` is the lone `+CGNSXTRA: -2` that firmware
-/// `1951B17SIM7080` answered `AT+CGNSXTRA` with after `AT+CGNSCPY`. The
-/// engine then saw no satellites outdoors (see the module docs).
+/// Whether `line` is the lone `+CGNSXTRA: -2` with which firmware
+/// `1951B17SIM7080` answers `AT+CGNSXTRA` once an XTRA file was loaded: the
+/// GNSS engine is stuck, not the file expired (see the module docs).
 ///
 /// Only that exact answer counts. A validity line, including one whose
 /// age is `-2` (`+CGNSXTRA: -2,168,...`, the manual's "time is invalid"
@@ -683,11 +625,10 @@ pub fn is_cgnsxtra_stalled(line: &str) -> bool {
 ///
 /// HPA is parsed like every other number, so values up to 999,999,999.99 m
 /// are accepted. That ceiling is deliberate, wider than the manual's
-/// `[0,9999.9]` m: before a fix a real SIM7080G reports about 1,004,447.8 m
-/// (7 integer digits), and 9 digits is already 25 times the Earth's
-/// circumference. A longer value is not a distance; it fails the whole line
-/// with [`GnssParseError::InvalidField`], which [`Modem::acquire_fix`]
-/// treats as one rejected poll, not an abort.
+/// `[0,9999.9]` m: before a fix a real SIM7080G reports 7 integer digits. A
+/// longer value is not a distance; it fails the whole line with
+/// [`GnssParseError::InvalidField`], which [`Modem::acquire_fix`] treats as
+/// one rejected poll, not an abort.
 ///
 /// # Errors
 ///
@@ -898,8 +839,7 @@ impl<T: Transport, C: ModemControl, S: Booted> Modem<T, C, S> {
     ///
     /// Read-only. [`Modem::start_gnss`] calls it before the first
     /// `AT+CGNSPWR=1` of each modem power-on, and answers `true` with
-    /// `AT+CGNSCOLD`. The cold start does not clear the answer on
-    /// `1951B17SIM7080` (see the module docs).
+    /// `AT+CGNSCOLD`, which does not clear the state (see the module docs).
     ///
     /// # Errors
     ///
@@ -930,8 +870,9 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// Hands the RF front end to the GNSS engine:
     ///
     /// 1. `AT+CFUN=0` (deadline at least 10 s): cellular RF off. LTE and
-    ///    GNSS share one RF front end, and the SIM7080G boots with cellular
-    ///    RF on (`+CFUN: 1`) and scans for LTE at once;
+    ///    GNSS share one RF front end, the SIM7080G boots with cellular RF
+    ///    on (`+CFUN: 1`), and GNSS gets no usable fix until it is off
+    ///    (`docs/hardware-modem-quirks.md`);
     /// 2. first start since the modem was powered on only: best-effort
     ///    engine set-up, [`Self::configure_constellations`], then
     ///    [`Self::query_xtra_stalled`] (see the module docs);
@@ -946,26 +887,13 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// hot start needs.
     ///
     /// Cellular RF stays off after [`Modem::stop_gnss`];
-    /// [`Modem::attach_cellular`] switches it back on. The order matches
-    /// `bench-modem-test`, which also sends `AT+CFUN=0` before
-    /// `AT+CGNSMOD?` and `AT+CGNSXTRA`.
-    ///
-    /// Outdoors on a real SIM7080G with cellular RF left on, ten 90 s GNSS
-    /// windows in a row gave no usable fix (nine `no fix`, one
-    /// `HDOP too high`). In the same place, `bench-modem-test`, which sends
-    /// `AT+CFUN=0` first, had a fix 28 s after `AT+CGNSPWR=1`.
+    /// [`Modem::attach_cellular`] switches it back on.
     ///
     /// The set-up never fails the transition when the modem refuses it, or
     /// when it times out. Only a dead link ([`ModemError::Transport`],
     /// [`ModemError::PoweredDown`]) stops it, before the antenna is powered.
     /// `AT+CGNSCOLD` never fails it, whatever the error: the engine is
     /// already on, and a dead link shows up again on the next command.
-    ///
-    /// XTRA is otherwise left alone: no `AT+CGNSXTRA=1`, which firmware
-    /// `1951B17SIM7080` refuses (`+CME ERROR: operation not allowed`), and
-    /// no `AT+CGNSCPY`. Without the stalled answer (no file, or a file that
-    /// is valid, expired or of unknown age) there is no `AT+CGNSCOLD`
-    /// either.
     ///
     /// # Errors
     ///
@@ -1026,10 +954,8 @@ impl<T: Transport, C: ModemControl> Modem<T, C, Idle> {
     /// The current setting is read first (`AT+CGNSMOD?`), and rewritten
     /// (`AT+CGNSMOD=...`) only if it tracks fewer constellations. The
     /// setting lives in the modem's NVRAM, so once it is in place, later
-    /// calls only read it: on `1951B17SIM7080`, already at `1,1,0,0,0`,
-    /// that is one `AT+CGNSMOD?` and no write. Only when the setting cannot
-    /// be read (`ERROR`, or an answer [`parse_cgnsmod`] refuses) does every
-    /// call write it.
+    /// calls only read it. Only when the setting cannot be read (`ERROR`, or
+    /// an answer [`parse_cgnsmod`] refuses) does every call write it.
     ///
     /// Call it while the engine is off: [`Self::start_gnss`] does, before
     /// `AT+CGNSPWR=1`. The manual says the setting takes effect after a
@@ -1126,6 +1052,10 @@ impl<T: Transport, C: ModemControl> Modem<T, C, GnssActive> {
     /// during the settle window, the best fix is returned. Before the streak
     /// is complete, a slow or garbled poll breaks the streak but does not
     /// abort the acquisition.
+    ///
+    /// Not guarded against: after a quick GNSS restart the modem can repeat
+    /// its previous position with a new time, and that passes the gates
+    /// (`docs/hardware-modem-quirks.md`).
     ///
     /// # Errors
     ///

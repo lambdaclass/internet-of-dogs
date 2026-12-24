@@ -22,33 +22,21 @@
 //! 4. **RF handover:** every PDP context closed and `AT+CFUN=0`, confirmed
 //!    by `AT+CFUN?`. GNSS is skipped unless cellular RF is confirmed off:
 //!    the SIM7080G has one RF front end (see `sim7080g`'s RF exclusivity).
-//! 5. **GNSS:** a read-only engine status first: the modem's clock
-//!    (`AT+CCLK?`) and network time sync (`AT+CLTS?`), `AT+CGNSMOD=?`,
-//!    `AT+CGNSMOD?`, `AT+CGNSXTRA?` and the XTRA file's status
-//!    (`AT+CGNSXTRA`). Then the driver's constellation preference as
-//!    `start_gnss` applies it (`AT+CGNSMOD=1,1,0,0,0`, only if the modem
-//!    tracks fewer constellations) and the resulting `AT+CGNSMOD?`. Then
-//!    `BLDO2` on and `AT+CGNSPWR=1`. If the XTRA status was the stalled
-//!    `+CGNSXTRA: -2`, `AT+CGNSCOLD` follows at once, the automatic
-//!    recovery `start_gnss` also makes. Then `AT+CGNSINF` every
-//!    [`GNSS_POLL`] for up to [`GNSS_WINDOW`], each line logged with its
-//!    elapsed time. After the first fix come [`GNSS_CONFIRM_SAMPLES`] more
-//!    samples, then `AT+CGNSPWR=0`, `BLDO2` off, and the XTRA file's status
-//!    again, which shows whether a cold start cleared the stall.
+//! 5. **GNSS:** the engine's status (clock, constellations, XTRA), read
+//!    only; the driver's constellation preference, applied as `start_gnss`
+//!    does; `BLDO2` on and `AT+CGNSPWR=1`; `AT+CGNSINF` every [`GNSS_POLL`]
+//!    for up to [`GNSS_WINDOW`], plus [`GNSS_CONFIRM_SAMPLES`] samples after
+//!    the first fix; then `AT+CGNSPWR=0`, `BLDO2` off, and the XTRA status
+//!    again.
 //! 6. **Power-off:** `AT+CPOWD=1`, a bounded wait for `NORMAL POWER DOWN`,
 //!    then `BLDO2`, PWRKEY and `DC3` off, and a final PMU readback.
 //!
-//! XTRA is otherwise only read. The diagnostic sends no XTRA download or
-//! load (`AT+HTTPTOFS`, `AT+CGNSCPY`), no `AT+CGNSXTRA=1`, and no
-//! `AT+CLTS=1`. On firmware `1951B17SIM7080`, a download and `AT+CGNSCPY`
-//! left the engine at `+CGNSXTRA: -2` with 0 satellites in view outdoors,
-//! and `AT+CGNSXTRA=1` was always refused (see
-//! `research/hardware-research.md`, section 5). A diagnostic run must not
-//! put the engine in that state. A board already in it gets the same
-//! automatic recovery as the driver: `AT+CGNSCOLD` right after
-//! `AT+CGNSPWR=1`, sent only when `AT+CGNSXTRA` answered the lone `-2`
-//! before GNSS. Any other answer (no file, a valid, expired or undated
-//! file) sends no `AT+CGNSCOLD`.
+//! XTRA is only read: a download, a load (`AT+CGNSCPY`) or
+//! `AT+CGNSXTRA=1` can leave the engine with no satellites in view
+//! (`docs/hardware-modem-quirks.md`), and a diagnostic run must not do that.
+//! A board already in that state gets the driver's own recovery:
+//! `AT+CGNSCOLD` right after `AT+CGNSPWR=1`, only if `AT+CGNSXTRA` answered
+//! the lone `-2`.
 //!
 //! The commands go through the driver's own AT engine
 //! ([`sim7080g::AtEngine`]), so the diagnostic reads the modem exactly as

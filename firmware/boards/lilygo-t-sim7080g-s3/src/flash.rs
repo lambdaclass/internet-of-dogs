@@ -1,33 +1,24 @@
 //! The real SPI NOR flash behind the durable stores.
 //!
-//! [`locate`] reads the ESP-IDF partition table (MD5-validated by
-//! `esp-bootloader-esp-idf`) and finds the raw data partitions labelled
-//! [`storage::CONFIG_PARTITION_LABEL`] and
-//! [`storage::TELEMETRY_PARTITION_LABEL`] (see `partitions.csv`), plus the
-//! dual-slot OTA layout ([`OtaPartitions`]: `otadata`, `app0`, `app1`) and
-//! the slot the bootloader booted. Every entry is matched on its raw type
-//! and subtype bytes: `PartitionEntry::partition_type` panics on a subtype
+//! [`locate`] finds the partitions of `partitions.csv` by label, plus the
+//! dual-slot OTA layout ([`OtaPartitions`]) and the slot the bootloader
+//! booted. Every entry is matched on its raw type and subtype bytes:
+//! `PartitionEntry::partition_type` panics on a subtype
 //! `esp-bootloader-esp-idf` does not know (such as an application-defined
 //! one, `0x40` to `0xFE`).
+//!
 //! [`PartitionFlash`] is a bounds-checked window onto one of them,
 //! implementing the async `embedded-storage` NOR traits that
 //! [`storage::ConfigStore`] and [`storage::TelemetryQueue`] are generic over.
-//! Addresses are relative to the partition start, so the stores use
-//! `0..partition_len` exactly as they use the RAM flash in the self-tests and
-//! on the host.
+//! Addresses are relative to the partition start, exactly as over the RAM
+//! flash of the self-tests and the host.
 //!
-//! Both partitions share one [`FlashStorage`] in a [`RefCell`]. Every
-//! operation borrows it only for the duration of one blocking ROM call (no
-//! borrow is held across an `.await`), so the stores can be used in any
-//! interleaving; a reentrant access reports [`PartitionError::Busy`] instead
-//! of panicking.
-//!
-//! The ROM flash routines are blocking: an erase stalls the executor for one
-//! sector erase (tens of milliseconds). The collar runs a single task, so
-//! nothing else waits on it. Every operation feeds the phase watchdog
-//! afterwards ([`Watchdogs::feed`]): formatting the 1 MiB telemetry
-//! partition erases 256 sectors back to back, far longer than one watchdog
-//! period, but each erase proves progress.
+//! All windows share one [`FlashStorage`] in a [`RefCell`], borrowed only
+//! for one blocking ROM call and never across an `.await`; a reentrant
+//! access reports [`PartitionError::Busy`] instead of panicking. Every
+//! operation feeds the phase watchdog afterwards ([`Watchdogs::feed`]):
+//! formatting the 1 MiB telemetry partition takes far longer than one
+//! watchdog period, but each erase proves progress.
 
 use core::cell::RefCell;
 use core::fmt;

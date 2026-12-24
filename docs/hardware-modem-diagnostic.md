@@ -938,7 +938,8 @@ outdoors in a patio.
     side, where HPA is read at each field count, negative and malformed
     HPA, the 9-digit ceiling, and a property test over both layouts.
 - **Other quirks on `1951B17SIM7080`.** None of these change the parser's
-  decisions; they are documented in `gnss.rs`.
+  decisions. [hardware-modem-quirks.md](hardware-modem-quirks.md) lists them
+  with what the driver does about each.
   - Fix mode (field 8) reads `1` while searching and `0` with a fix.
   - Course over ground can be negative (`-5.4`), outside the manual's
     `[0,360.00]`.

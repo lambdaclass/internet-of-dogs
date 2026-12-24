@@ -4,74 +4,36 @@
 //! memory, deep sleep and the boot sequence below. What the collar does with
 //! them is portable and tested on the host: `collar_app` (the wake, the
 //! provisioning, the self-tests) over `tracker_core`, `sim7080g` and
-//! `storage`.
+//! `storage`. `firmware/README.md` describes the behaviour; this is the
+//! order in which `main` runs it:
 //!
-//! One wake per boot (in Live mode, a chain of wake cycles with the modem
-//! kept warm), deep sleep in between, the controller's `RtcState` kept
-//! across both in RTC slow memory, the collar's identity read from flash,
-//! two hardware watchdogs and dual-slot OTA updates with automatic rollback.
-//!
-//! 1. Initialise the stack monitor ([`stack`]), esp-hal, start the esp-rtos
-//!    scheduler and Embassy executor.
-//! 2. Take the RTC timer and arm the watchdogs ([`watchdog`]: the 45 s
-//!    phase watchdog fed at every progress boundary, and the 300 s wake
-//!    ceiling no provisioned wake cycle can feed), then the low-power
-//!    controller and the wake pins ([`sleep::WakePins`]: user button GPIO0,
-//!    PMU `IRQ` GPIO6, modem `RI` GPIO3).
-//! 3. Inspect the boot ([`sleep::inspect_boot`]): reset reason and wake
-//!    source; the images in RTC slow memory ([`rtc_mem`]); the clock
-//!    reconciled with the RTC timer after a deep sleep (an early wake cannot
-//!    shorten an upload backoff); an unannounced watchdog or brown-out reset
-//!    (`SysBrownOut`) counted like a panic.
-//! 4. Boot-loop breaker: after three panics within 120 s
-//!    ([`panic`] records each one in RTC memory), sleep 900 s on the timer
-//!    alone, before any other peripheral is touched.
-//! 5. Mount the real SPI flash ([`flash`]): the `config` and `telemetry`
-//!    partitions, the `ConfigStore` and the `TelemetryQueue` (read-only),
-//!    and the OTA layout; read `otadata` ([`ota::OtaBootGate`]): the
-//!    running slot, its sequence and state.
-//! 6. Resolve the provisioning ([`collar_app::provisioning`]): the
-//!    `ProvisioningData` record in flash first, the `INTERNET_OF_DOGS_*`
-//!    build environment as a fallback. This decides whether the wake is
-//!    lean, so a flash-provisioned collar skips the self-tests on its
-//!    deep-sleep wakes exactly like a build-time one, unless the running
-//!    image is a new OTA image awaiting verification, which always boots in
-//!    full.
-//! 7. Log the banner (compact on a provisioned deep-sleep wake) and the
-//!    provisioning with its source (the bearer token is always redacted).
-//! 8. Self-tests ([`collar_app::self_test`]), skipped on a provisioned
-//!    collar's deep-sleep wakes, which keep the radio-off time short. The
-//!    fleet image runs the pure ones; feature `self-test` adds the drivers,
-//!    the console, the OTA lifecycle and (after step 9) a dry run of the
-//!    wake cycle, over their simulators.
-//! 9. Bring up the real AXP2101 ([`pmu`]: battery ADC on, level shifter on,
-//!    modem `DC3` and GNSS antenna `BLDO2` off and preset, microSD off;
-//!    `DC1` is never touched), then log and clear its pending interrupts
-//!    (they tell why GPIO6 woke the collar).
-//! 10. OTA boot gate ([`ota::OtaBootGate::confirm`]): an image awaiting
-//!     verification is marked `Valid` if every self-test passed, the PMU
-//!     came up and the stores mounted; otherwise it is marked `Invalid` and
-//!     the chip resets into the previous image.
-//! 11. Then, as [`BootMode`] says:
-//!     - **Wake** (provisioned in flash or at build time, PMU initialised,
-//!       flash mounted): after a wake by the user button with USB power
-//!       present, a maintenance window serves the provisioning console
-//!       ([`console_io`]) until 60 s pass without input. Then
-//!       [`collar_app::wake`] runs on the real peripherals ([`wake`],
-//!       [`modem_hw`]): CA certificate sync, one wake cycle or a warm Live
-//!       chain, modem off. Then [`sleep::enter_deep_sleep`] for the
-//!       controller's `next_sleep_s` (the modem pins isolated, the stack
-//!       high-water mark logged and both watchdogs disabled right before the
-//!       sleep).
-//!     - **Bench** (anything missing): bench mode ([`bench`]), radio off,
-//!       until someone resets or provisions the collar. Feature
-//!       `bench-deep-sleep` (unprovisioned only, no console) replaces it
-//!       with a 5 s deep-sleep loop.
-//!     - Feature `bench-modem-test` (any provisioning, PMU present): the live
-//!       AXP2101 + SIM7080G diagnostic (`modem_diag`) instead of either,
-//!       then bench mode (never a wake, never a deep sleep).
-//!     - Feature `bench-at-trace` (any provisioning) changes none of this: it
-//!       logs the modem's AT traffic, with the bearer token redacted.
+//! 1. Stack monitor ([`stack`]), esp-hal, the esp-rtos scheduler and the
+//!    Embassy executor.
+//! 2. Watchdogs armed ([`watchdog`]) before anything that could hang, then
+//!    the low-power controller and the wake pins ([`sleep::WakePins`]).
+//! 3. Boot inspection ([`sleep::inspect_boot`]): reset reason, wake source,
+//!    the images in RTC slow memory ([`rtc_mem`]).
+//! 4. Boot-loop breaker: after three panics within 120 s ([`panic`]), sleep
+//!    900 s on the timer alone, before any other peripheral is touched.
+//! 5. Flash ([`flash`]): partitions, stores (read-only) and `otadata`
+//!    ([`ota::OtaBootGate`]).
+//! 6. Provisioning ([`collar_app::provisioning`]). It comes after the flash
+//!    and before the banner because it decides how lean the wake is: a
+//!    provisioned collar's deep-sleep wake skips step 7, unless a new OTA
+//!    image awaits verification.
+//! 7. Self-tests ([`collar_app::self_test`]).
+//! 8. The real AXP2101 ([`pmu`]), and its pending interrupts, which tell why
+//!    GPIO6 woke the collar. A `self-test` build then dry-runs a wake cycle.
+//! 9. OTA boot gate ([`ota::OtaBootGate::confirm`]): confirms a new image, or
+//!    resets into the previous one.
+//! 10. Then, as [`BootMode`] says:
+//!     - **Wake** (provisioned, PMU initialised, flash mounted): after a
+//!       button wake on USB power, the maintenance window ([`console_io`]);
+//!       then [`collar_app::wake`] on the real peripherals ([`wake`],
+//!       [`modem_hw`]); then [`sleep::enter_deep_sleep`].
+//!     - **Bench** (anything missing): [`mod@bench`], radio off, until someone
+//!       resets or provisions the collar.
+//!     - The `bench-*` features replace or alter these (see [`mod@bench`]).
 
 #![no_std]
 #![no_main]

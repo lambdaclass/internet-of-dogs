@@ -11,6 +11,22 @@
 //!
 //! It is diagnostic: no failure here ever fails an attach or an upload.
 //!
+//! # Waiting for neighbors
+//!
+//! Neighbors show up one at a time. On an indoor bench, `AT+CENG?` every 2 s
+//! had none for the first 10 s after `AT+CENG=1,1`, one from 12 s and two
+//! from 28 s, so the single read above sees the serving cell alone.
+//!
+//! [`SessionSettings::ceng_neighbor_wait_ms`](crate::SessionSettings) (0, no
+//! wait, by default) trades time for them. `AT+CENG=1,1` is then sent after
+//! the attach and stays on while the HTTP session opens. With the session
+//! open, `AT+CENG?` is asked at once and every [`NEIGHBOR_POLL_MS`], until it
+//! has [`ENOUGH_NEIGHBORS`] or the wait is over, and `AT+CENG=0` follows. The
+//! answer with the most neighbors counts, the latest of equals. There is one
+//! wait per attach, whatever it found. A modem that stops answering or a
+//! dropped PDP context ends it early, and a session that fails before it, or
+//! a detach, still sends `AT+CENG=0`.
+//!
 //! # What firmware `1951B17SIM7080` answers
 //!
 //! Bench capture on LTE Cat-M1, identities replaced by synthetic ones:
@@ -53,10 +69,16 @@ use crate::error::ModemError;
 use crate::modem::Modem;
 use crate::parse;
 use crate::platform::{ModemControl, Transport};
-use crate::state::CellularActive;
+use crate::state::{CellularActive, ModemState};
 
 /// Most neighbor cells kept and sent (`+CENG` reports at most this many).
 pub const MAX_CELL_NEIGHBORS: usize = 6;
+
+/// Pause between two `AT+CENG?` while waiting for neighbors, milliseconds.
+pub const NEIGHBOR_POLL_MS: u32 = 2_000;
+
+/// Neighbors that end the wait for them.
+pub const ENOUGH_NEIGHBORS: usize = 2;
 
 /// The inclusive bounds of the protocol (`protocol/README.md`, section 3.3).
 /// The backend rejects a request with a value outside them.
@@ -551,15 +573,50 @@ impl CengReport {
     }
 }
 
+/// The report with more neighbors, the later one of equals.
+fn richer(earlier: Option<CellInfo>, later: Option<CellInfo>) -> Option<CellInfo> {
+    match (earlier, later) {
+        (Some(earlier), Some(later)) if earlier.neighbor_count > later.neighbor_count => {
+            Some(earlier)
+        }
+        (earlier, later) => later.or(earlier),
+    }
+}
+
+impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
+    /// `AT+CENG=0`, best effort, if [`Modem::enter_engineering_mode`] left
+    /// the mode on. A modem that switched itself off is not asked.
+    pub(crate) async fn leave_engineering_mode(&mut self) {
+        let on = core::mem::take(&mut self.neighbor_wait_ms) != 0;
+        if on && !self.at.urcs().powered_down {
+            let _ = self.exec_ok(b"AT+CENG=0").await;
+        }
+    }
+}
+
 impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
+    /// `AT+CENG=1,1`, best effort, and leaves the mode on: the next
+    /// [`Self::read_cell_info`] waits up to `neighbor_wait_ms` for neighbors
+    /// (see the [module docs](self)).
+    pub(crate) async fn enter_engineering_mode(&mut self, neighbor_wait_ms: u32) {
+        if self.exec_ok(b"AT+CENG=1,1").await.is_ok() {
+            self.neighbor_wait_ms = neighbor_wait_ms;
+        }
+    }
+
     /// The serving cell and its neighbors: `AT+CENG?`, or `AT+CPSI?` if that
     /// names no cell (see the [module docs](self)). `None` if neither does.
     ///
     /// Best effort: the session is as usable afterwards as before. Costs
-    /// about 40 ms on hardware. A modem that stopped answering is not asked
-    /// further, so the worst case is two command deadlines.
+    /// about 40 ms on hardware, plus the wait for neighbors if there is one.
+    /// A modem that stopped answering is not asked further, so the worst
+    /// case adds two command deadlines.
     pub async fn read_cell_info(&mut self) -> Option<CellInfo> {
-        match self.engineering_report().await {
+        let report = match self.neighbor_wait_ms {
+            0 => self.engineering_report().await,
+            wait_ms => self.await_neighbors(wait_ms).await,
+        };
+        match report {
             Ok(Some(cell)) => return Some(cell),
             Err(ModemError::Timeout | ModemError::Transport | ModemError::PoweredDown) => {
                 return None;
@@ -574,16 +631,51 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     /// whatever the read answered.
     async fn engineering_report(&mut self) -> Result<Option<CellInfo>, ModemError> {
         self.exec_ok(b"AT+CENG=1,1").await?;
-        let mut report = CengReport::default();
-        let read = self
-            .exec(b"AT+CENG?", Info::Prefixed("+CENG:"), &mut |line| {
-                if let Some(rest) = line.strip_prefix("+CENG:") {
-                    report.take(rest.trim());
-                }
-            })
-            .await;
+        let report = self.query_engineering_mode().await;
         let _ = self.exec_ok(b"AT+CENG=0").await;
-        read.map(|()| report.cell)
+        report
+    }
+
+    /// `AT+CENG?` every [`NEIGHBOR_POLL_MS`] for up to `wait_ms`, until it
+    /// has [`ENOUGH_NEIGHBORS`], then `AT+CENG=0`. Returns the richest
+    /// report; an error only if there is none and the modem stopped
+    /// answering.
+    async fn await_neighbors(&mut self, wait_ms: u32) -> Result<Option<CellInfo>, ModemError> {
+        let mut best = None;
+        let mut waited_ms = 0;
+        let ended = loop {
+            match self.query_engineering_mode().await {
+                Ok(cell) => best = richer(best, cell),
+                Err(error) if error == ModemError::Timeout || error.is_link_dead() => {
+                    break Err(error);
+                }
+                // A refused or garbled read: the next one may do better.
+                Err(_) => {}
+            }
+            let enough = best.is_some_and(|cell| cell.neighbor_count >= ENOUGH_NEIGHBORS);
+            // Without a PDP context the request is lost: do not delay the
+            // next attach.
+            if enough || waited_ms >= wait_ms || self.pdp_dropped() {
+                break Ok(None);
+            }
+            let pause_ms = NEIGHBOR_POLL_MS.min(wait_ms - waited_ms);
+            self.control.delay_ms(pause_ms).await;
+            waited_ms += pause_ms;
+        };
+        self.leave_engineering_mode().await;
+        best.map_or(ended, |cell| Ok(Some(cell)))
+    }
+
+    /// One `AT+CENG?`, in engineering mode.
+    async fn query_engineering_mode(&mut self) -> Result<Option<CellInfo>, ModemError> {
+        let mut report = CengReport::default();
+        self.exec(b"AT+CENG?", Info::Prefixed("+CENG:"), &mut |line| {
+            if let Some(rest) = line.strip_prefix("+CENG:") {
+                report.take(rest.trim());
+            }
+        })
+        .await?;
+        Ok(report.cell)
     }
 }
 

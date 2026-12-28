@@ -339,7 +339,8 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     }
 
     /// Closes any HTTP session (`AT+SHDISC`, best effort), deactivates the
-    /// PDP context (`AT+CNACT=0,0`) and frees the RF front end.
+    /// PDP context (`AT+CNACT=0,0`) and frees the RF front end. Engineering
+    /// mode is switched off first if it is still on (see [`crate::cell`]).
     ///
     /// # Errors
     ///
@@ -349,6 +350,7 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     pub async fn detach_cellular(
         mut self,
     ) -> Result<Modem<T, C, Idle>, TransitionError<T, C, CellularActive>> {
+        self.leave_engineering_mode().await;
         let _ = self.exec_ok(b"AT+SHDISC").await;
         let result = match self.exec_ok(b"AT+CNACT=0,0").await {
             Ok(()) => Ok(()),

@@ -48,6 +48,10 @@ pub struct Modem<T, C, S: ModemState> {
     /// Survives every transition between powered states; cleared wherever
     /// the modem reboots or loses its supply, and its GNSS state with it.
     pub(crate) gnss_prepared: bool,
+    /// Not 0: engineering mode was left on after the attach, and the next
+    /// [`Modem::read_cell_info`] waits up to this long for neighbor cells
+    /// before it switches the mode off (see [`crate::cell`]).
+    pub(crate) neighbor_wait_ms: u32,
     state: PhantomData<S>,
 }
 
@@ -134,6 +138,7 @@ impl<T, C, S: ModemState> Modem<T, C, S> {
             control: self.control,
             at: self.at,
             gnss_prepared: self.gnss_prepared,
+            neighbor_wait_ms: self.neighbor_wait_ms,
             state: PhantomData,
         }
     }
@@ -156,6 +161,7 @@ impl<T, C> Modem<T, C, PoweredOff> {
             control,
             at: AtEngine::new(),
             gnss_prepared: false,
+            neighbor_wait_ms: 0,
             state: PhantomData,
         }
     }
@@ -399,6 +405,7 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
     /// again.
     pub(crate) async fn cut_power(&mut self) -> Result<(), ModemError> {
         self.gnss_prepared = false;
+        self.neighbor_wait_ms = 0;
         let antenna = self.control.set_gnss_antenna_power(false).await;
         let key = self.control.set_pwrkey(false).await;
         let supply = self.control.set_modem_power(false).await;
@@ -471,8 +478,10 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
             return Ok(RecoveryLevel::SoftAt);
         }
 
-        // From here on the modem reboots, which loses the GNSS state too.
+        // From here on the modem reboots, which loses the GNSS state and
+        // engineering mode too.
         self.gnss_prepared = false;
+        self.neighbor_wait_ms = 0;
         self.at.reset();
         if self.pulse_pwrkey().await.is_ok()
             && self.sync_at(timing::BOOT_SYNC_ATTEMPTS).await
@@ -494,6 +503,7 @@ impl<T: Transport, C: ModemControl, S: ModemState> Modem<T, C, S> {
                     let _ = self.exec_ok(b"AT+CGNSPWR=0").await;
                 }
                 StateKind::CellularActive => {
+                    self.leave_engineering_mode().await;
                     let _ = self.exec_ok(b"AT+SHDISC").await;
                     let _ = self.exec_ok(b"AT+CNACT=0,0").await;
                 }

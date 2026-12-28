@@ -140,6 +140,10 @@ pub struct SimConfig<'a> {
     /// engineering mode with cellular RF on. `None`:
     /// `+CENG: 1,1,0,NO SERVICE`.
     pub cell_ceng: Option<&'a [&'a str]>,
+    /// Lines that replace [`Self::cell_ceng`] once engineering mode has been
+    /// on for that many virtual milliseconds, in rising order: neighbors
+    /// that show up one at a time. Empty: they never change.
+    pub cell_ceng_later: &'a [(u32, &'a [&'a str])],
     /// The line of `AT+CPSI?` (after `+CPSI: `) with cellular RF on. `None`:
     /// `+CPSI: NO SERVICE,Online`.
     pub cell_cpsi: Option<&'a str>,
@@ -208,6 +212,7 @@ impl SimConfig<'_> {
         csq: 20,
         csq_unknown_polls: 0,
         cell_ceng: None,
+        cell_ceng_later: &[],
         cell_cpsi: None,
         cell_unknown_polls: 0,
         gnss_reports: &[SAMPLE_CGNSINF],

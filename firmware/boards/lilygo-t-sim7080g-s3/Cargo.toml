@@ -68,6 +68,11 @@ portable-atomic = { version = "1.15.0", default-features = false }
 # (`collar_app::self_test::simulated`). OFF in the fleet image, where only the
 # pure self-tests run and gate an OTA image. Every bench feature turns it on.
 self-test = ["collar-app/self-test"]
+# The fleet image, for a walk that collects neighbor cells next to GNSS fixes:
+# each attach waits up to 30 s, with the HTTP session open, for `AT+CENG?` to
+# report two (`src/wake.rs`). No self-tests and no extra logging, so it runs
+# untethered. OFF in the fleet: it costs radio time on every upload.
+ceng-neighbor-wait = []
 # Unprovisioned bench builds only (all three are ignored by provisioned builds):
 # - `bench-deep-sleep`: instead of the heartbeat, read the battery once and
 #   deep sleep for 5 s, forever (RTC-memory persistence and wake-source soak).

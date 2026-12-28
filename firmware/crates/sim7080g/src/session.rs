@@ -43,6 +43,10 @@
 //! upload, and [`SessionStats`] only keeps its non-identifying
 //! [`CellSummary`].
 //!
+//! With [`SessionSettings::ceng_neighbor_wait_ms`], the first request of an
+//! attach reads the cell after `AT+SHCONN` instead, and waits there for
+//! neighbor cells ([`crate::cell`]).
+//!
 //! # Outside the wake cycle
 //!
 //! [`ModemSession::park_idle`] brings the modem back to [`Idle`] with its
@@ -217,10 +221,17 @@ pub struct SessionSettings<'a> {
     pub cellular: CellularConfig<'a>,
     /// GNSS fix quality gates.
     pub gnss: GnssCriteria,
+    /// Longest wait for neighbor cells, once per attach and with the HTTP
+    /// session open, milliseconds ([`crate::cell`]). The modem needs 10 to
+    /// 30 s to report them. `0`, the default: one read right after the
+    /// attach, no wait. It adds to the wake's radio time, and the server
+    /// must tolerate a connection that stays silent this long.
+    pub ceng_neighbor_wait_ms: u32,
 }
 
 impl<'a> SessionSettings<'a> {
-    /// Settings with the batch path and [`GnssCriteria::DEFAULT`].
+    /// Settings with the batch path, [`GnssCriteria::DEFAULT`] and no wait
+    /// for neighbor cells.
     #[must_use]
     pub const fn new(
         device_id: [u8; 16],
@@ -233,6 +244,7 @@ impl<'a> SessionSettings<'a> {
             batch_path: TELEMETRY_BATCH_PATH,
             cellular,
             gnss: GnssCriteria::DEFAULT,
+            ceng_neighbor_wait_ms: 0,
         }
     }
 }
@@ -580,7 +592,15 @@ impl<'a, T: Transport, C: ModemControl> ModemSession<'a, T, C> {
                     stats.attaches = stats.attaches.saturating_add(1);
                     stats.last_attach = Some(info);
                 });
-                self.note_cell(cellular.read_cell_info().await);
+                let cell = match self.settings.ceng_neighbor_wait_ms {
+                    0 => cellular.read_cell_info().await,
+                    // Read once the HTTP session is open: see `post_batch`.
+                    wait_ms => {
+                        cellular.enter_engineering_mode(wait_ms).await;
+                        None
+                    }
+                };
+                self.note_cell(cell);
                 Ok(cellular)
             }
             Err(failed) => Err((ModemSlot::Idle(failed.modem), failed.error)),

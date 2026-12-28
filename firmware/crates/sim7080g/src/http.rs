@@ -507,6 +507,9 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
     /// long to measure the signal, at no extra wait
     /// (`docs/hardware-modem-quirks.md`).
     ///
+    /// If engineering mode was left on after the attach, reading the cell
+    /// waits for neighbor cells with the session open ([`crate::cell`]).
+    ///
     /// The outer result is the modem's, with the errors of
     /// [`Self::http_post_json_with`]. The inner one is a failure of `encode`,
     /// or [`ModemError::BodyTooLarge`] for its body: nothing was POSTed, and
@@ -534,6 +537,8 @@ impl<T: Transport, C: ModemControl> Modem<T, C, CellularActive> {
             .encoded_post_steps(endpoint, path, late, encode, sink)
             .await;
         let _ = self.exec_ok(b"AT+SHDISC").await;
+        // Still on only if the session failed before the cell was read.
+        self.leave_engineering_mode().await;
         match result {
             Err(_) if self.pdp_dropped() => Err(ModemError::PdpDeactivated),
             other => other,

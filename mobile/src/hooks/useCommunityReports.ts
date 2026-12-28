@@ -21,6 +21,7 @@ import type {
   CommunityBoundingBox,
   CommunityReportCreatePayload,
   CommunityReportDetail,
+  CommunityReportPatch,
   CommunityReportUpdate,
   CommunityReportUpdatePayload,
   Uuid,
@@ -146,6 +147,23 @@ function dropIfOver(
       queryKey: queryKeys.communityReport(reportId),
     });
   }
+}
+
+/** Change one's own report. The form says why it could not be saved. */
+export function useUpdateCommunityReport() {
+  const { api } = useServices();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      reportId,
+      patch,
+    }: {
+      reportId: Uuid;
+      patch: CommunityReportPatch;
+    }) => api.updateCommunityReport(reportId, patch),
+    onSuccess: ({ report }) => applyReport(queryClient, report),
+    onError: (error, { reportId }) => dropIfOver(queryClient, reportId, error),
+  });
 }
 
 /** Add a comment or a sighting to a report. */

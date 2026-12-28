@@ -1,8 +1,8 @@
 /**
  * One collar: marking its pet as a favorite, ringing it, the way to its map
  * and history, what the server knows about it, reporting its pet lost, its
- * tracking mode, who sees it on the community map, a new upload token, and
- * deleting it.
+ * tracking mode and reporting intervals, who sees it on the community map, a
+ * new upload token, and deleting it.
  */
 
 import React, { useState } from 'react';
@@ -23,6 +23,7 @@ import { queryKeys } from '../../api/queryKeys';
 import { applyWsEvent } from '../../api/wsCacheSync';
 import { ErrorState } from '../../components/common/ErrorState';
 import { FavoriteButton } from '../../components/device/FavoriteButton';
+import { IntervalsSection } from '../../components/device/IntervalsSection';
 import { LostPetSection } from '../../components/device/LostPetSection';
 import { RingButton } from '../../components/device/RingButton';
 import { SharingSection } from '../../components/device/SharingSection';
@@ -129,6 +130,8 @@ export function DeviceDetailScreen({ navigation, route }: Props) {
 
   return (
     <ScrollView
+      automaticallyAdjustKeyboardInsets
+      keyboardShouldPersistTaps="handled"
       style={[shared.screen, { backgroundColor: colors.background }]}
       contentContainerStyle={[
         shared.content,
@@ -164,6 +167,7 @@ export function DeviceDetailScreen({ navigation, route }: Props) {
 
       <LostPetSection device={device} />
       <TrackingModeSection device={device} />
+      <IntervalsSection device={device} />
       <SharingSection device={device} />
       <TokenSection device={device} />
 

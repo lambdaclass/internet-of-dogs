@@ -1,4 +1,4 @@
-/** What can be done with a report: resolve one's own, answer one, flag one. */
+/** What can be done with a report: edit or resolve one's own, answer one, flag one. */
 
 import React, { useState } from 'react';
 import { act, screen, userEvent, waitFor } from '@testing-library/react-native';
@@ -46,6 +46,9 @@ const update = (
   ...overrides,
 });
 
+const onEdit = jest.fn();
+beforeEach(() => onEdit.mockClear());
+
 /** The card with the part of the map screen that keeps the draft. */
 function Card({ place }: { place: typeof PLACE | null }) {
   const [draft, setDraft] = useState<UpdateDraft | null>(null);
@@ -55,6 +58,7 @@ function Card({ place }: { place: typeof PLACE | null }) {
       now={Date.now()}
       draft={draft && { ...draft, place }}
       onDraftChange={setDraft}
+      onEdit={onEdit}
       onClose={() => {}}
     />
   );
@@ -112,6 +116,35 @@ it("is not offered for somebody else's report", async () => {
   await start(THEIRS);
   expect(await screen.findByText('Contact: 555-0100')).toBeOnTheScreen();
   expect(screen.queryByTestId('resolve-report')).not.toBeOnTheScreen();
+});
+
+describe('editing', () => {
+  const edit = () => screen.findByRole('button', { name: 'Edit your report' });
+
+  it("is offered for one's own report, with what only its detail has", async () => {
+    const mine = { ...MINE, contact_info: '555-0100' };
+    const { user } = await start(mine);
+    await user.press(await edit());
+    expect(onEdit).toHaveBeenCalledTimes(1);
+    expect(onEdit).toHaveBeenCalledWith(mine);
+  });
+
+  it('is offered for an expired one, which it brings back', async () => {
+    await start({ ...MINE, status: 'expired' });
+    expect(await edit()).toBeEnabled();
+    expect(screen.queryByTestId('write-update')).toBeNull();
+  });
+
+  it("is not offered once the dog is back, nor for somebody else's", async () => {
+    await start({ ...MINE, status: 'reunited' });
+    expect(await screen.findByText(/^Reported by you/)).toBeOnTheScreen();
+    expect(screen.queryByTestId('edit-report')).toBeNull();
+    await screen.unmount();
+
+    await start(THEIRS);
+    expect(await screen.findByText('Contact: 555-0100')).toBeOnTheScreen();
+    expect(screen.queryByTestId('edit-report')).toBeNull();
+  });
 });
 
 const cached = (services: ReturnType<typeof createTestServices>['services']) =>

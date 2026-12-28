@@ -1,6 +1,6 @@
 /**
- * Report a dog that somebody lost or found, at a place picked on the map.
- * Anyone can then see the report, with or without an account.
+ * Report a dog that somebody lost or found, at a place picked on the map, or
+ * edit one's own report. Anyone can see it, with or without an account.
  */
 
 import React, { useState } from 'react';
@@ -27,7 +27,9 @@ import {
   formatReportKind,
   HOURS_AGO,
   hoursAgoToTimestamp,
+  reportChanges,
 } from '../../domain/community';
+import { formatAgo } from '../../domain/format';
 import { normalizeCoordinate, type Coordinate } from '../../domain/geo';
 import {
   REPORT_BREED_MAX_LENGTH,
@@ -41,11 +43,15 @@ import {
 } from '../../domain/limits';
 import type {
   CollarAnswer,
+  CommunityReportDetail,
   CommunityReportKind,
   CustodyState,
   DogSize,
 } from '../../domain/types';
-import { useCreateCommunityReport } from '../../hooks/useCommunityReports';
+import {
+  useCreateCommunityReport,
+  useUpdateCommunityReport,
+} from '../../hooks/useCommunityReports';
 import type { RootStackParamList } from '../../navigation/types';
 import { describePostError } from '../../ui/alertFailure';
 import { Button } from '../../ui/Button';
@@ -78,15 +84,16 @@ const CUSTODY: Record<CustodyState, string> = {
 const keysOf = <T extends string>(labels: Record<T, string>) =>
   Object.keys(labels) as T[];
 
-const NO_TEXTS = {
-  petName: '',
-  colors: '',
-  breed: '',
-  description: '',
-  locationNote: '',
-  contactName: '',
-  contactInfo: '',
-};
+/** The texts of the form: those of `report`, or none. */
+const textsOf = (report: CommunityReportDetail | undefined) => ({
+  petName: report?.pet_name ?? '',
+  colors: report?.colors ?? '',
+  breed: report?.breed ?? '',
+  description: report?.description ?? '',
+  locationNote: report?.location_note ?? '',
+  contactName: report?.contact_name ?? '',
+  contactInfo: report?.contact_info ?? '',
+});
 
 /** `null` for a text left blank. */
 const optional = (text: string) => text.trim() || null;
@@ -94,59 +101,91 @@ const optional = (text: string) => text.trim() || null;
 export function ReportDogScreen({ navigation, route }: Props) {
   const colors = usePalette();
   const insets = useSafeAreaInsets();
-  const { region } = route.params;
-  const [kind, setKind] = useState<CommunityReportKind>('lost');
-  const [place, setPlace] = useState<Coordinate | null>(
-    region && { latitude: region.latitude, longitude: region.longitude },
+  /** The report being edited, as it was when the form opened. */
+  const { region, report } = route.params;
+  const [kind, setKind] = useState<CommunityReportKind>(report?.kind ?? 'lost');
+  const [place, setPlace] = useState<Coordinate | null>(() => {
+    const start = report ?? region;
+    return start && { latitude: start.latitude, longitude: start.longitude };
+  });
+  /** `null`: when the report being edited says. */
+  const [hoursAgo, setHoursAgo] = useState<number | null>(report ? null : 0);
+  const [size, setSize] = useState<DogSize>(report?.size ?? 'unknown');
+  const [collar, setCollar] = useState<CollarAnswer>(
+    report?.has_collar ?? 'unknown',
   );
-  const [hoursAgo, setHoursAgo] = useState<number>(0);
-  const [size, setSize] = useState<DogSize>('unknown');
-  const [collar, setCollar] = useState<CollarAnswer>('unknown');
-  const [custody, setCustody] = useState<CustodyState | null>(null);
-  const [texts, setTexts] = useState(NO_TEXTS);
+  const [custody, setCustody] = useState<CustodyState | null>(
+    report?.custody_state ?? null,
+  );
+  const [texts, setTexts] = useState(() => textsOf(report));
   const [photos, setPhotos] = useState<PickedPhoto[]>([]);
   const create = useCreateCommunityReport();
-  const disabled = create.isPending;
+  const update = useUpdateCommunityReport();
+  const { error, isError, isPending: disabled } = report ? update : create;
 
   const lost = kind === 'lost';
+  /** What a new report and an edited one have in common. */
+  const fields = {
+    pet_name: optional(texts.petName),
+    size,
+    colors: texts.colors.trim(),
+    breed: optional(texts.breed),
+    has_collar: collar,
+    custody_state: lost ? null : custody,
+    description: texts.description.trim(),
+    location_note: optional(texts.locationNote),
+    contact_name: optional(texts.contactName),
+    contact_info: optional(texts.contactInfo),
+  };
   const complete =
     place !== null &&
-    optional(texts.colors) !== null &&
-    optional(texts.description) !== null &&
+    fields.colors !== '' &&
+    fields.description !== '' &&
     // Whoever lost a dog knows its name; the server insists on it.
-    (!lost || optional(texts.petName) !== null);
+    (!lost || fields.pet_name !== null);
+  /** What saving would change in the report being edited. */
+  const changes = () =>
+    report && place
+      ? reportChanges(report, {
+          ...fields,
+          place,
+          observed_at: hoursAgo === null ? null : hoursAgoToTimestamp(hoursAgo),
+        })
+      : null;
 
   const pickPlace = (event: MapPressEvent) => {
     if (!disabled) {
       setPlace(event.nativeEvent.coordinate);
     }
   };
+  const done = { onSuccess: () => navigation.goBack() };
   const submit = () => {
-    if (place !== null) {
+    if (report !== undefined) {
+      const patch = changes();
+      if (patch !== null) {
+        update.mutate({ reportId: report.id, patch }, done);
+      }
+    } else if (place !== null) {
       create.mutate(
         {
           kind,
-          pet_name: optional(texts.petName),
-          size,
-          colors: texts.colors.trim(),
-          breed: optional(texts.breed),
-          has_collar: collar,
-          custody_state: lost ? null : custody,
-          description: texts.description.trim(),
+          ...fields,
           ...normalizeCoordinate(place),
-          location_note: optional(texts.locationNote),
-          observed_at: hoursAgoToTimestamp(hoursAgo),
-          contact_name: optional(texts.contactName),
-          contact_info: optional(texts.contactInfo),
+          observed_at: hoursAgoToTimestamp(hoursAgo ?? 0),
           photos: photos.map(({ payload }) => payload),
         },
-        { onSuccess: () => navigation.goBack() },
+        done,
       );
     }
   };
+  const chooseHoursAgo = (hours: number) =>
+    setHoursAgo(current =>
+      // A time chosen by mistake can be given up: the report has its own.
+      report !== undefined && hours === current ? null : hours,
+    );
 
   /** The props of the `Field` that edits `texts[name]`. */
-  const field = (name: keyof typeof NO_TEXTS) => ({
+  const field = (name: keyof typeof texts) => ({
     editable: !disabled,
     onChangeText: (text: string) =>
       setTexts(current => ({ ...current, [name]: text })),
@@ -163,15 +202,24 @@ export function ReportDogScreen({ navigation, route }: Props) {
         { paddingBottom: insets.bottom + 24 },
       ]}
     >
-      <SegmentedControl
-        label="Report"
-        options={KINDS}
-        value={kind}
-        onChange={setKind}
-        format={formatReportKind}
-        testID="report-kind"
-        disabled={disabled}
-      />
+      {report ? (
+        <Text
+          accessibilityRole="header"
+          style={[styles.kind, { color: colors.text }]}
+        >
+          {formatReportKind(kind)}
+        </Text>
+      ) : (
+        <SegmentedControl
+          label="Report"
+          options={KINDS}
+          value={kind}
+          onChange={setKind}
+          format={formatReportKind}
+          testID="report-kind"
+          disabled={disabled}
+        />
+      )}
 
       <Text style={{ color: colors.text }}>
         {lost
@@ -204,13 +252,21 @@ export function ReportDogScreen({ navigation, route }: Props) {
         testID="report-location-note"
       />
       <Text style={{ color: colors.text }}>
-        {lost ? 'Last seen how long ago?' : 'Found how long ago?'}
+        {lost ? 'Last seen' : 'Found'}{' '}
+        {report ? formatAgo(report.observed_at) : 'how long ago?'}
       </Text>
+      {report ? (
+        <Text style={[shared.small, { color: colors.muted }]}>
+          {hoursAgo === null
+            ? 'Choose a time only to change it.'
+            : 'It will be changed. Press the chosen time again to keep the old one.'}
+        </Text>
+      ) : null}
       <SegmentedControl
         label="How long ago"
         options={HOURS_AGO}
         value={hoursAgo}
-        onChange={setHoursAgo}
+        onChange={chooseHoursAgo}
         format={formatHoursAgo}
         testID="report-hours-ago"
         disabled={disabled}
@@ -282,7 +338,9 @@ export function ReportDogScreen({ navigation, route }: Props) {
         placeholder="Behavior, marks, tags…"
         testID="report-description"
       />
-      <PhotosField photos={photos} onChange={setPhotos} disabled={disabled} />
+      {report ? null : (
+        <PhotosField photos={photos} onChange={setPhotos} disabled={disabled} />
+      )}
 
       <Field
         {...field('contactName')}
@@ -303,20 +361,23 @@ export function ReportDogScreen({ navigation, route }: Props) {
       />
       <Text style={[shared.small, { color: colors.muted }]}>
         All of this is public: anyone can see it, even without an account, for{' '}
+        {report ? 'another ' : ''}
         {REPORT_TTL_DAYS} days or until you mark the dog as reunited.
+        {report ? ' The kind of report and its photos cannot be changed.' : ''}
       </Text>
 
-      {create.isError ? (
+      {isError ? (
         <Text accessibilityRole="alert" style={{ color: colors.error }}>
-          Could not send the report: {describePostError(create.error)}
+          Could not {report ? 'save' : 'send'} the report:{' '}
+          {describePostError(error)}
         </Text>
       ) : null}
       <Button
-        label="Send report"
+        label={report ? 'Save changes' : 'Send report'}
         busy={disabled}
-        disabled={!complete}
+        disabled={!complete || (report !== undefined && changes() === null)}
         onPress={submit}
-        testID="send-report"
+        testID={report ? 'save-report' : 'send-report'}
       />
     </ScrollView>
   );
@@ -353,6 +414,10 @@ function Field({
 }
 
 const styles = StyleSheet.create({
+  kind: {
+    fontSize: 18,
+    fontWeight: '600',
+  },
   map: {
     height: 240,
     borderRadius: 12,

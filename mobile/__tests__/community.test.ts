@@ -2,10 +2,17 @@ import {
   describeDog,
   formatCustody,
   formatReportKind,
+  isLostItem,
   matchesReportsFilter,
   mergeCommunityReports,
+  reportChanges,
+  type CommunityReportEdit,
 } from '../src/domain/community';
-import { communityReport } from '../test-utils/fixtures';
+import {
+  communityPet,
+  communityReport,
+  reportDetail,
+} from '../test-utils/fixtures';
 
 const HERE = { min_lat: -35, max_lat: -34, min_lng: -59, max_lng: -58 };
 const FIJI = { min_lat: -18, max_lat: -16, min_lng: 177, max_lng: 180 };
@@ -53,6 +60,68 @@ it('merges replies, with each report once and in order', () => {
     found,
   ]);
   expect(mergeCommunityReports([])).toEqual([]);
+});
+
+it('tells the lost ones, pets or reports', () => {
+  expect(isLostItem(lost)).toBe(true);
+  expect(isLostItem(found)).toBe(false);
+  expect(isLostItem(communityPet('kira', 'Kira', { is_lost: true }))).toBe(
+    true,
+  );
+  expect(isLostItem(communityPet('toby', 'Toby'))).toBe(false);
+});
+
+describe('reportChanges', () => {
+  // More digits than `normalizeCoordinate` keeps: posted from somewhere else.
+  const report = reportDetail(
+    communityReport('mine', { latitude: -34.60000049, breed: 'Beagle' }),
+    { contact_info: '555-0100' },
+  );
+  const same: CommunityReportEdit = {
+    pet_name: 'Bobby',
+    size: 'medium',
+    colors: 'Brown',
+    breed: 'Beagle',
+    has_collar: 'unknown',
+    custody_state: null,
+    description: 'Shy, with a red scarf',
+    location_note: null,
+    contact_name: null,
+    contact_info: '555-0100',
+    place: { latitude: -34.60000049, longitude: -58.38 },
+    observed_at: null,
+  };
+
+  it('is nothing for the same report', () => {
+    expect(reportChanges(report, same)).toBeNull();
+  });
+
+  it('has only what changed, and clears with null', () => {
+    expect(
+      reportChanges(report, {
+        ...same,
+        colors: 'Black',
+        breed: null,
+        contact_name: 'Ana',
+      }),
+    ).toEqual({ colors: 'Black', breed: null, contact_name: 'Ana' });
+  });
+
+  it('moves the place with both coordinates, as the API takes them', () => {
+    expect(
+      reportChanges(report, {
+        ...same,
+        place: { latitude: -34.60000049, longitude: -418.41 },
+      }),
+    ).toEqual({ latitude: -34.6, longitude: -58.41 });
+  });
+
+  it('has the time only when another one was chosen', () => {
+    const observed_at = '2026-12-28T12:00:00.000Z';
+    expect(reportChanges(report, { ...same, observed_at })).toEqual({
+      observed_at,
+    });
+  });
 });
 
 it('names the kinds', () => {

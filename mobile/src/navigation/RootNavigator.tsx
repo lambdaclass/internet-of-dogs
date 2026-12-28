@@ -87,7 +87,12 @@ export function RootNavigator() {
             <Stack.Screen
               name="ReportDog"
               component={ReportDogScreen}
-              options={{ title: 'Report a dog' }}
+              options={({ route }) => ({
+                title:
+                  route.params.report === undefined
+                    ? 'Report a dog'
+                    : 'Edit your report',
+              })}
             />
           </Stack.Navigator>
         </NavigationContainer>

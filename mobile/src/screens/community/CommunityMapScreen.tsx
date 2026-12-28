@@ -3,10 +3,16 @@
  * as their owners share, and the lost and found dogs that people reported by
  * hand. It opens around the owner's own pets, goes to the person when they
  * ask, and loads whatever area is then on screen. In between, live events
- * keep both current.
+ * keep both current. Zoomed out, the ones close to each other share a pin.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -26,16 +32,25 @@ import { useStore } from 'zustand';
 import { describeError } from '../../api/client';
 import { ErrorState } from '../../components/common/ErrorState';
 import { CenterOnMeButton } from '../../components/map/CenterOnMeButton';
+import { ClusterMarker } from '../../components/map/ClusterMarker';
 import { CommunityMarker } from '../../components/map/CommunityMarker';
 import { CommunityReportCard } from '../../components/map/CommunityReportCard';
 import { CommunityReportMarker } from '../../components/map/CommunityReportMarker';
 import { MapToggle } from '../../components/map/MapToggle';
 import type { UpdateDraft } from '../../components/map/ReportUpdateForm';
+import type { MapItem } from '../../domain/community';
 import { formatAgo } from '../../domain/format';
-import type { Coordinate, MapRegion } from '../../domain/geo';
+import {
+  boundsForCoordinates,
+  clusterMapItems,
+  type Coordinate,
+  type MapCluster,
+  type MapRegion,
+} from '../../domain/geo';
 import type {
   CommunityPet,
   CommunityReport,
+  CommunityReportDetail,
   Device,
   Uuid,
 } from '../../domain/types';
@@ -123,16 +138,37 @@ export function CommunityMapScreen() {
   const petsQuery = useCommunityPets(areas, lostOnly);
   const reportsQuery = useCommunityReports(areas, lostOnly);
   // What the previous filter found stays until the reply: apply the new one.
-  const pets = (petsQuery.data?.pets ?? NO_PETS).filter(
-    pet => pet.is_lost || !lostOnly,
+  const allPets = petsQuery.data?.pets ?? NO_PETS;
+  const pets = useMemo(
+    () => allPets.filter(pet => pet.is_lost || !lostOnly),
+    [allPets, lostOnly],
   );
-  const reports = (reportsQuery.data?.reports ?? NO_REPORTS).filter(
-    report => report.kind === 'lost' || !lostOnly,
+  const allReports = reportsQuery.data?.reports ?? NO_REPORTS;
+  const reports = useMemo(
+    () => allReports.filter(report => report.kind === 'lost' || !lostOnly),
+    [allReports, lostOnly],
   );
+  const selectedId = selection?.id;
+  const { clusters, singles } = useMemo(
+    () =>
+      clusterMapItems<MapItem>(
+        [...pets, ...reports],
+        region,
+        // The report whose card is open keeps its pin.
+        item => 'id' in item && item.id === selectedId,
+      ),
+    [pets, reports, region, selectedId],
+  );
+  const zoomIn = useCallback((cluster: MapCluster<MapItem>) => {
+    const bounds = boundsForCoordinates(cluster.items);
+    if (bounds !== null) {
+      positioned.current = true;
+      mapRef.current?.animateToRegion(bounds, CAMERA_MS);
+    }
+  }, []);
   const lost = pets.filter(pet => pet.is_lost).length;
   const selected =
-    reports.find(({ id }) => id === selection?.id) ??
-    selection?.writing?.report;
+    reports.find(({ id }) => id === selectedId) ?? selection?.writing?.report;
   const draft = selection?.writing?.draft ?? null;
   const setDraft = (next: UpdateDraft | null) => {
     if (selected !== undefined) {
@@ -148,6 +184,12 @@ export function CommunityMapScreen() {
       setDraft({ ...sighting, place: nativeEvent.coordinate });
     }
   };
+
+  const edit = (report: CommunityReportDetail) =>
+    navigation.navigate('ReportDog', {
+      region: neighborhoodOf(report),
+      report,
+    });
 
   const petsFailed = hasFailed(petsQuery, online);
   const reportsFailed = hasFailed(reportsQuery, online);
@@ -195,19 +237,27 @@ export function CommunityMapScreen() {
           testID="community-map"
           toolbarEnabled={false}
         >
-          {pets.map(pet => (
-            <CommunityMarker
-              key={pet.pet_id}
-              pet={pet}
-              age={formatAgo(pet.recorded_at, now)}
-            />
-          ))}
-          {reports.map(report => (
-            <CommunityReportMarker
-              key={report.id}
-              report={report}
-              selected={report === selected}
-              onSelect={selectReport}
+          {singles.map(item =>
+            'pet_id' in item ? (
+              <CommunityMarker
+                key={item.pet_id}
+                pet={item}
+                age={formatAgo(item.recorded_at, now)}
+              />
+            ) : (
+              <CommunityReportMarker
+                key={item.id}
+                report={item}
+                selected={item === selected}
+                onSelect={selectReport}
+              />
+            ),
+          )}
+          {clusters.map(cluster => (
+            <ClusterMarker
+              key={cluster.id}
+              cluster={cluster}
+              onPress={zoomIn}
             />
           ))}
           {sighting?.place ? (
@@ -236,6 +286,7 @@ export function CommunityMapScreen() {
             now={now}
             draft={draft}
             onDraftChange={setDraft}
+            onEdit={edit}
             onClose={() => setSelection(null)}
           />
         ) : (

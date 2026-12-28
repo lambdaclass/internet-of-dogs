@@ -19,6 +19,7 @@ import { OfflineBanner } from '../src/components/common/OfflineBanner';
 import { reply, type Reply } from '../test-utils/fetch';
 import { alert, device, fix, LUNA, REX } from '../test-utils/fixtures';
 import {
+  applyToCache,
   findAlertsBadge,
   renderWithServices,
   settleTabs,
@@ -100,14 +101,25 @@ describe('the app', () => {
       cacheStorage,
       routes,
     });
-    const { fetch, network } = context;
+    const { fetch, network, storage } = context;
     const setOffline = (value: boolean) =>
       act(async () => {
         fetch.setOffline(value);
         network.change();
       });
     fetch.setOffline(offline);
+    // The session is read once `render` is over: restored just as its `act`
+    // ends, it would update the app outside of any.
+    let allowReading: () => void = () => {};
+    const readable = new Promise<void>(resolve => {
+      allowReading = resolve;
+    });
+    storage.loadToken.mockImplementationOnce(async () => {
+      await readable;
+      return token;
+    });
     const { unmount } = await render(<App services={context.services} />);
+    await applyToCache(allowReading);
     await settleTabs();
     if (offline) {
       await setOffline(true);

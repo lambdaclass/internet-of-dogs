@@ -27,6 +27,7 @@ configuration for the [stores](#store-release).
 | `src/api/pushNotifications.ts`, `src/api/expoPushAdapter.ts` | Push permission, Android channels, token registration and taps, behind a `PushAdapter`; the adapter for `expo-notifications` |
 | `src/api/ws.ts` | `LiveSocketClient`: `/api/v1/ws` with the Bearer token, backoff from 1 s to 30 s, heartbeat, reconnect on foreground or once the network is back |
 | `src/api/location.ts` | Where the phone is, for **Center on me**, behind a `LocationAdapter` (`@react-native-community/geolocation`): permission on each system, then the position |
+| `src/api/photoPicker.ts` | Photos for a report, from the library or the camera, behind a `PhotoPickerAdapter` (`react-native-image-picker`): resized, and checked against the backend's types and size |
 | `src/api/connectivity.ts` | Whether the server can be reached (NetInfo and `GET /health`), for TanStack Query's `onlineManager` |
 | `src/api/wsCacheSync.ts`, `src/api/queryKeys.ts` | WebSocket events applied to the TanStack Query cache |
 | `src/api/queries.ts`, `src/hooks/` | Queries shared by several components, and the hooks that read them |
@@ -40,7 +41,7 @@ configuration for the [stores](#store-release).
 | `src/components/` | Map markers, buttons and route line, pet tile and card, favorite, ring and lost buttons, lost report and sharing controls, the card of a community report, one-time token, `common/OfflineBanner` and `common/ErrorState` |
 | `src/ui/` | Theme (light/dark), `Button`, `SegmentedControl`, `TabIcon` (the tab bar's vector icons) |
 | `App.tsx` | Providers and the session gate (splash, sign-in or `RootNavigator`) |
-| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, network, location, WebSocket, AppState, browser, push notifications, token and cache storage |
+| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, network, location, photos, WebSocket, AppState, browser, push notifications, token and cache storage |
 | `.maestro/` | End-to-end flows for a simulator or emulator |
 
 ### Sign-in with Google and Apple
@@ -122,14 +123,28 @@ Pressing an alert shows its pet on the live map.
   asks for the report on its own (`GET .../reports/:id`), which also has its
   comments and sightings and says whether it is one's own: then it can be
   **marked as reunited**, after a confirmation, since that cannot be undone.
+- **Comment** adds a comment or, with **I saw it**, a sighting: where (a tap on
+  the map), how long ago, and what the dog was doing. The server requires the
+  place and the text. The name is optional: without one it is signed with the
+  owner's community handle, or `Member`. The report shows it at once.
+- **Flag**, on other people's active reports, asks the platform admins to look
+  at one, after a confirmation. The API takes no reason, and does not say that
+  somebody had flagged it already: it answers the same and counts one flag a
+  day per account.
 - **Center on me** (see [Map and history](#map-and-history)) also loads what is
   around the person: the server is asked for that area, like for any other.
 - **Report dog** opens a form with a map to pick the place, at first the center
   of the community map. Reports are public: anyone can see them, even without
   an account, for 30 days or until the dog is marked as reunited.
+- **Photos** of a new report, up to three, are chosen from the phone or taken
+  with its camera (`react-native-image-picker`). They are resized to at most
+  900 pixels and encoded again as JPEG (a PNG stays one), which leaves the
+  place where they were taken behind; the server accepts up to 2 MiB each.
+- **Known limit**: on Android the resized photo keeps the camera's orientation
+  as metadata instead of turned pixels, and the server drops all metadata, so
+  a photo from a camera that saves them that way is posted sideways.
 - Only in the [web app](../backend/README.md#community-lost--found) so far:
-  adding photos, commenting, reporting a sighting, linking two reports, and
-  editing or flagging one.
+  linking two reports and editing one.
 - The dashed outline of an approximate position is drawn on iOS only: Google
   Maps on Android shows the same circle with a solid one.
 
@@ -309,3 +324,9 @@ What a release still needs:
   center a map on the person when they press **Center on me**, only while the app
   is in use. The app never sends or saves the position itself, but the community
   map then asks the server for the pets in the area around it.
+- **Photos and camera**: iOS asks for the camera when **Take photo** is first
+  pressed (`NSCameraUsageDescription`); choosing photos uses the system's
+  picker, which needs no permission (`NSPhotoLibraryUsageDescription` is there
+  because the library links the Photos framework). Android needs neither: do
+  not add `CAMERA` to its manifest, or the camera app cannot be opened without
+  asking for it. The photos of a report are public.

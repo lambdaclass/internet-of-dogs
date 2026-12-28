@@ -648,10 +648,17 @@ export interface CommunityReportsQuery {
   area?: CommunityBoundingBox | CommunityCircle;
 }
 
+/** A photo of a new report: the declared type must be the one its bytes have. */
+export interface CommunityReportPhotoPayload {
+  content_type: CommunityReportPhoto['content_type'];
+  /** Standard alphabet, padded. */
+  data_base64: string;
+}
+
 /**
  * `POST /api/v1/community/reports` with a session. The bounds are in
  * `limits.ts`; optional fields may be `null`. Not offered by the app yet:
- * `photos` and `linked_device_id`.
+ * `linked_device_id`.
  */
 export interface CommunityReportCreatePayload {
   kind: CommunityReportKind;
@@ -672,6 +679,36 @@ export interface CommunityReportCreatePayload {
   observed_at: Rfc3339;
   contact_name?: string | null;
   contact_info?: string | null;
+  photos?: CommunityReportPhotoPayload[] | null;
+}
+
+/**
+ * `POST /api/v1/community/reports/:id/updates` with a session. The bounds are
+ * in `limits.ts`. Not offered by the app yet: `match_link`.
+ */
+export type CommunityReportUpdatePayload = {
+  body: string;
+  /** Without it, the owner's community handle, or else `Member`. */
+  author_name?: string | null;
+} & (
+  | { kind: 'comment' }
+  | {
+      kind: 'sighting';
+      latitude: number;
+      longitude: number;
+      /** Now without it; within the last year, and not in the future. */
+      observed_at?: Rfc3339 | null;
+    }
+);
+
+/** `POST /api/v1/community/reports/:id/updates` (`201`). */
+export interface CommunityReportUpdateResponse {
+  update: CommunityReportUpdate;
+}
+
+/** `POST /api/v1/community/reports/:id/flag`: the same however often it is flagged. */
+export interface CommunityReportFlagResponse {
+  flagged: true;
 }
 
 // Native push ----------------------------------------------------------------

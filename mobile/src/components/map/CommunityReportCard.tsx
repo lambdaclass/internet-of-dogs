@@ -23,6 +23,7 @@ import type {
 } from '../../domain/types';
 import {
   useCommunityReport,
+  useFlagCommunityReport,
   useResolveCommunityReport,
 } from '../../hooks/useCommunityReports';
 import { useIsOnline } from '../../hooks/useConnectivity';
@@ -30,19 +31,26 @@ import { useServices } from '../../services';
 import { Button } from '../../ui/Button';
 import { shared, usePalette } from '../../ui/theme';
 import { ErrorState } from '../common/ErrorState';
+import { ReportUpdateForm, type UpdateDraft } from './ReportUpdateForm';
 
 /**
  * The report chosen on the community map. What the map does not know (how to
- * reach who reported it, and what others added) is asked for here. Its
- * reporter can say here that the dog is back home, after a confirmation.
+ * reach who reported it, and what others added) is asked for here. Anyone can
+ * add a comment or a sighting. Its reporter can say that the dog is back home,
+ * and others can flag the report, both after a confirmation.
  */
 export function CommunityReportCard({
   report,
   now,
+  draft,
+  onDraftChange,
   onClose,
 }: {
   report: CommunityReport;
   now: number;
+  /** The comment or sighting being written, instead of the details. */
+  draft: UpdateDraft | null;
+  onDraftChange: (draft: UpdateDraft | null) => void;
   onClose: () => void;
 }) {
   const { client } = useServices();
@@ -50,7 +58,9 @@ export function CommunityReportCard({
   const online = useIsOnline();
   const detailQuery = useCommunityReport(report.id);
   const resolve = useResolveCommunityReport(report.id);
+  const flag = useFlagCommunityReport(report.id);
   const detail = detailQuery.data;
+  const active = detail?.status === 'active';
   const { kind, pet_name, custody_state, location_note } = report;
   const confirmResolve = () =>
     Alert.alert(
@@ -65,19 +75,59 @@ export function CommunityReportCard({
         },
       ],
     );
+  const confirmFlag = () =>
+    Alert.alert(
+      'Flag this report?',
+      'Flag spam, scams or abuse. An administrator will review it.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Flag report',
+          style: 'destructive',
+          onPress: () => flag.mutate(),
+        },
+      ],
+    );
   const text = { color: colors.text };
   const muted = [shared.small, { color: colors.muted }];
 
+  const title = (
+    <Text accessibilityRole="header" style={[styles.title, text]}>
+      {formatReportKind(kind)}
+      {pet_name === null ? '' : `: ${pet_name}`}
+    </Text>
+  );
+
+  if (draft !== null && active) {
+    return (
+      <View
+        style={[shared.card, styles.card, { backgroundColor: colors.card }]}
+        testID="report-card"
+      >
+        <ScrollView
+          keyboardDismissMode="on-drag"
+          keyboardShouldPersistTaps="handled"
+          style={styles.form}
+          contentContainerStyle={styles.content}
+        >
+          {title}
+          <ReportUpdateForm
+            reportId={report.id}
+            draft={draft}
+            onDraftChange={onDraftChange}
+          />
+        </ScrollView>
+      </View>
+    );
+  }
+
   return (
     <View
-      style={[shared.card, { backgroundColor: colors.card }]}
+      style={[shared.card, styles.card, { backgroundColor: colors.card }]}
       testID="report-card"
     >
       <ScrollView style={styles.texts} contentContainerStyle={styles.content}>
-        <Text accessibilityRole="header" style={[styles.title, text]}>
-          {formatReportKind(kind)}
-          {pet_name === null ? '' : `: ${pet_name}`}
-        </Text>
+        {title}
         <Text style={text}>
           {kind === 'lost' ? 'Last seen' : 'Found'}{' '}
           {formatAgo(report.observed_at, now)}
@@ -119,9 +169,9 @@ export function CommunityReportCard({
           {formatAgo(report.created_at, now)}
         </Text>
       </ScrollView>
-      <View style={styles.actions}>
+      <View style={shared.cardActions}>
         {detail?.can_manage ? (
-          <View style={styles.action}>
+          <View style={shared.cardAction}>
             <Button
               label="Mark as reunited"
               compact
@@ -131,7 +181,35 @@ export function CommunityReportCard({
             />
           </View>
         ) : null}
-        <View style={styles.action}>
+        {active ? (
+          <View style={shared.cardAction}>
+            <Button
+              label="Comment"
+              accessibilityLabel="Add a comment or a sighting"
+              variant="secondary"
+              compact
+              onPress={() => onDraftChange({ kind: 'comment', place: null })}
+              testID="write-update"
+            />
+          </View>
+        ) : null}
+        {active && !detail.can_manage ? (
+          <View style={shared.cardAction}>
+            <Button
+              label={flag.isSuccess ? 'Flagged' : 'Flag'}
+              accessibilityLabel={
+                flag.isSuccess ? 'Report flagged' : 'Flag this report as abuse'
+              }
+              variant="danger"
+              compact
+              busy={flag.isPending}
+              disabled={flag.isSuccess}
+              onPress={confirmFlag}
+              testID="flag-report"
+            />
+          </View>
+        ) : null}
+        <View style={shared.cardAction}>
           <Button
             label="Close"
             accessibilityLabel="Close the report"
@@ -185,6 +263,13 @@ function Details({
 }
 
 const styles = StyleSheet.create({
+  // The keyboard leaves it less room than it asks for.
+  card: {
+    flexShrink: 1,
+  },
+  form: {
+    flexGrow: 0,
+  },
   // A long report scrolls: the map above keeps its room.
   texts: {
     flexGrow: 0,
@@ -205,14 +290,5 @@ const styles = StyleSheet.create({
     width: 88,
     height: 88,
     borderRadius: 8,
-  },
-  actions: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  action: {
-    flexGrow: 1,
-    flexBasis: 120,
   },
 });

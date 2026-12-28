@@ -24,7 +24,9 @@ export function LabeledPin({
 }) {
   const colors = usePalette();
   return (
-    <View style={styles.pin}>
+    // Not collapsed: on iOS the marker is as big as its only child, and without
+    // this view that would be the label alone, so the pin could not be pressed.
+    <View collapsable={false} style={styles.pin}>
       <Text
         numberOfLines={1}
         style={[

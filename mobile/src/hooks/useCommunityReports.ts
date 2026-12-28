@@ -1,6 +1,7 @@
 /** Reports of lost and found dogs (`/api/v1/community/reports`), and changing one's own. */
 
 import { useCallback } from 'react';
+import { Alert } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
 import {
   keepPreviousData,
@@ -12,6 +13,7 @@ import {
 } from '@tanstack/react-query';
 import { useStore } from 'zustand';
 
+import { ApiError } from '../api/client';
 import { communityReportQuery, communityReportsQuery } from '../api/queries';
 import { queryKeys } from '../api/queryKeys';
 import { setCommunityReport, syncReportsCache } from '../api/wsCacheSync';
@@ -19,10 +21,12 @@ import type {
   CommunityBoundingBox,
   CommunityReportCreatePayload,
   CommunityReportDetail,
+  CommunityReportUpdate,
+  CommunityReportUpdatePayload,
   Uuid,
 } from '../domain/types';
 import { useServices } from '../services';
-import { alertFailure } from '../ui/alertFailure';
+import { alertFailure, describePostError } from '../ui/alertFailure';
 
 /** The active reports in the visible part of the map, like `useCommunityPets`. */
 export function useCommunityReports(
@@ -100,5 +104,76 @@ export function useResolveCommunityReport(reportId: Uuid) {
     mutationFn: () => api.resolveCommunityReport(reportId),
     onSuccess: ({ report }) => applyReport(queryClient, report),
     onError: error => alertFailure('Could not mark the dog as reunited', error),
+  });
+}
+
+/** Unless the feed was faster, and the report has it already. */
+function applyUpdate(
+  queryClient: QueryClient,
+  reportId: Uuid,
+  update: CommunityReportUpdate,
+): void {
+  queryClient.setQueryData<CommunityReportDetail>(
+    queryKeys.communityReport(reportId),
+    report =>
+      report === undefined || report.updates.some(({ id }) => id === update.id)
+        ? report
+        : {
+            ...report,
+            update_count: report.update_count + 1,
+            updates: [...report.updates, update],
+          },
+  );
+}
+
+/**
+ * The server says that the report is over (`409`) or gone (`404`): the map
+ * should not show it any more either. Nothing announces one that expired.
+ */
+function dropIfOver(
+  queryClient: QueryClient,
+  reportId: Uuid,
+  error: unknown,
+): void {
+  if (
+    error instanceof ApiError &&
+    (error.status === 409 || error.status === 404)
+  ) {
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.communityReportsScope,
+    });
+    queryClient.invalidateQueries({
+      queryKey: queryKeys.communityReport(reportId),
+    });
+  }
+}
+
+/** Add a comment or a sighting to a report. */
+export function useAddCommunityReportUpdate(reportId: Uuid) {
+  const { api } = useServices();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (payload: CommunityReportUpdatePayload) =>
+      api.addCommunityReportUpdate(reportId, payload),
+    onSuccess: ({ update }) => applyUpdate(queryClient, reportId, update),
+    onError: (error, { kind }) => {
+      alertFailure(`Could not post your ${kind}`, error, describePostError);
+      dropIfOver(queryClient, reportId, error);
+    },
+  });
+}
+
+/** Ask the platform admins to look at a report. */
+export function useFlagCommunityReport(reportId: Uuid) {
+  const { api } = useServices();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.flagCommunityReport(reportId),
+    onSuccess: () =>
+      Alert.alert('Thank you', 'An administrator will review this report.'),
+    onError: error => {
+      alertFailure('Could not flag the report', error, describePostError);
+      dropIfOver(queryClient, reportId, error);
+    },
   });
 }

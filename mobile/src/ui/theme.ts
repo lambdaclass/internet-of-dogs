@@ -98,6 +98,16 @@ export const shared = StyleSheet.create({
   small: {
     fontSize: 12,
   },
+  /** The buttons of a card, side by side while they fit. */
+  cardActions: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
+  cardAction: {
+    flexGrow: 1,
+    flexBasis: 120,
+  },
   /** Floats in the corner of a map. */
   mapButton: {
     position: 'absolute',

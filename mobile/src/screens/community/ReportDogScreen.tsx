@@ -21,8 +21,13 @@ import MapView, {
 } from 'react-native-maps';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { describeError } from '../../api/client';
-import { formatReportKind } from '../../domain/community';
+import type { PickedPhoto } from '../../api/photoPicker';
+import {
+  formatHoursAgo,
+  formatReportKind,
+  HOURS_AGO,
+  hoursAgoToTimestamp,
+} from '../../domain/community';
 import { normalizeCoordinate, type Coordinate } from '../../domain/geo';
 import {
   REPORT_BREED_MAX_LENGTH,
@@ -42,20 +47,15 @@ import type {
 } from '../../domain/types';
 import { useCreateCommunityReport } from '../../hooks/useCommunityReports';
 import type { RootStackParamList } from '../../navigation/types';
+import { describePostError } from '../../ui/alertFailure';
 import { Button } from '../../ui/Button';
 import { SegmentedControl } from '../../ui/SegmentedControl';
 import { shared, usePalette } from '../../ui/theme';
+import { PhotosField } from './PhotosField';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'ReportDog'>;
 
 const KINDS: readonly CommunityReportKind[] = ['lost', 'found'];
-
-/** How long ago the dog was seen, in hours: close enough, and no date to type. */
-const HOURS_AGO = [0, 1, 6, 24, 72] as const;
-const HOUR_MS = 3600_000;
-
-const formatHoursAgo = (hours: number) =>
-  hours === 0 ? 'Now' : hours < 24 ? `${hours} h` : `${hours / 24} d`;
 
 const SIZES: Record<DogSize, string> = {
   small: 'Small',
@@ -104,6 +104,7 @@ export function ReportDogScreen({ navigation, route }: Props) {
   const [collar, setCollar] = useState<CollarAnswer>('unknown');
   const [custody, setCustody] = useState<CustodyState | null>(null);
   const [texts, setTexts] = useState(NO_TEXTS);
+  const [photos, setPhotos] = useState<PickedPhoto[]>([]);
   const create = useCreateCommunityReport();
   const disabled = create.isPending;
 
@@ -134,9 +135,10 @@ export function ReportDogScreen({ navigation, route }: Props) {
           description: texts.description.trim(),
           ...normalizeCoordinate(place),
           location_note: optional(texts.locationNote),
-          observed_at: new Date(Date.now() - hoursAgo * HOUR_MS).toISOString(),
+          observed_at: hoursAgoToTimestamp(hoursAgo),
           contact_name: optional(texts.contactName),
           contact_info: optional(texts.contactInfo),
+          photos: photos.map(({ payload }) => payload),
         },
         { onSuccess: () => navigation.goBack() },
       );
@@ -280,6 +282,7 @@ export function ReportDogScreen({ navigation, route }: Props) {
         placeholder="Behavior, marks, tags…"
         testID="report-description"
       />
+      <PhotosField photos={photos} onChange={setPhotos} disabled={disabled} />
 
       <Field
         {...field('contactName')}
@@ -305,7 +308,7 @@ export function ReportDogScreen({ navigation, route }: Props) {
 
       {create.isError ? (
         <Text accessibilityRole="alert" style={{ color: colors.error }}>
-          Could not send the report: {describeError(create.error)}
+          Could not send the report: {describePostError(create.error)}
         </Text>
       ) : null}
       <Button

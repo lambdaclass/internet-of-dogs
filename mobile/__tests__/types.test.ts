@@ -5,6 +5,7 @@
 
 import type {
   CommunityReportCreatePayload,
+  CommunityReportUpdatePayload,
   FavoritePatch,
   LiveEvent,
   RingResponse,
@@ -119,6 +120,19 @@ export const vagueReport: CommunityReportCreatePayload = {
   description: 'Friendly',
   latitude: -34.6,
   longitude: -58.4,
+};
+
+// @ts-expect-error a sighting needs its place
+export const vagueSighting: CommunityReportUpdatePayload = {
+  kind: 'sighting',
+  body: 'Running north',
+};
+
+export const pinnedComment: CommunityReportUpdatePayload = {
+  kind: 'comment',
+  body: 'Shared it',
+  // @ts-expect-error a comment has no place
+  latitude: -34.6,
 };
 
 // @ts-expect-error a ring request is only ever queued

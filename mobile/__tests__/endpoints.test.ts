@@ -282,6 +282,47 @@ const calls: Call[] = [
     `/api/v1/community/reports/${REPORT}/resolve`,
   ],
   [
+    'addCommunityReportUpdate (comment)',
+    api =>
+      api.addCommunityReportUpdate(REPORT, {
+        kind: 'comment',
+        body: 'Shared it',
+        author_name: null,
+      }),
+    'POST',
+    `/api/v1/community/reports/${REPORT}/updates`,
+    { kind: 'comment', body: 'Shared it', author_name: null },
+  ],
+  [
+    'addCommunityReportUpdate (sighting)',
+    api =>
+      api.addCommunityReportUpdate(REPORT, {
+        kind: 'sighting',
+        body: 'Running north',
+        author_name: 'Ana',
+        latitude: -34.61,
+        longitude: -58.39,
+        observed_at: '2026-12-28T12:00:00Z',
+      }),
+    'POST',
+    `/api/v1/community/reports/${REPORT}/updates`,
+    {
+      kind: 'sighting',
+      body: 'Running north',
+      author_name: 'Ana',
+      latitude: -34.61,
+      longitude: -58.39,
+      observed_at: '2026-12-28T12:00:00Z',
+    },
+  ],
+  // The server reads no body, so none is sent: there are no reasons.
+  [
+    'flagCommunityReport',
+    api => api.flagCommunityReport(REPORT),
+    'POST',
+    `/api/v1/community/reports/${REPORT}/flag`,
+  ],
+  [
     'listMobileTokens',
     api => api.listMobileTokens(),
     'GET',
@@ -334,6 +375,8 @@ describe('path parameters', () => {
     await api.deleteMobileToken('t&k');
     await api.getCommunityReport('r?1');
     await api.resolveCommunityReport('r/1');
+    await api.addCommunityReportUpdate('r/2', { kind: 'comment', body: 'Hi' });
+    await api.flagCommunityReport('r?3');
 
     expect(sent.map(request => request.url.slice(BASE.length))).toEqual([
       '/api/v1/devices/a%2Fb%3Fc%23d',
@@ -342,6 +385,8 @@ describe('path parameters', () => {
       '/api/v1/push/mobile-tokens/t%26k',
       '/api/v1/community/reports/r%3F1',
       '/api/v1/community/reports/r%2F1/resolve',
+      '/api/v1/community/reports/r%2F2/updates',
+      '/api/v1/community/reports/r%3F3/flag',
     ]);
   });
 });

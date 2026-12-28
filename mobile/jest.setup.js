@@ -86,6 +86,14 @@ jest.mock('@react-native-community/geolocation', () => ({
   },
 }));
 
+// The phone's photos and camera (`src/api/photoPicker.ts`): closed by the
+// person without choosing any, unless a test answers for them.
+jest.mock('react-native-image-picker', () => ({
+  __esModule: true,
+  launchCamera: jest.fn(async () => ({ didCancel: true })),
+  launchImageLibrary: jest.fn(async () => ({ didCancel: true })),
+}));
+
 // Vector drawings: plain views with the props they were given.
 jest.mock('react-native-svg', () => {
   const { createElement } = require('react');

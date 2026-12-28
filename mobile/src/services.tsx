@@ -1,8 +1,8 @@
 /**
  * The app's long-lived services, created once and shared through React
  * context: the API client and endpoints, the query cache, the session and
- * map stores, push notifications, the phone's location, the live-updates
- * sockets and whether the server can be reached. Tests build their own with
+ * map stores, push notifications, the phone's location and photos, the
+ * live-updates sockets and whether the server can be reached. Tests build their own with
  * fakes (`createAppServices`) and pass them to `<App services={...} />`.
  */
 
@@ -21,6 +21,10 @@ import {
 } from './api/connectivity';
 import { createApi, type Api } from './api/endpoints';
 import { createGeolocationAdapter, type LocationAdapter } from './api/location';
+import {
+  createPhotoPickerAdapter,
+  type PhotoPickerAdapter,
+} from './api/photoPicker';
 import {
   createPushNotifications,
   unavailablePush,
@@ -55,6 +59,7 @@ export interface AppServices {
   mapStore: MapStore;
   push: PushNotifications;
   location: LocationAdapter;
+  photoPicker: PhotoPickerAdapter;
   liveSocket: LiveSocketClient;
   /** The public Lost & Found feed, connected while the community map is open. */
   reportsSocket: LiveSocketClient;
@@ -71,6 +76,7 @@ export interface AppServiceOverrides {
   browser?: AuthBrowser;
   pushAdapter?: PushAdapter;
   location?: LocationAdapter;
+  photoPicker?: PhotoPickerAdapter;
   liveSocket?: LiveSocketClient;
   reportsSocket?: LiveSocketClient;
   connectivityAdapter?: ConnectivityAdapter;
@@ -143,6 +149,7 @@ export function createAppServices(
     mapStore: createMapStore(),
     push,
     location: overrides.location ?? createGeolocationAdapter(),
+    photoPicker: overrides.photoPicker ?? createPhotoPickerAdapter(),
     liveSocket,
     reportsSocket:
       overrides.reportsSocket ??

@@ -46,6 +46,10 @@ jest.mock('react-native-keychain', () => {
   };
 });
 
+// The phone's secure random generator does not exist under Jest. The library
+// only adds `crypto.getRandomValues` where it is missing, and Node.js has it.
+jest.mock('react-native-get-random-values', () => ({}));
+
 // The system-browser sign-in (ASWebAuthenticationSession / Custom Tabs):
 // available, and closed by the user unless a test scripts `openAuth`.
 jest.mock('react-native-inappbrowser-reborn', () => {

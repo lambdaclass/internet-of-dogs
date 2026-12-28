@@ -86,11 +86,30 @@ defmodule InternetOfDogs.OAuth.MobileCodeTest do
     assert Pkce.validate_return_to(MobileCode.return_to()) == {:ok, "mobile"}
   end
 
-  test "the exchange body is an object with a string code" do
+  test "the exchange body is an object with a string code and an optional code_verifier" do
     code = MobileCode.generate()
-    assert MobileCode.decode_exchange(%{"code" => code}) == {:ok, code}
-    assert MobileCode.decode_exchange(%{"code" => code, "other" => 1}) == {:ok, code}
-    assert MobileCode.decode_exchange(%{"code" => ""}) == {:ok, ""}
+    verifier = Pkce.generate_verifier()
+    without_verifier = {:ok, %{code: code, code_verifier: nil}}
+
+    assert MobileCode.decode_exchange(%{"code" => code, "code_verifier" => verifier}) ==
+             {:ok, %{code: code, code_verifier: verifier}}
+
+    assert MobileCode.decode_exchange(%{"code" => code}) == without_verifier
+    assert MobileCode.decode_exchange(%{"code" => code, "other" => 1}) == without_verifier
+
+    assert MobileCode.decode_exchange(%{"code" => code, "code_verifier" => nil}) ==
+             without_verifier
+
+    # Whether the verifier is the right one is only checked with the code.
+    assert MobileCode.decode_exchange(%{"code" => "", "code_verifier" => ""}) ==
+             {:ok, %{code: "", code_verifier: ""}}
+
+    assert MobileCode.decode_exchange(%{"code" => code, "code_verifier" => 1}) ==
+             {:error, {"String", "Int", ["code_verifier"]}}
+
+    assert MobileCode.decode_exchange(%{"code_verifier" => verifier}) ==
+             {:error, {"Field", "Nothing", ["code"]}}
+
     assert MobileCode.decode_exchange(%{}) == {:error, {"Field", "Nothing", ["code"]}}
     assert MobileCode.decode_exchange(%{"code" => 1}) == {:error, {"String", "Int", ["code"]}}
     assert MobileCode.decode_exchange(%{"code" => nil}) == {:error, {"String", "Nil", ["code"]}}

@@ -120,10 +120,12 @@ export interface SessionResponse {
  * `POST /api/v1/auth/oauth/mobile-exchange`: the single-use `ptm_...` code
  * that a sign-in started with `return_to=mobile` hands to the app on
  * `internetofdogs://auth/callback?code=...` (`OAuth.MobileCode`). It works
- * once, for 2 minutes; anything else is `401`.
+ * once, for 2 minutes, and only with the PKCE verifier whose
+ * `code_challenge` started the sign-in; anything else is `401`.
  */
 export interface MobileExchangePayload {
   code: string;
+  code_verifier: string;
 }
 
 /**
@@ -700,7 +702,8 @@ export interface MobilePushTokensResponse {
 
 /**
  * `POST /api/v1/push/mobile-tokens` (`201`). Registering the same token again
- * updates it and keeps its id. `token` is `ExponentPushToken[...]` or
+ * updates it and keeps its id; one of another account moves to this one.
+ * `token` is `ExponentPushToken[...]` or
  * `ExpoPushToken[...]` (<= 512 chars); `provider` defaults to `expo`;
  * a blank `device_label` is stored as `null` (<= 120 chars).
  */

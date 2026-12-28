@@ -5,7 +5,8 @@ defmodule InternetOfDogsWeb.OAuthController do
   - `GET /api/v1/auth/providers`: which providers are configured, and
     whether demo mode and development sign-in are on.
   - `GET /api/v1/auth/oauth/:provider/start?return_to=/app|/admin|mobile`:
-    `302` to the provider's authorization page.
+    `302` to the provider's authorization page. The mobile app adds its
+    PKCE `code_challenge` and `code_challenge_method=S256`.
   - `GET /api/v1/auth/oauth/google/callback` (Google redirects back with
     a `GET`) and `POST /api/v1/auth/oauth/apple/callback` (Apple's
     `form_post`): finish the sign-in, set the `pt_session` cookie and
@@ -22,10 +23,11 @@ defmodule InternetOfDogsWeb.OAuthController do
     (valid for 2 minutes), or to
     `internetofdogs://auth/callback?auth_error=<code>` when it fails
     (`InternetOfDogs.OAuth.MobileCode`).
-  - `POST /api/v1/auth/oauth/mobile-exchange` with `{"code": "ptm_..."}`:
-    the app trades the code for a session. `200` with `owner` and
-    `session_token` (the body of every other sign-in, without the cookie),
-    `401` for an invalid, used or expired code.
+  - `POST /api/v1/auth/oauth/mobile-exchange` with `{"code": "ptm_...",
+    "code_verifier": "..."}`: the app trades the code for a session. `200`
+    with `owner` and `session_token` (the body of every other sign-in,
+    without the cookie), `401` for an invalid, used or expired code, or
+    without the verifier of the sign-in's `code_challenge`.
 
   **CSRF and replay.** Each sign-in's `state` is single-use and stored
   server-side as a digest. Google's callback must also present the
@@ -43,7 +45,10 @@ defmodule InternetOfDogsWeb.OAuthController do
   **Mobile codes.** A code is 256 random bits, stored as a digest, works
   once and expires quickly; its exchange answers only JSON (no cookie), so
   a page that makes a browser post someone else's code signs nobody in.
-  The app only exchanges the code its own browser session returned.
+  The app only exchanges the code its own browser session returned. Another
+  Android app that declares the `internetofdogs` scheme can receive the
+  redirect, but not exchange its code: that takes the PKCE verifier, which
+  stays in the memory of the app that started the sign-in.
   """
 
   use Phoenix.Controller, formats: [:json]
@@ -60,6 +65,8 @@ defmodule InternetOfDogsWeb.OAuthController do
   @max_form_bytes 65_536
   @not_configured "OAuth provider is not configured"
   @invalid_code "Invalid or expired sign-in code"
+  @invalid_challenge "code_challenge must be 43 base64url characters, with code_challenge_method=S256"
+  @challenge_not_mobile "code_challenge is only for return_to=mobile"
 
   @doc "`GET /api/v1/auth/providers`"
   def providers(conn, _params) do
@@ -81,17 +88,21 @@ defmodule InternetOfDogsWeb.OAuthController do
   `GET /api/v1/auth/oauth/:provider/start`: `404` for an unknown or
   unconfigured provider, `400` for a `return_to` other than `/app`,
   `/admin` and `mobile` (`InternetOfDogs.OAuth.Pkce.validate_return_to/1`),
-  else a new sign-in and `302` to the provider.
+  `400` for a malformed `code_challenge`, a `code_challenge_method` other
+  than `S256`, one without the other
+  (`InternetOfDogs.OAuth.Pkce.validate_code_challenge/2`) or either without
+  `return_to=mobile`, else a new sign-in and `302` to the provider.
   """
   def start(conn, %{"provider" => raw_provider}) do
     conn = Responses.no_store(conn)
     context = Context.get()
 
     with {:ok, provider, config} <- configured(conn, context, raw_provider),
-         {:ok, return_to} <- return_to(conn) do
+         {:ok, return_to} <- return_to(conn),
+         {:ok, code_challenge} <- code_challenge(conn, return_to) do
       redirect_uri = OAuth.redirect_uri(context, provider)
 
-      case OAuth.begin(provider, config, redirect_uri, return_to) do
+      case OAuth.begin(provider, config, redirect_uri, return_to, code_challenge) do
         {:ok, started} ->
           conn
           |> put_tx_cookie(provider, started.state_hash, context.cookie_secure)
@@ -134,16 +145,21 @@ defmodule InternetOfDogsWeb.OAuthController do
   end
 
   @doc """
-  `POST /api/v1/auth/oauth/mobile-exchange` with `{"code": "ptm_..."}`:
-  trade the code of a finished mobile sign-in for a session. In order:
+  `POST /api/v1/auth/oauth/mobile-exchange` with `{"code": "ptm_...",
+  "code_verifier": "..."}`: trade the code of a finished mobile sign-in for
+  a session. In order:
 
   1. the usual JSON body checks (`415`, `413`, `400`, also for a missing
-     or non-string `code`);
+     or non-string `code` and a non-string `code_verifier`);
   2. a code that is not `ptm_` and 64 lowercase hex digits is `401`
      before the database;
   3. a used, unknown or expired code is `401` (`Invalid or expired
      sign-in code`);
-  4. else `200` with `owner` and `session_token`, the `pts_...` token the
+  4. so is, with the same answer, a code whose sign-in had a
+     `code_challenge` when `code_verifier` is missing or does not match it
+     (or one that had none when a verifier is sent). The code stays valid
+     for the app that has the verifier;
+  5. else `200` with `owner` and `session_token`, the `pts_...` token the
      app sends as `Authorization: Bearer`. No cookie is set.
 
   Every response is `cache-control: no-store`.
@@ -151,8 +167,8 @@ defmodule InternetOfDogsWeb.OAuthController do
   def mobile_exchange(conn, _params) do
     conn = Responses.no_store(conn)
 
-    with {:ok, conn, code} <- JsonBody.read(conn, &MobileCode.decode_exchange/1) do
-      case OAuth.exchange_mobile_code(code) do
+    with {:ok, conn, exchange} <- JsonBody.read(conn, &MobileCode.decode_exchange/1) do
+      case OAuth.exchange_mobile_code(exchange) do
         {:ok, exchanged} ->
           body =
             Jason.OrderedObject.new([
@@ -163,6 +179,12 @@ defmodule InternetOfDogsWeb.OAuthController do
           Responses.json(conn, 200, body)
 
         {:error, :invalid_code} ->
+          Responses.error(conn, 401, @invalid_code)
+
+        # Somebody has a live code but did not start its sign-in: worth a log
+        # line, but the answer does not tell them that the code is real.
+        {:error, :invalid_verifier} ->
+          Logger.warning("Mobile sign-in code refused: missing or wrong code_verifier")
           Responses.error(conn, 401, @invalid_code)
 
         {:error, error} ->
@@ -294,15 +316,37 @@ defmodule InternetOfDogsWeb.OAuthController do
   end
 
   defp return_to(conn) do
-    raw =
-      case List.keyfind(Guards.query_params(conn), "return_to", 0) do
-        {_, value} -> value
-        nil -> nil
-      end
-
-    case Pkce.validate_return_to(raw) do
+    case conn |> query_param("return_to") |> Pkce.validate_return_to() do
       {:ok, return_to} -> {:ok, return_to}
       :error -> {:halt, Responses.bad_request(conn, "return_to must be /app, /admin or mobile")}
+    end
+  end
+
+  # The mobile app's PKCE challenge, or `nil`. Only a mobile sign-in ends with
+  # a code to exchange, so anywhere else a challenge would protect nothing.
+  defp code_challenge(conn, return_to) do
+    challenge = query_param(conn, "code_challenge")
+    method = query_param(conn, "code_challenge_method")
+
+    case Pkce.validate_code_challenge(challenge, method) do
+      {:ok, nil} ->
+        {:ok, nil}
+
+      {:ok, challenge} ->
+        if return_to == MobileCode.return_to(),
+          do: {:ok, challenge},
+          else: {:halt, Responses.bad_request(conn, @challenge_not_mobile)}
+
+      :error ->
+        {:halt, Responses.bad_request(conn, @invalid_challenge)}
+    end
+  end
+
+  # The first value of a query parameter, or `nil`.
+  defp query_param(conn, name) do
+    case List.keyfind(Guards.query_params(conn), name, 0) do
+      {_, value} -> value
+      nil -> nil
     end
   end
 

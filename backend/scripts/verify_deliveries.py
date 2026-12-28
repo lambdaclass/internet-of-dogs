@@ -56,7 +56,7 @@ id as the idempotency key on every attempt of every channel.
 6. Mobile push through Expo (only with --expo-port): a fake Expo Push API
    listens on that fixed port, and the API must have been started with
    EXPO_PUSH_URL pointing at it (and EXPO_ACCESS_TOKEN matching
-   --expo-access-token, if given). Owners C, D and E each register one Expo
+   --expo-access-token, if given). Owners C, D, E and F each register one Expo
    push token and raise an alert, which enqueues one mobile_push delivery.
    Every message is a POST of Expo JSON (to, title, body, data with the
    alert id, sound, priority, channelId) with Accept: application/json, the
@@ -66,12 +66,17 @@ id as the idempotency key on every attempt of every channel.
    E's answers 503 with Retry-After: 2 and is deleted through the API before
    the retry: the delivery is dead lettered without another attempt. (One
    message only: the backend must not let OTP's httpc wait and resend a 503
-   that has a Retry-After by itself.)
+   that has a Retry-After by itself.) F's is answered the same, and Owner G
+   registers F's token before the retry (somebody else signed in on that
+   phone): F's waiting alert is dead lettered, a new one is not sent, and the
+   phone gets neither.
 7. Mobile push token API: 400 for invalid platforms, providers, tokens and
    bodies; 201 on registration, and again (same id, new platform and label)
    when the same token is registered again; tokens are trimmed and listed
-   oldest first; another owner gets 404 on DELETE, never sees them, and may
-   register the same token as its own; DELETE is 204, then 404.
+   oldest first; another owner gets 404 on DELETE and never sees them;
+   DELETE is 204, then 404. A token belongs to one owner: when Owner B
+   registers Owner A's, it moves to B, and A no longer lists it and cannot
+   delete it; A registering it again takes it back.
 
 Every run signs in fresh owners (unique emails), so it can be repeated against the same
 database. Uses only the Python 3 standard library (3.9+). Exits 0 when every
@@ -995,25 +1000,30 @@ def mobile_tokens(owner):
 
 
 def check_mobile_push(args, anon, expo, first_gap):
-    log("6. Mobile push through Expo: ok after MessageRateExceeded, DeviceNotRegistered, deleted token")
+    log("6. Mobile push through Expo: ok after MessageRateExceeded, DeviceNotRegistered, deleted and reassigned tokens")
     run_id = secrets.token_hex(6)
     owner_c = sign_in_owner(anon, "C")
     owner_d = sign_in_owner(anon, "D")
     owner_e = sign_in_owner(anon, "E")
+    owner_f = sign_in_owner(anon, "F")
+    owner_g = sign_in_owner(anon, "G")
 
     token_c = f"ExponentPushToken[verify-{run_id}-c]"
     token_d = f"ExpoPushToken[verify-{run_id}-d]"
     token_e = f"ExponentPushToken[verify-{run_id}-e]"
+    token_f = f"ExponentPushToken[verify-{run_id}-f]"
     expo_c = expo.register(token_c, [(200, [], expo_ticket_error("MessageRateExceeded"))], (200, [], expo_ticket_ok()))
     expo_d = expo.register(token_d, [], (200, [], expo_ticket_error("DeviceNotRegistered")))
     # A 503 with a short Retry-After: left to itself, httpc would wait and
     # send the message a second time without the delivery worker knowing.
     retry_later = (503, [("Retry-After", "2")], {"errors": [{"code": "SERVICE_UNAVAILABLE", "message": "try later"}]})
     expo_e = expo.register(token_e, [], retry_later)
+    expo_f = expo.register(token_f, [], retry_later)
     row_c = register_mobile_token(owner_c, token_c, "ios", "verify_deliveries.py C")
     row_d = register_mobile_token(owner_d, token_d, "android")
     row_e = register_mobile_token(owner_e, token_e, "android")
-    ok("Owners C, D and E each registered an Expo push token (201)")
+    row_f = register_mobile_token(owner_f, token_f, "ios", "Shared phone")
+    ok("Owners C, D, E and F each registered an Expo push token (201)")
 
     alert_c = raise_alert(owner_c)
     queued = list_deliveries(owner_c, alert_id=alert_c)
@@ -1024,24 +1034,35 @@ def check_mobile_push(args, anon, expo, first_gap):
     ok(f"Owner C's alert {alert_c} was stored with one mobile_push delivery to the token")
     alert_d = raise_alert(owner_d)
     alert_e = raise_alert(owner_e)
+    alert_f = raise_alert(owner_f)
 
-    # E's first message is answered 503 with Retry-After: 2; delete the
-    # token well before the retry is due.
+    # E's and F's first messages are answered 503 with Retry-After: 2; delete
+    # E's token, and register F's as Owner G, well before the retries are due.
     deadline = time.monotonic() + args.timeout
-    while not expo_e.attempts:
-        check(time.monotonic() < deadline, f"no message for Owner E's token after {args.timeout:.0f} s")
+    while not (expo_e.attempts and expo_f.attempts):
+        check(time.monotonic() < deadline, f"no message for Owner E's or F's token after {args.timeout:.0f} s")
         time.sleep(0.05)
     owner_e.api.expect(204, "DELETE", f"/api/v1/push/mobile-tokens/{row_e['id']}")
+    moved = register_mobile_token(owner_g, token_f, "ios", "Shared phone")
+    check(moved["id"] == row_f["id"], f"F's token must move to Owner G: {row_f} -> {moved}")
+    unsent = list_deliveries(owner_f, alert_id=raise_alert(owner_f))
+    check(unsent == [], f"an alert of Owner F after the move must not be sent to G's phone: {unsent}")
 
     final_c = wait_until_final(owner_c, alert_c, 1, args.timeout)["mobile_push"]
     final_d = wait_until_final(owner_d, alert_d, 1, args.timeout)["mobile_push"]
     final_e = wait_until_final(owner_e, alert_e, 1, args.timeout)["mobile_push"]
+    final_f = wait_until_final(owner_f, alert_f, 1, args.timeout)["mobile_push"]
     attempts_seen = expo.attempt_count()
     time.sleep(args.settle)
     check(expo.attempt_count() == attempts_seen, "the fake Expo Push API got more messages after every delivery was final")
     check(not expo.unexpected, f"unexpected messages to the fake Expo Push API: {expo.unexpected}")
 
-    for entry, alert_id, statuses in [(expo_c, alert_c, [200, 200]), (expo_d, alert_d, [200]), (expo_e, alert_e, [503])]:
+    for entry, alert_id, statuses in [
+        (expo_c, alert_c, [200, 200]),
+        (expo_d, alert_d, [200]),
+        (expo_e, alert_e, [503]),
+        (expo_f, alert_f, [503]),
+    ]:
         for index, attempt in enumerate(entry.attempts, start=1):
             check(not attempt.errors, f"message {index} to {entry.token} failed validation: {attempt.errors}")
         check(
@@ -1083,13 +1104,21 @@ def check_mobile_push(args, anon, expo, first_gap):
     )
     ok("E: 503 (Retry-After: 2), token deleted before the retry -> dead_letter without another message")
 
+    expect_delivery(
+        final_f, channel="mobile_push", alert_id=alert_f, target_id=row_f["id"],
+        status="dead_letter", attempts=1, last_status_code=503,
+    )
+    check(mobile_tokens(owner_f) == [] and mobile_tokens(owner_g) == [moved], "the token must be Owner G's alone")
+    ok("F: Owner G registered the token before the retry -> dead_letter, no message about F's pets on G's phone")
+
     # Leave no token behind: later CI steps restart the API without the
     # fake Expo Push API.
     owner_c.api.expect(204, "DELETE", f"/api/v1/push/mobile-tokens/{row_c['id']}")
+    owner_g.api.expect(204, "DELETE", f"/api/v1/push/mobile-tokens/{moved['id']}")
 
 
 def check_mobile_token_api(owner_a, owner_b, anon):
-    log("7. Mobile push token API: validation, re-registration, isolation, DELETE")
+    log("7. Mobile push token API: validation, re-registration, isolation, reassignment, DELETE")
     path = "/api/v1/push/mobile-tokens"
     status, _ = anon.request("GET", path)
     check(status == 401, f"unauthenticated GET {path}: expected 401, got {status}")
@@ -1135,11 +1164,18 @@ def check_mobile_token_api(owner_a, owner_b, anon):
 
     owner_b.api.expect(404, "DELETE", f"{path}/{first['id']}")
     check(mobile_tokens(owner_b) == [], "Owner B must not see Owner A's tokens")
-    own = register_mobile_token(owner_b, token, "ios")
-    check(own["id"] != first["id"], "Owner B registering the same token must get its own row")
-    check([t["id"] for t in mobile_tokens(owner_a)] == [first["id"], second["id"]], "Owner B changed Owner A's tokens")
-    owner_b.api.expect(204, "DELETE", f"{path}/{own['id']}")
-    ok("Owner B gets 404 on Owner A's token, never sees it, and registers the same token as its own")
+    ok("Owner B gets 404 on Owner A's token and never sees it")
+
+    # Somebody else signs in on Owner A's phone after A's session expired.
+    moved = register_mobile_token(owner_b, token, "ios", "B's phone now")
+    check(moved["id"] == first["id"], f"the token's row must move to Owner B, not be copied: {first} -> {moved}")
+    check(mobile_tokens(owner_b) == [moved], "Owner B must list the token it registered")
+    check([t["id"] for t in mobile_tokens(owner_a)] == [second["id"]], "Owner A must lose the token B registered")
+    owner_a.api.expect(404, "DELETE", f"{path}/{first['id']}")
+    check(mobile_tokens(owner_b) == [moved], "Owner A must not be able to delete the token it lost")
+    back = register_mobile_token(owner_a, token, "android")
+    check(back["id"] == first["id"] and mobile_tokens(owner_b) == [], "registering it again must give the token back to A")
+    ok("Owner B registers Owner A's token: it moves to B (same id), A no longer has it; A can take it back")
 
     payload = owner_a.api.expect(400, "DELETE", f"{path}/not-a-uuid")
     check(payload == {"error": "Token id must be a valid UUID"}, f"DELETE with a malformed id: {payload}")

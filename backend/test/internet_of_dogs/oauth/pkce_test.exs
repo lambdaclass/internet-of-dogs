@@ -36,6 +36,67 @@ defmodule InternetOfDogs.OAuth.PkceTest do
     refute Pkce.hash_state(state) == Pkce.hash_state(state <> "x")
   end
 
+  # The example of RFC 7636, Appendix B.
+  @verifier "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+  @challenge "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+  test "the app's code_challenge is 43 base64url characters with method S256, or absent" do
+    assert Pkce.validate_code_challenge(nil, nil) == {:ok, nil}
+    assert Pkce.validate_code_challenge(@challenge, "S256") == {:ok, @challenge}
+
+    for _ <- 1..20 do
+      challenge = Pkce.challenge_s256(Pkce.generate_verifier())
+      assert Pkce.validate_code_challenge(challenge, "S256") == {:ok, challenge}
+    end
+
+    for challenge <- [
+          nil,
+          "",
+          String.slice(@challenge, 0, 42),
+          @challenge <> "A",
+          @challenge <> "=",
+          @challenge <> "\n",
+          " " <> @challenge,
+          String.slice(@challenge, 0, 42) <> "+",
+          String.slice(@challenge, 0, 42) <> "/",
+          String.slice(@challenge, 0, 42) <> ".",
+          String.slice(@challenge, 0, 42) <> "é",
+          String.slice(@challenge, 0, 41) <> "é",
+          String.duplicate("a", 128)
+        ] do
+      assert Pkce.validate_code_challenge(challenge, "S256") == :error, inspect(challenge)
+    end
+
+    # Without a method RFC 7636 means `plain`: never accepted, nor guessed.
+    for method <- [nil, "", "plain", "s256", "S256 ", "S512"] do
+      assert Pkce.validate_code_challenge(@challenge, method) == :error, inspect(method)
+    end
+  end
+
+  test "a code_verifier must answer the challenge of its sign-in" do
+    assert Pkce.verify_code_verifier(@verifier, @challenge)
+
+    for verifier <- [
+          nil,
+          "",
+          Pkce.generate_verifier(),
+          @verifier <> "A",
+          String.slice(@verifier, 0, 42),
+          String.upcase(@verifier),
+          # The challenge travels in a URL: knowing it is not enough.
+          @challenge
+        ] do
+      refute Pkce.verify_code_verifier(verifier, @challenge), inspect(verifier)
+    end
+  end
+
+  test "a sign-in without a challenge takes no verifier, and refuses one" do
+    assert Pkce.verify_code_verifier(nil, nil)
+    # RFC 9700, section 4.8.2 (PKCE downgrade).
+    refute Pkce.verify_code_verifier(@verifier, nil)
+    refute Pkce.verify_code_verifier("", nil)
+  end
+
   test "return_to accepts only /app, /admin and mobile, defaulting to /app" do
     assert Pkce.validate_return_to(nil) == {:ok, "/app"}
     assert Pkce.validate_return_to("") == {:ok, "/app"}

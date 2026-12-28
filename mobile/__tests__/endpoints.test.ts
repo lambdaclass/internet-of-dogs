@@ -9,6 +9,7 @@ import type {
 } from '../src/domain/types';
 import { reply, scriptedFetch } from '../test-utils/fetch';
 import { device as petDevice } from '../test-utils/fixtures';
+import { CODE_VERIFIER } from '../test-utils/services';
 
 const BASE = 'http://10.0.2.2:8080';
 const DEVICE = '3f2b8f6e-1c1a-4c3e-9a7e-0c9b1f2d4e5a';
@@ -76,10 +77,14 @@ const calls: Call[] = [
   ],
   [
     'exchangeMobileOAuthCode',
-    api => api.exchangeMobileOAuthCode(MOBILE_CODE),
+    api =>
+      api.exchangeMobileOAuthCode({
+        code: MOBILE_CODE,
+        code_verifier: CODE_VERIFIER,
+      }),
     'POST',
     '/api/v1/auth/oauth/mobile-exchange',
-    { code: MOBILE_CODE },
+    { code: MOBILE_CODE, code_verifier: CODE_VERIFIER },
   ],
   ['listDevices', api => api.listDevices(), 'GET', '/api/v1/devices'],
   [
@@ -604,14 +609,13 @@ describe('responses', () => {
       reply(401, { error: 'Invalid or expired sign-in code' }),
     );
 
-    await expect(api.exchangeMobileOAuthCode(MOBILE_CODE)).resolves.toEqual(
+    const payload = { code: MOBILE_CODE, code_verifier: CODE_VERIFIER };
+    await expect(api.exchangeMobileOAuthCode(payload)).resolves.toEqual(
       session,
     );
     // Sent without a session: the app is signed out while it exchanges.
     expect(last().headers).not.toHaveProperty('Authorization');
-    await expect(
-      api.exchangeMobileOAuthCode(MOBILE_CODE),
-    ).rejects.toMatchObject({
+    await expect(api.exchangeMobileOAuthCode(payload)).rejects.toMatchObject({
       kind: 'http',
       status: 401,
       message: 'Invalid or expired sign-in code',

@@ -11,7 +11,11 @@ defmodule InternetOfDogs.DB.OAuth do
     or, for a mobile sign-in, issues its single-use code;
   - `oauth_mobile_codes` (migration `012_mobile_oauth_handoff`): the codes
     that hand a finished sign-in over to the mobile app, which trades one
-    for a session (`exchange_mobile_code/2`).
+    for a session (`exchange_mobile_code/3`).
+
+  Both tables carry the app's PKCE challenge of a mobile sign-in
+  (`mobile_code_challenge`, migration `018_mobile_oauth_pkce`; `NULL` when it
+  sent none).
 
   Every query is parameterised SQL. Accounts are matched by the provider's
   immutable subject first; an email only ever links a provider to an
@@ -22,6 +26,7 @@ defmodule InternetOfDogs.DB.OAuth do
   alias InternetOfDogs.DB
   alias InternetOfDogs.DB.Owners
   alias InternetOfDogs.Domain.Owner
+  alias InternetOfDogs.OAuth.Pkce
 
   @type provider :: :google | :apple
 
@@ -32,18 +37,23 @@ defmodule InternetOfDogs.DB.OAuth do
           nonce: String.t(),
           code_verifier: String.t(),
           return_to: String.t(),
+          mobile_code_challenge: String.t() | nil,
           ttl_seconds: pos_integer()
         }
 
   @typedoc "What a callback needs back from its transaction."
-  @type transaction :: %{nonce: String.t(), code_verifier: String.t(), return_to: String.t()}
+  @type transaction :: %{
+          nonce: String.t(),
+          code_verifier: String.t(),
+          return_to: String.t(),
+          mobile_code_challenge: String.t() | nil
+        }
 
   @typedoc """
   What a finished sign-in grants: a session (the digest of its new token),
-  or, for the mobile app, a single-use code (its digest and lifetime in
-  seconds) to exchange for a session.
+  or, for the mobile app, a single-use code to exchange for a session.
   """
-  @type grant :: {:session, String.t()} | {:mobile_code, String.t(), pos_integer()}
+  @type grant :: {:session, String.t()} | {:mobile_code, new_mobile_code()}
 
   @typedoc """
   A verified sign-in: the provider, its subject (`sub`), the normalised
@@ -60,10 +70,13 @@ defmodule InternetOfDogs.DB.OAuth do
           grant: grant()
         }
 
-  @typedoc "A mobile sign-in code to store: its digest, owner and lifetime in seconds."
+  @typedoc """
+  A mobile sign-in code to store: its digest, the PKCE challenge its exchange
+  must answer (if any) and its lifetime in seconds.
+  """
   @type new_mobile_code :: %{
           code_hash: String.t(),
-          owner_id: String.t(),
+          code_challenge: String.t() | nil,
           ttl_seconds: pos_integer()
         }
 
@@ -107,8 +120,9 @@ defmodule InternetOfDogs.DB.OAuth do
   @spec create_transaction(new_transaction()) :: :ok | {:error, DB.error()}
   def create_transaction(tx) do
     insert = """
-    INSERT INTO oauth_transactions (state_hash, provider, nonce, code_verifier, return_to, expires_at)
-         VALUES ($1, $2, $3, $4, $5, NOW() + make_interval(secs => $6))\
+    INSERT INTO oauth_transactions
+           (state_hash, provider, nonce, code_verifier, return_to, mobile_code_challenge, expires_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW() + make_interval(secs => $7))\
     """
 
     params = [
@@ -117,6 +131,7 @@ defmodule InternetOfDogs.DB.OAuth do
       tx.nonce,
       tx.code_verifier,
       tx.return_to,
+      tx.mobile_code_challenge,
       tx.ttl_seconds
     ]
 
@@ -137,12 +152,18 @@ defmodule InternetOfDogs.DB.OAuth do
     sql = """
     DELETE FROM oauth_transactions
          WHERE state_hash = $1 AND provider = $2 AND expires_at > NOW()
-         RETURNING nonce, code_verifier, return_to\
+         RETURNING nonce, code_verifier, return_to, mobile_code_challenge\
     """
 
     case DB.one(DB.query(sql, [state_hash, Atom.to_string(provider)]), :invalid_state) do
-      {:ok, [nonce, code_verifier, return_to]} ->
-        {:ok, %{nonce: nonce, code_verifier: code_verifier, return_to: return_to}}
+      {:ok, [nonce, code_verifier, return_to, mobile_code_challenge]} ->
+        {:ok,
+         %{
+           nonce: nonce,
+           code_verifier: code_verifier,
+           return_to: return_to,
+           mobile_code_challenge: mobile_code_challenge
+         }}
 
       {:error, _} = error ->
         error
@@ -174,8 +195,7 @@ defmodule InternetOfDogs.DB.OAuth do
 
   defp grant(owner_id, {:session, token_hash}), do: Owners.start_session(owner_id, token_hash)
 
-  defp grant(owner_id, {:mobile_code, code_hash, ttl_seconds}),
-    do: create_mobile_code(%{code_hash: code_hash, owner_id: owner_id, ttl_seconds: ttl_seconds})
+  defp grant(owner_id, {:mobile_code, code}), do: create_mobile_code(owner_id, code)
 
   defp resolve(sign_in) do
     case find_by_identity(sign_in.provider, sign_in.subject) do
@@ -314,14 +334,14 @@ defmodule InternetOfDogs.DB.OAuth do
   # Store a mobile sign-in code, after deleting the expired ones (so codes
   # that were never exchanged do not pile up). Expiry uses the database
   # clock, like `consume_mobile_code/1`.
-  @spec create_mobile_code(new_mobile_code()) :: :ok | {:error, DB.error()}
-  defp create_mobile_code(code) do
+  @spec create_mobile_code(String.t(), new_mobile_code()) :: :ok | {:error, DB.error()}
+  defp create_mobile_code(owner_id, code) do
     insert = """
-    INSERT INTO oauth_mobile_codes (code_hash, owner_id, expires_at)
-         VALUES ($1, $2, NOW() + make_interval(secs => $3))\
+    INSERT INTO oauth_mobile_codes (code_hash, owner_id, mobile_code_challenge, expires_at)
+         VALUES ($1, $2, $3, NOW() + make_interval(secs => $4))\
     """
 
-    params = [code.code_hash, DB.uuid_param(code.owner_id), code.ttl_seconds]
+    params = [code.code_hash, DB.uuid_param(owner_id), code.code_challenge, code.ttl_seconds]
 
     with {:ok, _} <- DB.query("DELETE FROM oauth_mobile_codes WHERE expires_at <= NOW()", []),
          {:ok, _} <- DB.query(insert, params) do
@@ -330,39 +350,49 @@ defmodule InternetOfDogs.DB.OAuth do
   end
 
   # Take (delete) the unexpired mobile code with this digest and return its
-  # owner's id. A code works once: a replayed, unknown or expired code is
-  # `:invalid_code`.
+  # owner's id and PKCE challenge. A code works once: a replayed, unknown or
+  # expired code is `:invalid_code`.
   @spec consume_mobile_code(String.t()) ::
-          {:ok, String.t()} | {:error, :invalid_code | DB.error()}
+          {:ok, {String.t(), String.t() | nil}} | {:error, :invalid_code | DB.error()}
   defp consume_mobile_code(code_hash) do
     sql = """
     DELETE FROM oauth_mobile_codes
          WHERE code_hash = $1 AND expires_at > NOW()
-         RETURNING owner_id::text\
+         RETURNING owner_id::text, mobile_code_challenge\
     """
 
     case DB.one(DB.query(sql, [code_hash]), :invalid_code) do
-      {:ok, [owner_id]} -> {:ok, owner_id}
+      {:ok, [owner_id, code_challenge]} -> {:ok, {owner_id, code_challenge}}
       {:error, _} = error -> error
     end
   end
 
   @doc """
   Trade a mobile code for a session, in one transaction: consume the code
-  (`consume_mobile_code/1`) and start a session with this token digest for
-  its owner, whom it returns. When the session cannot be started, the code
-  is kept (the transaction rolls back), so the app can try again.
+  (`consume_mobile_code/1`), check that `code_verifier` answers its PKCE
+  challenge (`:invalid_verifier`) and start a session with this token digest
+  for its owner, whom it returns. When the session cannot be started, the
+  code is kept (the transaction rolls back), so the app can try again. So it
+  is after a wrong or missing verifier: an app that stole the code can
+  neither use it nor spend it before the one that started the sign-in.
   """
-  @spec exchange_mobile_code(String.t(), String.t()) ::
-          {:ok, Owner.t()} | {:error, :invalid_code | DB.error()}
-  def exchange_mobile_code(code_hash, session_token_hash) do
+  @spec exchange_mobile_code(String.t(), String.t() | nil, String.t()) ::
+          {:ok, Owner.t()} | {:error, :invalid_code | :invalid_verifier | DB.error()}
+  def exchange_mobile_code(code_hash, code_verifier, session_token_hash) do
     DB.transaction(fn ->
-      with {:ok, owner_id} <- consume_mobile_code(code_hash),
+      with {:ok, {owner_id, code_challenge}} <- consume_mobile_code(code_hash),
+           :ok <- check_verifier(code_verifier, code_challenge),
            {:ok, owner} <- find_owner(owner_id),
            :ok <- Owners.start_session(owner_id, session_token_hash) do
         {:ok, owner}
       end
     end)
+  end
+
+  defp check_verifier(code_verifier, code_challenge) do
+    if Pkce.verify_code_verifier(code_verifier, code_challenge),
+      do: :ok,
+      else: {:error, :invalid_verifier}
   end
 
   # The owner of a consumed code; the code's foreign key cascades on delete,

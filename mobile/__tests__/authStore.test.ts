@@ -1,6 +1,6 @@
 import { createApiClient } from '../src/api/client';
 import { createApi } from '../src/api/endpoints';
-import { MOBILE_OAUTH_REDIRECT_URL } from '../src/api/oauth';
+import { codeChallengeS256, MOBILE_OAUTH_REDIRECT_URL } from '../src/api/oauth';
 import {
   createAuthStore,
   SESSION_EXPIRED_MESSAGE,
@@ -144,6 +144,12 @@ describe('bootstrap', () => {
   });
 });
 
+/** The `code_challenge` of the start URL the browser was opened with. */
+function challengeSent(browser: ReturnType<typeof fakeBrowser>, call = 0) {
+  const [url] = browser.openAuth.mock.calls[call] ?? [];
+  return /[?&]code_challenge=([A-Za-z0-9_-]{43})&/.exec(url ?? '')?.[1];
+}
+
 describe('signInWithOAuth', () => {
   it('opens /start?return_to=mobile in the system browser and exchanges the code', async () => {
     const browser = fakeBrowser({
@@ -160,12 +166,23 @@ describe('signInWithOAuth', () => {
     expect(store.getState().pending).toBe('google');
     await signingIn;
 
+    const challenge = challengeSent(browser);
     expect(browser.openAuth).toHaveBeenCalledWith(
-      `${BASE_URL}/api/v1/auth/oauth/google/start?return_to=mobile`,
+      `${BASE_URL}/api/v1/auth/oauth/google/start?return_to=mobile` +
+        `&code_challenge=${challenge}&code_challenge_method=S256`,
       'internetofdogs://auth/callback',
     );
     const [exchange] = fetch.requests(EXCHANGE);
-    expect(exchange?.json).toEqual({ code: MOBILE_CODE });
+    const { code_verifier: verifier } = exchange?.json as {
+      code_verifier: string;
+    };
+    expect(exchange?.json).toEqual({
+      code: MOBILE_CODE,
+      code_verifier: verifier,
+    });
+    // The verifier answers the challenge, and was not in the browser's URL.
+    expect(codeChallengeS256(verifier)).toBe(challenge);
+    expect(browser.openAuth.mock.calls[0]?.[0]).not.toContain(verifier);
     expect(exchange?.headers).not.toHaveProperty('Authorization');
     expect(store.getState()).toMatchObject({
       status: 'authenticated',
@@ -178,13 +195,42 @@ describe('signInWithOAuth', () => {
     expect(client.getAuthToken()).toBe(TOKEN);
   });
 
+  it('every sign-in has a PKCE pair of its own, kept nowhere', async () => {
+    const redirect = {
+      type: 'success',
+      url: `${MOBILE_OAUTH_REDIRECT_URL}?code=${MOBILE_CODE}`,
+    };
+    const browser = fakeBrowser(redirect, redirect);
+    const refused = reply(401, { error: 'Invalid or expired sign-in code' });
+    const { store, storage, fetch } = setup({
+      browser,
+      routes: { [EXCHANGE]: refused },
+    });
+    await store.getState().bootstrap();
+    await store.getState().signInWithOAuth('google');
+    await store.getState().signInWithOAuth('google');
+
+    const verifiers = fetch
+      .requests(EXCHANGE)
+      .map(({ json }) => (json as { code_verifier: string }).code_verifier);
+    expect(verifiers).toHaveLength(2);
+    expect(verifiers[0]).not.toBe(verifiers[1]);
+    expect(verifiers.map(codeChallengeS256)).toEqual([
+      challengeSent(browser, 0),
+      challengeSent(browser, 1),
+    ]);
+    expect(storage.saves).toEqual([]);
+    expect(JSON.stringify(store.getState())).not.toContain(verifiers[1]);
+  });
+
   it('Apple uses its own start URL', async () => {
     const browser = fakeBrowser({ type: 'cancel' });
     const { store } = setup({ browser });
     await store.getState().bootstrap();
     await store.getState().signInWithOAuth('apple');
     expect(browser.openAuth).toHaveBeenCalledWith(
-      `${BASE_URL}/api/v1/auth/oauth/apple/start?return_to=mobile`,
+      `${BASE_URL}/api/v1/auth/oauth/apple/start?return_to=mobile` +
+        `&code_challenge=${challengeSent(browser)}&code_challenge_method=S256`,
       MOBILE_OAUTH_REDIRECT_URL,
     );
   });

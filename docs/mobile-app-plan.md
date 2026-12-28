@@ -41,7 +41,7 @@ The mobile app provides functional parity with the web client (`backend/priv/sta
 ### 3.1 Authentication (`OAuthController`, `AuthController`, `Auth`)
 - **Bearer Tokens Supported:** `InternetOfDogsWeb.Auth` accepts `Authorization: Bearer pts_...` on all protected REST routes and skips browser CSRF `Origin` checks for Bearer-authenticated requests.
 - **Demo & Dev Auth Ready:** `POST /api/v1/auth/demo-login` and `POST /api/v1/auth/dev-session` return JSON with the session token for API clients.
-- **OAuth mobile callback (closed in M1):** `GET /api/v1/auth/oauth/:provider/start?return_to=mobile` ends at `internetofdogs://auth/callback?code=ptm_...` (or `?auth_error=<code>`) without a cookie, and `POST /api/v1/auth/oauth/mobile-exchange` trades the single-use, 120-second code for `{"owner", "session_token"}` (migration `012`, details in [oauth-setup.md](oauth-setup.md#the-mobile-app)). Native ID-token verification was not needed.
+- **OAuth mobile callback (closed in M1):** `GET /api/v1/auth/oauth/:provider/start?return_to=mobile` ends at `internetofdogs://auth/callback?code=ptm_...` (or `?auth_error=<code>`) without a cookie, and `POST /api/v1/auth/oauth/mobile-exchange` trades the single-use, 120-second code, with the app's PKCE `code_verifier`, for `{"owner", "session_token"}` (migrations `012` and `018`, details in [oauth-setup.md](oauth-setup.md#the-mobile-app)). Native ID-token verification was not needed.
 
 ### 3.2 Real-Time WebSockets (`LiveSocketController`)
 - `GET /api/v1/ws` (all owner devices + community events) and `GET /api/v1/devices/:id/ws` accept `Authorization: Bearer pts_...`.

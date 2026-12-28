@@ -70,18 +70,51 @@ is how the callback ends:
 - A failure redirects to `internetofdogs://auth/callback?auth_error=<code>`
   with the same codes as the web pages.
 - The app sends the code to `POST /api/v1/auth/oauth/mobile-exchange`
-  (`{"code": "ptm_..."}`). The API deletes the code and starts a session in
-  one transaction and answers `200 {"owner": ..., "session_token":
-  "pts_..."}`. A used, expired, unknown or malformed code is
+  (`{"code": "ptm_...", "code_verifier": "..."}`). The API deletes the code
+  and starts a session in one transaction and answers `200 {"owner": ...,
+  "session_token": "pts_..."}`. A used, expired, unknown or malformed code, or
+  one without its verifier (below), is
   `401 {"error": "Invalid or expired sign-in code"}`. The app keeps the token
   in the Keychain (iOS) or Keystore (Android) and sends it as
   `Authorization: Bearer`.
 
+#### PKCE between the app and the API
+
 On Android any app can declare the `internetofdogs` scheme, so a malicious
-app installed on the same phone could receive the redirect and race to
-exchange the code (it is single-use and lives 120 seconds). Binding the code
-to a verifier the app generates (PKCE between the app and the API) or
-switching to verified App Links would close that; neither is implemented yet.
+app installed on the same phone could receive the redirect, and with it the
+code. The code is therefore bound to the app that started the sign-in (PKCE,
+RFC 7636). This is separate from the PKCE between the API and the provider,
+which protects the provider's authorization code:
+
+1. The app makes a random `code_verifier` (32 bytes, 43 base64url characters)
+   and keeps it in memory.
+2. It opens `/start?return_to=mobile&code_challenge=<challenge>&code_challenge_method=S256`,
+   where the challenge is the base64url SHA-256 of the verifier. The API
+   stores the challenge with the sign-in and then with its code
+   (`mobile_code_challenge`, migration `018`), and never sends it to the
+   provider. A challenge that is not 43 base64url characters, a method other
+   than `S256`, one without the other, or either without `return_to=mobile` is
+   `400`.
+3. It sends the verifier with the code. The API compares its SHA-256 with the
+   stored challenge in constant time. A missing or wrong verifier is the same
+   `401` as an invalid code, plus a line in the API log. It does not use the
+   code up, so whoever stole it cannot spoil the sign-in of the real app.
+
+`code_challenge` is optional, so that apps from before it can still sign in,
+without this protection. Once none are left, make it required for
+`return_to=mobile`. A code whose sign-in had no challenge refuses a verifier
+(the downgrade protection of RFC 9700, section 4.8.2).
+
+PKCE stops another app from using the code, not from receiving the redirect:
+the person's sign-in can still fail if they pick that app. It also cannot tell
+that the app starting a sign-in is the real one. Verified **Android App
+Links** would close both: an `https://` callback on the project's domain
+instead of the custom scheme, an intent filter with `android:autoVerify="true"`,
+and `/.well-known/assetlinks.json` with the SHA-256 fingerprint of the release
+signing certificate, so that Android opens the link in no other app. They need
+the production domain and the Play signing key, and are not implemented yet.
+iOS does not need them here: ASWebAuthenticationSession hands the redirect
+only to the app that opened it.
 
 ### Accounts are created and linked automatically
 
@@ -539,7 +572,8 @@ Without real credentials, `backend/scripts/verify_oauth.py` runs a fake
 OpenID provider for both Google and Apple and checks the whole flow end to
 end (PKCE, state, nonce, the Apple ES256 client secret, verified-email
 linking, Private Relay names, replay and tampering, key rotation, the
-`ADMIN_EMAILS` bootstrap, and `dev-session` and `demo-login`); its
+`ADMIN_EMAILS` bootstrap, `dev-session` and `demo-login`, and the mobile
+handoff with the app's PKCE); its
 docstring has the exact commands, and CI runs it on every pull request.
 
 ## Troubleshooting
@@ -567,7 +601,8 @@ docstring has the exact commands, and CI runs it on every pull request.
 | Log: `{:id_token, :unknown_kid}` or a `{:jwks, ...}` / `:jwks_unavailable` reason | The API could not get the provider's current signing keys. Check outbound HTTPS from the API container to `www.googleapis.com` / `appleid.apple.com`. After a key rotation the API refreshes the keys once, at most once every 10 seconds per provider; a sign-in within those 10 seconds of a failed refresh gets `provider_error`, so retry a little later. |
 | `404 {"error": "OAuth provider is not configured"}` from `/start` or a callback | That provider's variables are not set (or the API was not restarted). Check `GET /api/v1/auth/providers`. |
 | `400 {"error": "return_to must be /app, /admin or mobile"}` | `/start` only returns to the dashboard, the admin console, or the mobile app. |
-| The mobile app says "Invalid or expired sign-in code" (`401` from `mobile-exchange`) | The code was already exchanged or is older than 120 seconds: start the sign-in again. |
+| `400 {"error": "code_challenge must be 43 base64url characters, with code_challenge_method=S256"}` or `"code_challenge is only for return_to=mobile"` | A client sent a malformed PKCE challenge to `/start`, or sent one for a web sign-in. See [PKCE between the app and the API](#pkce-between-the-app-and-the-api). |
+| The mobile app says "Invalid or expired sign-in code" (`401` from `mobile-exchange`) | The code was already exchanged or is older than 120 seconds: start the sign-in again. If the API log says `Mobile sign-in code refused: missing or wrong code_verifier`, the code came from a sign-in that this app did not start. |
 | Signed in, but the page shows the sign-in screen again | The browser did not keep the `pt_session` cookie: `COOKIE_SECURE=true` on a plain-HTTP origin (use HTTPS, or `COOKIE_SECURE=false` for local HTTP), or the page is opened on another host than `PUBLIC_BASE_URL`. |
 | `403 {"error": "Cross-origin request rejected"}` on every change behind a proxy or tunnel | The proxy rewrites the `Host` header. Forward the original `Host` (nginx: `proxy_set_header Host $host;`). |
 | The API exits with `Invalid configuration: At least one OAuth provider (Google or Apple) must be configured when APP_ENV=production` | Configure Google, Apple, or both. Production has no other sign-in. |

@@ -111,12 +111,14 @@ it('signs in with Google through the system browser', async () => {
     expect(services.authStore.getState().status).toBe('authenticated'),
   );
   expect(browser.openAuth).toHaveBeenCalledWith(
-    `${BASE_URL}/api/v1/auth/oauth/google/start?return_to=mobile`,
+    expect.stringContaining(
+      `${BASE_URL}/api/v1/auth/oauth/google/start?return_to=mobile&code_challenge=`,
+    ),
     MOBILE_OAUTH_REDIRECT_URL,
   );
   expect(
     fetch.requests('POST /api/v1/auth/oauth/mobile-exchange')[0]?.json,
-  ).toEqual({ code: MOBILE_CODE });
+  ).toEqual({ code: MOBILE_CODE, code_verifier: expect.any(String) });
   expect(services.authStore.getState().owner).toEqual(OWNER);
   expect(storage.token).toBe(TOKEN);
 });

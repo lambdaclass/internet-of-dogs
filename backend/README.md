@@ -1065,10 +1065,10 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/static/*` | 200 | 404 |
 | `GET` | `/health` | 200 | 503 if the database is unreachable |
 | `GET` | `/api/v1/auth/providers` | 200 (`providers`, `demo_mode`, `dev_auth_enabled`) | |
-| `GET` | `/api/v1/auth/oauth/:provider/start?return_to=/app\|/admin\|mobile` | 302 to Google or Apple (`provider` is `google` or `apple`) | 400 (other `return_to`), 404 (provider not configured) |
+| `GET` | `/api/v1/auth/oauth/:provider/start?return_to=/app\|/admin\|mobile` | 302 to Google or Apple (`provider` is `google` or `apple`); `return_to=mobile` also takes `code_challenge` and `code_challenge_method=S256` | 400 (other `return_to`, or an invalid `code_challenge`), 404 (provider not configured) |
 | `GET` | `/api/v1/auth/oauth/google/callback` | 302 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>`; for `return_to=mobile`, 302 to `internetofdogs://auth/callback?code=<code>` (no cookie) or `?auth_error=<code>` | 404 (Google not configured) |
 | `POST` | `/api/v1/auth/oauth/apple/callback` | 303 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>` (Apple's `form_post`); for `return_to=mobile`, 303 to the app as for Google | 404 (Apple not configured), 413 |
-| `POST` | `/api/v1/auth/oauth/mobile-exchange` | 200 (`owner`, `session_token`; no cookie), body `{"code": "ptm_..."}` | 400, 401 (unknown, expired or used code), 413, 415 |
+| `POST` | `/api/v1/auth/oauth/mobile-exchange` | 200 (`owner`, `session_token`; no cookie), body `{"code": "ptm_...", "code_verifier": "..."}` (`code_verifier` required when the sign-in had a `code_challenge`) | 400, 401 (unknown, expired or used code, or a missing or wrong `code_verifier`), 413, 415 |
 | `POST` | `/api/v1/auth/dev-session` | 200 (`owner`, `session_token`, cookie), body `{"email": "...", "display_name": "..."}` (`display_name` optional), only with `DEV_AUTH_ENABLED=true` | 400, 403 (cross-origin `Origin`), 404 (development sign-in off, always in production), 413, 415 |
 | `POST` | `/api/v1/auth/logout` | 204 (clears the cookie) | 401, 403 (cross-origin cookie request) |
 | `GET` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 401 |
@@ -1115,7 +1115,7 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `POST` | `/api/v1/push/subscriptions` | 201 (created, or updated for the same endpoint) | 400, 401, 403, 415, 503 (Web Push disabled) |
 | `DELETE` | `/api/v1/push/subscriptions/:id` | 204 | 400, 401, 403, 404 |
 | `GET` | `/api/v1/push/mobile-tokens` | 200 (`tokens`) | 401 |
-| `POST` | `/api/v1/push/mobile-tokens` | 201 (created, or updated for the same token) | 400, 401, 403, 415 |
+| `POST` | `/api/v1/push/mobile-tokens` | 201 (created, or updated for the same token, which moves to the caller) | 400, 401, 403, 415 |
 | `DELETE` | `/api/v1/push/mobile-tokens/:id` | 204 | 400, 401, 403, 404 |
 | `GET` | `/api/v1/webhooks` | 200 (`webhooks`, never the secret) | 401 |
 | `POST` | `/api/v1/webhooks` | 201 (includes `secret`, once) | 400, 401, 403, 415 |
@@ -1248,11 +1248,21 @@ the app. A successful callback sets no cookie: it stores a single-use code
 same transaction that signs in, and redirects to
 `internetofdogs://auth/callback?code=<code>`; failures go to
 `internetofdogs://auth/callback?auth_error=<code>`. The app then calls
-`POST /api/v1/auth/oauth/mobile-exchange` with `{"code": "..."}`, which
-deletes the code and starts a session in one transaction and answers
+`POST /api/v1/auth/oauth/mobile-exchange` with
+`{"code": "...", "code_verifier": "..."}`, which deletes the code and starts a
+session in one transaction and answers
 `{"owner": ..., "session_token": "pts_..."}` (`Cache-Control: no-store`), the
 shape of the development and demo sign-ins. A used, expired, unknown or
 malformed code is `401 {"error": "Invalid or expired sign-in code"}`.
+
+Another Android app can declare the `internetofdogs` scheme and receive that
+redirect, so the code is bound to the app that started the sign-in with PKCE
+(RFC 7636): `/start` takes the S256 `code_challenge` of a verifier only the
+app knows (`400` if malformed, with a `code_challenge_method` other than
+`S256`, or without `return_to=mobile`), and the exchange requires that
+`code_verifier`. A missing or wrong one is the same `401`, and does not use
+the code up. A sign-in without a challenge (an app from before migration
+`018`) needs no verifier, and refuses one.
 
 [../docs/oauth-setup.md](../docs/oauth-setup.md) covers how it works in
 detail, every setting and production check, step-by-step Google Cloud and
@@ -2267,9 +2277,14 @@ curl -X DELETE http://localhost:8080/api/v1/push/mobile-tokens/$TOKEN_ID -H "Aut
   120 characters; blank means none).
 - Registering the same token again updates its `platform`, `provider` and
   `device_label`, bumps `updated_at` and keeps its id, so the app can
-  register on every start. Tokens are per owner: the same token registered
-  by two owners is two rows, and both get alerts until one of them deletes
-  it, so the app should delete its token on sign-out.
+  register on every start.
+- A token names one app install, so it belongs to one owner at a time
+  (`UNIQUE (token)`). When another owner registers it, it moves to them in
+  one statement, with the same id, and the previous owner's alerts stop going
+  to that phone: new ones are not enqueued for it, and pending ones are
+  `dead_letter`. This covers a session that expired, whose app could not
+  delete its token. The app should still delete it on sign-out, so that
+  alerts stop before somebody else signs in.
 - Unlike Web Push, mobile push needs no server keys and is never `503`.
 
 Each delivery is a `POST` of one message to `EXPO_PUSH_URL`, with
@@ -2323,8 +2338,8 @@ Optional filters: `alert_id` (UUID), `status` (`pending`, `delivered`,
 receiver on an ephemeral port, signs in two new owners through
 `POST /api/v1/auth/dev-session`, each with a webhook and a push subscription
 pointing at it, raises a low-battery alert for each,
-and checks five scenarios, then two for mobile push (three more owners, each
-with one Expo push token, for the sixth):
+and checks five scenarios, then two for mobile push (five more owners for the
+sixth, four of them with an Expo push token):
 
 1. Webhook retries: `500`, then `429` with `Retry-After: 0`, then `200`.
    Every attempt has a valid HMAC-SHA256 signature, a fresh timestamp, the
@@ -2348,10 +2363,12 @@ with one Expo push token, for the sixth):
    backoff, then `delivered`; a `DeviceNotRegistered` ticket is
    `dead_letter` after 1 attempt and deletes the token; a token deleted
    while its delivery waits for a retry (`503`, `Retry-After: 2`) is dead
-   lettered without another message.
+   lettered without another message, and so is one whose token another owner
+   registers meanwhile.
 7. The mobile token API: `400` for each kind of invalid registration,
    `201` on registration and re-registration (same id), trimming, listing,
-   tenant isolation, and `DELETE` (`204`, then `404`).
+   tenant isolation, a token moving to the owner who registers it last, and
+   `DELETE` (`204`, then `404`).
 
 Start the stack with short retry settings. The API container reaches the
 receiver on the Docker host as `host.docker.internal` (mapped to the host
@@ -2420,7 +2437,9 @@ INFO Applied migration 013_device_favorites_and_ring
 INFO Applied migration 014_oauth_app_return_to
 INFO Applied migration 015_community_reports_and_photos
 INFO Applied migration 016_cell_tower_observations
-INFO Database schema is up to date: 16 migration(s) applied now, 0 already applied
+INFO Applied migration 017_unique_mobile_push_token
+INFO Applied migration 018_mobile_oauth_pkce
+INFO Database schema is up to date: 18 migration(s) applied now, 0 already applied
 ```
 
 Safety properties:
@@ -2586,12 +2605,14 @@ Tables:
   sign-in in progress (the SHA-256 of `state`, the nonce, the PKCE verifier,
   and `return_to`, which a `CHECK` limits to `/app`, `/admin` and `mobile`:
   migration `012` added `mobile`, and `014` replaced `/` with `/app`),
-  deleted by its callback or once expired.
+  deleted by its callback or once expired. `mobile_code_challenge` (migration
+  `018`) is the mobile app's own PKCE challenge, `NULL` without one.
 - **`oauth_mobile_codes`** (migration `012`): the single-use codes that hand
   a mobile sign-in from the browser to the app: the SHA-256 of the code
   (primary key, 64 lowercase hex digits by `CHECK`), its owner (`ON DELETE
-  CASCADE`), `expires_at` (indexed) and `created_at`. The exchange deletes
-  the code; expired ones are deleted whenever a new one is stored.
+  CASCADE`), the sign-in's `mobile_code_challenge` (migration `018`),
+  `expires_at` (indexed) and `created_at`. The exchange deletes the code;
+  expired ones are deleted whenever a new one is stored.
 - **`owner_sessions`**: the SHA-256 of each session token (primary key), its
   owner (`ON DELETE CASCADE`), `created_at`, and `expires_at`, with indexes on
   `owner_id` and `expires_at`.
@@ -2627,8 +2648,9 @@ Tables:
   tokens: `platform` (`ios` or `android`), `provider` (`expo`, the default
   and only value), `token` (`ExponentPushToken[...]`), optional
   `device_label`, `created_at`, `updated_at` (bumped when the token is
-  registered again). `UNIQUE (owner_id, token)`; `ON DELETE CASCADE` from
-  `owners`; index on `owner_id`.
+  registered again). `UNIQUE (token)`: a token belongs to one owner, the last
+  to register it (migration `017`; until then `UNIQUE (owner_id, token)`).
+  `ON DELETE CASCADE` from `owners`; index on `owner_id`.
 - **`alert_deliveries`** (migration `006`; `mobile_push` added by `010`):
   the delivery outbox, one row per alert and target: `channel` (`web_push`,
   `webhook` or `mobile_push`), `target_id` (the subscription, webhook or

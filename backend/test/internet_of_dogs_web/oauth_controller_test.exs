@@ -138,6 +138,65 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
     end
   end
 
+  @challenge Pkce.challenge_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+  @invalid_challenge "code_challenge must be 43 base64url characters, with code_challenge_method=S256"
+  @challenge_not_mobile "code_challenge is only for return_to=mobile"
+
+  defp start_with_challenge(provider, params) do
+    get(build_conn(), "/api/v1/auth/oauth/#{provider}/start?" <> URI.encode_query(params))
+  end
+
+  test "start accepts the mobile app's S256 code_challenge" do
+    for provider <- ["google", "apple"] do
+      # The database is next: with none running, the request crashes.
+      assert_error_sent(500, fn ->
+        start_with_challenge(provider,
+          return_to: "mobile",
+          code_challenge: @challenge,
+          code_challenge_method: "S256"
+        )
+      end)
+    end
+  end
+
+  test "start refuses a malformed code_challenge or method, before the database" do
+    for provider <- ["google", "apple"],
+        params <- [
+          [code_challenge: "", code_challenge_method: "S256"],
+          [code_challenge: String.slice(@challenge, 0, 42), code_challenge_method: "S256"],
+          [code_challenge: @challenge <> "A", code_challenge_method: "S256"],
+          [code_challenge: @challenge <> "=", code_challenge_method: "S256"],
+          [code_challenge: @challenge <> "\n", code_challenge_method: "S256"],
+          [code_challenge: String.slice(@challenge, 0, 42) <> "+", code_challenge_method: "S256"],
+          [code_challenge: @challenge],
+          [code_challenge: @challenge, code_challenge_method: ""],
+          [code_challenge: @challenge, code_challenge_method: "plain"],
+          [code_challenge: @challenge, code_challenge_method: "s256"],
+          [code_challenge_method: "S256"],
+          # The first value of a repeated parameter counts.
+          [code_challenge: "x", code_challenge: @challenge, code_challenge_method: "S256"]
+        ] do
+      conn = start_with_challenge(provider, [return_to: "mobile"] ++ params)
+      assert conn.status == 400, inspect(params)
+      assert error_message(conn) == @invalid_challenge
+      assert get_resp_header(conn, "cache-control") == ["no-store"]
+      assert get_resp_header(conn, "location") == []
+      assert get_resp_header(conn, "set-cookie") == []
+    end
+  end
+
+  test "start refuses a code_challenge without return_to=mobile" do
+    pkce = [code_challenge: @challenge, code_challenge_method: "S256"]
+
+    for provider <- ["google", "apple"],
+        return_to <- [[], [return_to: ""], [return_to: "/app"], [return_to: "/admin"]] do
+      conn = start_with_challenge(provider, return_to ++ pkce)
+      assert conn.status == 400, inspect(return_to)
+      assert error_message(conn) == @challenge_not_mobile
+      assert get_resp_header(conn, "set-cookie") == []
+    end
+  end
+
   test "an unknown provider is still 404 when others are configured" do
     conn = get(build_conn(), "/api/v1/auth/oauth/github/start")
     assert conn.status == 404
@@ -288,8 +347,13 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
     assert get_resp_header(conn, "set-cookie") == [], label
   end
 
-  test "the mobile exchange takes a JSON object with a string code" do
+  test "the mobile exchange takes a JSON object with a string code (and code_verifier)" do
     for {body, message} <- [
+          {~s({"code":"ptm_x","code_verifier":1}),
+           "Invalid field code_verifier: expected string, got integer"},
+          {~s({"code":"ptm_x","code_verifier":["x"]}),
+           "Invalid field code_verifier: expected string, got array"},
+          {~s({"code_verifier":"x"}), "Missing required field: code"},
           {"{}", "Missing required field: code"},
           {~s({"state":"x"}), "Missing required field: code"},
           {~s({"code":1}), "Invalid field code: expected string, got integer"},
@@ -324,16 +388,20 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
           "ptm_" <> hex <> "'; DROP TABLE oauth_mobile_codes; --",
           "code"
         ] do
-      conn = exchange(Jason.encode!(%{"code" => code}))
-      assert_exchange_error(conn, 401, @invalid_code, inspect(code))
+      for body <- [%{"code" => code}, %{"code" => code, "code_verifier" => @challenge}] do
+        assert_exchange_error(exchange(Jason.encode!(body)), 401, @invalid_code, inspect(code))
+      end
     end
   end
 
   test "a well-formed code reaches the code store" do
     code = InternetOfDogs.OAuth.MobileCode.generate()
 
-    # The database is next: with none running, the request crashes.
-    assert_error_sent(500, fn -> exchange(Jason.encode!(%{"code" => code})) end)
+    # The database is next: with none running, the request crashes. Whether
+    # the code needs a verifier is only known there.
+    for body <- [%{"code" => code}, %{"code" => code, "code_verifier" => @challenge}] do
+      assert_error_sent(500, fn -> exchange(Jason.encode!(body)) end)
+    end
   end
 
   test "the mobile exchange is POST only, every answer not cacheable" do

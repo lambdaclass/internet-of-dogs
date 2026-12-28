@@ -44,6 +44,12 @@ import {
   TOKEN,
 } from '../test-utils/services';
 
+// Its timer outlives the short tests but not the long ones, where it would set
+// state outside `act`. Nothing here looks at how often a marker is redrawn.
+jest.mock('../src/components/map/useTracksViewChanges', () => ({
+  useTracksViewChanges: () => false,
+}));
+
 const PETS = 'GET /api/v1/community/pets';
 const REPORTS = 'GET /api/v1/community/reports';
 const SEND_REPORT = 'POST /api/v1/community/reports';
@@ -801,6 +807,117 @@ describe('reports of lost and found dogs', () => {
   });
 });
 
+describe('a sighting', () => {
+  const ADD = `POST /api/v1/community/reports/bobby/updates`;
+  const tapMap = (latitude: number, longitude: number, action = 'press') =>
+    fireEvent(screen.getByTestId('community-map'), 'press', {
+      nativeEvent: { action, coordinate: { latitude, longitude } },
+    });
+  const pin = () => screen.queryByTestId('sighting-place');
+
+  async function openForm(routes: Record<string, Reply | Reply[]> = {}) {
+    const context = await start({
+      [REPORTS]: reports(BOBBY, STRAY),
+      ...routes,
+    });
+    await moveMap(BUENOS_AIRES);
+    await fireEvent.press(await screen.findByTestId('report-bobby'));
+    await context.user.press(await screen.findByTestId('write-update'));
+    return context;
+  }
+
+  it('is pinned with a tap on the map, and shown once it is posted', async () => {
+    const { user, fetch } = await openForm({
+      [ADD]: reply(201, {
+        update: {
+          id: 'u1',
+          kind: 'sighting',
+          author_name: 'Member',
+          body: 'Running north',
+          latitude: -34.612346,
+          longitude: -58.41,
+          observed_at: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+          linked_report: null,
+        },
+      }),
+    });
+    // A comment has no place.
+    await tapMap(-34.7, -58.5);
+    expect(pin()).toBeNull();
+
+    await user.press(screen.getByTestId('update-kind-sighting'));
+    await user.type(screen.getByTestId('update-body'), 'Running north');
+    expect(screen.getByTestId('post-update')).toBeDisabled();
+    // On another pin, on Android.
+    await tapMap(-34.7, -58.5, 'marker-press');
+    expect(pin()).toBeNull();
+
+    await tapMap(-34.7, -58.5);
+    await tapMap(-34.61234567, -418.41);
+    expect(pin()).toHaveProp('coordinate', {
+      latitude: -34.61234567,
+      longitude: -418.41,
+    });
+    await user.press(screen.getByTestId('post-update'));
+
+    expect(await screen.findByTestId('report-update-u1')).toHaveTextContent(
+      /Member saw the dog.*Running north/,
+    );
+    expect(pin()).toBeNull();
+    expect(fetch.requests(ADD).map(({ json }) => json)).toEqual([
+      {
+        kind: 'sighting',
+        body: 'Running north',
+        author_name: null,
+        latitude: -34.612346,
+        longitude: -58.41,
+        observed_at: null,
+      },
+    ]);
+  });
+
+  it('is kept when the map moves away from the report', async () => {
+    const { user, fetch } = await openForm({
+      [REPORTS]: [reports(BOBBY, STRAY), reports()],
+    });
+    await user.press(screen.getByTestId('update-kind-sighting'));
+    await user.type(screen.getByTestId('update-body'), 'Running north');
+    await moveMap({ ...BUENOS_AIRES, latitude: -35.6 });
+    await waitFor(() => expect(fetch.requests(REPORTS)).toHaveLength(2));
+    await waitFor(() =>
+      expect(screen.queryByTestId('report-bobby')).not.toBeOnTheScreen(),
+    );
+    expect(screen.getByTestId('update-body')).toHaveProp(
+      'value',
+      'Running north',
+    );
+    await tapMap(-35.6, -58.4);
+    expect(pin()).toHaveProp('coordinate', {
+      latitude: -35.6,
+      longitude: -58.4,
+    });
+
+    // Given up: its report is not in this area.
+    await user.press(screen.getByTestId('cancel-update'));
+    expect(pin()).toBeNull();
+    expect(screen.queryByTestId('report-card')).not.toBeOnTheScreen();
+  });
+
+  it('is given up for another report, but not for the same one', async () => {
+    const { user } = await openForm();
+    await user.press(screen.getByTestId('update-kind-sighting'));
+    await tapMap(-34.7, -58.5);
+    await fireEvent.press(screen.getByTestId('report-bobby'));
+    expect(pin()).toBeOnTheScreen();
+
+    await fireEvent.press(screen.getByTestId('report-stray'));
+    expect(pin()).toBeNull();
+    expect(screen.queryByTestId('report-update-form')).toBeNull();
+    expect(await screen.findByTestId('write-update')).toBeOnTheScreen();
+  });
+});
+
 describe('reporting a dog', () => {
   const NEW = communityReport('new');
   const created = reply(201, {
@@ -875,6 +992,7 @@ describe('reporting a dog', () => {
         observed_at: expect.any(String),
         contact_name: null,
         contact_info: null,
+        photos: [],
       },
     ]);
     const { observed_at } = sent[0] as { observed_at: string };
@@ -936,6 +1054,7 @@ describe('reporting a dog', () => {
       observed_at: expect.any(String),
       contact_name: 'Ana',
       contact_info: '555-0100',
+      photos: [],
     });
     expect(Math.round(minutesSince(sent.observed_at))).toBe(360);
   });

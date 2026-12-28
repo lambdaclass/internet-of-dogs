@@ -8,8 +8,8 @@
  * Not covered on purpose: the collar uploads (`/api/v1/telemetry*`, collar
  * tokens only), the browser OAuth redirects (`/api/v1/auth/oauth/:provider/start`
  * and the callbacks, which run in the system browser: see `./oauth.ts`),
- * Web Push, webhooks and deliveries (web dashboard), editing, answering and
- * flagging Lost & Found reports (web app), and `/api/v1/admin/*`.
+ * Web Push, webhooks and deliveries (web dashboard), editing Lost & Found
+ * reports (web app), and `/api/v1/admin/*`.
  */
 
 import {
@@ -27,9 +27,12 @@ import type {
   CommunityPetsResponse,
   CommunityReportCreatedResponse,
   CommunityReportCreatePayload,
+  CommunityReportFlagResponse,
   CommunityReportResponse,
   CommunityReportsQuery,
   CommunityReportsResponse,
+  CommunityReportUpdatePayload,
+  CommunityReportUpdateResponse,
   DemoAccountsResponse,
   DemoLoginPayload,
   DevSessionPayload,
@@ -94,6 +97,9 @@ function communityQuery(query: CommunityPetsQuery): Query {
     max_lng: area.max_lng,
   };
 }
+
+/** Up to 8 MB of photos: `DEFAULT_TIMEOUT_MS` is too short for a slow network. */
+export const PHOTO_UPLOAD_TIMEOUT_MS = 120_000;
 
 const communityReportPath = (reportId: Uuid) =>
   `/api/v1/community/reports/${segment(reportId)}`;
@@ -306,14 +312,16 @@ export function createApi(client: ApiClient) {
       request<CommunityReportResponse>('GET', communityReportPath(reportId)),
 
     /**
-     * `POST /api/v1/community/reports` (`201`): a dog somebody lost or found.
-     * Rejects with a `429` `ApiError` after too many in an hour.
+     * `POST /api/v1/community/reports` (`201`): a dog somebody lost or found,
+     * with up to three photos. Rejects with a `429` `ApiError` after too many
+     * in an hour.
      */
     createCommunityReport: (payload: CommunityReportCreatePayload) =>
       request<CommunityReportCreatedResponse>(
         'POST',
         '/api/v1/community/reports',
         payload,
+        payload.photos?.length ? { timeoutMs: PHOTO_UPLOAD_TIMEOUT_MS } : {},
       ),
 
     /**
@@ -324,6 +332,33 @@ export function createApi(client: ApiClient) {
       request<CommunityReportResponse>(
         'POST',
         `${communityReportPath(reportId)}/resolve`,
+      ),
+
+    /**
+     * `POST /api/v1/community/reports/:id/updates` (`201`): a comment, or
+     * where and when somebody saw the dog. Everyone can read it. `409` once
+     * the report is not active, `429` after too many in an hour.
+     */
+    addCommunityReportUpdate: (
+      reportId: Uuid,
+      payload: CommunityReportUpdatePayload,
+    ) =>
+      request<CommunityReportUpdateResponse>(
+        'POST',
+        `${communityReportPath(reportId)}/updates`,
+        payload,
+      ),
+
+    /**
+     * `POST /api/v1/community/reports/:id/flag`: ask the platform admins to
+     * look at a report. It takes no reason. Flagging it again also succeeds,
+     * without counting. `404` once the report is not active, `429` after too
+     * many in an hour.
+     */
+    flagCommunityReport: (reportId: Uuid) =>
+      request<CommunityReportFlagResponse>(
+        'POST',
+        `${communityReportPath(reportId)}/flag`,
       ),
 
     // Native push ----------------------------------------------------------

@@ -6,16 +6,21 @@
  * keep both current.
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  KeyboardAvoidingView,
   Platform,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
 import { useNavigation } from '@react-navigation/native';
-import MapView, { PROVIDER_GOOGLE } from 'react-native-maps';
+import MapView, {
+  Marker,
+  PROVIDER_GOOGLE,
+  type MapPressEvent,
+} from 'react-native-maps';
 import { useStore } from 'zustand';
 
 import { describeError } from '../../api/client';
@@ -25,6 +30,7 @@ import { CommunityMarker } from '../../components/map/CommunityMarker';
 import { CommunityReportCard } from '../../components/map/CommunityReportCard';
 import { CommunityReportMarker } from '../../components/map/CommunityReportMarker';
 import { MapToggle } from '../../components/map/MapToggle';
+import type { UpdateDraft } from '../../components/map/ReportUpdateForm';
 import { formatAgo } from '../../domain/format';
 import type { Coordinate, MapRegion } from '../../domain/geo';
 import type {
@@ -59,6 +65,16 @@ const neighborhoodOf = ({ latitude, longitude }: Coordinate): MapRegion => ({
   longitudeDelta: HOME_DELTA,
 });
 
+/** The report whose card is open. */
+interface Selection {
+  id: Uuid;
+  /**
+   * What is being written about it. The report is kept with it: moving the map
+   * to pin a sighting, or the keyboard over it, may take it out of the list.
+   */
+  writing: { report: CommunityReport; draft: UpdateDraft } | null;
+}
+
 const NO_DEVICES: Device[] = [];
 const NO_PETS: CommunityPet[] = [];
 const NO_REPORTS: CommunityReport[] = [];
@@ -69,7 +85,14 @@ export function CommunityMapScreen() {
   const now = useNow();
   const online = useIsOnline();
   const [lostOnly, setLostOnly] = useState(false);
-  const [selectedId, setSelectedId] = useState<Uuid | null>(null);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const selectReport = useCallback(
+    (id: Uuid) =>
+      setSelection(current =>
+        current?.id === id ? current : { id, writing: null },
+      ),
+    [],
+  );
 
   const home = useHomeRegion();
   const [initialRegion] = useState(home);
@@ -107,7 +130,24 @@ export function CommunityMapScreen() {
     report => report.kind === 'lost' || !lostOnly,
   );
   const lost = pets.filter(pet => pet.is_lost).length;
-  const selected = reports.find(({ id }) => id === selectedId);
+  const selected =
+    reports.find(({ id }) => id === selection?.id) ??
+    selection?.writing?.report;
+  const draft = selection?.writing?.draft ?? null;
+  const setDraft = (next: UpdateDraft | null) => {
+    if (selected !== undefined) {
+      setSelection({
+        id: selected.id,
+        writing: next && { report: selected, draft: next },
+      });
+    }
+  };
+  const sighting = draft?.kind === 'sighting' ? draft : null;
+  const pinSighting = ({ nativeEvent }: MapPressEvent) => {
+    if (sighting !== null && nativeEvent.action !== 'marker-press') {
+      setDraft({ ...sighting, place: nativeEvent.coordinate });
+    }
+  };
 
   const petsFailed = hasFailed(petsQuery, online);
   const reportsFailed = hasFailed(reportsQuery, online);
@@ -128,7 +168,12 @@ export function CommunityMapScreen() {
   };
 
   return (
-    <View style={[styles.screen, { backgroundColor: colors.background }]}>
+    <KeyboardAvoidingView
+      behavior="padding"
+      // Not for the keyboard of the form that `Report dog` opens over it.
+      enabled={selected !== undefined}
+      style={[styles.screen, { backgroundColor: colors.background }]}
+    >
       <View style={styles.map}>
         <MapView
           ref={mapRef}
@@ -137,7 +182,10 @@ export function CommunityMapScreen() {
           onPanDrag={() => {
             positioned.current = true;
           }}
+          onPress={pinSighting}
           onRegionChangeComplete={setRegion}
+          // Or a tap on a park or a shop of Google's map would not be a press.
+          poiClickEnabled={sighting === null}
           // Apple Maps on iOS (the default provider there).
           provider={Platform.OS === 'android' ? PROVIDER_GOOGLE : undefined}
           showsUserLocation={userLocationGranted}
@@ -159,9 +207,17 @@ export function CommunityMapScreen() {
               key={report.id}
               report={report}
               selected={report === selected}
-              onSelect={setSelectedId}
+              onSelect={selectReport}
             />
           ))}
+          {sighting?.place ? (
+            <Marker
+              accessibilityLabel="Where you saw the dog"
+              coordinate={sighting.place}
+              testID="sighting-place"
+              zIndex={5}
+            />
+          ) : null}
         </MapView>
         <CenterOnMeButton locating={locating} onPress={centerOnMe} />
         <MapToggle
@@ -178,7 +234,9 @@ export function CommunityMapScreen() {
             key={selected.id}
             report={selected}
             now={now}
-            onClose={() => setSelectedId(null)}
+            draft={draft}
+            onDraftChange={setDraft}
+            onClose={() => setSelection(null)}
           />
         ) : (
           <>
@@ -218,7 +276,7 @@ export function CommunityMapScreen() {
           </>
         )}
       </View>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -279,8 +337,11 @@ const styles = StyleSheet.create({
   },
   map: {
     flex: 1,
+    // To see the pin of a sighting over the keyboard.
+    minHeight: 120,
   },
   panel: {
+    flexShrink: 1,
     padding: 12,
     gap: 8,
   },

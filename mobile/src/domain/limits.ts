@@ -70,6 +70,12 @@ export const REPORT_LOCATION_NOTE_MAX_LENGTH = 200;
 export const REPORT_CONTACT_NAME_MAX_LENGTH = 80;
 export const REPORT_CONTACT_INFO_MIN_LENGTH = 3;
 export const REPORT_CONTACT_INFO_MAX_LENGTH = 160;
+/** Of a comment or a sighting: `body` and `author_name`. */
+export const REPORT_UPDATE_BODY_MAX_LENGTH = 600;
+export const REPORT_AUTHOR_NAME_MAX_LENGTH = 60;
+/** `Domain.Photo` `@max_photos` and `@max_bytes` (each photo, before base64). */
+export const REPORT_MAX_PHOTOS = 3;
+export const REPORT_PHOTO_MAX_BYTES = 2 * 1024 * 1024;
 /** `Domain.CommunityReport` `@ttl_minutes`: how long a report stays on the map. */
 export const REPORT_TTL_DAYS = 30;
 /** `Domain.CommunityReport`: `limit` of the list. */

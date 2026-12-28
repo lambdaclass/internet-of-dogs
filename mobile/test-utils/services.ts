@@ -1,8 +1,8 @@
 /**
  * App services wired to fakes: a scripted `fetch`, in-memory storage of the
  * session and the saved queries, a scripted system browser, a phone with (or,
- * by default, without) push notifications, a fake location and network, fake
- * WebSockets and `AppState`.
+ * by default, without) push notifications, a fake location, photo library and
+ * network, fake WebSockets and `AppState`.
  */
 
 import { QueryClient } from '@tanstack/react-query';
@@ -10,6 +10,11 @@ import { QueryClient } from '@tanstack/react-query';
 import { createApiClient } from '../src/api/client';
 import type { ConnectivityAdapter } from '../src/api/connectivity';
 import type { LocationAdapter, LocationResult } from '../src/api/location';
+import type {
+  PhotoPickerAdapter,
+  PhotoPickerResult,
+  PhotoSource,
+} from '../src/api/photoPicker';
 import type {
   PushAdapter,
   PushChannel,
@@ -110,6 +115,13 @@ export class FakeLocation implements LocationAdapter {
   result: LocationResult = { status: 'located', coordinate: ME_AT };
 
   locate = jest.fn(async () => this.result);
+}
+
+/** A person who closes the picker, unless `result` says what they chose. */
+export class FakePhotoPicker implements PhotoPickerAdapter {
+  result: PhotoPickerResult = { status: 'cancelled' };
+
+  pick = jest.fn(async (_source: PhotoSource, _limit: number) => this.result);
 }
 
 export const PUSH_TOKEN = 'ExponentPushToken[abc123]';
@@ -227,6 +239,7 @@ export function createTestServices(options: TestServiceOptions = {}) {
   const cacheStorage = options.cacheStorage ?? new MemoryCacheStorage();
   const browser = options.browser ?? fakeBrowser();
   const location = new FakeLocation();
+  const photoPicker = new FakePhotoPicker();
   const sockets = fakeSockets();
   const reportsSockets = fakeSockets();
   const appState = new FakeAppState();
@@ -265,6 +278,7 @@ export function createTestServices(options: TestServiceOptions = {}) {
     browser,
     pushAdapter: options.pushAdapter,
     location,
+    photoPicker,
     liveSocket,
     reportsSocket,
     connectivityAdapter: network,
@@ -277,6 +291,7 @@ export function createTestServices(options: TestServiceOptions = {}) {
     cacheStorage,
     browser,
     location,
+    photoPicker,
     sockets,
     /** Of the public Lost & Found feed. */
     reportsSockets,

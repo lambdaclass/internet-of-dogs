@@ -14,6 +14,7 @@ import type {
   CommunityReportKind,
   CustodyState,
   DogSize,
+  Rfc3339,
 } from './types';
 
 export interface CommunityFilter {
@@ -121,6 +122,16 @@ export function describeDog(
     .filter(part => part !== null)
     .join(' · ');
 }
+
+/** How long ago a dog was seen, in hours: close enough, and no date to type. */
+export const HOURS_AGO = [0, 1, 6, 24, 72] as const;
+
+/** `Now`, `6 h`, `3 d` */
+export const formatHoursAgo = (hours: number): string =>
+  hours === 0 ? 'Now' : hours < 24 ? `${hours} h` : `${hours / 24} d`;
+
+export const hoursAgoToTimestamp = (hours: number): Rfc3339 =>
+  new Date(Date.now() - hours * 3600_000).toISOString();
 
 export function formatCustody(state: CustodyState): string {
   return CUSTODY_LABELS[state];

@@ -1590,8 +1590,20 @@ antennas to be bought.
   reporting on Movistar Argentina's LTE Cat-M1 network at 5 or more sites, and
   test whether HERE Network Positioning and Unwired Labs resolve those cells,
   with the serving cell alone and with neighbors. A first indoor read
-  (2026-12-23) settled the answer's format and showed the serving cell only;
-  the other sites and the provider lookups are open.
+  (2026-12-23) settled the answer's format and showed the serving cell only.
+  An indoor `bench-ceng-survey` run (2026-12-28) answered 30 of 30 reads, with
+  a median and maximum of 2 neighbors, but none in the first 10 s: production's
+  single read right after attach is too early to see them
+  ([results](research/hybrid-positioning.md#experiment-a-atceng11-neighbor-cells-on-movistar-ar)).
+  Still to do:
+  - Run `bench-ceng-survey` at the 4 remaining sites: window, street, park, and
+    low-density city edge.
+  - Look the cells up in HERE (`lteCatM`, serving cell alone versus serving
+    cell plus `nmr`) and Unwired Labs (`lte`), and measure match rate and error
+    in metres against GNSS.
+  - Decide from the result whether `ModemSession` should wait and read
+    `AT+CENG?` again later in the cellular session (about 15 to 30 s) when GNSS
+    fails.
 - **Experiment B (ESP32-S3 passive Wi-Fi BSSID scan):** measure BSSID count,
   scan duration, and current draw, indoors and outdoors, for channels 1/6/11
   (0.9 s at 300 ms per channel) versus a full 13-channel sweep (3.9 s at the

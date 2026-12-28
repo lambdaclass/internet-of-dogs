@@ -258,7 +258,7 @@ The SIM7080G is an **LTE Cat-M1 / NB-IoT** modem. It has no 2G radio, so 2G-era 
 - **It needs cellular RF on.** Read it after GNSS, once registered. Before that, the modem reports `NO SERVICE`.
 - **No timing-advance ranging.** `AT+CGTA` exists, but the manual limits it to GSM.
 
-> **Neighbors not seen yet.** At one indoor site on Movistar Argentina's Cat-M1 network, `AT+CENG?` reported the serving cell only `[Bench, no log]`. Outdoors is not measured, and no public capture with neighbors was found. Without neighbors, layer 4 is a single-cell position. The rest of Experiment A settles it.
+> **Neighbors take time to appear.** Indoors on Movistar Argentina's Cat-M1 network, `AT+CENG?` reported the serving cell only for the first 10 s, and 2 neighbors from 28 s on (§7) `[Bench, no log]`. Outdoors is not measured, and no public capture with neighbors was found. Without neighbors, layer 4 is a single-cell position. The rest of Experiment A settles it.
 
 ### 5.2 Realistic accuracy
 
@@ -442,7 +442,25 @@ Results go to `docs/BENCHMARKS.md` (not created yet), with the firmware commit, 
 - **Number base.** `AT+CENG?` prints the TAC and the cell id in decimal, checked against the hexadecimal `AT+CEREG?`. `AT+CPSI?` prints the TAC in hexadecimal with a `0x` prefix and the cell id in decimal.
 - **Settling.** Right after the PDP context came up (about 2.7 s), `AT+CENG?` was already right while `AT+CSQ` still answered `99,99`. `AT+CPSI?` had the right identity but placeholder measurements (`PCI` 0, RSRQ 0, RSRP 0, RSSI 125, RSSNR 0) and the wrong band; about 3 s later it had real values.
 - **Neighbors.** None: `cell num` was 1, the serving cell alone.
-- **Still open.** The other four sites, any neighbor count outdoors, and every provider lookup. The decision above is not made; the protocol carries neighbors anyway, as an optional field.
+
+**Bench result (2026-12-28, indoor, `bench-ceng-survey`)** `[Bench, no log]`. Same network and modem firmware, `AT+CENG?` every 2 s, with `t` counted from `AT+CENG=1,1` right after registration:
+
+- **Reads.** 30 of 30 answered: `min_neighbors=0`, `median_neighbors=2`, `max_neighbors=2`, `min_cell_num=1`, `max_cell_num=3`.
+- **Ramp-up.** Neighbors appear one at a time, which explains why production's single fast read right after attach saw `neighbors=0`:
+
+  | `t` | Neighbors |
+  | --- | --- |
+  | 0–10 s | 0 |
+  | 12–26 s | 1 |
+  | 28–58 s | 2 |
+
+- **XTRA.** `+CGNSXTRA: -2` was still there at boot and triggered the automatic `AT+CGNSCOLD` recovery before GNSS ([quirk](../docs/hardware-modem-quirks.md#cgnsxtra--2-never-clears)).
+
+**Next steps.** The decision above is not made: this is one site of the 3 that the `nmr` rule needs. The protocol carries neighbors anyway, as an optional field.
+
+1. Run `bench-ceng-survey` at the 4 remaining sites: window, street, park, and low-density city edge.
+2. Send the cells to HERE Network Positioning v2 (`POST https://positioning.hereapi.com/v2/locate?apiKey=...`, `lteCatM`), serving cell alone versus serving cell plus `nmr`, and to Unwired Labs (`lte`). Measure match rate and error in metres against GNSS.
+3. Use the result to decide whether production's `ModemSession` should wait and read `AT+CENG?` again later in the cellular session (about 15–30 s) when GNSS fails.
 
 ### Experiment B: passive Wi-Fi scan on the ESP32-S3
 

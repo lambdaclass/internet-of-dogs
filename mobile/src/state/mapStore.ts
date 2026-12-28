@@ -1,6 +1,6 @@
 /**
- * The map's UI state: the selected pet, whether the camera follows it, and
- * the history playback. Server data (devices, fixes, routes) stays in the
+ * The map's UI state: the selected pet, whether the camera follows it,
+ * whether the person may be shown, and the history playback. Server data (devices, fixes, routes) stays in the
  * TanStack Query cache; the store only says what to show of it.
  *
  * Like the session store it is created (`createMapStore`) with the app's
@@ -30,6 +30,11 @@ export interface MapData {
   selectedDeviceId: Uuid | null;
   /** Whether the camera stays on the selected pet as its fixes arrive. */
   followMode: boolean;
+  /**
+   * The person let the app use their location, as of the last time they
+   * pressed "Center on me" on either map.
+   */
+  userLocationGranted: boolean;
   mapMode: MapMode;
   historyRange: HistoryRange;
   /**
@@ -47,6 +52,7 @@ export interface MapState extends MapData {
   /** Show this pet: the camera goes to it and follows it again. */
   selectDevice(deviceId: Uuid): void;
   setFollowMode(followMode: boolean): void;
+  setUserLocationGranted(granted: boolean): void;
   /** Replay this pet's route, from the start of the range ending now. */
   enterHistory(deviceId: Uuid): void;
   /** Back to the live map, following the pet. */
@@ -64,6 +70,7 @@ export type MapStore = StoreApi<MapState>;
 const INITIAL: MapData = {
   selectedDeviceId: null,
   followMode: true,
+  userLocationGranted: false,
   mapMode: 'live',
   historyRange: '1h',
   historyTo: 0,
@@ -85,6 +92,7 @@ export function createMapStore(now: () => number = Date.now): MapStore {
         ...(deviceId === state.selectedDeviceId ? {} : REWOUND),
       })),
     setFollowMode: followMode => set({ followMode }),
+    setUserLocationGranted: userLocationGranted => set({ userLocationGranted }),
     enterHistory: deviceId =>
       set({
         ...REWOUND,

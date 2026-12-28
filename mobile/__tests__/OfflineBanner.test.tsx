@@ -14,11 +14,22 @@ import {
 import { onlineManager } from '@tanstack/react-query';
 
 import App from '../App';
+import { queryKeys } from '../src/api/queryKeys';
 import { OfflineBanner } from '../src/components/common/OfflineBanner';
 import { reply, type Reply } from '../test-utils/fetch';
 import { alert, device, fix, LUNA, REX } from '../test-utils/fixtures';
-import { renderWithServices, settleTabs } from '../test-utils/render';
-import { createTestServices, OWNER, TOKEN } from '../test-utils/services';
+import {
+  findAlertsBadge,
+  renderWithServices,
+  settleTabs,
+} from '../test-utils/render';
+import {
+  createTestServices,
+  MemoryCacheStorage,
+  OTHER_TOKEN,
+  OWNER,
+  TOKEN,
+} from '../test-utils/services';
 
 const ME = 'GET /api/v1/auth/me';
 const DEVICES = 'GET /api/v1/devices';
@@ -75,9 +86,18 @@ describe('the banner', () => {
 });
 
 describe('the app', () => {
-  async function start({ offline = false, signedIn = true } = {}) {
+  async function start({
+    offline = false,
+    token = TOKEN,
+    cacheStorage = new MemoryCacheStorage(),
+  }: {
+    offline?: boolean;
+    token?: string | null;
+    cacheStorage?: MemoryCacheStorage;
+  } = {}) {
     const context = createTestServices({
-      storedToken: signedIn ? TOKEN : null,
+      storedToken: token,
+      cacheStorage,
       routes,
     });
     const { fetch, network } = context;
@@ -87,7 +107,8 @@ describe('the app', () => {
         network.change();
       });
     fetch.setOffline(offline);
-    await render(<App services={context.services} />);
+    const { unmount } = await render(<App services={context.services} />);
+    await settleTabs();
     if (offline) {
       await setOffline(true);
     }
@@ -95,6 +116,7 @@ describe('the app', () => {
     return {
       ...context,
       user,
+      unmount,
       setOffline,
       openTab: async (name: RegExp) => {
         await user.press(await screen.findByRole('button', { name }));
@@ -108,7 +130,7 @@ describe('the app', () => {
     expect(await screen.findByTestId(`pet-tile-${LUNA}`)).toBeOnTheScreen();
     await openTab(/^Map/);
     await screen.findByTestId(`marker-${LUNA}`);
-    await screen.findByTestId('alerts-badge');
+    await findAlertsBadge();
     await setOffline(true);
 
     expect(await screen.findByTestId('offline-banner')).toHaveTextContent(
@@ -148,7 +170,7 @@ describe('the app', () => {
 
   it('a change made offline fails at once, and is not sent later', async () => {
     const { setOffline, openTab, user, fetch } = await start();
-    await screen.findByTestId('alerts-badge');
+    await findAlertsBadge();
     await setOffline(true);
     await openTab(/^Alerts/);
     await user.press(await screen.findByTestId('ack-a1'));
@@ -189,6 +211,88 @@ describe('the app', () => {
     expect(screen.queryByTestId('pets-error')).not.toBeOnTheScreen();
   });
 
+  describe('started again without a connection', () => {
+    const contents = (cacheStorage: MemoryCacheStorage) =>
+      [...cacheStorage.items.values()].join();
+
+    /** The app was used, with everything loaded, and closed. */
+    async function usedBefore() {
+      const { unmount, cacheStorage } = await start();
+      await screen.findByTestId(`pet-tile-${LUNA}`);
+      await findAlertsBadge();
+      await waitFor(
+        () => {
+          expect(contents(cacheStorage)).toContain('"latitude":-34.6037');
+          expect(contents(cacheStorage)).toContain('"a1"');
+        },
+        { timeout: 3_000 },
+      );
+      await unmount();
+      return cacheStorage;
+    }
+
+    it('shows the last known pets, their positions and alerts', async () => {
+      const cacheStorage = await usedBefore();
+      const { fetch, openTab, setOffline } = await start({
+        offline: true,
+        cacheStorage,
+      });
+
+      expect(await screen.findByTestId(`pet-tile-${LUNA}`)).toHaveTextContent(
+        /^Luna/,
+      );
+      expect(banner()).toHaveTextContent(
+        'You are offline. Showing the last data loaded.',
+      );
+      expect(screen.queryByTestId('pets-error')).not.toBeOnTheScreen();
+      await openTab(/^Map/);
+      expect(screen.getByTestId(`marker-${LUNA}`)).toBeOnTheScreen();
+      await openTab(/^Alerts/);
+      expect(screen.getByTestId('alert-a1')).toBeOnTheScreen();
+
+      // Back online it is only a start: everything is fetched again.
+      fetch.route(DEVICES, reply(200, { devices: [device(LUNA, 'Lunita')] }));
+      await setOffline(false);
+      await openTab(/^Pets/);
+      expect(await screen.findByText('Lunita')).toBeOnTheScreen();
+    });
+
+    it('a slow read does not bring them back after the session is gone', async () => {
+      const cacheStorage = await usedBefore();
+      const saved = [...cacheStorage.items.values()][0] ?? null;
+      let finishReading: () => void = () => {};
+      cacheStorage.getItem.mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            finishReading = () => resolve(saved);
+          }),
+      );
+      const { services } = await start({ token: null, cacheStorage });
+      await act(async () => finishReading());
+
+      expect(
+        await screen.findByRole('button', { name: 'Continue with Google' }),
+      ).toBeOnTheScreen();
+      expect(
+        services.queryClient.getQueryData(queryKeys.devices),
+      ).toBeUndefined();
+      expect(cacheStorage.items.size).toBe(0);
+    });
+
+    it('without the session, does not show them to anybody', async () => {
+      const cacheStorage = await usedBefore();
+      const first = await start({ offline: true, token: null, cacheStorage });
+      expect(await screen.findByTestId('providers-error')).toBeOnTheScreen();
+      expect(cacheStorage.items.size).toBe(0);
+      await first.unmount();
+
+      // Another owner, still offline.
+      await start({ offline: true, token: OTHER_TOKEN, cacheStorage });
+      expect(await screen.findByTestId('pets-error')).toBeOnTheScreen();
+      expect(screen.queryByText('Luna')).not.toBeOnTheScreen();
+    });
+  });
+
   it('says so for a route and for a pet that had not loaded', async () => {
     const { fetch, setOffline, user, openTab } = await start();
     fetch.route(LATEST, reply(500, { error: 'Internal server error' }));
@@ -202,7 +306,7 @@ describe('the app', () => {
   });
 
   it('signed out: the sign-in options load once back online', async () => {
-    const { setOffline } = await start({ offline: true, signedIn: false });
+    const { setOffline } = await start({ offline: true, token: null });
     expect(await screen.findByTestId('providers-error')).toHaveTextContent(
       /You are offline/,
     );
@@ -216,7 +320,7 @@ describe('the app', () => {
 
   it('pulling the alerts down offline does not spin forever', async () => {
     const { setOffline, openTab } = await start();
-    await screen.findByTestId('alerts-badge');
+    await findAlertsBadge();
     await setOffline(true);
     await openTab(/^Alerts/);
     const list = await screen.findByTestId('alerts-list');

@@ -3,8 +3,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Alert notifications; Android 13+ asks the person for it at runtime. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- To center the map near the person. The app does not ask for it at
-         runtime yet. -->
+    <!-- To center a map on the person: asked for at runtime, only when they
+         press "Center on me". -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <!-- Otherwise the permissions hide the app on Google Play from devices

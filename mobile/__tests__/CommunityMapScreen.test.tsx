@@ -37,7 +37,12 @@ import {
 } from '../test-utils/fixtures';
 import { spyOnAlert } from '../test-utils/navigation';
 import { applyToCache, renderWithServices } from '../test-utils/render';
-import { BASE_URL, createTestServices, TOKEN } from '../test-utils/services';
+import {
+  BASE_URL,
+  createTestServices,
+  ME_AT,
+  TOKEN,
+} from '../test-utils/services';
 
 const PETS = 'GET /api/v1/community/pets';
 const REPORTS = 'GET /api/v1/community/reports';
@@ -420,6 +425,76 @@ describe('the first view', () => {
   });
 });
 
+describe('Center on me', () => {
+  const AROUND_ME = { ...ME_AT, latitudeDelta: 0.1, longitudeDelta: 0.1 };
+  const button = () => screen.getByRole('button', { name: 'Center on me' });
+
+  it('goes to the person and loads what is around', async () => {
+    const { user, location, queries } = await start();
+    const map = screen.getByTestId('community-map');
+    expect(location.locate).not.toHaveBeenCalled();
+    expect(map).toHaveProp('showsUserLocation', false);
+
+    await user.press(button());
+    expect(camera.animateToRegion).toHaveBeenCalledTimes(1);
+    expect(camera.animateToRegion.mock.lastCall[0]).toEqual(AROUND_ME);
+    expect(screen.getByTestId('community-map')).toHaveProp(
+      'showsUserLocation',
+      true,
+    );
+    expect(await screen.findByTestId('community-toby')).toBeOnTheScreen();
+    expect(queries()).toEqual([
+      {
+        lost_only: 'false',
+        limit: '200',
+        min_lat: '-34.6583',
+        max_lat: '-34.5583',
+        min_lng: '-58.4212',
+        max_lng: '-58.3212',
+      },
+    ]);
+  });
+
+  it('is not undone by the pets that load later', async () => {
+    let respond: (response: FetchResponse) => void = () => {};
+    const { user, fetch } = await start({
+      [DEVICES]: () =>
+        new Promise<FetchResponse>(resolve => {
+          respond = resolve;
+        }),
+      [`GET /api/v1/devices/${REX}/latest`]: reply(200, {
+        telemetry: fix(REX),
+      }),
+    });
+    await user.press(button());
+    await act(async () =>
+      respond(reply(200, { devices: [device(REX, 'Rex')] })),
+    );
+    await waitFor(() =>
+      expect(fetch.requests(`GET /api/v1/devices/${REX}/latest`)).toHaveLength(
+        1,
+      ),
+    );
+    await debounce();
+    expect(camera.animateToRegion).toHaveBeenCalledTimes(1);
+  });
+
+  it('says why it could not', async () => {
+    const { user, location, alerts } = await start();
+    location.result = { status: 'denied' };
+    await user.press(button());
+    expect(alerts.alert).toHaveBeenCalledWith(
+      'Location is off',
+      expect.stringMatching(/system settings/),
+    );
+    expect(camera.animateToRegion).not.toHaveBeenCalled();
+    expect(screen.getByTestId('community-map')).toHaveProp(
+      'showsUserLocation',
+      false,
+    );
+  });
+});
+
 describe('reports of lost and found dogs', () => {
   const RESOLVE = 'POST /api/v1/community/reports/stray/resolve';
   const REUNITED = detail({ ...MINE, status: 'reunited' });
@@ -569,7 +644,7 @@ describe('reports of lost and found dogs', () => {
 
   it('leave the map once whoever made them says the dog is back', async () => {
     const answer = pending();
-    const { user, fetch } = await start({
+    const { user, alerts, fetch } = await start({
       [REPORTS]: reports(STRAY, BOBBY),
       [RESOLVE]: answer.route,
     });
@@ -579,7 +654,9 @@ describe('reports of lost and found dogs', () => {
       name: 'Mark as reunited',
     });
     await user.press(resolve);
-    expect(resolve).toBeDisabled();
+    expect(resolve).toBeEnabled();
+    await act(async () => alerts.button('Mark as resolved').onPress?.());
+    await waitFor(() => expect(resolve).toBeDisabled());
 
     await answer.respond(REUNITED);
     await waitFor(() =>
@@ -599,6 +676,7 @@ describe('reports of lost and found dogs', () => {
     await moveMap(BUENOS_AIRES);
     await fireEvent.press(await screen.findByTestId('report-stray'));
     await user.press(await screen.findByTestId('resolve-report'));
+    await act(async () => alerts.button('Mark as resolved').onPress?.());
     await waitFor(() =>
       expect(alerts.alert).toHaveBeenCalledWith(
         'Could not mark the dog as reunited',

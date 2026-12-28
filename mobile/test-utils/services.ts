@@ -1,13 +1,15 @@
 /**
- * App services wired to fakes: a scripted `fetch`, in-memory session
- * storage, a scripted system browser, a phone with (or, by default, without)
- * push notifications, a fake network, fake WebSockets and `AppState`.
+ * App services wired to fakes: a scripted `fetch`, in-memory storage of the
+ * session and the saved queries, a scripted system browser, a phone with (or,
+ * by default, without) push notifications, a fake location and network, fake
+ * WebSockets and `AppState`.
  */
 
 import { QueryClient } from '@tanstack/react-query';
 
 import { createApiClient } from '../src/api/client';
 import type { ConnectivityAdapter } from '../src/api/connectivity';
+import type { LocationAdapter, LocationResult } from '../src/api/location';
 import type {
   PushAdapter,
   PushChannel,
@@ -19,6 +21,7 @@ import type { Owner, SessionResponse } from '../src/domain/types';
 import { createAppServices } from '../src/services';
 import type { AuthBrowser, AuthBrowserResult } from '../src/state/authStore';
 import { shouldRetry } from '../src/state/queryClient';
+import type { CacheStorage } from '../src/state/queryPersister';
 import { FakeAppState, fakeSockets } from './fakeWebSocket';
 import { routedFetch, type Reply } from './fetch';
 
@@ -82,6 +85,31 @@ export class MemoryStorage implements SessionStorage {
   clearPushTokenId = jest.fn(async () => {
     this.pushTokenId = null;
   });
+}
+
+/** `AsyncStorage`; pass the same one again to start the app a second time. */
+export class MemoryCacheStorage implements CacheStorage {
+  readonly items = new Map<string, string>();
+
+  getItem = jest.fn(async (key: string) => this.items.get(key) ?? null);
+
+  setItem = jest.fn(async (key: string, value: string) => {
+    this.items.set(key, value);
+  });
+
+  removeItem = jest.fn(async (key: string) => {
+    this.items.delete(key);
+  });
+}
+
+/** Where the person is, once they let the app know. */
+export const ME_AT = { latitude: -34.6083, longitude: -58.3712 };
+
+/** A phone that answers `result` when asked where it is. */
+export class FakeLocation implements LocationAdapter {
+  result: LocationResult = { status: 'located', coordinate: ME_AT };
+
+  locate = jest.fn(async () => this.result);
 }
 
 export const PUSH_TOKEN = 'ExponentPushToken[abc123]';
@@ -182,6 +210,8 @@ export interface TestServiceOptions {
   /** `"METHOD /path"` -> answers (see `routedFetch`). */
   routes?: Record<string, Reply | Reply[]>;
   storedToken?: string | null;
+  /** Defaults to an empty one. */
+  cacheStorage?: MemoryCacheStorage;
   browser?: AuthBrowser;
   /** Defaults to a build without push notifications. */
   pushAdapter?: PushAdapter;
@@ -194,7 +224,9 @@ export function createTestServices(options: TestServiceOptions = {}) {
     fetchImpl: fetch.fetchImpl,
   });
   const storage = new MemoryStorage(options.storedToken ?? null);
+  const cacheStorage = options.cacheStorage ?? new MemoryCacheStorage();
   const browser = options.browser ?? fakeBrowser();
+  const location = new FakeLocation();
   const sockets = fakeSockets();
   const reportsSockets = fakeSockets();
   const appState = new FakeAppState();
@@ -229,8 +261,10 @@ export function createTestServices(options: TestServiceOptions = {}) {
     client,
     queryClient,
     storage,
+    cacheStorage,
     browser,
     pushAdapter: options.pushAdapter,
+    location,
     liveSocket,
     reportsSocket,
     connectivityAdapter: network,
@@ -240,7 +274,9 @@ export function createTestServices(options: TestServiceOptions = {}) {
     services,
     fetch,
     storage,
+    cacheStorage,
     browser,
+    location,
     sockets,
     /** Of the public Lost & Found feed. */
     reportsSockets,

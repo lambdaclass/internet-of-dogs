@@ -42,8 +42,16 @@ function setup(
   const storage = new MemoryStorage(options.storedToken ?? null);
   const browser = options.browser ?? fakeBrowser();
   const push = { unregister: jest.fn(async () => {}) };
-  const store = createAuthStore({ client, api, storage, browser, push });
-  return { store, client, api, storage, browser, push, fetch };
+  const queryPersister = { removeClient: jest.fn(async () => {}) };
+  const store = createAuthStore({
+    client,
+    api,
+    storage,
+    browser,
+    push,
+    queryPersister,
+  });
+  return { store, client, api, storage, browser, push, queryPersister, fetch };
 }
 
 const meReply = reply(200, { owner: OWNER, demo_mode: false });
@@ -577,6 +585,63 @@ describe('updateProfile', () => {
     respond(reply(200, { owner: renamed, demo_mode: false }));
     await saving;
     expect(store.getState().owner).toBeNull();
+  });
+});
+
+describe('the data saved on the phone', () => {
+  const signedIn = async (routes: Record<string, Reply | Reply[]> = {}) => {
+    const context = setup({
+      storedToken: TOKEN,
+      routes: { [ME]: meReply, [LOGOUT]: reply(204), ...routes },
+    });
+    await context.store.getState().bootstrap();
+    return context;
+  };
+
+  it('stays while the session does, also offline', async () => {
+    const online = await signedIn();
+    expect(online.queryPersister.removeClient).not.toHaveBeenCalled();
+    const offline = await signedIn({
+      [ME]: new TypeError('Network request failed'),
+    });
+    expect(offline.store.getState().status).toBe('authenticated');
+    expect(offline.queryPersister.removeClient).not.toHaveBeenCalled();
+  });
+
+  it('is gone by the time signing out is over', async () => {
+    const { store, queryPersister } = await signedIn();
+    const removed = jest.fn();
+    queryPersister.removeClient.mockImplementation(async () => {
+      await Promise.resolve();
+      expect(store.getState().status).toBe('authenticated');
+      removed();
+    });
+    await store.getState().signOut();
+    expect(removed).toHaveBeenCalledTimes(1);
+    expect(store.getState().status).toBe('unauthenticated');
+  });
+
+  it('goes with a session that a 401 ended', async () => {
+    const { api, queryPersister } = await signedIn({ [DEVICES]: unauthorized });
+    await expect(api.listDevices()).rejects.toMatchObject({ status: 401 });
+    expect(queryPersister.removeClient).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes on start when the session is not there any more', async () => {
+    const { store, queryPersister } = setup();
+    await store.getState().bootstrap();
+    expect(queryPersister.removeClient).toHaveBeenCalledTimes(1);
+  });
+
+  it('failing to remove it does not keep anybody signed in', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const { store, storage, queryPersister } = await signedIn();
+    queryPersister.removeClient.mockRejectedValue(new Error('Disk error'));
+    await store.getState().signOut();
+    expect(store.getState().status).toBe('unauthenticated');
+    expect(storage.token).toBeNull();
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
   });
 });
 

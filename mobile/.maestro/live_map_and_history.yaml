@@ -17,6 +17,8 @@ appId: ${APP_ID || "com.internetofdogs"}
     text: 'Luna.*'
 - assertVisible:
     id: 'follow-toggle'
+- assertVisible:
+    id: 'center-on-me'
 
 # Its history: starts at the first fix, and steps through them.
 - tapOn:

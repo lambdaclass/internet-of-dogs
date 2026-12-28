@@ -19,6 +19,7 @@ it('starts live, following, with nothing chosen', () => {
   expect(setup().get()).toMatchObject({
     selectedDeviceId: null,
     followMode: true,
+    userLocationGranted: false,
     mapMode: 'live',
     historyRange: '1h',
     playbackIndex: 0,
@@ -35,6 +36,15 @@ it('choosing a pet follows it again after a manual pan', () => {
 
   get().selectDevice(REX);
   expect(get()).toMatchObject({ selectedDeviceId: REX, followMode: true });
+});
+
+it('remembers that the person may be shown, until signing out', () => {
+  const { get } = setup();
+  get().setUserLocationGranted(true);
+  get().selectDevice(LUNA);
+  expect(get().userLocationGranted).toBe(true);
+  get().reset();
+  expect(get().userLocationGranted).toBe(false);
 });
 
 it('enters history from the start, with a range that ends then', () => {

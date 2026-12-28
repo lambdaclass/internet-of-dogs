@@ -30,7 +30,7 @@ import {
   renderWithServices,
   settleTabs,
 } from '../test-utils/render';
-import { createTestServices, TOKEN } from '../test-utils/services';
+import { createTestServices, ME_AT, TOKEN } from '../test-utils/services';
 
 const DEVICES = 'GET /api/v1/devices';
 const latestOf = (id: string) => `GET /api/v1/devices/${id}/latest`;
@@ -202,6 +202,99 @@ it('a manual pan stops following until the toggle is pressed', async () => {
   expect(toggle).toBeChecked();
   expect(camera.animateCamera.mock.lastCall[0]).toEqual({
     center: { latitude: -34.62, longitude: -58.3816 },
+  });
+});
+
+describe('Center on me', () => {
+  const AROUND_ME = {
+    latitude: expect.closeTo(ME_AT.latitude, 6),
+    longitude: expect.closeTo(ME_AT.longitude, 6),
+    latitudeDelta: 0.005,
+    longitudeDelta: 0.005,
+  };
+  const button = () => screen.getByRole('button', { name: 'Center on me' });
+  const toggle = () =>
+    screen.getByRole('switch', { name: 'Follow the selected pet' });
+
+  it('goes to the person and stops following the pet', async () => {
+    const { user, location, receive } = await start([LUNA_PET]);
+    await waitFor(() => expect(camera.animateToRegion).toHaveBeenCalled());
+    // Nothing is asked before the button is pressed.
+    expect(location.locate).not.toHaveBeenCalled();
+    expect(screen.getByTestId('map')).toHaveProp('showsUserLocation', false);
+
+    await user.press(button());
+    expect(camera.animateToRegion.mock.lastCall[0]).toEqual(AROUND_ME);
+    expect(screen.getByTestId('map')).toHaveProp('showsUserLocation', true);
+    expect(toggle()).not.toBeChecked();
+
+    // The pet's next fix does not take the camera back; the toggle does.
+    await receive(telemetry(fix(LUNA, { latitude: -34.62 })));
+    expect(camera.animateCamera).not.toHaveBeenCalled();
+    await user.press(toggle());
+    expect(camera.animateCamera.mock.lastCall[0]).toEqual({
+      center: { latitude: -34.62, longitude: -58.3816 },
+    });
+  });
+
+  it.each([
+    ['denied', 'Location is off', false],
+    ['unavailable', 'Could not find your location', true],
+  ] as const)(
+    'when it is %s says so, and keeps following',
+    async (status, title, shown) => {
+      const { user, location } = await start([LUNA_PET]);
+      await waitFor(() => expect(camera.animateToRegion).toHaveBeenCalled());
+      const alerts = spyOnAlert();
+      location.result = { status };
+
+      await user.press(button());
+      expect(alerts.alert).toHaveBeenCalledTimes(1);
+      expect(alerts.alert).toHaveBeenCalledWith(title, expect.any(String));
+      expect(camera.animateToRegion).toHaveBeenCalledTimes(1);
+      expect(toggle()).toBeChecked();
+      expect(button()).toBeEnabled();
+      expect(screen.getByTestId('map')).toHaveProp('showsUserLocation', shown);
+    },
+  );
+
+  it('waits for one position at a time', async () => {
+    const { user, location } = await start([LUNA_PET]);
+    await waitFor(() => expect(camera.animateToRegion).toHaveBeenCalled());
+    let answer: () => void = () => {};
+    location.locate.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          answer = () => resolve(location.result);
+        }),
+    );
+    await user.press(button());
+    expect(button()).toBeDisabled();
+    expect(button()).toBeBusy();
+    expect(toggle()).toBeChecked();
+
+    await act(async () => answer());
+    expect(button()).toBeEnabled();
+    expect(camera.animateToRegion.mock.lastCall[0]).toEqual(AROUND_ME);
+  });
+
+  it('says nothing once the map is gone', async () => {
+    const { user, location, services } = await start([LUNA_PET]);
+    await waitFor(() => expect(camera.animateToRegion).toHaveBeenCalled());
+    const alerts = spyOnAlert();
+    let answer: () => void = () => {};
+    location.locate.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          answer = () => resolve({ status: 'denied' });
+        }),
+    );
+    await user.press(button());
+    await screen.unmount();
+    services.mapStore.getState().reset();
+    await act(async () => answer());
+    expect(alerts.alert).not.toHaveBeenCalled();
+    expect(services.mapStore.getState().followMode).toBe(true);
   });
 });
 

@@ -72,6 +72,7 @@ async function start(routes: Record<string, Reply | Reply[]> = {}) {
   syncQueryCache(liveSocket, queryClient);
   liveSocket.connect(TOKEN);
   await renderWithServices(<RootNavigator />, context.services);
+  await settleTabs();
   const user = userEvent.setup();
   return {
     ...context,
@@ -87,6 +88,7 @@ async function start(routes: Record<string, Reply | Reply[]> = {}) {
   };
 }
 
+const alertsTab = () => screen.getByRole('button', { name: /^Alerts, tab/ });
 const row = (id: string) => within(screen.getByTestId(`alert-${id}`));
 const rowIds = () =>
   screen
@@ -116,10 +118,11 @@ it('lists the alerts of every pet, newest first', async () => {
 
 it('the tab counts what is not acknowledged, on any screen, live', async () => {
   const { receive } = await start();
-  expect(await screen.findByTestId('alerts-badge')).toHaveTextContent('2');
   expect(
-    screen.getByRole('button', { name: 'Alerts, tab, 2 not acknowledged' }),
-  ).toBeOnTheScreen();
+    await screen.findByRole('button', {
+      name: 'Alerts, tab, 2 not acknowledged',
+    }),
+  ).toHaveTextContent('2Alerts');
 
   await receive({
     type: 'telemetry',
@@ -127,7 +130,7 @@ it('the tab counts what is not acknowledged, on any screen, live', async () => {
     geofence_status: [],
     alerts_triggered: [alert('a-new', REX)],
   });
-  expect(screen.getByTestId('alerts-badge')).toHaveTextContent('3');
+  expect(alertsTab()).toHaveTextContent('3Alerts');
 
   // Acknowledged on another device.
   for (const [id, deviceId] of [
@@ -141,10 +144,12 @@ it('the tab counts what is not acknowledged, on any screen, live', async () => {
       alert: alert(id, deviceId, { acknowledged_at: minutesAgo(0) }),
     });
   }
-  expect(screen.queryByTestId('alerts-badge')).not.toBeOnTheScreen();
   expect(
     screen.getByRole('button', { name: 'Alerts, tab, 3 of 5' }),
   ).toBeOnTheScreen();
+  // The badge fades out.
+  await settleTabs();
+  expect(alertsTab()).toHaveTextContent('Alerts');
 });
 
 it('acknowledges an alert from the reply, without fetching the list again', async () => {
@@ -167,7 +172,7 @@ it('acknowledges an alert from the reply, without fetching the list again', asyn
   expect(
     await row('a-left').findByText('Acknowledged just now'),
   ).toBeOnTheScreen();
-  expect(screen.getByTestId('alerts-badge')).toHaveTextContent('1');
+  expect(alertsTab()).toHaveTextContent('1Alerts');
   expect(fetch.requests(ackOf(LUNA, 'a-left'))).toHaveLength(1);
   expect(fetch.requests(alertsOf(LUNA))).toHaveLength(listFetches);
 });
@@ -260,5 +265,5 @@ it('explains an empty inbox', async () => {
   });
   await openAlerts();
   expect(await screen.findByTestId('alerts-empty')).toBeOnTheScreen();
-  expect(screen.queryByTestId('alerts-badge')).not.toBeOnTheScreen();
+  expect(alertsTab()).toHaveAccessibleName('Alerts, tab, 3 of 5');
 });

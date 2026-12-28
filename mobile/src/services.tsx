@@ -1,15 +1,16 @@
 /**
  * The app's long-lived services, created once and shared through React
  * context: the API client and endpoints, the query cache, the session and
- * map stores, push notifications, the live-updates sockets and whether the
- * server can be reached. Tests build their own with fakes
- * (`createAppServices`) and pass them to `<App services={...} />`.
+ * map stores, push notifications, the phone's location, the live-updates
+ * sockets and whether the server can be reached. Tests build their own with
+ * fakes (`createAppServices`) and pass them to `<App services={...} />`.
  */
 
 import React, { createContext, useContext, type ReactNode } from 'react';
 import { AppState, Platform } from 'react-native';
 import InAppBrowser from 'react-native-inappbrowser-reborn';
 import type { QueryClient } from '@tanstack/react-query';
+import type { Persister } from '@tanstack/react-query-persist-client';
 
 import { apiClient, type ApiClient } from './api/client';
 import {
@@ -19,6 +20,7 @@ import {
   type ConnectivityAdapter,
 } from './api/connectivity';
 import { createApi, type Api } from './api/endpoints';
+import { createGeolocationAdapter, type LocationAdapter } from './api/location';
 import {
   createPushNotifications,
   unavailablePush,
@@ -38,14 +40,21 @@ import {
 } from './state/authStore';
 import { createMapStore, type MapStore } from './state/mapStore';
 import { createQueryClient } from './state/queryClient';
+import {
+  createQueryPersister,
+  type CacheStorage,
+} from './state/queryPersister';
 
 export interface AppServices {
   client: ApiClient;
   api: Api;
   queryClient: QueryClient;
+  /** Keeps the last known pets on the phone, for as long as the session. */
+  queryPersister: Persister;
   authStore: AuthStore;
   mapStore: MapStore;
   push: PushNotifications;
+  location: LocationAdapter;
   liveSocket: LiveSocketClient;
   /** The public Lost & Found feed, connected while the community map is open. */
   reportsSocket: LiveSocketClient;
@@ -58,8 +67,10 @@ export interface AppServiceOverrides {
   client?: ApiClient;
   queryClient?: QueryClient;
   storage?: SessionStorage;
+  cacheStorage?: CacheStorage;
   browser?: AuthBrowser;
   pushAdapter?: PushAdapter;
+  location?: LocationAdapter;
   liveSocket?: LiveSocketClient;
   reportsSocket?: LiveSocketClient;
   connectivityAdapter?: ConnectivityAdapter;
@@ -106,6 +117,7 @@ export function createAppServices(
   const client = overrides.client ?? apiClient;
   const api = createApi(client);
   const storage = overrides.storage ?? keychainSessionStorage;
+  const queryPersister = createQueryPersister(overrides.cacheStorage);
   const push = createPushNotifications({
     adapter: overrides.pushAdapter ?? systemPush,
     api,
@@ -119,15 +131,18 @@ export function createAppServices(
     client,
     api,
     queryClient: overrides.queryClient ?? createQueryClient(),
+    queryPersister,
     authStore: createAuthStore({
       client,
       api,
       storage,
       browser: overrides.browser ?? systemBrowser,
       push,
+      queryPersister,
     }),
     mapStore: createMapStore(),
     push,
+    location: overrides.location ?? createGeolocationAdapter(),
     liveSocket,
     reportsSocket:
       overrides.reportsSocket ??

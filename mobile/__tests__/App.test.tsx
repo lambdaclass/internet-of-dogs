@@ -13,6 +13,7 @@ import {
   screen,
   userEvent,
   waitFor,
+  within,
 } from '@testing-library/react-native';
 
 import App from '../App';
@@ -20,10 +21,11 @@ import type { FetchResponse } from '../src/api/client';
 import { queryKeys } from '../src/api/queryKeys';
 import { reply, type Reply } from '../test-utils/fetch';
 import { alert, device, fix, LUNA, REX } from '../test-utils/fixtures';
-import { settleTabs } from '../test-utils/render';
+import { findAlertsBadge, settleTabs } from '../test-utils/render';
 import {
   createTestServices,
   FakePush,
+  type MemoryCacheStorage,
   OTHER_TOKEN,
   OWNER,
   session,
@@ -68,6 +70,7 @@ async function start(options: TestServiceOptions = {}) {
     routes: { ...signedInRoutes, ...options.routes },
   });
   await render(<App services={context.services} />);
+  await settleTabs();
   const user = userEvent.setup();
   return {
     ...context,
@@ -195,9 +198,32 @@ it('applies live updates without refetching', async () => {
   expect(fetch.requests(latest)).toHaveLength(latestFetches + 1);
 });
 
+const savedPets = (cacheStorage: MemoryCacheStorage) =>
+  waitFor(
+    () => expect([...cacheStorage.items.values()].join()).toContain('Luna'),
+    { timeout: 3_000 },
+  );
+/** Longer than a save waits its turn. */
+const afterLastSave = () =>
+  act(
+    () =>
+      new Promise<void>(resolve => {
+        setTimeout(resolve, 1_200);
+      }),
+  );
+
 it('signs out: ends the session, closes the socket, forgets the data', async () => {
-  const { user, sockets, storage, fetch, services, openMap, openSettings } =
-    await start();
+  const {
+    user,
+    sockets,
+    storage,
+    cacheStorage,
+    fetch,
+    services,
+    openMap,
+    openSettings,
+  } = await start();
+  await savedPets(cacheStorage);
   await openMap();
   await user.press(await screen.findByTestId(`pet-card-${LUNA}`));
   expect(services.mapStore.getState().selectedDeviceId).toBe(LUNA);
@@ -215,6 +241,23 @@ it('signs out: ends the session, closes the socket, forgets the data', async () 
   expect(services.queryClient.getQueryData(queryKeys.devices)).toBeUndefined();
   expect(services.mapStore.getState().selectedDeviceId).toBeNull();
   expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  expect(cacheStorage.items.size).toBe(0);
+  await afterLastSave();
+  expect(cacheStorage.items.size).toBe(0);
+});
+
+it('a session that expires takes the saved pets with it', async () => {
+  const { sockets, cacheStorage, fetch } = await start();
+  await savedPets(cacheStorage);
+  fetch.route(ME, reply(401, { error: 'Authentication required' }));
+  await act(() => sockets.last().refuse401());
+
+  expect(
+    await screen.findByRole('button', { name: 'Continue with Google' }),
+  ).toBeOnTheScreen();
+  expect(cacheStorage.items.size).toBe(0);
+  await afterLastSave();
+  expect(cacheStorage.items.size).toBe(0);
 });
 
 it('a 401 returns to sign-in and says the session expired', async () => {
@@ -264,9 +307,9 @@ it('a refused socket with a valid session stays signed in', async () => {
   expect(screen.getByText(OWNER.email)).toBeOnTheScreen();
 });
 
-it('has a tab for each part of the app', async () => {
+it('has a tab with an icon for each part of the app', async () => {
   const { user } = await start();
-  await screen.findByTestId('alerts-badge');
+  await findAlertsBadge();
   for (const name of [
     'Pets, tab, 1 of 5',
     'Map, tab, 2 of 5',
@@ -275,6 +318,22 @@ it('has a tab for each part of the app', async () => {
     'Settings, tab, 5 of 5',
   ]) {
     expect(screen.getByRole('button', { name })).toBeOnTheScreen();
+  }
+
+  for (const [name, label] of [
+    ['Pets', /^Pets, tab/],
+    ['Map', /^Map, tab/],
+    ['Alerts', /^Alerts, tab/],
+    ['Community', /^Community, tab/],
+    ['Settings', /^Settings, tab/],
+  ] as const) {
+    const tab = within(screen.getByRole('button', { name: label }));
+    // Two, one over the other: React Navigation fades between the colors.
+    const icons = tab.getAllByTestId(`tab-icon-${name}`);
+    expect(icons).toHaveLength(2);
+    expect(icons[0]).toHaveProp('width', 25);
+    expect(icons[0]?.props.stroke).not.toBe(icons[1]?.props.stroke);
+    expect(tab.getByText(name)).toBeOnTheScreen();
   }
 
   await user.press(screen.getByRole('button', { name: /^Community/ }));

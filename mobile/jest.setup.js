@@ -61,6 +61,47 @@ jest.mock('react-native-inappbrowser-reborn', () => {
   return { __esModule: true, default: InAppBrowser, InAppBrowser };
 });
 
+// The phone's storage, in memory (the library's own mock). `createTestServices`
+// passes a storage of its own to each test instead.
+jest.mock('@react-native-async-storage/async-storage', () =>
+  require('@react-native-async-storage/async-storage/jest'),
+);
+
+// The phone's location: allowed, in Buenos Aires.
+jest.mock('@react-native-community/geolocation', () => ({
+  __esModule: true,
+  default: {
+    setRNConfiguration: jest.fn(),
+    requestAuthorization: jest.fn(success => success()),
+    getCurrentPosition: jest.fn(success =>
+      success({
+        coords: { latitude: -34.6083, longitude: -58.3712, accuracy: 10 },
+        timestamp: Date.now(),
+      }),
+    ),
+  },
+}));
+
+// Vector drawings: plain views with the props they were given.
+jest.mock('react-native-svg', () => {
+  const { createElement } = require('react');
+  const { View } = require('react-native');
+  const shape = name => {
+    const Component = props => createElement(View, props);
+    Component.displayName = name;
+    return Component;
+  };
+  const Svg = shape('Svg');
+  return {
+    __esModule: true,
+    default: Svg,
+    Svg,
+    G: shape('G'),
+    Path: shape('Path'),
+    Ellipse: shape('Ellipse'),
+  };
+});
+
 // The phone's network (`src/api/connectivity.ts`): connected, without changes.
 jest.mock('@react-native-community/netinfo', () =>
   require('@react-native-community/netinfo/jest/netinfo-mock.js'),

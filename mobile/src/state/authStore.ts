@@ -2,12 +2,14 @@
  * The owner's session: restored from secure storage on start, created by a
  * Google or Apple sign-in (through the system browser and the backend's
  * mobile code exchange), a demo login or a development session, and ended
- * by signing out or by any `401` to a request that carried it.
+ * by signing out or by any `401` to a request that carried it. The owner's
+ * data saved on the phone goes with it.
  *
  * The store is created with its dependencies (`createAuthStore`), so tests
  * pass fakes; the app uses `getAppServices().authStore` (`../services`).
  */
 
+import type { Persister } from '@tanstack/react-query-persist-client';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 
 import { ApiError, describeError, type ApiClient } from '../api/client';
@@ -59,6 +61,8 @@ export interface AuthDependencies {
   browser: AuthBrowser;
   /** Signing out removes the push token while the session can still do it. */
   push: Pick<PushNotifications, 'unregister'>;
+  /** The next owner must not find this one's pets on the phone. */
+  queryPersister: Pick<Persister, 'removeClient'>;
 }
 
 export interface AuthState {
@@ -93,7 +97,20 @@ export const SESSION_EXPIRED_MESSAGE =
   'Your session has expired. Please sign in again.';
 
 export function createAuthStore(deps: AuthDependencies): AuthStore {
-  const { client, api, storage, browser, push } = deps;
+  const { client, api, storage, browser, push, queryPersister } = deps;
+
+  /** Forget what the phone stores of a session. Never rejects. */
+  async function clearStored(): Promise<void> {
+    const results = await Promise.allSettled([
+      storage.clearToken(),
+      queryPersister.removeClient(),
+    ]);
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        console.warn('Could not clear the stored session', result.reason);
+      }
+    }
+  }
 
   const store = createStore<AuthState>()((set, get) => {
     const signedOut = (error: string | null = null): Partial<AuthState> => ({
@@ -145,11 +162,7 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
 
     async function forget(): Promise<void> {
       client.setAuthToken(null);
-      try {
-        await storage.clearToken();
-      } catch (error) {
-        console.warn('Could not clear the stored session', error);
-      }
+      await clearStored();
     }
 
     return {
@@ -163,6 +176,8 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
         set({ status: 'loading', error: null });
         const token = await storage.loadToken();
         if (token === null) {
+          // Pets saved by a session that is gone, if any.
+          await clearStored();
           set(signedOut());
           return;
         }
@@ -289,8 +304,8 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
 
   // Any 401 to a request that carried the current token: the session is
   // gone (expired, revoked by an admin, signed out elsewhere).
-  // Signs out at once (the next render shows the sign-in screen); the
-  // stored token is cleared in the background.
+  // Signs out at once (the next render shows the sign-in screen); what the
+  // phone stores is cleared in the background.
   client.onUnauthorized(() => {
     if (store.getState().status === 'unauthenticated') {
       return;
@@ -303,9 +318,7 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
       pending: null,
       error: SESSION_EXPIRED_MESSAGE,
     });
-    storage.clearToken().catch(error => {
-      console.warn('Could not clear the stored session', error);
-    });
+    clearStored();
   });
 
   return store;

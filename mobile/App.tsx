@@ -1,10 +1,10 @@
 /**
- * Internet of Dogs mobile app (docs/mobile-app-plan.md): restores the stored
- * session, shows the sign-in screen or the signed-in app (`RootNavigator`:
- * map, alerts, community, collars, settings), and keeps the live-updates
- * WebSocket connected while signed in, applying its events to the TanStack
- * Query cache, this install registered for push notifications, and requests
- * paused while the server cannot be reached.
+ * Internet of Dogs mobile app (docs/mobile-app-plan.md): restores the last
+ * known pets and the stored session, shows the sign-in screen or the
+ * signed-in app (`RootNavigator`: map, alerts, community, collars, settings),
+ * and keeps the live-updates WebSocket connected while signed in, applying
+ * its events to the TanStack Query cache, this install registered for push
+ * notifications, and requests paused while the server cannot be reached.
  *
  * @format
  */
@@ -19,7 +19,8 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { focusManager, QueryClientProvider } from '@tanstack/react-query';
+import { focusManager, useIsRestoring } from '@tanstack/react-query';
+import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client';
 import { useStore } from 'zustand';
 
 import { syncQueryCache } from './src/api/wsCacheSync';
@@ -34,6 +35,7 @@ import {
   useServices,
   type AppServices,
 } from './src/services';
+import { persistOptions } from './src/state/queryPersister';
 import { shared, usePalette } from './src/ui/theme';
 
 export interface AppProps {
@@ -48,10 +50,13 @@ function App({ services }: AppProps) {
   return (
     <SafeAreaProvider>
       <ServicesProvider services={resolved}>
-        <QueryClientProvider client={resolved.queryClient}>
+        <PersistQueryClientProvider
+          client={resolved.queryClient}
+          persistOptions={persistOptions(resolved.queryPersister)}
+        >
           <StatusBar barStyle={isDarkMode ? 'light-content' : 'dark-content'} />
           <SessionGate />
-        </QueryClientProvider>
+        </PersistQueryClientProvider>
       </ServicesProvider>
     </SafeAreaProvider>
   );
@@ -63,9 +68,14 @@ function SessionGate() {
   const status = useStore(authStore, state => state.status);
   const token = useStore(authStore, state => state.token);
 
+  // The session after the saved pets: if it is gone, so must they be, and
+  // they cannot arrive once they were removed.
+  const isRestoring = useIsRestoring();
   useEffect(() => {
-    authStore.getState().bootstrap();
-  }, [authStore]);
+    if (!isRestoring) {
+      authStore.getState().bootstrap();
+    }
+  }, [authStore, isRestoring]);
 
   // React Native has no window focus: refetch stale queries when the app
   // comes back to the foreground instead.
@@ -98,7 +108,8 @@ function SessionGate() {
     }
   }, [status, token, liveSocket]);
 
-  // Never show one account's data to the next.
+  // Never show one account's data to the next. (What is saved on the phone is
+  // removed by the store.)
   useEffect(() => {
     if (status === 'unauthenticated') {
       queryClient.removeQueries({ queryKey: queryKeys.devices });

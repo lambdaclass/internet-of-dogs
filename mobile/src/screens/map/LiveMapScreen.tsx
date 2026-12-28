@@ -1,8 +1,9 @@
 /**
  * The map: every pet's latest fix, kept current by the live WebSocket
  * through the TanStack Query cache, with a camera that follows the selected
- * pet, and a strip of pets below. In history mode it shows one pet's route
- * instead, and `HistoryPlaybackSheet` takes the place of the strip.
+ * pet, or goes to the person when they ask, and a strip of pets below. In
+ * history mode it shows one pet's route instead, and `HistoryPlaybackSheet`
+ * takes the place of the strip.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -21,6 +22,7 @@ import { useStore } from 'zustand';
 import { describeError } from '../../api/client';
 import { ErrorState } from '../../components/common/ErrorState';
 import { PetCard } from '../../components/device/PetCard';
+import { CenterOnMeButton } from '../../components/map/CenterOnMeButton';
 import { MapToggle } from '../../components/map/MapToggle';
 import { PetMarker } from '../../components/map/PetMarker';
 import { PlaybackMarker } from '../../components/map/PlaybackMarker';
@@ -32,6 +34,7 @@ import {
 } from '../../domain/format';
 import { boundsForCoordinates } from '../../domain/geo';
 import type { Device, TelemetryPoint } from '../../domain/types';
+import { useCenterOnMe } from '../../hooks/useCenterOnMe';
 import { useIsOnline } from '../../hooks/useConnectivity';
 import {
   useDevices,
@@ -86,6 +89,17 @@ export function LiveMapScreen() {
     routePoints,
   });
 
+  const { userLocationGranted, locating, centerOnMe } = useCenterOnMe(
+    coordinate => {
+      // Or the pet's next fix would take the camera back.
+      mapStore.getState().setFollowMode(false);
+      const region = boundsForCoordinates([coordinate]);
+      if (region !== null) {
+        mapRef.current?.animateToRegion(region, CAMERA_MS);
+      }
+    },
+  );
+
   return (
     <View style={[styles.screen, { backgroundColor: colors.background }]}>
       <View style={styles.map}>
@@ -96,6 +110,9 @@ export function LiveMapScreen() {
           onPanDrag={() => mapStore.getState().setFollowMode(false)}
           // Apple Maps on iOS (the default provider there).
           provider={Platform.OS === 'android' ? PROVIDER_GOOGLE : undefined}
+          showsUserLocation={userLocationGranted}
+          // Google's own button: `CenterOnMeButton` does the same.
+          showsMyLocationButton={false}
           style={StyleSheet.absoluteFill}
           testID="map"
           toolbarEnabled={false}
@@ -133,6 +150,7 @@ export function LiveMapScreen() {
                 ) : null;
               })}
         </MapView>
+        <CenterOnMeButton locating={locating} onPress={centerOnMe} />
         {isHistory ? null : (
           <MapToggle
             text={followMode ? 'Following' : 'Follow'}

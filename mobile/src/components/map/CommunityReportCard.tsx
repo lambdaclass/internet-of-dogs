@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Image,
   ScrollView,
   StyleSheet,
@@ -33,7 +34,7 @@ import { ErrorState } from '../common/ErrorState';
 /**
  * The report chosen on the community map. What the map does not know (how to
  * reach who reported it, and what others added) is asked for here. Its
- * reporter can say here that the dog is back home.
+ * reporter can say here that the dog is back home, after a confirmation.
  */
 export function CommunityReportCard({
   report,
@@ -51,6 +52,19 @@ export function CommunityReportCard({
   const resolve = useResolveCommunityReport(report.id);
   const detail = detailQuery.data;
   const { kind, pet_name, custody_state, location_note } = report;
+  const confirmResolve = () =>
+    Alert.alert(
+      'Mark this report as resolved?',
+      'This removes the report from the community map and cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Mark as resolved',
+          style: 'destructive',
+          onPress: () => resolve.mutate(),
+        },
+      ],
+    );
   const text = { color: colors.text };
   const muted = [shared.small, { color: colors.muted }];
 
@@ -112,7 +126,7 @@ export function CommunityReportCard({
               label="Mark as reunited"
               compact
               busy={resolve.isPending}
-              onPress={() => resolve.mutate()}
+              onPress={confirmResolve}
               testID="resolve-report"
             />
           </View>

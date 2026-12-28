@@ -98,6 +98,23 @@ export const shared = StyleSheet.create({
   small: {
     fontSize: 12,
   },
+  /** Floats in the corner of a map. */
+  mapButton: {
+    position: 'absolute',
+    right: 12,
+    bottom: 12,
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderRadius: 22,
+    borderWidth: 1,
+    paddingHorizontal: 16,
+  },
+  mapButtonText: {
+    fontSize: 14,
+    fontWeight: '600',
+  },
   /** A count or short status in a filled pill. */
   badge: {
     minWidth: 18,

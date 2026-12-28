@@ -1,8 +1,9 @@
 /**
  * The community map: other owners' pets in the visible area, as much of them
  * as their owners share, and the lost and found dogs that people reported by
- * hand. It opens around the owner's own pets and asks for whatever area is
- * then on screen. In between, live events keep both current.
+ * hand. It opens around the owner's own pets, goes to the person when they
+ * ask, and loads whatever area is then on screen. In between, live events
+ * keep both current.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -19,18 +20,20 @@ import { useStore } from 'zustand';
 
 import { describeError } from '../../api/client';
 import { ErrorState } from '../../components/common/ErrorState';
+import { CenterOnMeButton } from '../../components/map/CenterOnMeButton';
 import { CommunityMarker } from '../../components/map/CommunityMarker';
 import { CommunityReportCard } from '../../components/map/CommunityReportCard';
 import { CommunityReportMarker } from '../../components/map/CommunityReportMarker';
 import { MapToggle } from '../../components/map/MapToggle';
 import { formatAgo } from '../../domain/format';
-import type { MapRegion } from '../../domain/geo';
+import type { Coordinate, MapRegion } from '../../domain/geo';
 import type {
   CommunityPet,
   CommunityReport,
   Device,
   Uuid,
 } from '../../domain/types';
+import { useCenterOnMe } from '../../hooks/useCenterOnMe';
 import { useCommunityPets } from '../../hooks/useCommunityPets';
 import {
   useCommunityReports,
@@ -46,8 +49,15 @@ import { Button } from '../../ui/Button';
 import { usePalette } from '../../ui/theme';
 
 const CAMERA_MS = 500;
-/** The first view, about 11 km high: the neighborhood of a pet. */
+/** About 11 km high: the neighborhood of a pet, or of the person. */
 const HOME_DELTA = 0.1;
+
+const neighborhoodOf = ({ latitude, longitude }: Coordinate): MapRegion => ({
+  latitude,
+  longitude,
+  latitudeDelta: HOME_DELTA,
+  longitudeDelta: HOME_DELTA,
+});
 
 const NO_DEVICES: Device[] = [];
 const NO_PETS: CommunityPet[] = [];
@@ -75,6 +85,15 @@ export function CommunityMapScreen() {
       mapRef.current?.animateToRegion(home, CAMERA_MS);
     }
   }, [ready, home]);
+
+  const { userLocationGranted, locating, centerOnMe } = useCenterOnMe(
+    coordinate => {
+      const around = neighborhoodOf(coordinate);
+      positioned.current = true;
+      setRegion(around);
+      mapRef.current?.animateToRegion(around, CAMERA_MS);
+    },
+  );
 
   useReportsFeed();
   const areas = useVisibleAreas(region);
@@ -121,6 +140,9 @@ export function CommunityMapScreen() {
           onRegionChangeComplete={setRegion}
           // Apple Maps on iOS (the default provider there).
           provider={Platform.OS === 'android' ? PROVIDER_GOOGLE : undefined}
+          showsUserLocation={userLocationGranted}
+          // Google's own button: `CenterOnMeButton` does the same.
+          showsMyLocationButton={false}
           style={StyleSheet.absoluteFill}
           testID="community-map"
           toolbarEnabled={false}
@@ -141,6 +163,7 @@ export function CommunityMapScreen() {
             />
           ))}
         </MapView>
+        <CenterOnMeButton locating={locating} onPress={centerOnMe} />
         <MapToggle
           text="Lost only"
           accessibilityLabel="Show only lost pets"
@@ -247,14 +270,7 @@ function useHomeRegion(): MapRegion | null {
   const selected = devices.findIndex(({ id }) => id === selectedId);
   const point =
     fixes[selected]?.point ?? fixes.find(fix => fix.point)?.point ?? null;
-  return (
-    point && {
-      latitude: point.latitude,
-      longitude: point.longitude,
-      latitudeDelta: HOME_DELTA,
-      longitudeDelta: HOME_DELTA,
-    }
-  );
+  return point && neighborhoodOf(point);
 }
 
 const styles = StyleSheet.create({

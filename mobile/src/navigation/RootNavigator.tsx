@@ -5,14 +5,11 @@
  */
 
 import React, { useMemo, useState } from 'react';
+import { useColorScheme, View } from 'react-native';
 import {
-  StyleSheet,
-  Text,
-  useColorScheme,
-  View,
-  type ColorValue,
-} from 'react-native';
-import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+  createBottomTabNavigator,
+  type BottomTabNavigationOptions,
+} from '@react-navigation/bottom-tabs';
 import {
   DarkTheme,
   DefaultTheme,
@@ -34,6 +31,7 @@ import { LiveMapScreen } from '../screens/map/LiveMapScreen';
 import { PetsScreen } from '../screens/pets/PetsScreen';
 import { SettingsScreen } from '../screens/settings/SettingsScreen';
 import { useServices } from '../services';
+import { TabIcon } from '../ui/TabIcon';
 import { shared, usePalette } from '../ui/theme';
 import { navigationRef } from './navigationRef';
 import type { MainTabParamList, RootStackParamList } from './types';
@@ -107,7 +105,7 @@ function MainTabs() {
     mapStore.getState().selectedDeviceId === null ? 'Pets' : 'Map',
   );
   return (
-    <Tabs.Navigator initialRouteName={initialTab} screenOptions={TAB_OPTIONS}>
+    <Tabs.Navigator initialRouteName={initialTab} screenOptions={tabOptions}>
       <Tabs.Screen
         name="Pets"
         component={PetsScreen}
@@ -140,63 +138,22 @@ function MainTabs() {
   );
 }
 
-const styles = StyleSheet.create({
-  // Small, and without the icon's margins: five tabs share the width.
-  tabLabel: {
-    fontSize: 11,
-    fontWeight: '600',
-    marginStart: 0,
-    marginEnd: 0,
-  },
-  tabItem: {
-    paddingHorizontal: 2,
-  },
-  badgedLabel: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-});
-
-/** Text tabs: the app has no icon set yet, and the default icon is a placeholder. */
-const TAB_OPTIONS = {
+/**
+ * Icons over labels (beside them on a wide screen), in React Navigation's own
+ * sizes: five tabs fit the width of a small phone.
+ */
+const tabOptions = ({
+  route,
+}: {
+  route: { name: keyof MainTabParamList };
+}): BottomTabNavigationOptions => ({
   headerShown: false,
-  tabBarIconStyle: { display: 'none' },
-  tabBarLabelPosition: 'beside-icon',
-  tabBarLabelStyle: styles.tabLabel,
-  tabBarItemStyle: styles.tabItem,
-} as const;
-
-/** React Navigation's own `tabBarBadge` is part of the icon, which is hidden. */
-const alertsTab = (unacknowledged: number) => ({
-  tabBarAccessibilityLabel: `Alerts, tab, ${unacknowledged} not acknowledged`,
-  tabBarLabel: ({ color }: { color: ColorValue }) => (
-    <BadgedLabel text="Alerts" color={color} count={unacknowledged} />
+  tabBarIcon: ({ color, size }) => (
+    <TabIcon name={route.name} color={color} size={size} />
   ),
 });
 
-function BadgedLabel({
-  text,
-  color,
-  count,
-}: {
-  text: string;
-  color: ColorValue;
-  count: number;
-}) {
-  const colors = usePalette();
-  return (
-    <View style={styles.badgedLabel}>
-      <Text style={[styles.tabLabel, { color }]}>{text}</Text>
-      <Text
-        style={[
-          shared.badge,
-          { color: colors.card, backgroundColor: colors.error },
-        ]}
-        testID="alerts-badge"
-      >
-        {count > 99 ? '99+' : count}
-      </Text>
-    </View>
-  );
-}
+const alertsTab = (unacknowledged: number): BottomTabNavigationOptions => ({
+  tabBarAccessibilityLabel: `Alerts, tab, ${unacknowledged} not acknowledged`,
+  tabBarBadge: unacknowledged > 99 ? '99+' : unacknowledged,
+});

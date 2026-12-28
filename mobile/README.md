@@ -26,19 +26,21 @@ configuration for the [stores](#store-release).
 | `src/api/sessionStorage.ts` | The `pts_...` session token, and the id of the registered push token, in the Keychain / Keystore (`react-native-keychain`) |
 | `src/api/pushNotifications.ts`, `src/api/expoPushAdapter.ts` | Push permission, Android channels, token registration and taps, behind a `PushAdapter`; the adapter for `expo-notifications` |
 | `src/api/ws.ts` | `LiveSocketClient`: `/api/v1/ws` with the Bearer token, backoff from 1 s to 30 s, heartbeat, reconnect on foreground or once the network is back |
+| `src/api/location.ts` | Where the phone is, for **Center on me**, behind a `LocationAdapter` (`@react-native-community/geolocation`): permission on each system, then the position |
 | `src/api/connectivity.ts` | Whether the server can be reached (NetInfo and `GET /health`), for TanStack Query's `onlineManager` |
 | `src/api/wsCacheSync.ts`, `src/api/queryKeys.ts` | WebSocket events applied to the TanStack Query cache |
 | `src/api/queries.ts`, `src/hooks/` | Queries shared by several components, and the hooks that read them |
 | `src/state/authStore.ts` | Zustand session store: restore, sign-in (OAuth, demo, dev), sign-out, `401` handling |
 | `src/state/mapStore.ts` | Zustand map store: selected pet, follow mode, live or history, playback |
 | `src/state/queryClient.ts` | TanStack Query defaults (retries only for connectivity and `5xx`) |
+| `src/state/queryPersister.ts` | The part of the query cache that is saved on the phone (AsyncStorage), see [Offline](#offline) |
 | `src/services.tsx` | The app's singletons (API client, stores, socket) and their React context |
 | `src/navigation/` | `RootNavigator`: the Pets (first), Map, Alerts, Community and Settings tabs, with the collar screens stacked over them; `navigationRef`, for showing a pet on the map from any screen or a tapped notification |
 | `src/screens/` | `auth/SignInScreen`, `pets/PetsScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `alerts/AlertsScreen`, `community/CommunityMapScreen`, `community/ReportDogScreen`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
-| `src/components/` | Map markers and route line, pet tile and card, favorite, ring and lost buttons, lost report and sharing controls, the card of a community report, one-time token, `common/OfflineBanner` and `common/ErrorState` |
-| `src/ui/` | Theme (light/dark), `Button`, `SegmentedControl` |
+| `src/components/` | Map markers, buttons and route line, pet tile and card, favorite, ring and lost buttons, lost report and sharing controls, the card of a community report, one-time token, `common/OfflineBanner` and `common/ErrorState` |
+| `src/ui/` | Theme (light/dark), `Button`, `SegmentedControl`, `TabIcon` (the tab bar's vector icons) |
 | `App.tsx` | Providers and the session gate (splash, sign-in or `RootNavigator`) |
-| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, network, WebSocket, AppState, browser, push notifications and token storage |
+| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, network, location, WebSocket, AppState, browser, push notifications, token and cache storage |
 | `.maestro/` | End-to-end flows for a simulator or emulator |
 
 ### Sign-in with Google and Apple
@@ -78,6 +80,12 @@ notification that launches the app opens the map instead.
 
 - **Maps**: Apple Maps on iOS, Google Maps on Android, which needs
   `GOOGLE_MAPS_API_KEY` (below).
+- **Center on me**, here and on the community map, moves the camera to the
+  person and stops following the pet. Only pressing it asks for the location
+  permission, and a dialog says so when it is denied or the phone does not
+  know where it is. An approximate location (Android 12, iOS 14) is enough.
+  From then on both maps also show the person's position, until they sign out
+  or restart the app.
 - **Online**: a collar is online while its last fix is at most
   `max(2 × its reporting interval, 10 min)` old, the backend's own rule
   (`Domain.Admin.operational_status/3`), so an `eco` collar or a sleeping pet
@@ -113,7 +121,9 @@ Pressing an alert shows its pet on the live map.
 - Pressing one shows its details. The list has no contact details, so the card
   asks for the report on its own (`GET .../reports/:id`), which also has its
   comments and sightings and says whether it is one's own: then it can be
-  **marked as reunited**.
+  **marked as reunited**, after a confirmation, since that cannot be undone.
+- **Center on me** (see [Map and history](#map-and-history)) also loads what is
+  around the person: the server is asked for that area, like for any other.
 - **Report dog** opens a form with a map to pick the place, at first the center
   of the community map. Reports are public: anyone can see them, even without
   an account, for 30 days or until the dog is marked as reunited.
@@ -160,8 +170,19 @@ Tapping a notification opens the pet on the map.
 - **Changes** (acknowledging, reporting lost, deleting, ...) fail at once
   instead of waiting for a connection, so nothing is sent when nobody expects
   it any more.
-- The cache is in memory only: started without a connection, the app stays
-  signed in but has nothing to show until it is back online.
+- **Started without a connection**, the app stays signed in and shows the last
+  known pets. The device list, the latest fix of each pet and its alerts are
+  saved on the phone (AsyncStorage) about a second after they change, and
+  restored on start, before the session. Routes, the community map and the
+  account itself still need a connection.
+- What was saved more than 24 hours ago, or by a version of the app with another
+  `QUERY_CACHE_VERSION`, is discarded. Raise that number
+  (`src/state/queryPersister.ts`) when `Device`, `TelemetryPoint` or `Alert`
+  change shape.
+- **What is saved** has no session or collar tokens, no errors and no unsent
+  changes. It is not encrypted beyond what the system does for every app, and it
+  is left out of backups. Signing out, an expired session and a start without a
+  session erase it, so the next owner of the phone never sees it.
 
 ## Requirements
 
@@ -201,7 +222,7 @@ Release builds have no special default yet: set `API_BASE_URL` for them.
 
 ```sh
 npm install
-cd ios && bundle install && bundle exec pod install && cd ..   # iOS, first time
+cd ios && bundle install && bundle exec pod install && cd ..   # iOS, first time and after a native library changes
 npm start                                                     # Metro
 npm run ios                                                   # or: npm run android
 ```
@@ -283,7 +304,8 @@ What a release still needs:
   `aps-environment: development`. Xcode replaces it with `production` when it
   exports for TestFlight or the App Store. The APNs and FCM keys go to the EAS
   project (see [Push notifications](#push-notifications)).
-- **Location**: the permissions are declared (iOS
-  `NSLocationWhenInUseUsageDescription`; Android coarse and fine), but the app
-  does not ask for the location yet. Until it does, consider leaving the
-  Android ones out of a release: both stores ask what they are for.
+- **Location**: both stores ask what the permissions are for (iOS
+  `NSLocationWhenInUseUsageDescription`; Android coarse and fine). It is to
+  center a map on the person when they press **Center on me**, only while the app
+  is in use. The app never sends or saves the position itself, but the community
+  map then asks the server for the pets in the area around it.

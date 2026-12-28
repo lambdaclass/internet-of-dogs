@@ -28,8 +28,15 @@ import { ApiError } from './client';
 import type { Api } from './endpoints';
 import { queryKeys } from './queryKeys';
 
+/**
+ * For the queries that are saved on the phone (`../state/queryPersister.ts`):
+ * one that left the cache for lack of use would leave the phone too.
+ */
+const SAVED = { gcTime: Infinity } as const;
+
 export function devicesQuery(api: Api) {
   return queryOptions({
+    ...SAVED,
     queryKey: queryKeys.devices,
     queryFn: api.listDevices,
   });
@@ -38,6 +45,7 @@ export function devicesQuery(api: Api) {
 /** The latest fix, or `null` when the device has none yet (the API's `404`). */
 export function latestTelemetryQuery(api: Api, deviceId: Uuid) {
   return queryOptions({
+    ...SAVED,
     queryKey: queryKeys.latestTelemetry(deviceId),
     queryFn: async (): Promise<TelemetryPoint | null> => {
       try {
@@ -84,6 +92,7 @@ export function historyQuery(
 export function alertsQuery(api: Api, deviceId: Uuid) {
   const query = { limit: ALERTS_LIMIT_DEFAULT };
   return queryOptions({
+    ...SAVED,
     queryKey: queryKeys.alerts(deviceId, query.limit),
     queryFn: () => api.listAlerts(deviceId, query),
   });

@@ -1,7 +1,7 @@
 /** Render a screen inside the app's providers, with test services. */
 
 import React, { type ReactElement } from 'react';
-import { act, render } from '@testing-library/react-native';
+import { act, render, screen } from '@testing-library/react-native';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
@@ -20,15 +20,23 @@ export function renderWithServices(ui: ReactElement, services: AppServices) {
 }
 
 /**
- * Wait until the tabs have settled: React Navigation ends their first render
- * and every switch from a timer (a frame and 32 ms later), which is outside of
- * `act` when a test is over sooner.
+ * Wait until the app has started (the saved pets, then the session) and its
+ * tabs have settled: React Navigation ends their first render and every switch
+ * from a timer (a frame and 32 ms later), which is outside of `act` when a
+ * test is over sooner.
  */
 export function settleTabs() {
   return act(async () => {
     await new Promise<void>(resolve => {
       setTimeout(resolve, 100);
     });
+  });
+}
+
+/** The Alerts tab, once it counts alerts that are not acknowledged. */
+export function findAlertsBadge() {
+  return screen.findByRole('button', {
+    name: /^Alerts, tab, \d+ not acknowledged$/,
   });
 }
 

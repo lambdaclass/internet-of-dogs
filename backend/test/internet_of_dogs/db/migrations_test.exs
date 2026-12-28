@@ -304,7 +304,9 @@ defmodule InternetOfDogs.DB.MigrationsTest do
              "013_device_favorites_and_ring",
              "014_oauth_app_return_to",
              "015_community_reports_and_photos",
-             "016_cell_tower_observations"
+             "016_cell_tower_observations",
+             "017_unique_mobile_push_token",
+             "018_mobile_oauth_pkce"
            ]
 
     for migration <- loaded do
@@ -335,7 +337,9 @@ defmodule InternetOfDogs.DB.MigrationsTest do
       favorites_and_ring,
       app_return_to,
       community_reports,
-      cell_observations
+      cell_observations,
+      unique_push_token,
+      mobile_pkce
     ] = loaded
 
     # 3 extensions, 5 tables, the hypertable and 5 indexes.
@@ -889,12 +893,50 @@ defmodule InternetOfDogs.DB.MigrationsTest do
     end
 
     assert create_cells =~ "jsonb_array_length(neighbors) <= #{CellObservation.max_neighbors()}"
+
+    # 017 makes a push token unique by itself instead of per owner (010). The
+    # order matters: the duplicates go once the old constraint is dropped,
+    # which locks the table, and before the new one is added.
+    assert [drop_push_keys, delete_duplicates, add_push_key] = unique_push_token.statements
+
+    assert drop_push_keys ==
+             "ALTER TABLE mobile_push_tokens\n" <>
+               "    DROP CONSTRAINT IF EXISTS mobile_push_tokens_owner_id_token_key,\n" <>
+               "    DROP CONSTRAINT IF EXISTS mobile_push_tokens_token_key"
+
+    # The row registered last stays: every other one is older than some row.
+    assert delete_duplicates ==
+             "DELETE FROM mobile_push_tokens AS older\n" <>
+               "    USING mobile_push_tokens AS newer\n" <>
+               "    WHERE older.token = newer.token\n" <>
+               "      AND (older.updated_at, older.created_at, older.id)\n" <>
+               "        < (newer.updated_at, newer.created_at, newer.id)"
+
+    assert add_push_key ==
+             "ALTER TABLE mobile_push_tokens\n" <>
+               "    ADD CONSTRAINT mobile_push_tokens_token_key UNIQUE (token)"
+
+    # 018 adds the app's PKCE challenge to a mobile sign-in and to its code.
+    assert mobile_pkce.statements ==
+             for(
+               table <- ["oauth_transactions", "oauth_mobile_codes"],
+               do:
+                 "ALTER TABLE #{table}\n" <>
+                   "    ADD COLUMN IF NOT EXISTS mobile_code_challenge TEXT\n" <>
+                   "        CHECK (mobile_code_challenge IS NULL OR mobile_code_challenge ~ '^[A-Za-z0-9_-]{43}$')"
+             )
+
+    # The tables take every challenge the API accepts.
+    alias InternetOfDogs.OAuth.Pkce
+    challenge = Pkce.challenge_s256(Pkce.generate_verifier())
+    assert Pkce.validate_code_challenge(challenge, "S256") == {:ok, challenge}
+    assert Regex.match?(~r/^[A-Za-z0-9_-]{43}$/, challenge)
   end
 
   test "statement counts of every bundled migration" do
     {:ok, loaded} = Migrations.load(Migrations.default_directory())
     counts = Enum.map(loaded, &length(&1.statements))
-    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3, 12, 2]
+    assert counts == [14, 1, 10, 8, 5, 7, 8, 5, 5, 4, 1, 4, 2, 3, 12, 2, 3, 2]
   end
 
   test "load/1 of a missing directory" do

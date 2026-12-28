@@ -41,7 +41,9 @@ pass it as --public-base-url.
 1. Routes. GET /api/v1/auth/providers lists ["google", "apple"]; other
    methods are 405 with the right allow header; an unknown provider is 404;
    a return_to other than /app, /admin and mobile (https://evil.example,
-   //evil.example, /other, /app/evil) is 400. Every response is no-store.
+   //evil.example, /other, /app/evil) is 400, and so is a malformed
+   code_challenge, one without code_challenge_method=S256, or one without
+   return_to=mobile. Every response is no-store.
    GET / redirects (302) to the web app at /app.
 2. Google. /start redirects (302) to the provider with response_type=code,
    the client id, the exact redirect_uri, scope "openid email profile",
@@ -128,20 +130,24 @@ pass it as --public-base-url.
    reference the demo password or the password login and registration
    routes; the sign-in links the UI builds (return_to /app and /admin) are
    accepted by /start.
-14. Mobile handoff (return_to=mobile). The Google callback (302) and the
-   Apple callback (303) redirect to internetofdogs://auth/callback?code=
-   with a single-use ptm_ code and set no pt_session cookie (pt_oauth_tx
-   is still required and cleared). POST /api/v1/auth/oauth/mobile-exchange
-   trades the code for {"owner", "session_token"} (no cookie, no-store),
-   accepted as a Bearer token by /api/v1/auth/me; the same identity
-   signed in on the web reaches the same owner. Replaying a code, a
-   well-formed unknown code, a malformed code and a session token used as
-   a code are 401; the code itself is no Bearer token. A cancelled,
-   unverified-email or replayed mobile sign-in redirects to
+14. Mobile handoff (return_to=mobile), with the app's own PKCE: /start gets
+   an S256 code_challenge, which never reaches the provider. The Google
+   callback (302) and the Apple callback (303) redirect to
+   internetofdogs://auth/callback?code= with a single-use ptm_ code and set
+   no pt_session cookie (pt_oauth_tx is still required and cleared). POST
+   /api/v1/auth/oauth/mobile-exchange trades the code and its code_verifier
+   for {"owner", "session_token"} (no cookie, no-store), accepted as a
+   Bearer token by /api/v1/auth/me; the same identity signed in on the web
+   reaches the same owner. The code without its verifier, or with another
+   one, is 401 and stays valid for the app that has it. A sign-in started
+   without a challenge (an older app) needs no verifier and refuses one.
+   Replaying a code, a well-formed unknown code, a malformed code and a
+   session token used as a code are 401; the code itself is no Bearer token.
+   A cancelled, unverified-email or replayed mobile sign-in redirects to
    internetofdogs://auth/callback?auth_error=<code> without a code, and
-   creates no account (a mobile state is marked "mobile.", so even a
-   callback whose sign-in is gone reports to the app). The exchange answers 405 (allow: POST), 415 and 400
-   like the other JSON endpoints.
+   creates no account (a mobile state is marked "mobile.", so even a callback
+   whose sign-in is gone reports to the app). The exchange answers 405
+   (allow: POST), 415 and 400 like the other JSON endpoints.
 
 Forced JWK Set refreshes are rate-limited (one per provider per 10 s), so
 leave about 10 s between runs against the same API. Every other account is
@@ -228,6 +234,8 @@ REFRESH_INTERVAL_S = 10
 MOBILE_EXCHANGE = "/api/v1/auth/oauth/mobile-exchange"
 MOBILE_CALLBACK = "internetofdogs://auth/callback"
 MOBILE_INVALID_CODE = "Invalid or expired sign-in code"
+INVALID_CHALLENGE = "code_challenge must be 43 base64url characters, with code_challenge_method=S256"
+CHALLENGE_NOT_MOBILE = "code_challenge is only for return_to=mobile"
 MOBILE_CODE = re.compile(r"\Aptm_[0-9a-f]{64}\Z")
 TOKEN_CHARS = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")
 HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -706,11 +714,14 @@ class Run:
     def api(self, method, path, headers=None, body=None):
         return http_request(self.base_url, method, path, headers, body)
 
-    def start(self, provider, return_to=None):
-        """GET /start: the authorization request and the pt_oauth_tx cookie."""
+    def start(self, provider, return_to=None, code_challenge=None):
+        """GET /start: the authorization request and the pt_oauth_tx cookie.
+        code_challenge is the mobile app's own PKCE challenge."""
         path = f"/api/v1/auth/oauth/{provider}/start"
         if return_to is not None:
             path += "?return_to=" + urllib.parse.quote(return_to, safe="")
+        if code_challenge is not None:
+            path += f"&code_challenge={code_challenge}&code_challenge_method=S256"
         response = self.api("GET", path)
         check(response.status == 302, f"GET {path}: expected 302, got {response.status} {response.body[:200]!r}")
         check(response.header("Cache-Control") == "no-store", f"GET {path}: the redirect must be no-store")
@@ -755,8 +766,8 @@ class Run:
         headers["Origin"] = "https://appleid.apple.com"
         return self.api("POST", CALLBACK["apple"], headers, urllib.parse.urlencode(form))
 
-    def sign_in(self, provider, identity, return_to=None, user=None):
-        started = self.start(provider, return_to)
+    def sign_in(self, provider, identity, return_to=None, user=None, code_challenge=None):
+        started = self.start(provider, return_to, code_challenge)
         returned = self.authorize(started, identity)
         response = self.callback(provider, returned, user=user, started=started)
         self.first_sign_in.setdefault(provider, time.monotonic())
@@ -865,6 +876,25 @@ def check_routes(run):
         )
         check(response.header("Location") is None and not response.all("Set-Cookie"), f"return_to={return_to}")
     ok("return_to=https://evil.example, //evil.example, /other, /app/evil ... -> 400, no redirect")
+
+    challenge = s256(secrets.token_urlsafe(32))
+    for params, message in [
+        ({"return_to": "mobile", "code_challenge": challenge[:-1], "code_challenge_method": "S256"}, INVALID_CHALLENGE),
+        ({"return_to": "mobile", "code_challenge": challenge + "=", "code_challenge_method": "S256"}, INVALID_CHALLENGE),
+        ({"return_to": "mobile", "code_challenge": "", "code_challenge_method": "S256"}, INVALID_CHALLENGE),
+        ({"return_to": "mobile", "code_challenge": challenge, "code_challenge_method": "plain"}, INVALID_CHALLENGE),
+        ({"return_to": "mobile", "code_challenge": challenge}, INVALID_CHALLENGE),
+        ({"return_to": "mobile", "code_challenge_method": "S256"}, INVALID_CHALLENGE),
+        ({"return_to": "/app", "code_challenge": challenge, "code_challenge_method": "S256"}, CHALLENGE_NOT_MOBILE),
+        ({"code_challenge": challenge, "code_challenge_method": "S256"}, CHALLENGE_NOT_MOBILE),
+    ]:
+        response = run.api("GET", "/api/v1/auth/oauth/google/start?" + urllib.parse.urlencode(params))
+        check(
+            response.status == 400 and response.json() == {"error": message},
+            f"{params}: expected 400 {message!r}, got {response.status} {response.body!r}",
+        )
+        check(response.header("Location") is None and not response.all("Set-Cookie"), f"{params}: must not start a sign-in")
+    ok("a malformed code_challenge, a method other than S256, or either without return_to=mobile -> 400")
 
     response = run.api("GET", "/")
     check(
@@ -1521,9 +1551,15 @@ def check_static_ui(run):
     ok("the UI's sign-in links (google/apple, return_to /app and /admin) -> 302 to the provider")
 
 
-def exchange_mobile_code(run, code, content_type="application/json"):
+def exchange_mobile_code(run, code, code_verifier=None):
     """POST /api/v1/auth/oauth/mobile-exchange as the app does (no Origin)."""
-    body = code if content_type != "application/json" or code is None else json.dumps({"code": code})
+    payload = {"code": code}
+    if code_verifier is not None:
+        payload["code_verifier"] = code_verifier
+    return post_mobile_exchange(run, json.dumps(payload))
+
+
+def post_mobile_exchange(run, body, content_type="application/json"):
     return run.api("POST", MOBILE_EXCHANGE, {"Content-Type": content_type}, body)
 
 
@@ -1577,7 +1613,13 @@ def check_mobile_handoff(run):
     email = run.email("mobile")
     sub = run.sub("mobile")
     identity = Identity(sub, email, True, {"name": "Mo Bile"})
-    response, started, _ = run.sign_in("google", identity, "mobile")
+    verifier = secrets.token_urlsafe(32)
+    challenge = s256(verifier)
+    response, started, _ = run.sign_in("google", identity, "mobile", code_challenge=challenge)
+    check(
+        challenge not in started["location"] and TOKEN_CHARS.match(started["params"].get("code_challenge", "")),
+        "the provider gets the API's own challenge, never the app's",
+    )
     check(started["cookie"] is not None, "a mobile Google sign-in still sets pt_oauth_tx")
     state = started["params"].get("state", "")
     check(
@@ -1591,13 +1633,24 @@ def check_mobile_handoff(run):
     check(unused.status == 401, f"a mobile code is not a Bearer token: {unused.status}")
     ok("Google: 302 to internetofdogs://auth/callback?code=ptm_..., no pt_session, pt_oauth_tx cleared")
 
-    token, owner = expect_exchanged(run, "mobile exchange", exchange_mobile_code(run, code))
+    # Another app that received the redirect has the code, and at most the
+    # challenge, but not the verifier.
+    for label, value in [
+        ("missing code_verifier", None),
+        ("wrong code_verifier", secrets.token_urlsafe(32)),
+        ("the challenge as code_verifier", challenge),
+        ("empty code_verifier", ""),
+    ]:
+        expect_refused(label, exchange_mobile_code(run, code, value), 401, MOBILE_INVALID_CODE)
+    ok("the code without its code_verifier, or with a wrong one -> 401, no session")
+
+    token, owner = expect_exchanged(run, "mobile exchange", exchange_mobile_code(run, code, verifier))
     check(owner["email"] == email and owner["display_name"] == "Mo Bile", f"mobile owner: {owner}")
     check(owner["role"] == "owner", f"mobile owner role: {owner}")
     mobile_owner_id = owner["id"]
     ok(f"POST {MOBILE_EXCHANGE} -> 200 owner + pts_ session_token (no cookie); new owner {mobile_owner_id}")
 
-    replay = exchange_mobile_code(run, code)
+    replay = exchange_mobile_code(run, code, verifier)
     expect_refused("replayed mobile code", replay, 401, MOBILE_INVALID_CODE)
     check(run.me(token)["id"] == mobile_owner_id, "the first exchange's session survives a replay")
     ok("the code works once: replaying it -> 401, the session stays valid")
@@ -1608,10 +1661,21 @@ def check_mobile_handoff(run):
     ok("the same Google identity on the web -> the same owner")
 
     apple_sub = "001234." + secrets.token_hex(16) + ".7777"
-    response, started, _ = run.sign_in("apple", Identity(apple_sub, email, "true"), "mobile")
+    apple_verifier = secrets.token_urlsafe(32)
+    response, started, _ = run.sign_in(
+        "apple", Identity(apple_sub, email, "true"), "mobile", code_challenge=s256(apple_verifier)
+    )
     apple_code = expect_mobile_code("Apple mobile sign-in", response, "apple")
-    expect_exchanged(run, "Apple mobile exchange", exchange_mobile_code(run, apple_code), mobile_owner_id)
-    ok("Apple (303, form_post) -> app callback code; verified email links to the same owner")
+    expect_refused("another sign-in's verifier", exchange_mobile_code(run, apple_code, verifier), 401, MOBILE_INVALID_CODE)
+    expect_exchanged(run, "Apple mobile exchange", exchange_mobile_code(run, apple_code, apple_verifier), mobile_owner_id)
+    ok("Apple (303, form_post) -> app callback code, bound to its own verifier; verified email links to the same owner")
+
+    response, _, _ = run.sign_in("google", Identity(sub, email, True), "mobile")
+    old_code = expect_mobile_code("mobile sign-in without a challenge", response, "google")
+    refused = exchange_mobile_code(run, old_code, verifier)
+    expect_refused("a verifier for a sign-in without a challenge", refused, 401, MOBILE_INVALID_CODE)
+    expect_exchanged(run, "exchange without PKCE", exchange_mobile_code(run, old_code), mobile_owner_id)
+    ok("a sign-in without a code_challenge (an older app) needs no verifier, and refuses one")
 
     response, _, _ = run.sign_in("google", Identity(sub, email, True, error="access_denied"), "mobile")
     expect_mobile_error("mobile cancelled", response, "google", "cancelled")
@@ -1637,14 +1701,15 @@ def check_mobile_handoff(run):
         ("short code", "ptm_" + hex64[:-1]),
         ("empty code", ""),
     ]:
-        expect_refused(label, exchange_mobile_code(run, value), 401, MOBILE_INVALID_CODE)
+        expect_refused(label, exchange_mobile_code(run, value, verifier), 401, MOBILE_INVALID_CODE)
     ok("unknown, malformed or session-token codes -> 401 Invalid or expired sign-in code")
 
-    expect_refused("exchange without code", run.api("POST", MOBILE_EXCHANGE, {"Content-Type": "application/json"}, "{}"),
-                   400, "Missing required field: code")
-    expect_refused("exchange with invalid JSON", exchange_mobile_code(run, "{", "application/json; charset=utf-8"),
+    expect_refused("exchange without code", post_mobile_exchange(run, "{}"), 400, "Missing required field: code")
+    expect_refused("exchange with a numeric verifier", post_mobile_exchange(run, '{"code": "x", "code_verifier": 1}'),
+                   400, "Invalid field code_verifier: expected string, got integer")
+    expect_refused("exchange with invalid JSON", post_mobile_exchange(run, "{", "application/json; charset=utf-8"),
                    400, "Request body must be valid JSON")
-    expect_refused("exchange as a form", exchange_mobile_code(run, "code=x", "application/x-www-form-urlencoded"),
+    expect_refused("exchange as a form", post_mobile_exchange(run, "code=x", "application/x-www-form-urlencoded"),
                    415, "Unsupported media type")
     for method in ("GET", "PUT", "DELETE"):
         response = run.api(method, MOBILE_EXCHANGE)
@@ -1653,7 +1718,7 @@ def check_mobile_handoff(run):
             and response.header("Cache-Control") == "no-store",
             f"{method} {MOBILE_EXCHANGE}: expected 405 allow POST no-store, got {response.status} {response.headers}",
         )
-    ok(f"{MOBILE_EXCHANGE}: 400 missing code / invalid JSON, 415 non-JSON, 405 allow POST, all no-store")
+    ok(f"{MOBILE_EXCHANGE}: 400 missing code / bad verifier type / invalid JSON, 415, 405 allow POST, all no-store")
 
 
 def scenarios(run):

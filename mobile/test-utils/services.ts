@@ -34,6 +34,9 @@ export const BASE_URL = 'http://10.0.2.2:8080';
 export const TOKEN = `pts_${'1a'.repeat(32)}`;
 export const OTHER_TOKEN = `pts_${'2b'.repeat(32)}`;
 export const MOBILE_CODE = `ptm_${'3c'.repeat(32)}`;
+/** The verifier and S256 challenge of RFC 7636, Appendix B. */
+export const CODE_VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
+export const CODE_CHALLENGE = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM';
 
 export const OWNER: Owner = {
   id: '5c1d7a7e-2b9f-4d55-9f43-0f8c2a6d9e11',

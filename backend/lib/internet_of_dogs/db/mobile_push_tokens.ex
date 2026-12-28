@@ -1,9 +1,13 @@
 defmodule InternetOfDogs.DB.MobilePushTokens do
   @moduledoc """
-  Owner mobile push tokens (see `InternetOfDogs.Domain.MobilePushToken`). Every
-  query is scoped to the owner, so another owner's token behaves exactly
-  like one that does not exist (`:not_found`), as in
+  Owner mobile push tokens (see `InternetOfDogs.Domain.MobilePushToken`).
+  Listing and deleting are scoped to the owner, so another owner's token
+  behaves exactly like one that does not exist (`:not_found`), as in
   `InternetOfDogs.DB.PushSubscriptions`.
+
+  A token names one app install and belongs to at most one owner (migration
+  `017_unique_mobile_push_token`): `upsert/2` moves it to the owner who
+  registered it last.
   """
 
   alias InternetOfDogs.DB
@@ -15,6 +19,12 @@ defmodule InternetOfDogs.DB.MobilePushTokens do
   Store a token. Registering the same token again (the app starting up, or
   switching the label) updates its platform, provider and label, bumps
   `updated_at` and keeps its id.
+
+  A token another owner had is reassigned to `owner_id` in the same
+  statement: somebody else signed in on that phone after a session that
+  expired, and so never deleted its token. The previous owner's alerts stop
+  going there, the pending ones included: the delivery worker looks a
+  target up by id and owner (`InternetOfDogs.DB.Deliveries.claim_due/2`).
   """
   @spec upsert(String.t(), MobilePushToken.new_token()) ::
           {:ok, MobilePushToken.t()} | {:error, DB.error()}
@@ -22,8 +32,9 @@ defmodule InternetOfDogs.DB.MobilePushTokens do
     sql =
       "INSERT INTO mobile_push_tokens (owner_id, platform, provider, token, device_label)\n" <>
         "     VALUES ($1, $2, $3, $4, $5)\n" <>
-        "     ON CONFLICT (owner_id, token) DO UPDATE\n" <>
-        "       SET platform = EXCLUDED.platform,\n" <>
+        "     ON CONFLICT (token) DO UPDATE\n" <>
+        "       SET owner_id = EXCLUDED.owner_id,\n" <>
+        "           platform = EXCLUDED.platform,\n" <>
         "           provider = EXCLUDED.provider,\n" <>
         "           device_label = EXCLUDED.device_label,\n" <>
         "           updated_at = NOW()\n" <>

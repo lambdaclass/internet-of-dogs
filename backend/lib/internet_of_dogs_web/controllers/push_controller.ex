@@ -108,9 +108,9 @@ defmodule InternetOfDogsWeb.PushController do
 
   @doc """
   `POST /api/v1/push/mobile-tokens`: store a mobile app's push token, or
-  update the platform, provider and label of the caller's token with the
-  same value. Unlike Web Push, it needs no server keys, so it is never
-  `503`.
+  update the platform, provider and label of the token with the same value,
+  which becomes the caller's if another owner had it. Unlike Web Push, it
+  needs no server keys, so it is never `503`.
   """
   def create_mobile_token(conn, _params) do
     with {:ok, owner} <- Auth.require_owner(conn),

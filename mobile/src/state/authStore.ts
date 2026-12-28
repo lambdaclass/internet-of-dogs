@@ -15,6 +15,7 @@ import { createStore, type StoreApi } from 'zustand/vanilla';
 import { ApiError, describeError, type ApiClient } from '../api/client';
 import type { Api } from '../api/endpoints';
 import {
+  createPkcePair,
   describeAuthError,
   MOBILE_OAUTH_REDIRECT_URL,
   mobileOAuthStartUrl,
@@ -211,8 +212,11 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
             if (!(await browser.isAvailable())) {
               throw new Error('No browser is available for signing in.');
             }
+            // The verifier stays in this closure: another app that gets the
+            // redirect has the code, but cannot exchange it.
+            const { codeVerifier, codeChallenge } = createPkcePair();
             const result = await browser.openAuth(
-              mobileOAuthStartUrl(client.baseUrl, provider),
+              mobileOAuthStartUrl(client.baseUrl, provider, codeChallenge),
               MOBILE_OAUTH_REDIRECT_URL,
             );
             if (result.type !== 'success' || !('url' in result)) {
@@ -222,7 +226,10 @@ export function createAuthStore(deps: AuthDependencies): AuthStore {
             const callback = parseOAuthCallback(result.url);
             switch (callback.kind) {
               case 'code':
-                return api.exchangeMobileOAuthCode(callback.code);
+                return api.exchangeMobileOAuthCode({
+                  code: callback.code,
+                  code_verifier: codeVerifier,
+                });
               case 'error': {
                 const message = describeAuthError(callback.error, provider);
                 if (message === null) {

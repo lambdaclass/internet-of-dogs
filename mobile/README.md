@@ -22,7 +22,7 @@ configuration for the [stores](#store-release).
 | `src/domain/limits.ts` | Backend validation bounds (config intervals, radii, TTLs, query limits) |
 | `src/api/client.ts` | `fetch` wrapper: Bearer token, `ApiError`, `401` and network failure hooks, timeouts |
 | `src/api/endpoints.ts` | Typed `/health` and `/api/v1/*` methods (`api.health()`, `api.createZone()`, ...) |
-| `src/api/oauth.ts` | Mobile OAuth start URL and `internetofdogs://auth/callback` parsing |
+| `src/api/oauth.ts` | Mobile OAuth start URL, its PKCE verifier and challenge, and `internetofdogs://auth/callback` parsing |
 | `src/api/sessionStorage.ts` | The `pts_...` session token, and the id of the registered push token, in the Keychain / Keystore (`react-native-keychain`) |
 | `src/api/pushNotifications.ts`, `src/api/expoPushAdapter.ts` | Push permission, Android channels, token registration and taps, behind a `PushAdapter`; the adapter for `expo-notifications` |
 | `src/api/ws.ts` | `LiveSocketClient`: `/api/v1/ws` with the Bearer token, backoff from 1 s to 30 s, heartbeat, reconnect on foreground or once the network is back |
@@ -57,6 +57,16 @@ URL type, since the authentication session catches the redirect itself. The
 providers' setup is unchanged (see
 [`docs/oauth-setup.md`](../docs/oauth-setup.md#the-mobile-app)); a backend
 with only demo or development sign-in works too.
+
+On Android any app can declare the `internetofdogs` scheme and receive the
+redirect, so the code alone does not sign anybody in (PKCE, RFC 7636). Every
+sign-in makes a random 32-byte `code_verifier`, starts with its S256
+`code_challenge` in the URL, and sends the verifier only with the code. The
+verifier stays in memory: when the system kills the app while the browser is
+open, the person signs in again. The random bytes come from the phone's secure
+generator through `react-native-get-random-values` (Hermes has no
+`crypto.getRandomValues`), a native module: run `pod install` and rebuild the
+app after pulling it. SHA-256 is `@noble/hashes`, which is plain JavaScript.
 
 ### Pets
 
@@ -167,7 +177,8 @@ What then happens: after signing in, the app creates the Android channels
 registers its token (`POST /api/v1/push/mobile-tokens`) on every start.
 Signing out deletes the token first, while the session is still valid. A
 session that expires cannot delete it, so that phone keeps getting the
-account's alerts until somebody signs in to the account and out again.
+account's alerts until somebody signs in on it: a token belongs to one account,
+and registering it moves it to the one that is signed in now.
 Tapping a notification opens the pet on the map.
 
 ### Offline

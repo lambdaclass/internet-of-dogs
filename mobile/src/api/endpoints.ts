@@ -153,13 +153,16 @@ export function createApi(client: ApiClient) {
 
     /**
      * `POST /api/v1/auth/oauth/mobile-exchange`: trade the single-use code of
-     * a Google or Apple sign-in (`return_to=mobile`) for a session. `401`
-     * when the code is invalid, used or expired.
+     * a Google or Apple sign-in (`return_to=mobile`), with the PKCE verifier
+     * the sign-in was started with, for a session. `401` when the code is
+     * invalid, used or expired, or the verifier is not its own.
      */
-    exchangeMobileOAuthCode: (code: string) =>
-      request<SessionResponse>('POST', '/api/v1/auth/oauth/mobile-exchange', {
-        code,
-      } satisfies MobileExchangePayload),
+    exchangeMobileOAuthCode: (payload: MobileExchangePayload) =>
+      request<SessionResponse>(
+        'POST',
+        '/api/v1/auth/oauth/mobile-exchange',
+        payload,
+      ),
 
     // Devices --------------------------------------------------------------
 

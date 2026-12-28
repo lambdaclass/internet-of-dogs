@@ -1,20 +1,76 @@
 import {
+  codeChallengeS256,
+  createPkcePair,
   describeAuthError,
   MOBILE_OAUTH_REDIRECT_URL,
   mobileOAuthStartUrl,
   parseOAuthCallback,
 } from '../src/api/oauth';
+import { CODE_CHALLENGE, CODE_VERIFIER } from '../test-utils/services';
+
+// Node.js has it; React Native's types do not.
+declare const crypto: { getRandomValues(array: Uint8Array): Uint8Array };
 
 const CODE = `ptm_${'0f'.repeat(32)}`;
 
 describe('mobileOAuthStartUrl', () => {
   it('starts a mobile sign-in on the API', () => {
-    expect(mobileOAuthStartUrl('http://10.0.2.2:8080', 'google')).toBe(
-      'http://10.0.2.2:8080/api/v1/auth/oauth/google/start?return_to=mobile',
-    );
-    expect(mobileOAuthStartUrl('https://api.example.com/', 'apple')).toBe(
-      'https://api.example.com/api/v1/auth/oauth/apple/start?return_to=mobile',
-    );
+    const query = `return_to=mobile&code_challenge=${CODE_CHALLENGE}&code_challenge_method=S256`;
+    expect(
+      mobileOAuthStartUrl('http://10.0.2.2:8080', 'google', CODE_CHALLENGE),
+    ).toBe(`http://10.0.2.2:8080/api/v1/auth/oauth/google/start?${query}`);
+    expect(
+      mobileOAuthStartUrl('https://api.example.com/', 'apple', CODE_CHALLENGE),
+    ).toBe(`https://api.example.com/api/v1/auth/oauth/apple/start?${query}`);
+  });
+});
+
+describe('PKCE', () => {
+  // What the backend accepts (`OAuth.Pkce.validate_code_challenge/2`).
+  const BASE64URL_43 = /^[A-Za-z0-9_-]{43}$/;
+
+  it('computes the S256 challenge of RFC 7636, Appendix B', () => {
+    expect(codeChallengeS256(CODE_VERIFIER)).toBe(CODE_CHALLENGE);
+  });
+
+  it('makes a new 32-byte verifier and its challenge every time', () => {
+    const pairs = Array.from({ length: 50 }, createPkcePair);
+    for (const { codeVerifier, codeChallenge } of pairs) {
+      expect(codeVerifier).toMatch(BASE64URL_43);
+      expect(codeChallenge).toMatch(BASE64URL_43);
+      expect(codeChallenge).toBe(codeChallengeS256(codeVerifier));
+    }
+    expect(new Set(pairs.map(pair => pair.codeVerifier)).size).toBe(50);
+  });
+
+  it('takes the verifier from the secure generator, all 32 bytes of it', () => {
+    const random = jest
+      .spyOn(crypto, 'getRandomValues')
+      .mockImplementationOnce(array => {
+        // The bytes of the RFC's verifier.
+        array.set([
+          116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187,
+          186, 22, 212, 37, 77, 105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141,
+          121,
+        ]);
+        return array;
+      });
+    expect(createPkcePair()).toEqual({
+      codeVerifier: CODE_VERIFIER,
+      codeChallenge: CODE_CHALLENGE,
+    });
+    expect(random).toHaveBeenCalledTimes(1);
+    random.mockRestore();
+  });
+
+  it('fails rather than sign in without a secure generator', () => {
+    const random = jest
+      .spyOn(crypto, 'getRandomValues')
+      .mockImplementationOnce(() => {
+        throw new Error('no entropy');
+      });
+    expect(createPkcePair).toThrow('no entropy');
+    random.mockRestore();
   });
 });
 

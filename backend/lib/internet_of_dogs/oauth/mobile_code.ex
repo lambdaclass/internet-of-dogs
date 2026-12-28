@@ -15,6 +15,14 @@ defmodule InternetOfDogs.OAuth.MobileCode do
   digits (256 random bits). Only their SHA-256 digest is stored
   (`oauth_mobile_codes.code_hash`), for `ttl_seconds/0`.
 
+  Any Android app can declare the `internetofdogs` scheme and receive the
+  redirect, so the code alone must not be enough. The app starts its sign-in
+  with an S256 `code_challenge`, stored with the transaction and then with
+  the code (migration `018_mobile_oauth_pkce`), and exchanges the code with
+  the matching `code_verifier`, which never left its memory
+  (`InternetOfDogs.OAuth.Pkce.verify_code_verifier/2`). Apps from before
+  that send no challenge, and their codes need no verifier.
+
   The `state` of a mobile sign-in starts with `mobile.` (`mark_state/1`;
   `.` is not in the base64url alphabet of web states). A callback whose
   transaction cannot be found (a replayed, expired or forged state) then
@@ -26,6 +34,9 @@ defmodule InternetOfDogs.OAuth.MobileCode do
   """
 
   alias InternetOfDogs.Domain.Decode
+
+  @typedoc "The body of an exchange: the code, and the PKCE verifier if the app sent one."
+  @type exchange :: %{code: String.t(), code_verifier: String.t() | nil}
 
   @prefix "ptm_"
   @token_bytes 32
@@ -66,10 +77,17 @@ defmodule InternetOfDogs.OAuth.MobileCode do
 
   @doc """
   Decode the body of `POST /api/v1/auth/oauth/mobile-exchange`: a JSON
-  object with a string `code`. Other keys are ignored.
+  object with a string `code` and, optionally, a string `code_verifier`
+  (absent or `null` is `nil`; whether the code needs one is only known once
+  it is looked up). Other keys are ignored.
   """
-  @spec decode_exchange(term()) :: Decode.result(String.t())
-  def decode_exchange(data), do: Decode.field(data, "code", &Decode.string/1)
+  @spec decode_exchange(term()) :: Decode.result(exchange())
+  def decode_exchange(data) do
+    with {:ok, code} <- Decode.field(data, "code", &Decode.string/1),
+         {:ok, code_verifier} <- Decode.nullable_field(data, "code_verifier", &Decode.string/1) do
+      {:ok, %{code: code, code_verifier: code_verifier}}
+    end
+  end
 
   @doc "Mark the `state` of a mobile sign-in (`mobile.` prefix)."
   @spec mark_state(String.t()) :: String.t()

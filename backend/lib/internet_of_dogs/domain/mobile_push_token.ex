@@ -16,7 +16,8 @@ defmodule InternetOfDogs.Domain.MobilePushToken do
   `provider` is optional and defaults to `expo`, the only provider so far;
   `device_label` is an optional, owner-facing name for the install.
   Registering the same token again updates its platform, provider and label
-  and keeps its id.
+  and keeps its id. A token belongs to one owner at a time: registering it
+  under another account moves it there.
   """
 
   alias InternetOfDogs.Domain.{Decode, Time, Uuid, Validation}

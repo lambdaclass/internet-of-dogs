@@ -124,7 +124,8 @@ jobs:
             009_oauth_identities 010_mobile_push_tokens \
             011_raise_gnss_timeout_warm_default 012_mobile_oauth_handoff \
             013_device_favorites_and_ring 014_oauth_app_return_to \
-            015_community_reports_and_photos 016_cell_tower_observations; do
+            015_community_reports_and_photos 016_cell_tower_observations \
+            017_unique_mobile_push_token 018_mobile_oauth_pkce; do
             expect "$version applied" \
               "$(q "SELECT count(*) FROM schema_migrations WHERE version = '$version'")" 1
           done
@@ -202,7 +203,7 @@ jobs:
             "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'owner_identities'::regclass AND contype = 'f' AND confdeltype = 'c'")" 1
           expect "oauth_transactions exists with its columns" \
             "$(q "SELECT string_agg(column_name || '=' || is_nullable, ',' ORDER BY column_name) FROM information_schema.columns WHERE table_name = 'oauth_transactions'")" \
-            "code_verifier=NO,created_at=NO,expires_at=NO,nonce=NO,provider=NO,return_to=NO,state_hash=NO"
+            "code_verifier=NO,created_at=NO,expires_at=NO,mobile_code_challenge=YES,nonce=NO,provider=NO,return_to=NO,state_hash=NO"
           expect "owner_identities and oauth_transactions indexes exist" \
             "$(q "SELECT string_agg(indexname, ',' ORDER BY indexname) FROM pg_indexes WHERE indexname IN ('idx_owner_identities_owner_id', 'idx_oauth_transactions_expires_at')")" \
             "idx_oauth_transactions_expires_at,idx_owner_identities_owner_id"
@@ -214,9 +215,9 @@ jobs:
           expect "mobile_push_tokens exists with its columns" \
             "$(q "SELECT string_agg(column_name || '=' || is_nullable, ',' ORDER BY column_name) FROM information_schema.columns WHERE table_name = 'mobile_push_tokens'")" \
             "created_at=NO,device_label=YES,id=NO,owner_id=NO,platform=NO,provider=NO,token=NO,updated_at=NO"
-          expect "mobile_push_tokens is unique by (owner_id, token)" \
+          expect "mobile_push_tokens is unique by token alone (017)" \
             "$(q "SELECT string_agg(pg_get_constraintdef(oid), ' | ') FROM pg_constraint WHERE conrelid = 'mobile_push_tokens'::regclass AND contype = 'u'")" \
-            "UNIQUE (owner_id, token)"
+            "UNIQUE (token)"
           expect "mobile_push_tokens.owner_id cascades from owners" \
             "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'mobile_push_tokens'::regclass AND contype = 'f' AND confdeltype = 'c'")" 1
           expect "mobile_push_tokens checks platform, provider and token" \
@@ -283,6 +284,14 @@ jobs:
           expect "cell_observations.device_id cascades from devices" \
             "$(q "SELECT count(*) FROM pg_constraint WHERE conrelid = 'cell_observations'::regclass AND contype = 'f' AND confrelid = 'devices'::regclass AND confdeltype = 'c'")" 1
 
+          # 018: the mobile app's PKCE challenge, on a sign-in and on its code.
+          expect "oauth_mobile_codes exists with its columns" \
+            "$(q "SELECT string_agg(column_name || '=' || is_nullable, ',' ORDER BY column_name) FROM information_schema.columns WHERE table_name = 'oauth_mobile_codes'")" \
+            "code_hash=NO,created_at=NO,expires_at=NO,mobile_code_challenge=YES,owner_id=NO"
+          expect "mobile_code_challenge is checked once on each table" \
+            "$(q "SELECT string_agg(conrelid::regclass::text, ',' ORDER BY conrelid::regclass::text) FROM pg_constraint WHERE contype = 'c' AND pg_get_constraintdef(oid) LIKE '%mobile_code_challenge%[A-Za-z0-9_-]{43}%'")" \
+            "oauth_mobile_codes,oauth_transactions"
+
       - name: Dashboard endpoints require an owner session
         run: |
           for path in /api/v1/devices /api/v1/community/pets /api/v1/auth/me /api/v1/admin/overview; do
@@ -341,7 +350,8 @@ jobs:
       # cleanup, exactly-once processing by alert id, and tenant isolation.
       # A fake Expo Push API on port 19099 (EXPO_PUSH_URL above) checks the
       # mobile push messages, MessageRateExceeded retries and
-      # DeviceNotRegistered cleanup; then the mobile token API.
+      # DeviceNotRegistered cleanup, and tokens deleted or moved to another
+      # owner while an alert waits; then the mobile token API.
       - name: Verify Web Push, mobile push and webhook alert delivery
         run: |
           python3 scripts/verify_deliveries.py --base-url http://localhost:8080 \
@@ -514,7 +524,8 @@ jobs:
 
       # Sign in with Google and Apple against scripts/verify_oauth.py's fake
       # OpenID provider on the runner (reached from the API container as
-      # host.docker.internal:19090): PKCE, state, nonce and RS256 id_token
+      # host.docker.internal:19090): PKCE (with the provider, and between the
+      # mobile app and the API), state, nonce and RS256 id_token
       # checks, the Apple ES256 client secret (a throwaway P-256 key made
       # here), verified-email linking, Private Relay names, unverified
       # emails, replay/CSRF/tampering, JWK Set rotation, the ADMIN_EMAILS

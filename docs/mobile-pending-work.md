@@ -102,7 +102,7 @@ Pending steps:
    - **Android (FCM):** Create a Firebase project, download `google-services.json` into `mobile/android/app/`, configure the Google Services Gradle plugin, and upload FCM HTTP v1 credentials to EAS/Expo.
 3. **Wire the Adapter:** In `mobile/src/services.tsx`, replace `unavailablePush` with `createExpoPushAdapter(Notifications, { projectId })`.
 4. **End-to-End Push Verification:** Test with the app backgrounded and terminated on physical iOS and Android devices (simulators cannot receive APNs pushes reliably).
-5. **Known Edge Case (Expired Session Token):** If a session expires without an explicit sign-out, the app cannot call `DELETE /api/v1/push/mobile-tokens/:id`. Because the backend allows the same `ExponentPushToken[...]` under multiple owners, that phone keeps receiving alerts for the previous account until `DeviceNotRegistered` occurs or that account signs out. Consider adding a backend token-reassignment or `device_install_id` uniqueness rule if multi-user shared phones are common.
+5. **Known Edge Case (Expired Session Token):** If a session expires without an explicit sign-out, the app cannot call `DELETE /api/v1/push/mobile-tokens/:id`, so that phone keeps receiving alerts for the previous account until somebody signs in on it. The backend then moves the `ExponentPushToken[...]` to the new account (`UNIQUE (token)`, migration `017`), and the previous account's alerts, pending ones included, stop going there.
 
 ---
 

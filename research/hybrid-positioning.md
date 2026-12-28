@@ -234,6 +234,7 @@ The M10 start times assume -130 dBm signals, a strong open-sky level. The last r
 - **Assistance is the main reason to choose it.** Going from about 35 s to a few seconds shortens the time the antenna must stay well oriented. That matters more on a moving dog than on a bench.
 - **It fits rev 1 Path B, which already includes it.** Path A's nRF9151 has its own A-GNSS and shares its front end with LTE, as the SIM7080G does.
 - **AssistNow data needs a download.** Fetching it through our backend keeps the credentials off the collar.
+- **The MAX-M10S column is datasheet only.** [max-m10s-active-antenna-plan.md](max-m10s-active-antenna-plan.md) is the proposed five-day bench plan that would measure it against the SIM7080G.
 
 ## 5. Layer 4: cellular positioning on the SIM7080G
 
@@ -472,6 +473,7 @@ Results go to `docs/BENCHMARKS.md` (not created yet), with the firmware commit, 
   - Another antenna's fix rate beats it by at least 25 percentage points at 90°, and its median TTFF at 0° is no more than 5 s longer: that type goes to rev 1, subject to size.
   - A smaller difference: 30 starts cannot separate it from noise. Extend those cells to 100 starts before deciding.
   - All fail at 180°: expected. It confirms the need for layers 2 and 4.
+- **Extension:** [max-m10s-active-antenna-plan.md](max-m10s-active-antenna-plan.md#5-five-day-plan) adds a u-blox MAX-M10S and an external active antenna to this test, at 0°, 90° and near a window.
 
 **Order.** B first, because home detection gives the largest modeled saving. A can run alongside it, since it shares no code. C needs antennas to be bought. None of the three depends on another.
 

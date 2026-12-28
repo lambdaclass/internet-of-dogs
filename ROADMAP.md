@@ -1610,6 +1610,13 @@ antennas to be bought.
   draw about 330 mA
   ([section 4.2](research/hybrid-positioning.md#42-hazard-the-gnss-connector-carries-33-v)).
   The result informs the H2 antenna choice.
+- **MAX-M10S and active antenna (extends Experiment C):** a five-day bench plan,
+  [research/max-m10s-active-antenna-plan.md](research/max-m10s-active-antenna-plan.md),
+  compares a u-blox MAX-M10S breakout and an external active antenna with the
+  LILYGO's integrated GNSS: cold starts at 0 and 90 degrees and near a window,
+  hot starts after a supply cut, and AssistNow assistance. Proposed only;
+  nothing has been run. It informs the H2 receiver and antenna choices, and
+  does not replace the radio decision above.
 
 #### H2: Custom PCB rev 1, antenna tuning, IP67 enclosure. `Planned` (after H1's radio decision)
 

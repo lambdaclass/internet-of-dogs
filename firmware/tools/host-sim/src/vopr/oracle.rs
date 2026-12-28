@@ -583,10 +583,11 @@ impl Oracle {
         } else if !evicted.is_empty() {
             // A power cut: only an eviction (the push needed room) may have
             // removed fixes without an acknowledgement.
-            let allowed = observation.push_evicted.map_or_else(
-                || self.last_scan.len() >= self.capacity,
-                |reported| usize::try_from(reported).ok() == Some(evicted.len()),
-            );
+            let allowed = observation
+                .push_evicted
+                .map_or(self.last_scan.len() >= self.capacity, |reported| {
+                    usize::try_from(reported).ok() == Some(evicted.len())
+                });
             ensure(allowed, "power-cut-durability", || {
                 format!(
                     "wake {wake}: {} queued fixes vanished across a power cut (queue held {} of {})",

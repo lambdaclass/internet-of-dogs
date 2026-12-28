@@ -599,7 +599,7 @@ export interface CommunityReportDetail extends CommunityReport {
   /** `null` too once the report has ended, except for who manages it. */
   contact_name: string | null;
   contact_info: string | null;
-  /** Posted by the caller, who alone can mark the dog as reunited. */
+  /** Posted by the caller, who alone can edit it or mark the dog as reunited. */
   can_manage: boolean;
   /** Oldest first. */
   updates: CommunityReportUpdate[];
@@ -627,7 +627,7 @@ export interface CommunityReportsResponse {
   lost_pets: PublicLostPet[];
 }
 
-/** `GET /api/v1/community/reports/:id` and `POST .../resolve`. */
+/** `GET` and `PATCH /api/v1/community/reports/:id`, and `POST .../resolve`. */
 export interface CommunityReportResponse {
   report: CommunityReportDetail;
 }
@@ -683,6 +683,31 @@ export interface CommunityReportCreatePayload {
   contact_info?: string | null;
   photos?: CommunityReportPhotoPayload[] | null;
 }
+
+/**
+ * `PATCH /api/v1/community/reports/:id` (`Domain.CommunityReport`
+ * `@editable_fields`): neither the kind of report nor its photos can change.
+ * `null` clears a field that may be empty. An empty patch is `400`, and so is
+ * one with `latitude` but not `longitude`, or the reverse.
+ */
+export type CommunityReportPatch = Partial<
+  Pick<
+    CommunityReportDetail,
+    | 'pet_name'
+    | 'size'
+    | 'colors'
+    | 'breed'
+    | 'has_collar'
+    | 'custody_state'
+    | 'description'
+    | 'latitude'
+    | 'longitude'
+    | 'location_note'
+    | 'observed_at'
+    | 'contact_name'
+    | 'contact_info'
+  >
+>;
 
 /**
  * `POST /api/v1/community/reports/:id/updates` with a session. The bounds are

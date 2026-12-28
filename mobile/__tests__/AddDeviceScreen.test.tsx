@@ -1,3 +1,4 @@
+import Clipboard from '@react-native-clipboard/clipboard';
 import { screen, userEvent, waitFor } from '@testing-library/react-native';
 
 import { queryKeys } from '../src/api/queryKeys';
@@ -76,6 +77,13 @@ it('registers the collar, shows its token once, and goes back', async () => {
   ]);
   expect(cached).toContain('hw-rex');
   expect(cached).not.toContain(DEVICE_TOKEN);
+
+  // To the clipboard only when asked to.
+  expect(Clipboard.setString).not.toHaveBeenCalled();
+  await user.press(screen.getByRole('button', { name: 'Copy token' }));
+  expect(Clipboard.setString).toHaveBeenCalledTimes(1);
+  expect(Clipboard.setString).toHaveBeenCalledWith(DEVICE_TOKEN);
+  expect(screen.getByRole('button', { name: 'Token copied' })).toBeEnabled();
 
   await user.press(screen.getByRole('button', { name: 'Done, I saved it' }));
   expect(await screen.findByText('Main screen')).toBeOnTheScreen();

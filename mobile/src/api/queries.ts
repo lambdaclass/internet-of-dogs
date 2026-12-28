@@ -15,6 +15,7 @@ import {
   ALERTS_LIMIT_DEFAULT,
   COMMUNITY_LIMIT_DEFAULT,
   COMMUNITY_REPORTS_LIMIT_DEFAULT,
+  HISTORY_LIMIT_MAX,
 } from '../domain/limits';
 import type {
   CommunityPetsResponse,
@@ -61,11 +62,11 @@ export function latestTelemetryQuery(api: Api, deviceId: Uuid) {
 }
 
 /**
- * Fixes asked for per history range. The API answers the *oldest* ones of
- * the range first, so a reply this long may be missing the latest part of
- * it, and the playback sheet says so.
+ * Fixes asked for per history range: as many as the API gives. It answers the
+ * *oldest* ones of the range first, so a reply this long may be missing the
+ * latest part of it, and the playback sheet says so.
  */
-export const HISTORY_POINT_LIMIT = 1000;
+export const HISTORY_POINT_LIMIT = HISTORY_LIMIT_MAX;
 
 /** The route of the `range` that ends at `to` (epoch ms). */
 export function historyQuery(

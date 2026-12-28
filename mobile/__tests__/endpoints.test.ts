@@ -276,6 +276,18 @@ const calls: Call[] = [
     `/api/v1/community/reports/${REPORT}`,
   ],
   [
+    'updateCommunityReport',
+    api =>
+      api.updateCommunityReport(REPORT, {
+        breed: null,
+        latitude: -34.61,
+        longitude: -58.39,
+      }),
+    'PATCH',
+    `/api/v1/community/reports/${REPORT}`,
+    { breed: null, latitude: -34.61, longitude: -58.39 },
+  ],
+  [
     'resolveCommunityReport',
     api => api.resolveCommunityReport(REPORT),
     'POST',
@@ -374,6 +386,7 @@ describe('path parameters', () => {
     await api.ackAlert('../x', 'al%ert');
     await api.deleteMobileToken('t&k');
     await api.getCommunityReport('r?1');
+    await api.updateCommunityReport('r/0', { colors: 'Black' });
     await api.resolveCommunityReport('r/1');
     await api.addCommunityReportUpdate('r/2', { kind: 'comment', body: 'Hi' });
     await api.flagCommunityReport('r?3');
@@ -384,6 +397,7 @@ describe('path parameters', () => {
       '/api/v1/devices/..%2Fx/alerts/al%25ert/ack',
       '/api/v1/push/mobile-tokens/t%26k',
       '/api/v1/community/reports/r%3F1',
+      '/api/v1/community/reports/r%2F0',
       '/api/v1/community/reports/r%2F1/resolve',
       '/api/v1/community/reports/r%2F2/updates',
       '/api/v1/community/reports/r%3F3/flag',

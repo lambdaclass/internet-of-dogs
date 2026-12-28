@@ -16,9 +16,10 @@ configuration for the [stores](#store-release).
 | `src/config.ts` | `API_BASE_URL`, `WS_BASE_URL`, `GOOGLE_MAPS_API_KEY` and their dev defaults |
 | `src/domain/types.ts` | JSON contracts mirrored from `backend/lib/internet_of_dogs/domain/*.ex`, the controllers and `events.ex` (WebSocket frames) |
 | `src/domain/format.ts` | Ages, distances, speeds, battery; when a collar counts as online, low on battery or lost |
-| `src/domain/geo.ts` | Distances, map regions and the bounding boxes they cover, route statistics, and thinning a route before it is drawn |
+| `src/domain/geo.ts` | Distances, map regions and the bounding boxes they cover, grouping close pins, route statistics, and thinning a route before it is drawn |
 | `src/domain/pets.ts` | The order of the pets; the cooldown of a ring request |
 | `src/domain/alerts.ts`, `src/domain/community.ts` | Alert names and order; which community pets and reports belong in a list |
+| `src/domain/intervals.ts` | The reporting intervals as a person edits them: from text to a valid patch |
 | `src/domain/limits.ts` | Backend validation bounds (config intervals, radii, TTLs, query limits) |
 | `src/api/client.ts` | `fetch` wrapper: Bearer token, `ApiError`, `401` and network failure hooks, timeouts |
 | `src/api/endpoints.ts` | Typed `/health` and `/api/v1/*` methods (`api.health()`, `api.createZone()`, ...) |
@@ -38,10 +39,10 @@ configuration for the [stores](#store-release).
 | `src/services.tsx` | The app's singletons (API client, stores, socket) and their React context |
 | `src/navigation/` | `RootNavigator`: the Pets (first), Map, Alerts, Community and Settings tabs, with the collar screens stacked over them; `navigationRef`, for showing a pet on the map from any screen or a tapped notification |
 | `src/screens/` | `auth/SignInScreen`, `pets/PetsScreen`, `map/LiveMapScreen`, `map/HistoryPlaybackSheet`, `alerts/AlertsScreen`, `community/CommunityMapScreen`, `community/ReportDogScreen`, `device/DeviceDetailScreen`, `device/AddDeviceScreen`, `settings/SettingsScreen` |
-| `src/components/` | Map markers, buttons and route line, pet tile and card, favorite, ring and lost buttons, lost report and sharing controls, the card of a community report, one-time token, `common/OfflineBanner` and `common/ErrorState` |
+| `src/components/` | Map markers, buttons and route line, pet tile and card, favorite, ring and lost buttons, lost report, interval and sharing controls, the card of a community report, one-time token, `common/OfflineBanner` and `common/ErrorState` |
 | `src/ui/` | Theme (light/dark), `Button`, `SegmentedControl`, `TabIcon` (the tab bar's vector icons) |
 | `App.tsx` | Providers and the session gate (splash, sign-in or `RootNavigator`) |
-| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, network, location, photos, WebSocket, AppState, browser, push notifications, token and cache storage |
+| `__tests__/`, `test-utils/` | Jest + React Native Testing Library, with fake `fetch`, network, location, photos, clipboard, WebSocket, AppState, browser, push notifications, token and cache storage |
 | `.maestro/` | End-to-end flows for a simulator or emulator |
 
 ### Sign-in with Google and Apple
@@ -101,14 +102,20 @@ notification that launches the app opens the map instead.
   `max(2 × its reporting interval, 10 min)` old, the backend's own rule
   (`Domain.Admin.operational_status/3`), so an `eco` collar or a sleeping pet
   is not shown as offline while it works as configured.
-- **History**: a range loads at most 1000 fixes, and the API answers the
-  oldest of the range first. When a range has more, the sheet says that the
+- **History**: a range loads at most 5000 fixes, as many as the API gives, and
+  it answers the oldest of the range first. When a range has more, the sheet says that the
   latest ones are missing.
 - **Performance**: a route is thinned to at most 500 vertices (keeping its
   corners) and sent to the native map once; a playback step only moves the
   position marker. Statistics and playback use every fix.
+- **Reporting intervals** are edited in the pet's details, within the backend's
+  limits (`Domain.DeviceConfig`), which are checked before anything is sent.
+  Only the fields that changed are sent, and the ones that are not being edited
+  follow changes made elsewhere.
 - **Collar tokens** (`ptk_...`) are shown once and kept only in the screen's
-  state, never in the query cache.
+  state, never in the query cache. **Copy token** puts one on the phone's
+  clipboard, which other apps can read and iOS may share with the person's other
+  devices; nothing else copies it.
 
 ### Alerts
 
@@ -133,6 +140,11 @@ Pressing an alert shows its pet on the live map.
   asks for the report on its own (`GET .../reports/:id`), which also has its
   comments and sightings and says whether it is one's own: then it can be
   **marked as reunited**, after a confirmation, since that cannot be undone.
+- **Edit**, on one's own reports, opens the form of a new report with what this
+  one says, and sends only what changed (`PATCH .../reports/:id`). The API
+  changes neither the kind of report nor its photos. An edit keeps the report on
+  the map for another 30 days and brings back one that expired; one marked as
+  reunited is over.
 - **Comment** adds a comment or, with **I saw it**, a sighting: where (a tap on
   the map), how long ago, and what the dog was doing. The server requires the
   place and the text. The name is optional: without one it is signed with the
@@ -141,6 +153,11 @@ Pressing an alert shows its pet on the live map.
   at one, after a confirmation. The API takes no reason, and does not say that
   somebody had flagged it already: it answers the same and counts one flag a
   day per account.
+- **Zoomed out** (more than 0.2° of latitude, about 22 km), pets and reports
+  close to each other share a pin with their number, red when any of them is
+  lost. Pressing it zooms in to them. The groups are the cells of a grid fixed to
+  the world, so they stay the same while the map moves; closer than that, every
+  pin is shown. The report whose card is open always keeps its own.
 - **Center on me** (see [Map and history](#map-and-history)) also loads what is
   around the person: the server is asked for that area, like for any other.
 - **Report dog** opens a form with a map to pick the place, at first the center
@@ -154,7 +171,7 @@ Pressing an alert shows its pet on the live map.
   as metadata instead of turned pixels, and the server drops all metadata, so
   a photo from a camera that saves them that way is posted sideways.
 - Only in the [web app](../backend/README.md#community-lost--found) so far:
-  linking two reports and editing one.
+  linking two reports.
 - The dashed outline of an approximate position is drawn on iOS only: Google
   Maps on Android shows the same circle with a solid one.
 

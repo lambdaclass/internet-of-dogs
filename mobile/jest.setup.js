@@ -86,6 +86,11 @@ jest.mock('@react-native-community/geolocation', () => ({
   },
 }));
 
+// The phone's clipboard (the library's own mock): `setString` is a spy.
+jest.mock('@react-native-clipboard/clipboard', () =>
+  require('@react-native-clipboard/clipboard/jest/clipboard-mock.js'),
+);
+
 // The phone's photos and camera (`src/api/photoPicker.ts`): closed by the
 // person without choosing any, unless a test answers for them.
 jest.mock('react-native-image-picker', () => ({

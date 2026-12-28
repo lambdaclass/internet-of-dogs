@@ -5,13 +5,15 @@
  * or a report belongs in a list. Pure.
  */
 
-import { boxContains } from './geo';
+import { boxContains, normalizeCoordinate, type Coordinate } from './geo';
 import type {
   CollarAnswer,
   CommunityBoundingBox,
   CommunityPet,
   CommunityReport,
+  CommunityReportDetail,
   CommunityReportKind,
+  CommunityReportPatch,
   CustodyState,
   DogSize,
   Rfc3339,
@@ -53,6 +55,13 @@ export function mergeCommunityPets(
   return [...byId.values()];
 }
 
+/** What the community map has pins for. */
+export type MapItem = CommunityPet | CommunityReport;
+
+/** Somebody misses this one: a pet reported lost, or the report of a lost dog. */
+export const isLostItem = (item: MapItem): boolean =>
+  'pet_id' in item ? item.is_lost : item.kind === 'lost';
+
 export interface CommunityReportsFilter {
   /** `null`: both kinds. */
   kind: CommunityReportKind | null;
@@ -79,6 +88,40 @@ export function mergeCommunityReports(
   lists: readonly (readonly CommunityReport[])[],
 ): CommunityReport[] {
   return [...new Map(lists.flat().map(report => [report.id, report])).values()];
+}
+
+/** What the form of a report edits, as the API takes it. */
+export type CommunityReportEdit = Required<
+  Omit<CommunityReportPatch, 'latitude' | 'longitude' | 'observed_at'>
+> & {
+  /** Where the map was tapped, or the report's own place. */
+  place: Coordinate;
+  /** `null`: the report's own time. */
+  observed_at: Rfc3339 | null;
+};
+
+/**
+ * The patch that turns `report` into `edit`: only what the person changed, so
+ * that saving undoes no other change and is not refused for a value the
+ * server would not take any more, like a date over a year ago. `null` when
+ * there is nothing to save.
+ */
+export function reportChanges(
+  report: CommunityReportDetail,
+  { place, observed_at, ...fields }: CommunityReportEdit,
+): CommunityReportPatch | null {
+  const moved =
+    place.latitude !== report.latitude || place.longitude !== report.longitude;
+  const patch: CommunityReportPatch = {
+    ...Object.fromEntries(
+      Object.entries(fields).filter(
+        ([name, value]) => value !== report[name as keyof typeof fields],
+      ),
+    ),
+    ...(moved ? normalizeCoordinate(place) : null),
+    ...(observed_at === null ? null : { observed_at }),
+  };
+  return Object.keys(patch).length === 0 ? null : patch;
 }
 
 const REPORT_KIND_LABELS: Record<CommunityReportKind, string> = {

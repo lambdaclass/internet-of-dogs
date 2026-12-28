@@ -8,8 +8,7 @@
  * Not covered on purpose: the collar uploads (`/api/v1/telemetry*`, collar
  * tokens only), the browser OAuth redirects (`/api/v1/auth/oauth/:provider/start`
  * and the callbacks, which run in the system browser: see `./oauth.ts`),
- * Web Push, webhooks and deliveries (web dashboard), editing Lost & Found
- * reports (web app), and `/api/v1/admin/*`.
+ * Web Push, webhooks and deliveries (web dashboard), and `/api/v1/admin/*`.
  */
 
 import {
@@ -28,6 +27,7 @@ import type {
   CommunityReportCreatedResponse,
   CommunityReportCreatePayload,
   CommunityReportFlagResponse,
+  CommunityReportPatch,
   CommunityReportResponse,
   CommunityReportsQuery,
   CommunityReportsResponse,
@@ -100,6 +100,9 @@ function communityQuery(query: CommunityPetsQuery): Query {
 
 /** Up to 8 MB of photos: `DEFAULT_TIMEOUT_MS` is too short for a slow network. */
 export const PHOTO_UPLOAD_TIMEOUT_MS = 120_000;
+
+/** Up to 5000 fixes, over 1 MB: likewise. */
+export const HISTORY_TIMEOUT_MS = 30_000;
 
 const communityReportPath = (reportId: Uuid) =>
   `/api/v1/community/reports/${segment(reportId)}`;
@@ -234,7 +237,7 @@ export function createApi(client: ApiClient) {
         'GET',
         `${devicePath(deviceId)}/history`,
         undefined,
-        { query: historyQuery(query) },
+        { query: historyQuery(query), timeoutMs: HISTORY_TIMEOUT_MS },
       ),
 
     // Safe zones -----------------------------------------------------------
@@ -325,6 +328,19 @@ export function createApi(client: ApiClient) {
         '/api/v1/community/reports',
         payload,
         payload.photos?.length ? { timeoutMs: PHOTO_UPLOAD_TIMEOUT_MS } : {},
+      ),
+
+    /**
+     * `PATCH /api/v1/community/reports/:id`: change the fields in `patch`,
+     * which also keeps the report on the map for another 30 days, and brings
+     * back one that had expired. `403` unless the caller manages the report,
+     * `409` once the dog is back home.
+     */
+    updateCommunityReport: (reportId: Uuid, patch: CommunityReportPatch) =>
+      request<CommunityReportResponse>(
+        'PATCH',
+        communityReportPath(reportId),
+        patch,
       ),
 
     /**

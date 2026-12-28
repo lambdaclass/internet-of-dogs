@@ -2,6 +2,8 @@ import {
   boundingBoxesForRegion,
   boundsForCoordinates,
   boxContains,
+  CLUSTER_ABOVE_LATITUDE_DELTA,
+  clusterMapItems,
   computeRouteStats,
   decimateRoute,
   distanceMeters,
@@ -9,6 +11,7 @@ import {
   MIN_REGION_DELTA,
   normalizeCoordinate,
   type Coordinate,
+  type MapRegion,
 } from '../src/domain/geo';
 import { fix, LUNA, walk } from '../test-utils/fixtures';
 
@@ -45,6 +48,113 @@ describe('distanceMeters', () => {
 
   it('survives antipodes', () => {
     expect(distanceMeters(at(0, 0), at(0, 180))).toBeCloseTo(20_015_115, -1);
+  });
+});
+
+describe('clusterMapItems', () => {
+  /** Centered on Buenos Aires: 1.4° x 1°, in cells of 0.125° x 0.25°. */
+  const REGION: MapRegion = {
+    latitude: -34.6,
+    longitude: -58.4,
+    latitudeDelta: 1.4,
+    longitudeDelta: 1,
+  };
+  const [a, b, c, far] = [
+    at(-34.6, -58.4),
+    at(-34.61, -58.38),
+    at(-34.59, -58.45),
+    at(-34.2, -58.4),
+  ] as const;
+
+  it('groups what is close, in the middle of it, and leaves the rest', () => {
+    const { clusters, singles } = clusterMapItems([a, far, b, c], REGION);
+    expect(clusters).toEqual([
+      {
+        id: expect.any(String),
+        coordinate: {
+          latitude: expect.closeTo(-34.6, 9),
+          longitude: expect.closeTo(-58.41, 9),
+        },
+        items: [a, b, c],
+      },
+    ]);
+    expect(clusters[0]?.items[0]).toBe(a);
+    expect(singles).toEqual([far]);
+  });
+
+  it('groups nothing without a region, nor up to about 22 km', () => {
+    const items = [a, { ...a }, b];
+    const alone = { clusters: [], singles: items };
+    expect(clusterMapItems(items, null)).toEqual(alone);
+    const near = { ...REGION, latitudeDelta: CLUSTER_ABOVE_LATITUDE_DELTA };
+    expect(clusterMapItems(items, near)).toEqual(alone);
+    expect(
+      clusterMapItems(items, { ...near, latitudeDelta: 0.21 }).clusters,
+    ).toHaveLength(1);
+  });
+
+  it('separates them step by step on the way in', () => {
+    const items = [a, far, at(-32.95, -60.65)];
+    const count = (latitudeDelta: number) => {
+      const { clusters, singles } = clusterMapItems(items, {
+        ...REGION,
+        latitudeDelta,
+        longitudeDelta: latitudeDelta * 0.7,
+      });
+      return [clusters.length, singles.length];
+    };
+    expect(count(100)).toEqual([1, 0]);
+    expect(count(6)).toEqual([1, 1]);
+    expect(count(1)).toEqual([0, 3]);
+  });
+
+  it('keeps the same groups while the map is only moved', () => {
+    const ids = (region: MapRegion) =>
+      clusterMapItems([a, far, b, c], region).clusters.map(({ id }) => id);
+    const before = ids(REGION);
+    expect(before).toHaveLength(1);
+    expect(
+      ids({
+        ...REGION,
+        latitude: -34.37,
+        longitude: -58.13,
+        // The same height is a few more degrees nearer the equator.
+        latitudeDelta: 1.404,
+      }),
+    ).toEqual(before);
+  });
+
+  it('keeps apart what it is told to', () => {
+    const { clusters, singles } = clusterMapItems(
+      [a, b, c],
+      REGION,
+      item => item === b,
+    );
+    expect(clusters.map(({ items }) => items)).toEqual([[a, c]]);
+    expect(singles).toEqual([b]);
+  });
+
+  it('takes longitudes past 180, and the negative span of Android', () => {
+    const fiji = { latitude: -17, longitude: 179.5, latitudeDelta: 8 };
+    const items = [at(-17.1, -179.9), at(-17.2, 180.2)];
+    for (const longitudeDelta of [6, 6 - 360]) {
+      const { clusters } = clusterMapItems(items, { ...fiji, longitudeDelta });
+      expect(clusters.map(({ coordinate }) => coordinate)).toEqual([
+        {
+          latitude: expect.closeTo(-17.15, 9),
+          longitude: expect.closeTo(-179.85, 9),
+        },
+      ]);
+    }
+  });
+
+  it('gives each cluster a smaller region than the one it was in', () => {
+    // The corners of one cell, the most that a cluster can span.
+    const corners = [at(-34.625, -58.5), at(-34.5001, -58.2501)];
+    const [cluster] = clusterMapItems(corners, REGION).clusters;
+    const bounds = boundsForCoordinates(cluster?.items ?? []);
+    expect(bounds?.latitudeDelta).toBeLessThan(REGION.latitudeDelta / 2);
+    expect(bounds?.longitudeDelta).toBeLessThan(REGION.longitudeDelta / 2);
   });
 });
 

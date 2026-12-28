@@ -1,3 +1,4 @@
+import Clipboard from '@react-native-clipboard/clipboard';
 import {
   act,
   fireEvent,
@@ -191,6 +192,152 @@ it('keeps the mode when the change fails, and says why', async () => {
   expect(mode('Normal')).toBeChecked();
 });
 
+describe('reporting intervals', () => {
+  const input = (name: string) => screen.getByLabelText(name);
+  const write = (name: string, text: string) =>
+    fireEvent.changeText(input(name), text);
+  const button = (name: string) => screen.getByRole('button', { name });
+  const save = () => button('Save intervals');
+  const reset = () => button('Reset the intervals to the saved ones');
+
+  it('shows the current ones and their limits, with nothing to save', async () => {
+    await start();
+    expect(input('Normal interval, seconds')).toHaveDisplayValue('300');
+    expect(input('Live interval, seconds')).toHaveDisplayValue('30');
+    expect(input('Eco interval, seconds')).toHaveDisplayValue('900');
+    expect(input('Resting interval, seconds')).toHaveDisplayValue('1800');
+    expect(input('Resting radius, meters')).toHaveDisplayValue('25');
+    expect(screen.getByText('60–3600 s')).toBeOnTheScreen();
+    expect(screen.getByText('5–500 m')).toBeOnTheScreen();
+    expect(save()).toBeDisabled();
+    expect(reset()).toBeDisabled();
+  });
+
+  it('saves only what changed, and updates the cached device', async () => {
+    let respond: (response: FetchResponse) => void = () => {};
+    const context = await start({
+      [CONFIG]: () =>
+        new Promise<FetchResponse>(resolve => {
+          respond = resolve;
+        }),
+    });
+    await write('Normal interval, seconds', ' 600 ');
+    await write('Resting radius, meters', '40');
+    // Typed again as it was: not a change.
+    await write('Live interval, seconds', '030');
+    await context.user.press(save());
+    expect(context.fetch.requests(CONFIG).map(({ json }) => json)).toEqual([
+      { normal_interval_s: 600, stationary_radius_m: 40 },
+    ]);
+    expect(save()).toBeBusy();
+    expect(reset()).toBeDisabled();
+    expect(input('Eco interval, seconds')).toHaveProp('editable', false);
+
+    await act(async () =>
+      respond(
+        reply(
+          200,
+          deviceConfig(LUNA, {
+            config_version: 2,
+            normal_interval_s: 600,
+            stationary_radius_m: 40,
+          }),
+        ),
+      ),
+    );
+    // Never the old value while the reply reaches the screen.
+    expect(input('Normal interval, seconds')).toHaveDisplayValue('600');
+    await waitFor(() => expect(save()).not.toBeBusy());
+    expect(save()).toBeDisabled();
+    expect(reset()).toBeDisabled();
+    expect(input('Normal interval, seconds')).toHaveDisplayValue('600');
+    expect(input('Live interval, seconds')).toHaveDisplayValue('30');
+    expect(cachedDevices(context)?.[0]?.config).toMatchObject({
+      config_version: 2,
+      normal_interval_s: 600,
+      stationary_radius_m: 40,
+    });
+    // From the reply, without another request.
+    expect(context.fetch.requests(DEVICES)).toHaveLength(1);
+
+    // The next edit starts from what was saved.
+    await write('Eco interval, seconds', '1200');
+    expect(input('Normal interval, seconds')).toHaveDisplayValue('600');
+    expect(save()).toBeEnabled();
+  });
+
+  it('says what is wrong, and does not send it', async () => {
+    const { user, fetch } = await start();
+    const problem = () => screen.getByRole('alert');
+    await write('Normal interval, seconds', '30');
+    expect(problem()).toHaveTextContent(
+      'Normal interval must be a whole number, 60–3600 s.',
+    );
+    await write('Normal interval, seconds', '');
+    expect(problem()).toHaveTextContent(/must be a whole number/);
+    await write('Normal interval, seconds', '1000');
+    expect(problem()).toHaveTextContent(
+      'Normal interval must not be longer than the eco interval.',
+    );
+    expect(save()).toBeDisabled();
+    await user.press(save());
+    expect(fetch.requests(CONFIG)).toHaveLength(0);
+
+    await write('Eco interval, seconds', '1200');
+    expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+    expect(save()).toBeEnabled();
+  });
+
+  it('Reset goes back to the saved ones', async () => {
+    const { user, fetch } = await start();
+    await write('Live interval, seconds', '7');
+    await write('Eco interval, seconds', '1200');
+    await user.press(reset());
+    expect(input('Live interval, seconds')).toHaveDisplayValue('30');
+    expect(input('Eco interval, seconds')).toHaveDisplayValue('900');
+    expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+    expect(fetch.requests(CONFIG)).toHaveLength(0);
+  });
+
+  it('keeps what was written when it fails, and says why', async () => {
+    const { user } = await start({
+      [CONFIG]: reply(500, { error: 'Internal server error' }),
+    });
+    await write('Eco interval, seconds', '1200');
+    await user.press(save());
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not save the intervals: Internal server error',
+    );
+    expect(input('Eco interval, seconds')).toHaveDisplayValue('1200');
+    expect(save()).toBeEnabled();
+    // It was about the previous try.
+    await write('Eco interval, seconds', '1300');
+    expect(screen.queryByRole('alert')).not.toBeOnTheScreen();
+  });
+
+  it('follows a change made elsewhere, except where the person is writing', async () => {
+    const { services } = await start();
+    await write('Eco interval, seconds', '1200');
+    await applyToCache(() =>
+      services.queryClient.setQueryData<DevicesResponse>(queryKeys.devices, {
+        devices: [
+          {
+            ...luna,
+            config: deviceConfig(LUNA, {
+              config_version: 2,
+              live_interval_s: 60,
+              eco_interval_s: 1000,
+            }),
+          },
+          rex,
+        ],
+      }),
+    );
+    expect(input('Live interval, seconds')).toHaveDisplayValue('60');
+    expect(input('Eco interval, seconds')).toHaveDisplayValue('1200');
+  });
+});
+
 it('rotates the token after confirmation and shows it once', async () => {
   const context = await start({
     [ROTATE]: reply(200, { device_id: LUNA, device_token: DEVICE_TOKEN }),
@@ -212,6 +359,10 @@ it('rotates the token after confirmation and shows it once', async () => {
     DEVICE_TOKEN,
   );
   expect(everythingCached(context)).not.toContain(DEVICE_TOKEN);
+
+  await user.press(screen.getByRole('button', { name: 'Copy token' }));
+  expect(Clipboard.setString).toHaveBeenLastCalledWith(DEVICE_TOKEN);
+  expect(screen.getByText('Copied')).toBeOnTheScreen();
 
   await user.press(screen.getByRole('button', { name: 'Done, I saved it' }));
   expect(screen.queryByText(DEVICE_TOKEN)).not.toBeOnTheScreen();

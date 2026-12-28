@@ -1,7 +1,8 @@
 /**
  * Geometry of fixes and routes: distances, the map region that frames some
- * coordinates and the bounding boxes a region covers, route statistics, and
- * thinning a long route before it is drawn. Pure, and structurally typed: a `TelemetryPoint` is a `Coordinate`,
+ * coordinates and the bounding boxes a region covers, grouping what a map
+ * cannot show apart, route statistics, and thinning a long route before it is
+ * drawn. Pure, and structurally typed: a `TelemetryPoint` is a `Coordinate`,
  * and so is `react-native-maps`' `LatLng`.
  */
 
@@ -100,6 +101,10 @@ export function normalizeCoordinate({
   };
 }
 
+/** On Android the span is `east - west`, negative across the antimeridian. */
+const longitudeSpan = ({ longitudeDelta }: MapRegion) =>
+  longitudeDelta < 0 ? longitudeDelta + 360 : longitudeDelta;
+
 /** About 1 m: finer digits would only make every small pan a new request. */
 const roundDegrees = (degrees: number) => Math.round(degrees * 1e5) / 1e5;
 
@@ -120,11 +125,7 @@ export function boundingBoxesForRegion(
       Math.min(90, region.latitude + region.latitudeDelta / 2),
     ),
   };
-  // On Android the span is `east - west`, negative across the antimeridian.
-  const span =
-    region.longitudeDelta < 0
-      ? region.longitudeDelta + 360
-      : region.longitudeDelta;
+  const span = longitudeSpan(region);
   if (span >= 360) {
     return [{ ...latitudes, min_lng: -180, max_lng: 180 }];
   }
@@ -149,6 +150,92 @@ export function boxContains(
     longitude >= box.min_lng &&
     longitude <= box.max_lng
   );
+}
+
+// Clustering -----------------------------------------------------------------
+
+/**
+ * Regions this high (about 22 km) or lower show every item on its own: pins
+ * have room there, and items at the very same place could never be told apart.
+ */
+export const CLUSTER_ABOVE_LATITUDE_DELTA = 0.2;
+/** A cell is at most this part of the region, and at least half of that. */
+const CLUSTER_ROWS = 6;
+const CLUSTER_COLUMNS = 4;
+
+export interface MapCluster<T> {
+  /** The same for the same cell of the grid, whatever is in it. */
+  id: string;
+  /** In the middle of its items. */
+  coordinate: Coordinate;
+  /** At least two. */
+  items: T[];
+}
+
+/**
+ * The side of the cells, in degrees, for a region that spans `degrees`: a
+ * power of two, so that it stays the same while the map is only moved, although
+ * the span it reports then changes a little.
+ */
+const cellDegrees = (degrees: number, cells: number) =>
+  2 ** Math.floor(Math.log2(Math.max(MIN_REGION_DELTA, degrees) / cells));
+
+/**
+ * Groups the items that are too close to each other for a map that shows
+ * `region`: those in the same cell of a grid. The grid is fixed to the world,
+ * not to the region, so moving the map does not regroup them. `singles` are
+ * the others, in their order, and every item for which `keepApart` is true.
+ */
+export function clusterMapItems<T extends Coordinate>(
+  items: readonly T[],
+  region: MapRegion | null,
+  keepApart: (item: T) => boolean = () => false,
+): { clusters: MapCluster<T>[]; singles: T[] } {
+  if (region === null || region.latitudeDelta <= CLUSTER_ABOVE_LATITUDE_DELTA) {
+    return { clusters: [], singles: [...items] };
+  }
+  const height = cellDegrees(region.latitudeDelta, CLUSTER_ROWS);
+  const width = cellDegrees(longitudeSpan(region), CLUSTER_COLUMNS);
+  const cellOf = ({ latitude, longitude }: Coordinate) =>
+    [
+      height,
+      width,
+      Math.floor(latitude / height),
+      Math.floor(wrapLongitude(longitude) / width),
+    ].join(':');
+
+  const cells = new Map<string, T[]>();
+  for (const item of items) {
+    if (!keepApart(item)) {
+      const cell = cellOf(item);
+      const neighbors = cells.get(cell);
+      if (neighbors === undefined) {
+        cells.set(cell, [item]);
+      } else {
+        neighbors.push(item);
+      }
+    }
+  }
+
+  const clusters: MapCluster<T>[] = [];
+  const clustered = new Set<T>();
+  for (const [id, members] of cells) {
+    if (members.length > 1) {
+      let latitude = 0;
+      let longitude = 0;
+      for (const member of members) {
+        clustered.add(member);
+        latitude += member.latitude / members.length;
+        longitude += wrapLongitude(member.longitude) / members.length;
+      }
+      clusters.push({
+        id,
+        coordinate: { latitude, longitude },
+        items: members,
+      });
+    }
+  }
+  return { clusters, singles: items.filter(item => !clustered.has(item)) };
 }
 
 export interface RouteStats {

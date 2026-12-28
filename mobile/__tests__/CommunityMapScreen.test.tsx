@@ -674,6 +674,43 @@ describe('reports of lost and found dogs', () => {
     expect(fetch.requests(RESOLVE)).toHaveLength(1);
   });
 
+  it('can be edited by whoever made them, and show the change', async () => {
+    const PATCH = 'PATCH /api/v1/community/reports/stray';
+    const { user, fetch } = await start({
+      [REPORTS]: reports(STRAY),
+      [PATCH]: detail({ ...MINE, colors: 'Grey', latitude: -34.63 }),
+    });
+    await moveMap(BUENOS_AIRES);
+    await fireEvent.press(await screen.findByTestId('report-stray'));
+    await user.press(
+      await screen.findByRole('button', { name: 'Edit your report' }),
+    );
+    expect(await screen.findByTestId('report-map')).toHaveProp(
+      'initialRegion',
+      {
+        latitude: -34.62,
+        longitude: -58.38,
+        latitudeDelta: 0.1,
+        longitudeDelta: 0.1,
+      },
+    );
+    await fireEvent.changeText(screen.getByTestId('report-colors'), 'Grey');
+    await user.press(screen.getByRole('button', { name: 'Save changes' }));
+
+    // Back on the map, with its card still open.
+    await waitFor(() => expect(card()).toHaveTextContent(/Small · Grey/));
+    expect(screen.queryByTestId('report-map')).not.toBeOnTheScreen();
+    expect(screen.getByTestId('report-stray')).toHaveProp(
+      'coordinate',
+      expect.objectContaining({ latitude: -34.63 }),
+    );
+    expect(fetch.requests(PATCH).map(({ json }) => json)).toEqual([
+      { colors: 'Grey' },
+    ]);
+    // From the reply, without asking for the list again.
+    expect(fetch.requests(REPORTS)).toHaveLength(1);
+  });
+
   it('stay when that could not be saved, and say why', async () => {
     const { user, alerts } = await start({
       [REPORTS]: reports(STRAY),

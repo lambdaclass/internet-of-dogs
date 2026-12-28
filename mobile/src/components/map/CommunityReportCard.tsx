@@ -36,14 +36,15 @@ import { ReportUpdateForm, type UpdateDraft } from './ReportUpdateForm';
 /**
  * The report chosen on the community map. What the map does not know (how to
  * reach who reported it, and what others added) is asked for here. Anyone can
- * add a comment or a sighting. Its reporter can say that the dog is back home,
- * and others can flag the report, both after a confirmation.
+ * add a comment or a sighting. Its reporter can edit it, or say that the dog is
+ * back home, and others can flag the report, the last two after a confirmation.
  */
 export function CommunityReportCard({
   report,
   now,
   draft,
   onDraftChange,
+  onEdit,
   onClose,
 }: {
   report: CommunityReport;
@@ -51,6 +52,8 @@ export function CommunityReportCard({
   /** The comment or sighting being written, instead of the details. */
   draft: UpdateDraft | null;
   onDraftChange: (draft: UpdateDraft | null) => void;
+  /** Open the form with this report, which is the person's own. */
+  onEdit: (report: CommunityReportDetail) => void;
   onClose: () => void;
 }) {
   const { client } = useServices();
@@ -61,6 +64,9 @@ export function CommunityReportCard({
   const flag = useFlagCommunityReport(report.id);
   const detail = detailQuery.data;
   const active = detail?.status === 'active';
+  // An edit brings back a report that expired, but not one that was resolved.
+  const editable =
+    detail?.can_manage && (active || detail.status === 'expired');
   const { kind, pet_name, custody_state, location_note } = report;
   const confirmResolve = () =>
     Alert.alert(
@@ -178,6 +184,19 @@ export function CommunityReportCard({
               busy={resolve.isPending}
               onPress={confirmResolve}
               testID="resolve-report"
+            />
+          </View>
+        ) : null}
+        {editable ? (
+          <View style={shared.cardAction}>
+            <Button
+              label="Edit"
+              accessibilityLabel="Edit your report"
+              variant="secondary"
+              compact
+              disabled={resolve.isPending}
+              onPress={() => onEdit(detail)}
+              testID="edit-report"
             />
           </View>
         ) : null}

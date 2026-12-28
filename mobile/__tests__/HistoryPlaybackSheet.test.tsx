@@ -43,7 +43,7 @@ async function start(
 const position = () => screen.getByTestId('playback-position');
 const press = (name: string) => screen.getByRole('button', { name });
 
-it('asks for the range, up to 1000 fixes, and shows its statistics', async () => {
+it('asks for the range, up to 5000 fixes, and shows its statistics', async () => {
   const { lastQuery, playback } = await start(route(5));
 
   expect(await screen.findByText('445 m')).toBeOnTheScreen();
@@ -56,7 +56,7 @@ it('asks for the range, up to 1000 fixes, and shows its statistics', async () =>
   const to = playback().historyTo;
   expect(query.get('to')).toBe(new Date(to).toISOString());
   expect(query.get('from')).toBe(new Date(to - HOUR).toISOString());
-  expect(query.get('limit')).toBe('1000');
+  expect(query.get('limit')).toBe('5000');
 });
 
 it('loads another range from its start', async () => {
@@ -174,9 +174,9 @@ describe('playing', () => {
 });
 
 it('warns when the range has more fixes than were loaded', async () => {
-  await start(route(1000));
+  await start(route(5000));
   expect(await screen.findByTestId('history-truncated')).toHaveTextContent(
-    /only the first 1000 fixes/,
+    /only the first 5000 fixes/,
   );
 });
 

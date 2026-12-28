@@ -91,6 +91,11 @@ bench-ota-rollback-test = ["self-test"]
 # The board then stays in bench mode (heartbeat + USB console, no wake, no
 # deep sleep). Logs no token, IMEI, ICCID or IMSI. Never ship it.
 bench-modem-test = ["self-test"]
+# `bench-modem-test` plus Experiment A of `research/hybrid-positioning.md`:
+# right after registration, `AT+CENG?` 30 times, 2 s apart, to count the
+# neighbor cells the network lets the modem see. Its log names the serving
+# cell, a coarse position: redact it before publishing. Never ship it.
+bench-ceng-survey = ["bench-modem-test"]
 # Any build: logs timestamped AT> / AT< lines on the real ModemSession UART
 # (`src/modem_hw.rs`), redacting Authorization / Bearer / ptk_ tokens.
 # Never ship it.

@@ -31,6 +31,10 @@
 //! 6. **Power-off:** `AT+CPOWD=1`, a bounded wait for `NORMAL POWER DOWN`,
 //!    then `BLDO2`, PWRKEY and `DC3` off, and a final PMU readback.
 //!
+//! With `bench-ceng-survey`, step 3 also surveys the neighbor cells
+//! (`AT+CENG?`, for about a minute) between the registration and the PDP
+//! activation: see `ceng_survey`.
+//!
 //! XTRA is only read: a download, a load (`AT+CGNSCPY`) or
 //! `AT+CGNSXTRA=1` can leave the engine with no satellites in view
 //! (`docs/hardware-modem-quirks.md`), and a diagnostic run must not do that.
@@ -387,6 +391,10 @@ async fn cellular(link: &mut Link<'_, '_, '_>, apn: &DiagApn<'_>) {
     }
 
     let registered = wait_registered(link).await;
+    #[cfg(feature = "bench-ceng-survey")]
+    if registered {
+        ceng_survey::run(link).await;
+    }
     let _ = link.exec("AT+COPS?", COMMAND_TIMEOUT).await;
     let _ = link.exec("AT+CGNAPN", COMMAND_TIMEOUT).await;
     if registered {
@@ -1443,5 +1451,235 @@ impl fmt::Display for GnssSummary {
             None => f.write_str(" hpa=-")?,
         }
         write!(f, " cn0_max={} dB-Hz", OptDisplay(self.cn0_max))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Neighbor cell survey
+// ---------------------------------------------------------------------------
+
+/// `bench-ceng-survey`: Experiment A of `research/hybrid-positioning.md`
+/// (section 7). Does the modem report neighbor cells on this network?
+///
+/// The raw `+CENG`, `+CPSI` and `+CEREG` lines name the serving cell, which
+/// is a coarse position: redact them before publishing a log.
+#[cfg(feature = "bench-ceng-survey")]
+mod ceng_survey {
+    use core::fmt;
+
+    use arrayvec::{ArrayString, ArrayVec};
+    use embassy_time::{Duration, Instant};
+    use log::{error, info, warn};
+    use sim7080g::cell::{parse_ceng_header, parse_ceng_neighbor, parse_ceng_serving};
+    use sim7080g::{CellRat, FinalResult, Info, LineOrigin};
+
+    use super::{
+        COMMAND_TIMEOUT, Dbm, Link, OptDisplay, Outcome, Shown, ms_since, section, show_line,
+    };
+
+    /// `AT+CENG?` reads per survey.
+    const POLLS: usize = 30;
+
+    /// Interval between two reads.
+    const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+    /// The first polls, which also read `AT+CPSI?` and `AT+CEREG?`: `+CPSI`
+    /// takes about 3 s to settle. The last poll reads them again.
+    const SETTLING_POLLS: usize = 3;
+
+    /// Prefix of every line of the answer.
+    const CENG_PREFIX: &str = "+CENG:";
+
+    /// Room for one answer: the header, the serving cell (about 70 bytes)
+    /// and six neighbors (about 40 bytes each), with a wide margin.
+    const REPORT_LEN: usize = 768;
+
+    /// Engineering mode on, the polls, engineering mode off, the summary.
+    /// The modem must be registered. Every wait feeds both watchdog layers
+    /// ([`Link::listen_until`], [`Link::transact`]).
+    pub(super) async fn run(link: &mut Link<'_, '_, '_>) {
+        section("Experiment A: AT+CENG=1,1 survey (30 x 2 s)");
+        info!(
+            "bench-ceng-survey: the +CENG, +CPSI and +CEREG lines name the serving cell (a coarse \
+             position): redact them before publishing this log"
+        );
+        let mut neighbors = ArrayVec::<u8, POLLS>::new();
+        let mut cell_nums = ArrayVec::<u8, POLLS>::new();
+        let enabled = link.exec("AT+CENG=1,1", COMMAND_TIMEOUT).await.is_ok();
+        if enabled {
+            let started = Instant::now();
+            let mut next_poll = started;
+            for poll in 1..=POLLS {
+                link.listen_until(next_poll, &mut |_| false).await;
+                if let Some((cell_num, count)) = read_cells(link, poll, started).await {
+                    // Never full: one of each per poll.
+                    let _ = cell_nums.try_push(cell_num);
+                    let _ = neighbors.try_push(count);
+                }
+                if poll <= SETTLING_POLLS || poll == POLLS {
+                    let _ = link.exec("AT+CPSI?", COMMAND_TIMEOUT).await;
+                    let _ = link.exec("AT+CEREG?", COMMAND_TIMEOUT).await;
+                }
+                // A read that timed out delays the next ones; it does not
+                // bunch them up.
+                next_poll = (next_poll + POLL_INTERVAL).max(Instant::now());
+            }
+        }
+        // Even if switching it on failed: a lost `OK` may have left it on.
+        let _ = link.exec("AT+CENG=0", COMMAND_TIMEOUT).await;
+        if !enabled {
+            error!("bench-ceng-survey: AT+CENG=1,1 failed: no survey");
+            return;
+        }
+        let answered = neighbors.len();
+        let neighbors = Spread::of(&mut neighbors);
+        let cell_nums = Spread::of(&mut cell_nums);
+        info!(
+            "bench-ceng-survey: polls={POLLS} min_neighbors={} median_neighbors={} \
+             max_neighbors={} min_cell_num={} max_cell_num={} answered={answered}",
+            OptDisplay(neighbors.map(|spread| spread.min)),
+            OptDisplay(neighbors.map(|spread| spread.median)),
+            OptDisplay(neighbors.map(|spread| spread.max)),
+            OptDisplay(cell_nums.map(|spread| spread.min)),
+            OptDisplay(cell_nums.map(|spread| spread.max)),
+        );
+    }
+
+    /// One `AT+CENG?`, logged raw and summarised. Returns `<cell num>` and
+    /// the neighbors parsed, or `None` if the modem did not answer it.
+    async fn read_cells(
+        link: &mut Link<'_, '_, '_>,
+        poll: usize,
+        started: Instant,
+    ) -> Option<(u8, u8)> {
+        let mut report = Report::default();
+        link.drain().await;
+        let t = ms_since(started);
+        let asked = Instant::now();
+        // The answer is logged once it is complete. Logging blocks and the
+        // UART FIFO holds 11 ms of input: logging line by line could lose
+        // the very neighbors this counts.
+        link.at.set_tap(Some(show_other_line));
+        let result = link
+            .transact(
+                "AT+CENG?",
+                COMMAND_TIMEOUT,
+                Info::Prefixed(CENG_PREFIX),
+                &mut |line| report.take(line),
+            )
+            .await;
+        link.at.set_tap(Some(show_line));
+        let elapsed = ms_since(asked);
+
+        for line in report.raw.lines() {
+            info!("ceng #{poll}/{POLLS}: {}", Shown(line));
+        }
+        info!(
+            "ceng #{poll}/{POLLS} t={t}ms: cell_num={} neighbors={} serving_rsrp={} ({elapsed} \
+             ms): {}",
+            OptDisplay(report.cell_num),
+            report.neighbors,
+            Dbm(report.serving_rsrp),
+            Outcome(result)
+        );
+        // `<cell num>` counts the serving cell too.
+        let expected = report.cell_num.map(|cells| cells.saturating_sub(1));
+        if report.unparsed > 0 || expected.is_some_and(|expected| expected != report.neighbors) {
+            warn!(
+                "ceng #{poll}/{POLLS}: cell_num={} but {} neighbor(s) parsed, {} line(s) not \
+                 understood: check the raw lines",
+                OptDisplay(report.cell_num),
+                report.neighbors,
+                report.unparsed
+            );
+        }
+        result.ok()?;
+        Some((report.cell_num?, report.neighbors))
+    }
+
+    /// The [`sim7080g::LineTap`] of an `AT+CENG?`: everything but its answer
+    /// and its final result, which [`read_cells`] logs.
+    fn show_other_line(origin: LineOrigin, line: &str) {
+        if FinalResult::parse(line).is_none() && !line.starts_with(CENG_PREFIX) {
+            show_line(origin, line);
+        }
+    }
+
+    /// The lines of one `AT+CENG?` answer.
+    #[derive(Default)]
+    struct Report {
+        /// The lines as received, each ended by `\n`.
+        raw: ArrayString<REPORT_LEN>,
+        /// `<cell num>`: 0 for `NO SERVICE`.
+        cell_num: Option<u8>,
+        rat: Option<CellRat>,
+        serving_rsrp: Option<i16>,
+        /// Neighbor lines the driver's parser accepts.
+        neighbors: u8,
+        /// Lines that are neither the header nor a cell it accepts.
+        unparsed: u8,
+    }
+
+    impl Report {
+        fn take(&mut self, line: &str) {
+            // A line that does not fit is still counted below.
+            if self.raw.remaining_capacity() > line.len() {
+                self.raw.push_str(line);
+                self.raw.push('\n');
+            }
+            let rest = line.strip_prefix(CENG_PREFIX).unwrap_or(line).trim();
+            // Only the cells are quoted.
+            if !rest.contains('"') {
+                self.cell_num = rest
+                    .split(',')
+                    .nth(2)
+                    .and_then(|cells| cells.trim().parse().ok());
+                self.rat = parse_ceng_header(rest).map(|(_, rat)| rat);
+            } else if parse_ceng_neighbor(rest).is_some() {
+                self.neighbors = self.neighbors.saturating_add(1);
+            } else if let Some(cell) = self.rat.and_then(|rat| parse_ceng_serving(rest, rat)) {
+                self.serving_rsrp = cell.signal().rsrp();
+            } else {
+                self.unparsed = self.unparsed.saturating_add(1);
+            }
+        }
+    }
+
+    /// Minimum, median and maximum of one number over the answered polls.
+    #[derive(Clone, Copy)]
+    struct Spread {
+        min: u8,
+        median: Median,
+        max: u8,
+    }
+
+    impl Spread {
+        /// Sorts `samples`. `None` without any.
+        fn of(samples: &mut [u8]) -> Option<Self> {
+            samples.sort_unstable();
+            let upper = samples.len() / 2;
+            let lower = samples.len().checked_sub(1)? / 2;
+            Some(Self {
+                min: *samples.first()?,
+                median: Median {
+                    twice: u16::from(*samples.get(lower)?) + u16::from(*samples.get(upper)?),
+                },
+                max: *samples.last()?,
+            })
+        }
+    }
+
+    /// A median: the mean of the two middle samples when their number is
+    /// even, so it may end in `.5`.
+    #[derive(Clone, Copy)]
+    struct Median {
+        twice: u16,
+    }
+
+    impl fmt::Display for Median {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let half = if self.twice % 2 == 1 { ".5" } else { "" };
+            write!(f, "{}{half}", self.twice / 2)
+        }
     }
 }

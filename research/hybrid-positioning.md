@@ -258,7 +258,7 @@ The SIM7080G is an **LTE Cat-M1 / NB-IoT** modem. It has no 2G radio, so 2G-era 
 - **It needs cellular RF on.** Read it after GNSS, once registered. Before that, the modem reports `NO SERVICE`.
 - **No timing-advance ranging.** `AT+CGTA` exists, but the manual limits it to GSM.
 
-> **Neighbors take time to appear.** Indoors on Movistar Argentina's Cat-M1 network, `AT+CENG?` reported the serving cell only for the first 10 s, and 2 neighbors from 28 s on (§7) `[Bench, no log]`. Outdoors is not measured, and no public capture with neighbors was found. Without neighbors, layer 4 is a single-cell position. The rest of Experiment A settles it.
+> **Neighbors take time to appear.** Indoors on Movistar Argentina's Cat-M1 network, `AT+CENG?` reported the serving cell only for the first 10 s, and 2 neighbors from 28 s on (§7) `[Bench, no log]`. On an outdoor battery walk, a wait of up to 30 s found at least 1 neighbor on 71.7 % of wakes and at least 2 on 16.7 % (§7) `[Bench, no log]`. No public capture with neighbors was found. Without neighbors, layer 4 is a single-cell position. The rest of Experiment A settles it.
 
 ### 5.2 Realistic accuracy
 
@@ -456,11 +456,34 @@ Results go to `docs/BENCHMARKS.md` (not created yet), with the firmware commit, 
 
 - **XTRA.** `+CGNSXTRA: -2` was still there at boot and triggered the automatic `AT+CGNSCOLD` recovery before GNSS ([quirk](../docs/hardware-modem-quirks.md#cgnsxtra--2-never-clears)).
 
-**Next steps.** The decision above is not made: this is one site of the 3 that the `nmr` rule needs. The protocol carries neighbors anyway, as an optional field.
+**Bench result (2026-12-28, USB warm-stay and untethered battery walk, `ceng-neighbor-wait`)** `[Bench, no log]`. LILYGO T-SIM7080G-S3, same network and modem firmware. The opt-in `ceng-neighbor-wait` feature (not on `main` yet) polls `AT+CENG?` every 2 s for up to 30 s and stops as soon as 2 neighbors are listed. Times are UTC, and upload latency is `received_at - recorded_at`:
+
+- **USB warm-stay, before the walk** (`Live` mode, `DC3` on between cycles). 5 fixes, `19:58:18Z` to `20:02:35Z`. All 5 wakes listed 2–4 neighbors (4, 3, 4, 2, 3), with 23.9–28.4 s of upload latency.
+- **Battery walk** (`Normal` mode, deep sleep with `DC3` off between cycles). 60 fixes in 62.7 min, `20:07:20Z` to `21:10:00Z`, each paired 1:1 with a cell observation. The path was 1.54 km long and reached at most 308 m from its start.
+- **GNSS.** `accuracy_m` was 9.0 m at best, 11.6 m median, 23.4 m p90 and 26.9 m at worst. The median interval between fixes was 57.0 s, with only 3 gaps over 120 s (121, 221 and 326 s). No point was queued offline.
+- **Battery.** 99 % to 94 % over 60 full cycles of GNSS, LTE Cat-M1, TLS and neighbor wait.
+- **Cells.** All serving cells were `lte_cat_m`, in 1 TAC: 4 distinct serving cells and 11 distinct neighbor `EARFCN` + `PCI` pairs.
+- **Neighbors.** 43 of 60 wakes (71.7 %) listed at least 1, and 10 of 60 (16.7 %) at least 2:
+
+  | Neighbors | Wakes | Serving RSRP, range | Serving RSRP, median | Upload latency, median |
+  | --- | --- | --- | --- | --- |
+  | 0 | 17 (28.3 %) | -86 to -68 dBm | -75.0 dBm | 39.5 s |
+  | 1 | 33 (55.0 %) | -101 to -76 dBm | -84.0 dBm | 39.6 s |
+  | 2 | 8 (13.3 %) | -89 to -83 dBm | -84.0 dBm | 23.0 s |
+  | 3 | 2 (3.3 %) | -84 dBm | -84 dBm | Not computed |
+
+What the walk shows:
+
+- **A strong serving cell hides its neighbors.** No wake with a serving RSRP above -76 dBm listed one. This fits the LTE idle-mode rule (`S_IntraSearch`) that lets a modem skip neighbor measurements to save power while the serving cell is strong. The network's threshold was not read, so the cause is inferred. RSRP is not the only factor: from -86 to -76 dBm, wakes with and without neighbors overlap.
+- **A cold modem lists fewer neighbors.** 16.7 % of battery wakes listed at least 2, against 100 % on USB. The likely cause is that `DC3` is cut on every battery wake, but the location changed too, and the USB run is only 5 wakes.
+- **The wait is expensive when it fails.** 50 of 60 wakes (83 %) used the full 30 s. Their median upload latency was about 39.5 s, against 23.0 s when 2 neighbors came early.
+- **For production** `[Proposed]`. Capturing neighbors on battery is feasible, but a blind 30 s wait wastes radio time and energy when the serving RSRP is strong (above -78 dBm). If the wait is adopted, make it conditional on a weak serving RSRP or a GNSS failure. The walk cannot say how many neighbors a wake without a fix would list, because such a wake uploads no cell.
+
+**Next steps.** The decision above is not made: there is still only one survey site of the 3 that the `nmr` rule needs. The walk does not count as one, because it kept moving and stopped polling at 2 neighbors; its median was 1. The protocol carries neighbors anyway, as an optional field.
 
 1. Run `bench-ceng-survey` at the 4 remaining sites: window, street, park, and low-density city edge.
-2. Send the cells to HERE Network Positioning v2 (`POST https://positioning.hereapi.com/v2/locate?apiKey=...`, `lteCatM`), serving cell alone versus serving cell plus `nmr`, and to Unwired Labs (`lte`). Measure match rate and error in metres against GNSS.
-3. Use the result to decide whether production's `ModemSession` should wait and read `AT+CENG?` again later in the cellular session (about 15–30 s) when GNSS fails.
+2. Send the cells to HERE Network Positioning v2 (`POST https://positioning.hereapi.com/v2/locate?apiKey=...`, `lteCatM`), serving cell alone versus serving cell plus `nmr`, and to Unwired Labs (`lte`). Measure match rate and error in metres against GNSS. The walk's 60 paired fixes are ready for this. Send only the cells, and leave out any pair taken near a home, as the procedure asks.
+3. Use the result to decide whether production's `ModemSession` should wait and read `AT+CENG?` again later in the cellular session (about 15–30 s) when GNSS fails or the serving RSRP is weak, rather than blindly on every wake.
 
 ### Experiment B: passive Wi-Fi scan on the ESP32-S3
 

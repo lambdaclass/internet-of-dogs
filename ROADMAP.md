@@ -1593,17 +1593,27 @@ antennas to be bought.
   (2026-12-23) settled the answer's format and showed the serving cell only.
   An indoor `bench-ceng-survey` run (2026-12-28) answered 30 of 30 reads, with
   a median and maximum of 2 neighbors, but none in the first 10 s: production's
-  single read right after attach is too early to see them
+  single read right after attach is too early to see them. An untethered
+  battery walk the same day, with the opt-in `ceng-neighbor-wait` feature (not
+  on `main` yet; polls for up to 30 s, until 2 neighbors), stored 60 fixes in
+  62.7 min over 1.54 km, each paired with a cell observation, with a median
+  accuracy of 11.6 m and the battery going from 99% to 94%. At least 1 neighbor
+  was seen on 43 of 60 wakes (71.7%) and at least 2 on 10 (16.7%), against 5 of
+  5 wakes with at least 2 on USB with the modem kept powered. No wake with a
+  serving RSRP above -76 dBm saw a neighbor. 83% of wakes used the full 30 s,
+  with a median upload latency of about 39.5 s, against 23.0 s when 2 neighbors
+  came early
   ([results](research/hybrid-positioning.md#experiment-a-atceng11-neighbor-cells-on-movistar-ar)).
   Still to do:
   - Run `bench-ceng-survey` at the 4 remaining sites: window, street, park, and
     low-density city edge.
   - Look the cells up in HERE (`lteCatM`, serving cell alone versus serving
     cell plus `nmr`) and Unwired Labs (`lte`), and measure match rate and error
-    in metres against GNSS.
+    in metres against GNSS. The walk's 60 paired fixes are ready for this.
   - Decide from the result whether `ModemSession` should wait and read
     `AT+CENG?` again later in the cellular session (about 15 to 30 s) when GNSS
-    fails.
+    fails or the serving RSRP is weak. Avoid a blind 30 s wait on every wake:
+    it wastes radio time when the serving cell is strong (above -78 dBm).
 - **Experiment B (ESP32-S3 passive Wi-Fi BSSID scan):** measure BSSID count,
   scan duration, and current draw, indoors and outdoors, for channels 1/6/11
   (0.9 s at 300 ms per channel) versus a full 13-channel sweep (3.9 s at the

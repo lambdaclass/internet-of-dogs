@@ -1639,6 +1639,16 @@ antennas to be bought.
   hot starts after a supply cut, and AssistNow assistance. Proposed only;
   nothing has been run. It informs the H2 receiver and antenna choices, and
   does not replace the radio decision above.
+- **Cell lookup cost (extends Experiment A, layer 4):** proposed only; nothing
+  is built. The 2026-12-28 walk's 60 fixes used only 4 serving cells, so a
+  cache keyed on the serving cell would need 4 lookups instead of 60 if every
+  wake were looked up. HERE's terms limit that cache to 24 hours by default,
+  and Unwired Labs' are still unread. Two local sources would come first: a
+  cell table learned from our own GNSS fixes (`cell_observations` joined to
+  `telemetry`), then a self-hosted OpenCelliD copy for Argentina, once its
+  coverage of Movistar's Cat-M1 cells (`722-07`) is checked. A commercial
+  lookup would serve only the cells neither knows
+  ([section 5.4](research/hybrid-positioning.md#54-reducing-lookups-cache-and-local-cell-data)).
 
 #### H2: Custom PCB rev 1, antenna tuning, IP67 enclosure. `Planned` (after H1's radio decision)
 

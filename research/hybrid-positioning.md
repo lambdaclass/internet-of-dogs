@@ -280,15 +280,42 @@ Google describes macro cells as typically hundreds of metres, up to several thou
 | **Neighbor cells** | More `cellTowers`, each needing a `cellId` that `AT+CENG` does not give | `nmr` list of `earfcn`, `pci`, `rsrp`: **exactly what `AT+CENG` returns** | More `cells`, each needing a `cid` |
 | **Area code** | `locationAreaCode` carries the TAC for LTE | Not needed in the Cat-M example | `lac` carries the TAC |
 | **No match** | HTTP 404 `notFound` | HTTP 404 | Falls back to a TAC-wide position by default (`lacf`) |
-| **Result caching** | Up to 30 days | Over 30 days restricted in the 2020 terms; current terms not checked | Not checked |
+| **Result caching** | Up to 30 days | Up to 24 hours for positioning results, unless a caching header says otherwise (§5.4) | Not known: terms not readable (§5.4) |
 
 - **Google is excluded by its terms, not only by coverage.** Its service terms (§7.2) forbid using Geolocation API results "in conjunction with a non-Google map". The web app draws OpenStreetMap tiles `[Code]`.
 - **Google's gaps for IoT cells.** With no Cat-M or NB-IoT type, those cells must be sent as `lte`, and a cell missing from its index returns `notFound`. How often that happens for Movistar's cells is unknown. The `TAC`/`LAC` mismatch is a naming trap rather than a blocker: the field is documented as the TAC for LTE and is optional.
 - **If Google is ever used, set `considerIp: false`.** It defaults to `true`, and a server-side request would then return *the backend's own location* when no cell matches.
 - **Unwired Labs' `lacf` fallback is on by default.** Read the `fallback` field and treat such a result as an area, not a position.
-- **Open data.** Unwired Labs also maintains OpenCelliD, downloadable under CC BY-SA 4.0. A self-hosted copy would resolve serving cells without telling any third party. beaconDB is an open, Ichnaea-compatible service, but calls itself experimental and warns that Wi-Fi coverage is unlikely in most areas.
+- **Open data.** Unwired Labs also maintains OpenCelliD, downloadable under CC BY-SA 4.0. A self-hosted copy would resolve serving cells without telling any third party. beaconDB is an open, Ichnaea-compatible service, but calls itself experimental and warns that Wi-Fi coverage is unlikely in most areas. §5.4 covers how to use local data.
 
 **Avoid `AT+CLBS`.** The modem's built-in location command sends the cell to SIMCom's own server (`lbs-simcom.com`) directly from the collar, outside our backend's control, caching and privacy rules.
+
+### 5.4 Reducing lookups: cache and local cell data
+
+Everything in this section is `[Proposed]`, unless tagged otherwise. It also depends on a firmware change: a wake without a fix uploads no cell today `[Code]`, so there is nothing to look up yet.
+
+**A cache pays off because a collar sees few cells.** The 2026-12-28 battery walk stored 60 fixes in about an hour from only 4 distinct serving cells (§7) `[Bench, no log]`. In a HERE test on that walk's cells, adding neighbors changed none of the 5 `lteCatM` answers compared `[Bench, no log]`, so the serving cell alone can be the key: `(rat, mcc, mnc, tac, cell_id) -> (lat, lon, accuracy_m)`.
+
+- **Moving:** looking up every wake of that walk would take 4 calls instead of 60 `[Estimate]`. Looking up only the wakes without a fix would have taken none, because all 60 had one.
+- **At home:** about one call per cell each time its entry expires `[Estimate]`. That is one every few weeks with a 30-day limit, but one a day under HERE's default limit.
+
+**Provider terms limit that cache.**
+
+- **HERE** (terms effective 14 November 2026) follows the response's caching header. Without one, positioning results may be cached for up to 24 hours. Longer storage is only for audit and legal records, and derivative works are forbidden. A HERE cache can therefore avoid repeat calls, but must not grow into our own cell database.
+- **Unwired Labs:** its terms page showed no readable text on 2026-12-28. Assume a similar restriction until someone has read them (§8, question 3).
+
+**Two local sources need no external call per lookup:**
+
+1. **Our own GNSS fixes, first choice.** Since migration `016`, `cell_observations` holds the serving cell of each upload, and joins to its GNSS fix in `telemetry` by device and time `[Code]`. The admin console already derives an RSRP-weighted centroid and a spread radius per cell from that join (`list_cells/1` in `db/admin.ex`) `[Code]`. The same estimate could place a collar without a fix on any cell the fleet has already seen with GNSS, with no third-party terms involved. To settle first:
+   - **Accuracy.** The centroid is where collars heard the cell, not where the antenna is. Require a minimum number of fixes and a minimum radius.
+   - **Backlogs.** A collar that drains its queue sends the cell of the current attach with older fixes. Skip pairs with a long gap between `observed_at` and `received_at`.
+   - **Privacy.** On a cell that only one other owner's collar has seen, the centroid could point to that owner's home. Use the owner's own fixes, or require several owners per cell. Store the result without device ids, so that raw rows can still be deleted (§6.5).
+2. **A self-hosted OpenCelliD copy.** Import its Argentina file (MCC 722, CC BY-SA 4.0) into Postgres. Each row has a cell's identity, estimated position, range and sample count.
+   - **Check coverage first.** The format documents an `LTE` radio type but none for Cat-M1. Count how many of our observed Movistar Cat-M1 cells (`722-07`) the file contains. This check runs locally and discloses nothing.
+   - **Licence.** It requires visible attribution, and share-alike for adapted data. Keep it in its own table.
+   - **beaconDB cannot be imported yet:** it publishes no data dump.
+
+**Lookup order:** our own table, then OpenCelliD, then a commercial provider for cells that neither knows, possibly only while the pet is reported lost. Cache commercial answers separately, within the provider's limit, and never copy them into the other two tables. Besides cost, this also reduces how many cells a third party sees (§6.5).
 
 ## 6. Proposed hybrid architecture
 
@@ -381,7 +408,7 @@ The time to read `AT+CENG` is not included, nor is the modem shutdown on today's
 | --- | --- |
 | **Lookup** | Store the observation, acknowledge the collar, and resolve it in a background worker, so a slow provider never keeps the modem on |
 | **Provenance** | A `source` column (`gnss`, `wifi`, `cell`) next to `accuracy_m` in telemetry |
-| **Caching** | Key on the sorted BSSID set or the serving cell. Expire within the provider's limit (30 days at most for Google) |
+| **Caching** | Key on the sorted BSSID set or the serving cell. Expire within the provider's limit (30 days at most for Google, 24 hours by default for HERE). Try local cell data first (§5.4) |
 | **Rate limits** | A per-device limit and a global daily budget. Skip the lookup when the strongest access points have not changed. When the budget is spent, keep the observation unresolved |
 | **Geofences** | **Must change first.** The zone query compares the point with `ST_DWithin` / `ST_Covers` and ignores accuracy `[Code]`. A 500 m cell position would raise false `exited_safe_zone` alerts. Raise an exit from a network position only when its whole uncertainty circle is outside the zone |
 | **Display** | Show an accuracy circle and label the source. Never draw a cell position as an exact pin |
@@ -522,7 +549,7 @@ What the walk shows:
 
 1. **Heap:** does the team accept a radio-only heap in the board crate (§3.5)? This blocks Experiment B's code from becoming a product feature, not the experiment itself.
 2. **Third-party disclosure:** may observations go to a commercial provider by default, or only with the owner's opt-in? The recommended default is opt-in, except while a pet is reported lost. No legal review has been done.
-3. **Provider terms:** HERE's and Unwired Labs' current terms on caching and map display need reading before any integration.
+3. **Provider terms:** Unwired Labs' current terms on caching, and both providers' terms on map display, need reading before any integration. HERE's caching limit is now known: 24 hours by default for positioning results. §5.4 proposes local cell data that avoids these limits.
 4. **Coverage:** how well do the Wi-Fi and cell databases cover Argentina outside city centres?
 5. **Mobile app:** `react-native-maps` uses the platform's own map, so map-display terms need a separate check there.
 
@@ -548,9 +575,9 @@ What the walk shows:
   - GPS World, *Optimizing Small Antennas for Body-Loading Applications* (read through search excerpts only; the study used a head phantom, not an animal): <https://www.gpsworld.com/optimizing-small-antennas-for-body-loading-applications/>
 - **Geolocation services:**
   - Google Geolocation API: <https://developers.google.com/maps/documentation/geolocation/requests-geolocation>; Google Maps Platform Service Specific Terms, §7: <https://cloud.google.com/maps-platform/terms/maps-service-terms>
-  - HERE Network Positioning API v2: <https://docs.here.com/positioning/reference/here-network-positioning-api-v2-postlocate>; cell examples: <https://docs.here.com/positioning/docs/here-network-positioning-api-v2-example-cell>; NB-IoT and LTE-M accuracy: <https://www.here.com/developer/blog/here-network-positioning-api-nbiot-ltem>; 2020 platform terms (read through search excerpts only): <https://legal.here.com/terms/here-platform/terms-2020>
+  - HERE Network Positioning API v2: <https://docs.here.com/positioning/reference/here-network-positioning-api-v2-postlocate>; cell examples: <https://docs.here.com/positioning/docs/here-network-positioning-api-v2-example-cell>; NB-IoT and LTE-M accuracy: <https://www.here.com/developer/blog/here-network-positioning-api-nbiot-ltem>; platform terms effective 14 November 2026 (§2.a caching, §3.c restrictions; checked on 2026-12-28): <https://www.here.com/en-gb/terms/here-platform-terms>
   - Unwired Labs LocationAPI: <https://docs.unwiredlabs.com/docs/geolocation/cells>, <https://docs.unwiredlabs.com/docs/geolocation/wifi>, <https://docs.unwiredlabs.com/docs/geolocation/request>
-  - OpenCelliD: <https://opencellid.org/>; beaconDB: <https://beacondb.net/>
+  - OpenCelliD: <https://opencellid.org/>; downloads, database format and licence (checked on 2026-12-28): <https://opencellid.org/downloads.php>, <https://docs.opencellid.org/docs/downloads/database-format>, <https://wiki.opencellid.org/wiki/Licensing>; beaconDB (checked again on 2026-12-28): <https://beacondb.net/>
 - **Trackers:**
   - Tractive (read through search excerpts only): <https://help.tractive.com/hc/en-us/articles/360019061079-Power-Saving-Zone-How-To-Guide>, <https://help.tractive.com/hc/en-us/articles/360000551885-Online-Offline-Connecting-What-do-the-different-statuses-in-the-app-mean->
   - Fi: <https://blog.tryfi.com/how-does-the-fi-collar-gps-lte-m-tracking-work>; Built In interview on its antennas: <https://builtin.com/hardware/desigining-wearable-battery-life-dogs>; home detection from a review (read through search excerpts only): <https://www.inverse.com/input/reviews/fi-smart-dog-collar-review-gps-wi-fi-cellular-tracker>

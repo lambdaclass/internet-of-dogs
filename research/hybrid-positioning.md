@@ -570,14 +570,49 @@ What the lookup shows:
 
 - **Question:** how many access points does the collar see, how fast, and at what charge?
 - **Needs:** a bench feature with `esp-radio`, and a power profiler at the battery terminals.
-- **Procedure:**
-  1. Compare dwell times of 100, 200, 300 and 360 ms on channels 1/6/11, and a full 13-channel sweep at 300 ms.
-  2. Run at least 60 scans per setting at home, in another building, on a street and in a park.
-  3. Repeat the chosen setting with the board in its enclosure, against a body or a water-filled phantom.
-- **Record:** access points per scan after filtering, home detection rate, time from boot to result, charge per scan including radio start-up, peak current, heap use, and image size.
+- **Procedure:** the four phases below. All of it is `[Proposed]`: nothing has been built or run yet.
+- **Record:** access points per scan before and after filtering, RSSI range, home detection rate, time from boot to result, charge per scan including radio start-up, peak current, heap use, and image size. From Phase 3, match rate and error in metres.
 - **Decision:**
   - Home seen in at least 95 % of scans at 100 mC or less: adopt the three-channel check. Otherwise, use learned channels or a longer dwell.
   - Two or more usable access points in at least 80 % of street and indoor scans: build the Wi-Fi lookup. Then measure the providers' accuracy on the same scans.
+
+**Phase 1: bench firmware (`bench-wifi-scan`).** An opt-in Cargo feature of the board crate, `firmware/boards/lilygo-t-sim7080g-s3/`, off in the fleet image like every `bench-*` feature.
+
+- **Radio.** `esp-radio` with `ScanTypeConfig::Passive(...)`, and a heap that only the radio uses. The heap exists only in the board crate and only with this feature. The portable crates stay allocation-free (§3.5).
+- **Version.** Pin `esp-radio` 1.0.0-beta.1. The beta.2 named in §3.5 has been yanked from crates.io (checked on 2026-12-29); beta.1 has the same `esp-hal` and Rust requirements.
+- **Country.** Set the regulatory domain to `AR`, channels 1–13, because ESP-IDF's world-safe default stops at 11. Set it explicitly: `esp-radio`'s own default is `CN` in beta.1 and world safe in rc.0. `AR` is not among the codes that ESP-IDF lists for `esp_wifi_set_country_code`, but `esp-radio` calls `esp_wifi_set_country`, with channels 1–13 filled in. Confirm on the bench that the driver accepts it and that channels 12 and 13 are scanned.
+- **Privacy filter, on the collar.** Before anything is logged or emitted, drop locally administered addresses (second-least-significant bit of the first octet set) and SSIDs ending in `_nomap` (§3.4).
+- **Settings.** Five, compared under the same conditions. `esp-radio` scans either one channel or all of them, so 1/6/11 is three scans in a row:
+
+  | Channels | Dwell per channel | Total dwell | Charge of the dwell alone `[Estimate]` |
+  | --- | --- | --- | --- |
+  | 1/6/11 | 100 ms | 0.3 s | 24–30 mC |
+  | 1/6/11 | 200 ms | 0.6 s | 49–61 mC |
+  | 1/6/11 | 300 ms | 0.9 s | 73–91 mC |
+  | 1/6/11 | 360 ms | 1.08 s | 87–109 mC |
+  | 1–13 | 300 ms | 3.9 s | 316–394 mC |
+
+  The charge uses §3.2's 81–101 mA and leaves out radio start-up, so 360 ms may miss the 100 mC limit. A 100 ms dwell is shorter than the usual 102.4 ms beacon interval, so it can miss an access point in range.
+- **Log per scan.** Setting, access points before and after the filter, RSSI range, time from boot to result (including Wi-Fi start-up and calibration), heap use, and whether home was seen, as a yes or no. Report the image size once per build, against a `self-test` build of the same commit, because every `bench-*` feature turns `self-test` on.
+- **No raw BSSID or SSID in any log that could be published.** The home BSSIDs to match against, and the BSSIDs that Phase 3 needs, stay in private files outside the repository.
+
+**Phase 2: field and power measurements.**
+
+1. Run at least 60 scans per setting at each of 4 sites: at home, in another building, on an urban street and in a park. That is at least 1,200 scans.
+2. If a power profiler is available, measure current and charge at the battery terminals, from radio start-up to shutdown. Without one, charge stays an `[Estimate]`, and the 100 mC half of the home rule stays open.
+3. Repeat the winning setting with the board in its enclosure, against a body or a water-filled neck phantom.
+
+**Phase 3: provider coverage and accuracy in Argentina (HERE `wlan`).** This is the accuracy check of the second decision rule.
+
+1. On the street and in the park, collect pairs of a GNSS fix and the filtered BSSIDs with their RSSI, plus the serving cell. The scan feature alone has neither: build it together with `bench-modem-test`, which already takes a fix and reads the cell, and keep that log private because it names both. Leave out private homes and their surroundings, as Experiment A did. Indoor scans have no GNSS reference, so this phase says nothing about indoor accuracy.
+2. Send each pair's access points to `POST https://positioning.hereapi.com/v2/locate` twice: `wlan` alone, then `wlan` with the serving cell in `lteCatM`. Each `wlan` item takes a `mac` and an optional `rss`. A single access point without a cell returns HTTP 400 unless `fallback=singleWifi` is set.
+3. Report the match rate and the error against GNSS in metres (min, median, p90 and max) for each input, with the number of pairs per site. Take Wi-Fi coverage from `wlan` alone: with `lteCatM` added, a match may come from the cell.
+
+**Phase 4: decision and documentation.**
+
+1. Apply the decision rules above as written. Their thresholds do not change once data exists.
+2. Record the redacted results in `docs/BENCHMARKS.md`, in this section and in [ROADMAP.md](../ROADMAP.md) (H1). Never commit real BSSIDs, SSIDs or coordinates.
+3. A pass does not settle the heap. Whether the scan can become a product feature is still question 1 of §8.
 
 ### Experiment C: GNSS antenna A/B test at 0°, 90° and 180°
 
@@ -619,7 +654,7 @@ What the lookup shows:
 - **ESP32-S3 and Wi-Fi:**
   - Espressif ESP32-S3 Series Datasheet v2.2 (Tables 5-7 and 5-8): <https://www.espressif.com/sites/default/files/documentation/esp32-s3_datasheet_en.pdf>
   - ESP-IDF Wi-Fi API reference (scan defaults, country codes): <https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/network/esp_wifi.html>
-  - `esp-radio` documentation (allocator, scheduler, `ScanTypeConfig`): <https://docs.espressif.com/projects/rust/esp-radio/1.0.0-rc.0/esp32s3/esp_radio/index.html>. Version requirements are from crates.io.
+  - `esp-radio` documentation (allocator, scheduler, `ScanTypeConfig`): <https://docs.espressif.com/projects/rust/esp-radio/1.0.0-rc.0/esp32s3/esp_radio/index.html>. Version requirements are from crates.io. The country defaults and the country call in §7 were read from the published 1.0.0-beta.1 source and the rc.0 changelog on 2026-12-29.
   - Linux wireless regulatory database, `country AR` (a GitHub mirror; not checked against the regulator's text): <https://github.com/sforshee/wireless-regdb/blob/master/db.txt>
 - **GNSS receivers and antennas:**
   - u-blox MAX-M10S Data Sheet, UBX-20035208 R08 (Tables 2, 3 and 5): <https://content.u-blox.com/sites/default/files/MAX-M10S_DataSheet_UBX-20035208.pdf>
@@ -629,7 +664,7 @@ What the lookup shows:
   - GPS World, *Optimizing Small Antennas for Body-Loading Applications* (read through search excerpts only; the study used a head phantom, not an animal): <https://www.gpsworld.com/optimizing-small-antennas-for-body-loading-applications/>
 - **Geolocation services:**
   - Google Geolocation API: <https://developers.google.com/maps/documentation/geolocation/requests-geolocation>; Google Maps Platform Service Specific Terms, §7: <https://cloud.google.com/maps-platform/terms/maps-service-terms>
-  - HERE Network Positioning API v2: <https://docs.here.com/positioning/reference/here-network-positioning-api-v2-postlocate>; cell examples: <https://docs.here.com/positioning/docs/here-network-positioning-api-v2-example-cell>; NB-IoT and LTE-M accuracy: <https://www.here.com/developer/blog/here-network-positioning-api-nbiot-ltem>; platform terms effective 14 November 2026 (§2.a caching, §3.c restrictions; checked on 2026-12-28): <https://www.here.com/en-gb/terms/here-platform-terms>
+  - HERE Network Positioning API v2: <https://docs.here.com/positioning/reference/here-network-positioning-api-v2-postlocate>; cell examples: <https://docs.here.com/positioning/docs/here-network-positioning-api-v2-example-cell>; Wi-Fi examples (checked on 2026-12-29): <https://docs.here.com/positioning/docs/here-network-positioning-api-v2-example-wlan>; NB-IoT and LTE-M accuracy: <https://www.here.com/developer/blog/here-network-positioning-api-nbiot-ltem>; platform terms effective 14 November 2026 (§2.a caching, §3.c restrictions; checked on 2026-12-28): <https://www.here.com/en-gb/terms/here-platform-terms>
   - Unwired Labs LocationAPI: <https://docs.unwiredlabs.com/docs/geolocation/cells>, <https://docs.unwiredlabs.com/docs/geolocation/wifi>, <https://docs.unwiredlabs.com/docs/geolocation/request>
   - OpenCelliD: <https://opencellid.org/>; downloads, database format and licence (checked on 2026-12-28): <https://opencellid.org/downloads.php>, <https://docs.opencellid.org/docs/downloads/database-format>, <https://wiki.opencellid.org/wiki/Licensing>; beaconDB (checked again on 2026-12-28): <https://beacondb.net/>
 - **Trackers:**

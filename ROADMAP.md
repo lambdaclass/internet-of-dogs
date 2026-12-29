@@ -1635,7 +1635,30 @@ antennas to be bought.
   decision is no allocation. That trade-off
   ([section 3.5](research/hybrid-positioning.md#35-firmware-cost-this-breaks-the-no-heap-rule))
   does not block the experiment, but has to be settled before the scan becomes
-  a product feature.
+  a product feature. Nothing has been built or run yet. The
+  [plan](research/hybrid-positioning.md#experiment-b-passive-wi-fi-scan-on-the-esp32-s3)
+  has four phases:
+  - **Phase 1, bench firmware:** an opt-in `bench-wifi-scan` feature in the
+    board crate, with a radio-only heap and the regulatory domain set to `AR`
+    (channels 1 to 13). It drops locally administered MACs and `_nomap` SSIDs
+    before logging, and compares 5 settings: channels 1/6/11 at 100, 200, 300,
+    and 360 ms, and 13 channels at 300 ms. It logs access point counts before
+    and after the filter, boot-to-result time, RSSI range, and heap use, never
+    a raw BSSID or SSID. Image size is recorded per build.
+  - **Phase 2, field and power:** at least 60 scans per setting at home, in
+    another building, on an urban street, and in a park. Charge is measured at
+    the battery terminals, radio start-up included, if a power profiler is
+    available. The winning setting is repeated in the enclosure against a body
+    or a water-filled neck phantom.
+  - **Phase 3, provider check in Argentina:** pair GNSS fixes with filtered
+    BSSIDs on the street and in the park, never near private homes. Look them
+    up in HERE with `wlan` alone and with `wlan` plus the `lteCatM` serving
+    cell, and report match rate and error in metres (min, median, p90, max).
+  - **Phase 4, decision:** the thresholds stay as fixed. Home seen in at least
+    95% of scans at 100 mC or less adopts the three-channel check. Two or more
+    usable access points in at least 80% of street and indoor scans justifies
+    the Wi-Fi lookup, subject to the Phase 3 accuracy check. Only redacted
+    results are committed.
 - **Experiment C (GNSS antenna tilt A/B):** compare the fix rate and TTFF of an
   orientation-tolerant U.FL antenna (helical or flex; chip optional) with the
   supplied 18x18 mm ceramic patch at 0, 90, and 180 degrees of tilt, with at

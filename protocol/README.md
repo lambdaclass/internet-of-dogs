@@ -46,7 +46,7 @@ against the new vectors in the same pull request.
 
 The collar never calls the two config endpoints: it receives its
 configuration piggybacked on every telemetry answer (section 4). The
-dashboard endpoints are not authenticated yet (ROADMAP gap 8).
+dashboard endpoints need an owner session.
 
 Requests must send `Content-Type: application/json` (`415` otherwise) and a
 body within the server's limit (`413` otherwise; the backend's limit is
@@ -68,7 +68,12 @@ Collar authentication applies to both telemetry endpoints:
   | has a token | missing | `401`, with `WWW-Authenticate: Bearer` |
   | has a token | wrong | `403` |
   | has a token | correct | accepted |
-  | registered before collar tokens existed | ignored | accepted (until its token is rotated) |
+  | has none (registered before collar tokens existed, never rotated) | any | `401`, with `WWW-Authenticate: Bearer` |
+
+Uploads are rate limited per token (or per device, for a request without
+one): over the limit the answer is `429` with `Retry-After` in seconds. The
+limit is far above what a collar sends
+([backend/README.md](../backend/README.md#rate-limits)).
 
 ## 3. Telemetry requests
 
@@ -271,9 +276,10 @@ Statuses the backend emits on the telemetry endpoints:
 | malformed JSON, decode or validation error | `400` | `MalformedRejected` |
 | body too large | `413` | `MalformedRejected` |
 | wrong `Content-Type` | `415` | `MalformedRejected` |
-| missing token | `401` | `AuthOrDeviceRejected` |
+| missing token, or a device that has none | `401` | `AuthOrDeviceRejected` |
 | wrong token | `403` | `AuthOrDeviceRejected` |
 | unknown device | `404` | `AuthOrDeviceRejected` |
+| too many uploads this minute | `429` | `TransientFailure` |
 | unexpected database failure | `500` | `TransientFailure` |
 
 ## 6. DeviceConfig

@@ -123,17 +123,21 @@ Compose reads these optional variables from the shell or a `backend/.env` file:
 | `EXPO_PUSH_URL` | `https://exp.host/--/api/v2/push/send` | Where mobile push messages are posted: the Expo Push API, or a test receiver. Follows the webhook URL rules (absolute, host, no credentials or fragment, at most 2048 characters); must be `https://` unless `ALLOW_INSECURE_DELIVERY_URLS` is on, so a URL the worker would refuse stops startup instead |
 | `EXPO_ACCESS_TOKEN` | unset | Sent as `Authorization: Bearer <token>` to `EXPO_PUSH_URL`. Needed only when the Expo project has enhanced push security on. Visible ASCII without spaces; never logged or echoed in errors |
 | `COMMUNITY_REPORTS_PER_HOUR` / `COMMUNITY_UPDATES_PER_HOUR` / `COMMUNITY_FLAGS_PER_HOUR` | `10` / `60` / `30` | How many lost and found reports, updates (comments, sightings, links) and flags one owner, or one address without a session, may post per hour before `429` (see [Community Lost & Found](#community-lost--found)) |
+| `TELEMETRY_UPLOADS_PER_MINUTE` | `1200` | How many uploads one collar token may send per minute, single and batch together, before `429` (see [Rate limits](#rate-limits)) |
+| `AUTH_REQUESTS_PER_MINUTE` | `300` | How many sign-in requests one address, and account requests one owner, may send per minute before `429` (see [Rate limits](#rate-limits)) |
+| `CORS_ALLOWED_ORIGINS` | unset (no origin) | Comma-separated origins (`https://app.example.com`, `http://localhost:5173`) whose pages may read the API's responses (see [Cross-origin requests](#cross-origin-requests-cors)). Entries are trimmed, blank ones skipped; each must be `http://` or `https://`, a host and optionally a port. A path, `null` or a wildcard stops startup |
 | `TRUSTED_PROXY_COUNT` | `1` when `APP_ENV=production`, else `0` | How many reverse proxies in front of the API append to `X-Forwarded-For`: the address the limits above count by is that many entries from its end. With `0` the header is ignored. Too high a value lets clients choose their address; too low a value makes all visitors share one limit |
 | `ADMIN_EMAILS` | unset (no admins) | Comma-separated emails of the platform admins. Entries are trimmed and lowercased, blank ones skipped, and each must be a valid account email. Listed accounts become admins when they are created (first Google or Apple sign-in, or a development session), or at the next start if they already exist; removing an email never demotes anyone (see [Admin accounts](#admin-accounts-admin_emails)) |
 
 The API itself reads `PORT`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
 `DB_PASSWORD`, `DB_POOL_SIZE`, `SECRET_KEY_BASE`, `APP_ENV`, `DEMO_MODE`,
 `DEV_AUTH_ENABLED`, `COOKIE_SECURE`, `ADMIN_EMAILS`, `TRUSTED_PROXY_COUNT`,
-the `COMMUNITY_*_PER_HOUR` limits, the sign-in variables, and the delivery
+`CORS_ALLOWED_ORIGINS`, the `COMMUNITY_*_PER_HOUR` and `*_PER_MINUTE` limits,
+the sign-in variables, and the delivery
 variables above. Empty values count as unset. An invalid
 value (for example `DEMO_MODE=yes`, a VAPID key of the wrong size, only one of
-the two VAPID keys, only some of the `APPLE_*` variables, or
-`ADMIN_EMAILS=ops@example`) or a failed production check stops
+the two VAPID keys, only some of the `APPLE_*` variables,
+`CORS_ALLOWED_ORIGINS=*`, or `ADMIN_EMAILS=ops@example`) or a failed production check stops
 the API with exit status 1 and an `Invalid configuration: ...` message.
 [../docs/oauth-setup.md](../docs/oauth-setup.md) walks through creating the
 Google and Apple credentials and lists every sign-in setting and production
@@ -234,7 +238,8 @@ Compose stack with `DEV_AUTH_ENABLED=true` (the scripts sign in through
 `POST /api/v1/auth/dev-session`), checks the migrated schema, checks that
 unauthenticated dashboard requests get `401` and that the removed
 `POST /api/v1/auth/register` and `POST /api/v1/auth/login` answer `404`, runs
-the collar simulator with `--verify-ws` as a fixed owner account, runs the multi-user community simulator with `--verify`
+the collar simulator with `--verify-ws` as a fixed owner account, checks that
+a collar without a stored token gets `401` until its token is rotated, runs the multi-user community simulator with `--verify`
 (see [Community map demo](#community-map-demo)), runs the community privacy
 probe with `--verify` (see [Community privacy probe](#community-privacy-probe)),
 runs `scripts/verify_deliveries.py` against a fake receiver and a fake Expo
@@ -382,9 +387,9 @@ python3 scripts/simulate_collar.py --device-id $DEVICE_ID --device-token ptk_...
 With `--device-id`, the simulator skips registration and token rotation, sends
 its points after the device's latest one, and only checks what it created. The
 device belongs to an owner, so pass that owner's `--session-token` (or their
-`--owner-email`, which starts a development session for that account). Pass
-`--device-token` if the device
-has a token (`has_token: true`). The community map, lost report, community
+`--owner-email`, which starts a development session for that account) and its
+`--device-token`. A device without a token (`has_token: false`) cannot upload:
+rotate its token first. The community map, lost report, community
 handle, favorite, and ring steps only run for a device the simulator
 registered itself, so a device created elsewhere keeps its sharing settings
 and lost state.
@@ -1065,16 +1070,16 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/static/*` | 200 | 404 |
 | `GET` | `/health` | 200 | 503 if the database is unreachable |
 | `GET` | `/api/v1/auth/providers` | 200 (`providers`, `demo_mode`, `dev_auth_enabled`) | |
-| `GET` | `/api/v1/auth/oauth/:provider/start?return_to=/app\|/admin\|mobile` | 302 to Google or Apple (`provider` is `google` or `apple`); `return_to=mobile` also takes `code_challenge` and `code_challenge_method=S256` | 400 (other `return_to`, or an invalid `code_challenge`), 404 (provider not configured) |
-| `GET` | `/api/v1/auth/oauth/google/callback` | 302 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>`; for `return_to=mobile`, 302 to `internetofdogs://auth/callback?code=<code>` (no cookie) or `?auth_error=<code>` | 404 (Google not configured) |
-| `POST` | `/api/v1/auth/oauth/apple/callback` | 303 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>` (Apple's `form_post`); for `return_to=mobile`, 303 to the app as for Google | 404 (Apple not configured), 413 |
-| `POST` | `/api/v1/auth/oauth/mobile-exchange` | 200 (`owner`, `session_token`; no cookie), body `{"code": "ptm_...", "code_verifier": "..."}` (`code_verifier` required when the sign-in had a `code_challenge`) | 400, 401 (unknown, expired or used code, or a missing or wrong `code_verifier`), 413, 415 |
-| `POST` | `/api/v1/auth/dev-session` | 200 (`owner`, `session_token`, cookie), body `{"email": "...", "display_name": "..."}` (`display_name` optional), only with `DEV_AUTH_ENABLED=true` | 400, 403 (cross-origin `Origin`), 404 (development sign-in off, always in production), 413, 415 |
+| `GET` | `/api/v1/auth/oauth/:provider/start?return_to=/app\|/admin\|mobile` | 302 to Google or Apple (`provider` is `google` or `apple`); `return_to=mobile` also takes `code_challenge` and `code_challenge_method=S256` | 400 (other `return_to`, or an invalid `code_challenge`), 404 (provider not configured), 429 |
+| `GET` | `/api/v1/auth/oauth/google/callback` | 302 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>`; for `return_to=mobile`, 302 to `internetofdogs://auth/callback?code=<code>` (no cookie) or `?auth_error=<code>` | 404 (Google not configured), 429 |
+| `POST` | `/api/v1/auth/oauth/apple/callback` | 303 to `return_to` with the `pt_session` cookie, or with `?auth_error=<code>` (Apple's `form_post`); for `return_to=mobile`, 303 to the app as for Google | 404 (Apple not configured), 413, 429 |
+| `POST` | `/api/v1/auth/oauth/mobile-exchange` | 200 (`owner`, `session_token`; no cookie), body `{"code": "ptm_...", "code_verifier": "..."}` (`code_verifier` required when the sign-in had a `code_challenge`) | 400, 401 (unknown, expired or used code, or a missing or wrong `code_verifier`), 413, 415, 429 |
+| `POST` | `/api/v1/auth/dev-session` | 200 (`owner`, `session_token`, cookie), body `{"email": "...", "display_name": "..."}` (`display_name` optional), only with `DEV_AUTH_ENABLED=true` | 400, 403 (cross-origin `Origin`), 404 (development sign-in off, always in production), 413, 415, 429 |
 | `POST` | `/api/v1/auth/logout` | 204 (clears the cookie) | 401, 403 (cross-origin cookie request) |
-| `GET` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 401 |
-| `PATCH` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 400, 401, 403 (cross-origin cookie request), 415 |
-| `GET` | `/api/v1/auth/demo-accounts` | 200 (`demo_mode`, `accounts`), only with `DEMO_MODE=true` | 404 (demo mode off) |
-| `POST` | `/api/v1/auth/demo-login` | 200 (`owner`, `session_token`, cookie), body `{"email": "...@demo.local"}`, only with `DEMO_MODE=true` | 400, 403 (not a `@demo.local` email, or a cross-origin `Origin`), 404 (demo mode off, or no such account), 415 |
+| `GET` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 401, 429 |
+| `PATCH` | `/api/v1/auth/me` | 200 (`owner`, `demo_mode`) | 400, 401, 403 (cross-origin cookie request), 415, 429 |
+| `GET` | `/api/v1/auth/demo-accounts` | 200 (`demo_mode`, `accounts`), only with `DEMO_MODE=true` | 404 (demo mode off), 429 |
+| `POST` | `/api/v1/auth/demo-login` | 200 (`owner`, `session_token`, cookie), body `{"email": "...@demo.local"}`, only with `DEMO_MODE=true` | 400, 403 (not a `@demo.local` email, or a cross-origin `Origin`), 404 (demo mode off, or no such account), 415, 429 |
 | `GET` | `/api/v1/community/pets` | 200 | 400 (invalid filter), 401 |
 | `GET` | `/api/v1/community/reports?kind=&status=&limit=` and an area | 200 (`reports`, `lost_pets`), public | 400 (invalid filter) |
 | `POST` | `/api/v1/community/reports` | 201 (`report`, and `management_token` without a session), public | 400, 401 (invalid bearer token), 403 (cross-origin), 404 (`linked_device_id` not yours), 409 (that pet has an active report), 413, 415, 429 |
@@ -1101,8 +1106,8 @@ Timestamps are RFC 3339 strings and are returned in UTC.
 | `GET` | `/api/v1/devices/:id/safe-zones` | 200 | 400, 404 |
 | `PATCH` | `/api/v1/devices/:id/safe-zones/:zone_id` | 200 | 400, 404, 415 |
 | `DELETE` | `/api/v1/devices/:id/safe-zones/:zone_id` | 204 | 400, 404 |
-| `POST` | `/api/v1/telemetry` | 201 | 400, 401 (missing token), 403 (wrong token), 404 (unknown device), 409 (duplicate `recorded_at`) |
-| `POST` | `/api/v1/telemetry/batch` | 201 | 400 (any malformed point), 401, 403, 404, 409 (every point a duplicate) |
+| `POST` | `/api/v1/telemetry` | 201 | 400, 401 (missing token, or a device without one), 403 (wrong token), 404 (unknown device), 409 (duplicate `recorded_at`), 413, 415, 429 |
+| `POST` | `/api/v1/telemetry/batch` | 201 | 400 (any malformed point), 401, 403, 404, 409 (every point a duplicate), 413, 415, 429 |
 | `GET` | `/api/v1/devices/:id/latest` | 200 | 400, 404 (unknown device or no telemetry) |
 | `GET` | `/api/v1/devices/:id/history` | 200 | 400, 404 |
 | `GET` | `/api/v1/devices/:id/cells` | 200 | 400, 404 |
@@ -1335,6 +1340,67 @@ its `Host` is refused with `403 {"error": "Cross-origin request rejected"}`
 (cross-site request forgery protection on top of `SameSite=Lax`). Bearer
 requests and requests without `Origin` (scripts, CLI tools) are not affected.
 
+### Rate limits
+
+Uploads, sign-in and the account routes are limited per minute. Over a limit
+the answer is `429 {"error": "Too many requests, try again later"}` with
+`Retry-After` (seconds until the minute ends) and `Cache-Control: no-store`.
+
+| Routes | Counted by | Limit |
+| --- | --- | --- |
+| `POST /api/v1/telemetry` and `/telemetry/batch`, together | collar token; without one, the `device_id` in the body | `TELEMETRY_UPLOADS_PER_MINUTE` (`1200`) |
+| `/api/v1/auth/oauth/:provider/start`, both callbacks, `/oauth/mobile-exchange`, `demo-accounts`, `demo-login` and `dev-session`, together | client address (`TRUSTED_PROXY_COUNT`; IPv6 by /64) | `AUTH_REQUESTS_PER_MINUTE` (`300`) |
+| `GET` and `PATCH /api/v1/auth/me`, together | owner | `AUTH_REQUESTS_PER_MINUTE` (`300`) |
+| Lost & Found writes | owner, or client address without a session | per hour, see [Community Lost & Found](#community-lost--found) |
+
+- **Every request counts**, also one that is refused. A token is counted before
+  the body is read. A request without a token counts against the device it
+  names, apart from that device's own collar, so knowing a device id is not
+  enough to block it.
+- **Collars** treat `429` as a transient failure: they keep their points and
+  back off ([../protocol/README.md](../protocol/README.md), section 5).
+- **A limited sign-in callback** leaves its state and cookie alone, so loading
+  it again within the sign-in's 10 minutes still finishes it.
+- **Not limited:** `GET /api/v1/auth/providers`, which answers a constant, and
+  `POST /api/v1/auth/logout`, which ends the session it presents.
+- **The defaults leave room for the test tools.** A collar in Live mode uploads
+  every 15 s at most, with up to 32 batches of backlog each time, so about 130
+  uploads a minute; `host-sim vopr --wakes 1000` sends over 900 for one collar
+  in a few seconds, and `scripts/verify_oauth.py` about 190 sign-in requests. A
+  production deployment can lower `TELEMETRY_UPLOADS_PER_MINUTE` to 150.
+- **Windows are fixed minutes**, so up to twice the limit can pass around the
+  end of one. Counters are in memory: a restart clears them and each API node
+  has its own.
+- **What this does not stop.** A client that invents a new token for every
+  request gets a new counter each time. Its uploads are all refused (`403` or
+  `404`), but each costs a device lookup; limit requests per address at the
+  reverse proxy against that. The API does not do it itself because many
+  collars share one carrier address.
+
+### Cross-origin requests (CORS)
+
+The web app is served by the API itself, so it needs no CORS. By default no
+other origin may read a response. `CORS_ALLOWED_ORIGINS` lists the ones that
+may; there is no wildcard.
+
+| Request | Listed origin | Any other origin |
+| --- | --- | --- |
+| Normal request with `Origin` | The usual response, with `Access-Control-Allow-Origin: <origin>`, `Access-Control-Allow-Credentials: true` and `Access-Control-Expose-Headers: retry-after` | The usual response without CORS headers, which the browser keeps from the page |
+| Preflight (`OPTIONS` with `Origin` and `Access-Control-Request-Method`), any path | `204` with the same headers, `Access-Control-Allow-Methods: GET, HEAD, POST, PATCH, DELETE` and `Access-Control-Allow-Headers: authorization, content-type, x-management-token` | `403 {"error": "Origin is not allowed"}` |
+
+- Origins are compared exactly: another scheme, port or subdomain is another
+  origin.
+- An `OPTIONS` request that is not a preflight gets the router's `405`.
+- With at least one origin listed, every response has `Vary: Origin`, also
+  those without CORS headers, so a cache never serves one origin's copy to
+  another.
+- **Being listed only allows reading.** A write with the session cookie, any
+  Lost & Found write, demo and development sign-in, and a WebSocket handshake
+  still have to come from the API's own origin (`403`). A page of a listed
+  origin writes with `Authorization: Bearer pts_...`.
+- A listed origin can read everything the signed-in owner can. List only
+  origins you control, and only `https://` ones in production.
+
 ### Devices
 
 ```sh
@@ -1385,7 +1451,8 @@ immediately. Both responses carry `Cache-Control: no-store`.
 
 - `name` and `hardware_id` are trimmed and must not be empty.
 - `has_token` is `false` only for devices registered before migration `003`
-  until their token is first rotated.
+  until their token is first rotated. Until then their uploads are refused
+  (see [Token-less legacy collars](#token-less-legacy-collars)).
 - `battery_tier` is `normal`, `low`, or `critical` (see
   [Battery alerts](#battery-alerts)).
 - `config` is the device configuration (see
@@ -1670,7 +1737,7 @@ is trimmed) or, if there is no bearer token, from `X-Device-Token: <token>`.
 | has a token | missing | `401 {"error": "Missing device token"}` with `WWW-Authenticate: Bearer` |
 | has a token | wrong | `403 {"error": "Invalid device token"}` |
 | has a token | correct | accepted |
-| registered before migration `003` (`has_token: false`) | ignored | accepted |
+| has none: registered before migration `003` and never rotated (`has_token: false`) | any | `401 {"error": "Missing device token"}` with `WWW-Authenticate: Bearer` |
 
 Tokens are `ptk_` followed by 64 lowercase hex characters (32 random bytes from
 `crypto.strong_random_bytes`). Only their SHA-256 is stored
@@ -1679,8 +1746,38 @@ digests. The status codes match tracker-core's `UploadOutcome` (table in
 [../protocol/README.md](../protocol/README.md), section 5, checked by
 `protocol/vectors/status_outcomes.json`): `401`/`403`/
 `404` mean "stop retrying, the collar needs re-provisioning", `409` means "the
-point is already stored, drop it from the queue", and `400` means "malformed,
-drop it".
+point is already stored, drop it from the queue", `400` means "malformed,
+drop it", and `429` (see [Rate limits](#rate-limits)) means "keep it and try
+later".
+
+##### Token-less legacy collars
+
+Devices registered before migration `003` have no stored token. Until now they
+could upload without one; **from this version on they cannot**. There is no
+grace period and no setting to restore the old behavior: anyone who knew such
+a device's id could write its position. The device, its history, zones and
+settings stay as they are, and the collar goes on queueing points in its flash
+and retries about once an hour.
+
+Before upgrading, list the devices that will be cut off:
+
+```sh
+docker compose exec -T db psql -U internet_of_dogs -d internet_of_dogs \
+  -c "SELECT id, name, hardware_id, owner_id, last_recorded_at FROM devices WHERE token_hash IS NULL;"
+```
+
+For each one, issue a token and provision the collar with it; its uploads are
+accepted again at once:
+
+- **It has an owner:** the owner rotates the token, in the web app or with
+  `POST /api/v1/devices/:id/rotate-token`.
+- **`owner_id` is empty** (registered before migration `004`): no account can
+  see it. Give it to its owner first, then rotate the token:
+
+  ```sql
+  UPDATE devices SET owner_id = (SELECT id FROM owners WHERE email = 'owner@example.com')
+  WHERE id = '<device id>' AND owner_id IS NULL;
+  ```
 
 #### Battery alerts
 
@@ -2717,7 +2814,7 @@ databases depend on:
   path, for example `Missing required field: points.0.longitude`.
 - **No `Plug.Parsers`.** A request body is only read by the handler that
   takes one, after routing, so method (`405` + `allow`) and route (`404`)
-  checks come first. Then the `Content-Type` check (`415` + `accept`), the
+  checks come first (only a CORS preflight is answered before routing). Then the `Content-Type` check (`415` + `accept`), the
   8,000,000-byte limit (`413`), and the JSON parse (`400`)
   ([`lib/internet_of_dogs_web/json_body.ex`](lib/internet_of_dogs_web/json_body.ex)).
 - **Paths and static files.** Segments are matched raw after dot-segment
@@ -2726,7 +2823,8 @@ databases depend on:
   `If-None-Match`, ranges, and traversal protection
   ([`lib/internet_of_dogs_web/plugs/normalize_path.ex`](lib/internet_of_dogs_web/plugs/normalize_path.ex),
   [`lib/internet_of_dogs_web/static_files.ex`](lib/internet_of_dogs_web/static_files.ex)).
-  Responses are never compressed and carry no `vary` header.
+  Responses are never compressed, and carry no `vary` header unless
+  `CORS_ALLOWED_ORIGINS` is set.
 - **Owner auth.** A session is a `pts_` token, of which only the SHA-256
   digest is stored (`owner_sessions.token_hash`). Owners sign in with
   Google or Apple; there are no passwords.
@@ -2797,13 +2895,13 @@ backend/
 │   │   ├── ingest.ex          # transactional telemetry pipeline: auth, geofences, battery tier,
 │   │   │                      # alert delivery outbox
 │   │   ├── delivery_worker.ex # supervised GenServer: sends Web Push and webhook deliveries, retries
-│   │   ├── rate_limiter.ex    # fixed-window counters in ETS for the public Lost & Found writes
+│   │   ├── rate_limiter.ex    # fixed-window counters in ETS: uploads, sign-in, Lost & Found writes
 │   │   ├── http_client.ex     # outgoing requests over :httpc (the worker takes an injectable sender)
 │   │   └── events.ex          # live events over Phoenix.PubSub: topics, per-subscriber filters
 │   └── internet_of_dogs_web/
 │       ├── endpoint.ex        # Bandit endpoint: plugs, no Plug.Parsers
 │       ├── router.ex          # path/method dispatch, 405 + allow, 404
-│       ├── plugs/             # raw path normalisation, request log
+│       ├── plugs/             # raw path normalisation, request log, CORS allowlist
 │       ├── auth.ex            # owner sessions (Bearer or cookie), the admin check, and the
 │       │                      # same-origin check
 │       ├── client_ip.ex       # the address of a visitor, behind TRUSTED_PROXY_COUNT proxies
@@ -2814,5 +2912,6 @@ backend/
 │                              # plus the WebSocket handshake; publish events after writes
 └── test/                      # ExUnit tests (no database), including protocol_vectors_test.exs
                                # (the shared ../protocol/vectors/*.json); test/support/ holds
-                               # the in-memory delivery receiver
+                               # the in-memory delivery receiver, a database stand-in with
+                               # transactions, and who may call each route of the router
 ```

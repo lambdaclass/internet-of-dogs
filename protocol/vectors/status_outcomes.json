@@ -152,7 +152,7 @@
       "backend_result": "missing_token",
       "http_status": 401,
       "expected_outcome": "auth_or_device_rejected",
-      "description": "The device has a token and none was sent (WWW-Authenticate: Bearer)."
+      "description": "No token was sent, or the device has none yet: registered before collar tokens existed and never rotated (WWW-Authenticate: Bearer)."
     },
     {
       "backend_result": "invalid_token",
@@ -165,6 +165,12 @@
       "http_status": 404,
       "expected_outcome": "auth_or_device_rejected",
       "description": "No such device (checked before the token)."
+    },
+    {
+      "backend_result": "rate_limited",
+      "http_status": 429,
+      "expected_outcome": "transient_failure",
+      "description": "Too many uploads this minute (Retry-After: seconds)."
     },
     {
       "backend_result": "internal_error",

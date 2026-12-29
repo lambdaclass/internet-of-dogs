@@ -2678,7 +2678,7 @@ function renderDeviceDetail(device) {
         ),
         device.has_token
           ? null
-          : pill("No collar token", "stale", { title: "Legacy collar: uploads without a token until one is issued" }),
+          : pill("No collar token", "stale", { title: "Legacy collar: its uploads are refused until a token is issued" }),
       ),
       lostSection,
       section("Owner", ownerSection),

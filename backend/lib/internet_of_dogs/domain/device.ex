@@ -21,9 +21,10 @@ defmodule InternetOfDogs.Domain.Device do
   @typedoc """
   A registered device.
 
-  - `has_token`: whether the collar must authenticate its telemetry uploads.
-    Devices registered before migration 003 have no token until one is
-    rotated in. The token itself is never stored, only its SHA-256 digest.
+  - `has_token`: whether the device has a collar token. Devices registered
+    before migration 003 have none until one is rotated in, and their
+    uploads are refused until then. The token itself is never stored, only
+    its SHA-256 digest.
   - `battery_tier`: as of the newest telemetry point that carried a reading.
   - `owner_id`: the owning account; `nil` only for devices registered before
     migration 004, which no owner can see.

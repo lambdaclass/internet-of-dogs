@@ -1006,6 +1006,9 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
       "unknown_device" ->
         TelemetryController.ingest_error_response(conn, :unknown_device)
 
+      "rate_limited" ->
+        Responses.too_many_requests(conn, 30)
+
       "internal_error" ->
         error = %DBConnection.ConnectionError{message: "connection not available"}
 
@@ -1025,7 +1028,7 @@ defmodule InternetOfDogs.ProtocolVectorsTest do
   test "status_outcomes.json backend_ingestion_statuses" do
     statuses = status_cases()
     entries = load("status_outcomes.json")["backend_ingestion_statuses"]
-    assert length(entries) == 9
+    assert length(entries) == 10
 
     for entry <- entries do
       name = entry["backend_result"]

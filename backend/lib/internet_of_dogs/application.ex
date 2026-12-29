@@ -4,9 +4,9 @@ defmodule InternetOfDogs.Application do
   promotes the `ADMIN_EMAILS` accounts to platform admins
   (`InternetOfDogs.AdminBootstrap`, only when the list is not empty) and only
   then starts PubSub, the JWK Set cache of Google and Apple sign-in
-  (`InternetOfDogs.OAuth.JwksCache`), the rate limiter of public writes
-  (`InternetOfDogs.RateLimiter`), the alert delivery worker and the HTTP
-  endpoint, in that order.
+  (`InternetOfDogs.OAuth.JwksCache`), the rate limiter of uploads, sign-in and
+  public writes (`InternetOfDogs.RateLimiter`), the alert delivery worker and
+  the HTTP endpoint, in that order.
 
   Invalid configuration (or a production check failing) prints
   `Invalid configuration: <reason>` and halts with status 1.

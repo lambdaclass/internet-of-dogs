@@ -26,12 +26,13 @@ defmodule InternetOfDogs.Domain.DeviceToken do
   @doc """
   Decide whether a request may upload telemetry for a device.
 
-  Devices without a stored digest (registered before collar tokens existed)
-  accept any request, with or without a token. Digests are compared in
-  constant time.
+  A device without a stored digest (registered before collar tokens existed)
+  has no token to present, so its uploads are always `:missing_token`,
+  whatever the request carries, until its owner rotates the token. Digests
+  are compared in constant time.
   """
   @spec authorize(String.t() | nil, String.t() | nil) :: verdict()
-  def authorize(nil, _provided), do: :authorized
+  def authorize(nil, _provided), do: :missing_token
   def authorize(_expected_hash, nil), do: :missing_token
 
   def authorize(expected_hash, token) do

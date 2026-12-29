@@ -42,6 +42,12 @@ defmodule InternetOfDogsWeb.OAuthController do
 
   Every response is `cache-control: no-store`, `405`s included.
 
+  **Rate limit.** Start, callback and exchange count together, by client
+  address, and answer `429` with `retry-after` over the limit
+  (`InternetOfDogsWeb.Guards.limit_sign_in/1`). A callback refused that way
+  leaves its state and cookie alone, so loading it again later still finishes
+  the sign-in. `providers` is not limited: it answers a constant.
+
   **Mobile codes.** A code is 256 random bits, stored as a digest, works
   once and expires quickly; its exchange answers only JSON (no cookie), so
   a page that makes a browser post someone else's code signs nobody in.
@@ -98,6 +104,7 @@ defmodule InternetOfDogsWeb.OAuthController do
     context = Context.get()
 
     with {:ok, provider, config} <- configured(conn, context, raw_provider),
+         :ok <- Guards.limit_sign_in(conn),
          {:ok, return_to} <- return_to(conn),
          {:ok, code_challenge} <- code_challenge(conn, return_to) do
       redirect_uri = OAuth.redirect_uri(context, provider)
@@ -167,7 +174,8 @@ defmodule InternetOfDogsWeb.OAuthController do
   def mobile_exchange(conn, _params) do
     conn = Responses.no_store(conn)
 
-    with {:ok, conn, exchange} <- JsonBody.read(conn, &MobileCode.decode_exchange/1) do
+    with :ok <- Guards.limit_sign_in(conn),
+         {:ok, conn, exchange} <- JsonBody.read(conn, &MobileCode.decode_exchange/1) do
       case OAuth.exchange_mobile_code(exchange) do
         {:ok, exchanged} ->
           body =
@@ -208,14 +216,14 @@ defmodule InternetOfDogsWeb.OAuthController do
     context = Context.get()
     conn = Responses.no_store(conn)
 
-    case OAuth.provider_config(context, provider) do
-      {:ok, config} ->
-        conn
-        |> clear_tx_cookie(provider, context.cookie_secure)
-        |> callback(provider, config, context, params, status)
-
-      :error ->
-        Responses.not_found(conn, @not_configured)
+    with {:ok, config} <- OAuth.provider_config(context, provider),
+         :ok <- Guards.limit_sign_in(conn) do
+      conn
+      |> clear_tx_cookie(provider, context.cookie_secure)
+      |> callback(provider, config, context, params, status)
+    else
+      :error -> Responses.not_found(conn, @not_configured)
+      {:halt, conn} -> conn
     end
   end
 

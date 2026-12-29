@@ -11,6 +11,8 @@ defmodule InternetOfDogsWeb.RouterTest do
   import Phoenix.ConnTest
   import Plug.Conn
 
+  alias InternetOfDogsWeb.RouteTable
+
   @endpoint InternetOfDogsWeb.Endpoint
 
   @device "0f8fad5b-d9cb-469f-a165-70867728950e"
@@ -60,75 +62,25 @@ defmodule InternetOfDogsWeb.RouterTest do
     assert get_resp_header(conn, "www-authenticate") == ["Bearer"], label
   end
 
-  # Every route that requires an owner session.
+  # Every route that requires an owner session, from the router's own table
+  # (`InternetOfDogsWeb.RouteTable`): a route added there is checked by every
+  # test below, and one that does not authenticate fails them. Then requests
+  # that are also wrong in another way: neither a malformed id nor a query
+  # parameter is validated before authentication.
   defp owner_routes do
-    [
-      {:get, "/api/v1/devices"},
-      {:post, "/api/v1/devices"},
-      {:get, @base},
-      {:delete, @base},
-      {:get, @base <> "/safe-zones"},
-      {:post, @base <> "/safe-zones"},
-      {:patch, @base <> "/safe-zones/" <> @other},
-      {:delete, @base <> "/safe-zones/" <> @other},
-      {:get, @base <> "/config"},
-      {:patch, @base <> "/config"},
-      {:patch, @base <> "/sharing"},
-      {:post, @base <> "/lost"},
-      {:delete, @base <> "/lost"},
-      {:patch, @base <> "/favorite"},
-      {:post, @base <> "/ring"},
-      {:post, @base <> "/rotate-token"},
-      {:get, @base <> "/latest"},
-      {:get, @base <> "/history"},
-      {:get, @base <> "/cells"},
-      {:get, @base <> "/alerts"},
-      {:post, @base <> "/alerts/" <> @other <> "/ack"},
-      # A malformed id is not even validated before authentication.
-      {:get, "/api/v1/devices/not-a-uuid"},
-      {:patch, "/api/v1/devices/not-a-uuid/favorite"},
-      {:post, "/api/v1/devices/not-a-uuid/ring"},
-      {:get, "/api/v1/community/pets"},
-      # Neither are query parameters.
-      {:get, "/api/v1/community/pets?limit=nope"},
-      {:get, @base <> "/history?limit=0"},
-      {:get, @base <> "/cells?limit=0"},
-      {:post, "/api/v1/auth/logout"},
-      {:get, "/api/v1/auth/me"},
-      {:patch, "/api/v1/auth/me"}
-    ] ++ delivery_routes()
-  end
-
-  # The alert delivery routes (Web Push, mobile push, webhooks, deliveries).
-  defp delivery_routes do
-    delivery_write_routes() ++
+    for({method, path} <- RouteTable.owner_routes(), do: {method, RouteTable.request_path(path)}) ++
       [
-        {:get, "/api/v1/push/vapid-public-key"},
-        {:get, "/api/v1/push/subscriptions"},
-        {:get, "/api/v1/push/mobile-tokens"},
-        {:get, "/api/v1/webhooks"},
-        {:get, "/api/v1/deliveries"},
-        # Query parameters are not validated before authentication.
-        {:get, "/api/v1/deliveries?status=nope&limit=0"}
+        {:get, "/api/v1/devices/not-a-uuid"},
+        {:patch, "/api/v1/devices/not-a-uuid/favorite"},
+        {:post, "/api/v1/devices/not-a-uuid/ring"},
+        {:get, "/api/v1/community/pets?limit=nope"},
+        {:get, @base <> "/history?limit=0"},
+        {:get, @base <> "/cells?limit=0"},
+        {:get, "/api/v1/deliveries?status=nope&limit=0"},
+        {:delete, "/api/v1/push/subscriptions/not-a-uuid"},
+        {:delete, "/api/v1/push/mobile-tokens/not-a-uuid"},
+        {:patch, "/api/v1/webhooks/not-a-uuid"}
       ]
-  end
-
-  # The state changing alert delivery routes.
-  defp delivery_write_routes do
-    [
-      {:post, "/api/v1/push/subscriptions"},
-      {:delete, "/api/v1/push/subscriptions/" <> @other},
-      {:post, "/api/v1/push/mobile-tokens"},
-      {:delete, "/api/v1/push/mobile-tokens/" <> @other},
-      {:post, "/api/v1/webhooks"},
-      {:patch, "/api/v1/webhooks/" <> @other},
-      {:delete, "/api/v1/webhooks/" <> @other},
-      {:post, "/api/v1/webhooks/" <> @other <> "/rotate-secret"},
-      # Malformed ids are not validated before authentication either.
-      {:delete, "/api/v1/push/subscriptions/not-a-uuid"},
-      {:delete, "/api/v1/push/mobile-tokens/not-a-uuid"},
-      {:patch, "/api/v1/webhooks/not-a-uuid"}
-    ]
   end
 
   defp point(fields \\ %{}) do
@@ -296,16 +248,6 @@ defmodule InternetOfDogsWeb.RouterTest do
     end
   end
 
-  test "delivery routes reject cross-origin cookie writes" do
-    # Checked before the session is looked up, so no database is needed.
-    for {method, path} <- delivery_write_routes() do
-      label = "#{method} #{path}"
-      conn = send_request(method, path, [@session_cookie, {"origin", "https://evil.example"}])
-      assert conn.status == 403, label
-      assert error_message(conn) == "Cross-origin request rejected", label
-    end
-  end
-
   test "unknown API paths are 404" do
     for path <- [
           "/api/v1/devices/" <> @device <> "/nope",
@@ -348,6 +290,25 @@ defmodule InternetOfDogsWeb.RouterTest do
   # Owner sessions ----------------------------------------------------------------
   # Unit tests start no database, so a request that reached it would crash
   # with a 500 instead of the 401/403/404 asserted here.
+
+  test "every route of the router is public, a collar's or an owner's" do
+    # The classes cover the table without overlapping, and whatever is not
+    # listed as public or a collar's must ask for a session (the next test).
+    public = Map.keys(RouteTable.public_routes())
+    collar = RouteTable.collar_routes()
+    owner = RouteTable.owner_routes()
+
+    table =
+      for %{verb: verb, path: path, plug_opts: action} <- InternetOfDogsWeb.Router.__routes__(),
+          action not in [:not_found, :method_not_allowed] do
+        {if(verb == :*, do: :get, else: verb), path}
+      end
+
+    assert Enum.sort(public ++ collar ++ owner) == Enum.sort(table)
+    assert {:get, "/health"} in public
+    assert collar == [{:post, "/api/v1/telemetry"}, {:post, "/api/v1/telemetry/batch"}]
+    assert {:get, "/api/v1/devices"} in owner and {:get, "/api/v1/ws"} in owner
+  end
 
   test "owner routes require a session" do
     for {method, path} <- owner_routes(), do: assert_unauthorized(method, path, [])

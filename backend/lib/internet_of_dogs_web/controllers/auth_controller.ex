@@ -6,6 +6,11 @@ defmodule InternetOfDogsWeb.AuthController do
   Google or Apple (`InternetOfDogsWeb.OAuthController`), which creates the
   account on first sign-in. There is no password registration or login
   (`/api/v1/auth/register` and `/api/v1/auth/login` are `404`).
+
+  Demo and development sign-in are rate limited by client address, together
+  with the OAuth routes, and `me` by owner: `429` with `retry-after`
+  (`InternetOfDogsWeb.Guards`). Logging out is not: it ends the session it
+  presents, so it cannot be repeated.
   """
 
   use Phoenix.Controller, formats: [:json]
@@ -40,8 +45,10 @@ defmodule InternetOfDogsWeb.AuthController do
 
   @doc "`GET /api/v1/auth/me`"
   def me(conn, _params) do
-    case Auth.require_owner(conn) do
-      {:ok, owner} -> me_response(conn, owner)
+    with {:ok, owner} <- Auth.require_owner(conn),
+         :ok <- Guards.limit_account(conn, owner) do
+      me_response(conn, owner)
+    else
       {:halt, conn} -> conn
     end
   end
@@ -55,6 +62,7 @@ defmodule InternetOfDogsWeb.AuthController do
   """
   def update_me(conn, _params) do
     with {:ok, current} <- Auth.require_owner(conn),
+         :ok <- Guards.limit_account(conn, current),
          {:ok, conn, payload} <- JsonBody.read(conn, &Owner.decode_profile_patch/1),
          {:ok, patch} <- Guards.valid(conn, Owner.validate_profile_patch(payload)) do
       case Owners.update_community_handle(current.id, patch.community_handle) do
@@ -111,7 +119,8 @@ defmodule InternetOfDogsWeb.AuthController do
   `POST /api/v1/auth/demo-login` (`demo_login/2`).
   """
   def demo_accounts(conn, _params) do
-    if Context.get().demo_mode do
+    with :ok <- require_demo_mode(conn),
+         :ok <- Guards.limit_sign_in(conn) do
       case Owners.list_demo_accounts() do
         {:ok, accounts} ->
           body =
@@ -128,7 +137,7 @@ defmodule InternetOfDogsWeb.AuthController do
           Responses.database_error(conn, error)
       end
     else
-      Responses.not_found(conn, "Not found")
+      {:halt, conn} -> conn
     end
   end
 
@@ -146,11 +155,12 @@ defmodule InternetOfDogsWeb.AuthController do
   2. a browser request from another origin (an `Origin` header that is not
      this host, `InternetOfDogsWeb.Auth.same_origin?/2`) is `403`, so another
      site cannot sign a visitor in to a demo account;
-  3. the usual JSON body checks (`415`, `413`, `400`);
-  4. an email that does not end with `Owner.demo_email_suffix/0` (after
+  3. the sign-in rate limit of the client's address (`429`);
+  4. the usual JSON body checks (`415`, `413`, `400`);
+  5. an email that does not end with `Owner.demo_email_suffix/0` (after
      normalisation) is `403`, before the database: this never signs in to a
      real account;
-  5. an unknown demo email is `404 Demo account not found`: accounts are
+  6. an unknown demo email is `404 Demo account not found`: accounts are
      never created here.
   """
   def demo_login(conn, _params) do
@@ -158,6 +168,7 @@ defmodule InternetOfDogsWeb.AuthController do
 
     with :ok <- require_demo_mode(conn),
          :ok <- require_same_origin(conn),
+         :ok <- Guards.limit_sign_in(conn),
          {:ok, conn, payload} <- JsonBody.read(conn, &Owner.decode_demo_login/1),
          {:ok, email} <- require_demo_email(conn, Owner.normalize_email(payload.email)) do
       case Owners.find_by_email(email) do
@@ -189,11 +200,12 @@ defmodule InternetOfDogsWeb.AuthController do
      this host, `InternetOfDogsWeb.Auth.same_origin?/2`) is `403`, so a web page
      cannot sign a visitor of a development server in to an account of its
      choosing; scripts send no `Origin` and pass;
-  3. the usual JSON body checks (`415`, `413`, `400`);
-  4. the email must be valid (`400`), and so must `display_name` when given
+  3. the sign-in rate limit of the client's address (`429`);
+  4. the usual JSON body checks (`415`, `413`, `400`);
+  5. the email must be valid (`400`), and so must `display_name` when given
      (`400`); without one, a new account is named after the email's local
      part (`InternetOfDogs.Domain.Owner.validate_dev_session/1`);
-  5. an existing account is signed in to unchanged (role, display name,
+  6. an existing account is signed in to unchanged (role, display name,
      community handle, devices and identities); a new one is created as a
      platform admin only when its email is in `ADMIN_EMAILS`. A `role` in
      the body is ignored: callers never choose their own role.
@@ -203,6 +215,7 @@ defmodule InternetOfDogsWeb.AuthController do
 
     with :ok <- require_dev_auth(conn),
          :ok <- require_same_origin(conn),
+         :ok <- Guards.limit_sign_in(conn),
          {:ok, conn, payload} <- JsonBody.read(conn, &Owner.decode_dev_session/1),
          {:ok, request} <- Guards.valid(conn, Owner.validate_dev_session(payload)) do
       token = SessionToken.generate()

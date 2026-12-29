@@ -80,8 +80,8 @@ published state, none for uploads that stay in the same cell, none for the
 live toggle) and none of Owner A's private events.
 
 To drive a device created elsewhere (for example in the web dashboard), pass
---device-id and, if the device has a token, --device-token. The simulator then
-skips registration, token rotation, and every community map, lost-report,
+--device-id and its --device-token. The simulator then skips registration,
+token rotation, and every community map, lost-report,
 handle, favorite and ring step, appends its points after the device's latest
 one, and only checks
 what this run created. Such a device belongs to an owner, so pass that owner's
@@ -1135,9 +1135,11 @@ def use_existing_device(state):
     step(f"Use existing device {args.device_id}")
     device = api.expect(200, "GET", f"/api/v1/devices/{args.device_id}")
     check(
-        not device["has_token"] or args.device_token,
-        "this device has a collar token: pass it with --device-token",
+        device["has_token"],
+        "this device has no collar token, so its uploads are refused: rotate its token first "
+        "(POST /api/v1/devices/:id/rotate-token) and pass it with --device-token",
     )
+    check(args.device_token, "pass the device's collar token with --device-token")
     state.device, state.token = device, args.device_token
     state.config = device["config"]
     ok(
@@ -1170,33 +1172,30 @@ def check_authentication(state):
     api = state.api
     body = state.fix(WALK_SLOTS[0], ROUTE[0][0], 95)
     step("Collar token authentication")
-    if state.device["has_token"]:
-        api.expect_error(401, "POST", "/api/v1/telemetry", "Missing device token", body=body)
-        check(
-            api.last_headers.get("www-authenticate") == "Bearer",
-            f"401 must carry WWW-Authenticate: Bearer: {api.last_headers}",
-        )
-        api.expect_error(
-            403, "POST", "/api/v1/telemetry", "Invalid device token", body=body, headers=bearer(WRONG_TOKEN)
-        )
-        api.expect_error(
-            403,
-            "POST",
-            "/api/v1/telemetry/batch",
-            "Invalid device token",
-            body={"device_id": state.device_id, "points": [without(body, "device_id")]},
-            headers={"X-Device-Token": WRONG_TOKEN},
-        )
-        api.expect_error(
-            401,
-            "POST",
-            "/api/v1/telemetry/batch",
-            "Missing device token",
-            body={"device_id": state.device_id, "points": [without(body, "device_id")]},
-        )
-        ok("no token -> 401, wrong token -> 403 (single and batch); nothing stored")
-    else:
-        ok("legacy device without a token: uploads are not authenticated")
+    api.expect_error(401, "POST", "/api/v1/telemetry", "Missing device token", body=body)
+    check(
+        api.last_headers.get("www-authenticate") == "Bearer",
+        f"401 must carry WWW-Authenticate: Bearer: {api.last_headers}",
+    )
+    api.expect_error(
+        403, "POST", "/api/v1/telemetry", "Invalid device token", body=body, headers=bearer(WRONG_TOKEN)
+    )
+    api.expect_error(
+        403,
+        "POST",
+        "/api/v1/telemetry/batch",
+        "Invalid device token",
+        body={"device_id": state.device_id, "points": [without(body, "device_id")]},
+        headers={"X-Device-Token": WRONG_TOKEN},
+    )
+    api.expect_error(
+        401,
+        "POST",
+        "/api/v1/telemetry/batch",
+        "Missing device token",
+        body={"device_id": state.device_id, "points": [without(body, "device_id")]},
+    )
+    ok("no token -> 401, wrong token -> 403 (single and batch); nothing stored")
     unknown = {**body, "device_id": str(uuid.uuid4())}
     api.expect_error(404, "POST", "/api/v1/telemetry", "Device not found", body=unknown, headers=state.auth())
     ok("unknown device -> 404")
@@ -2706,7 +2705,7 @@ def main():
     )
     parser.add_argument(
         "--device-token",
-        help="collar token of the --device-id device (ptk_...), if it has one",
+        help="collar token of the --device-id device (ptk_...)",
     )
     parser.add_argument(
         "--verify-ws",

@@ -29,6 +29,12 @@ defmodule InternetOfDogs.Config do
   - `COMMUNITY_REPORTS_PER_HOUR` (default 10), `COMMUNITY_UPDATES_PER_HOUR`
     (60) and `COMMUNITY_FLAGS_PER_HOUR` (30): how much one visitor or owner
     can post to the public Lost & Found;
+  - `TELEMETRY_UPLOADS_PER_MINUTE` (default 1200): how many uploads one
+    collar token may send, and `AUTH_REQUESTS_PER_MINUTE` (300): how many
+    sign-in requests one address, and account requests one owner, may send;
+  - `CORS_ALLOWED_ORIGINS` (none by default): the comma-separated origins
+    whose pages may read the API's responses
+    (`InternetOfDogsWeb.Plugs.Cors`);
   - `TRUSTED_PROXY_COUNT`: how many reverse proxies append to
     `X-Forwarded-For` in front of the API
     (`InternetOfDogsWeb.ClientIp`). `1` by default in production, which
@@ -76,6 +82,8 @@ defmodule InternetOfDogs.Config do
     :expo_push_url,
     :expo_access_token,
     :community_rate_limits,
+    :request_rate_limits,
+    :cors_allowed_origins,
     :trusted_proxy_count
   ]
   defstruct @enforce_keys
@@ -137,6 +145,13 @@ defmodule InternetOfDogs.Config do
           flag_report: pos_integer()
         }
 
+  @typedoc """
+  How many requests one client may send per minute: uploads per collar
+  (`telemetry`), and sign-in and account requests per address or owner
+  (`auth`).
+  """
+  @type request_rate_limits :: %{telemetry: pos_integer(), auth: pos_integer()}
+
   @type t :: %__MODULE__{
           port: 1..65_535,
           db_host: String.t(),
@@ -165,6 +180,8 @@ defmodule InternetOfDogs.Config do
           expo_push_url: String.t(),
           expo_access_token: String.t() | nil,
           community_rate_limits: community_rate_limits(),
+          request_rate_limits: request_rate_limits(),
+          cors_allowed_origins: [String.t()],
           trusted_proxy_count: 0..10
         }
 
@@ -245,6 +262,12 @@ defmodule InternetOfDogs.Config do
          {:ok, updates_per_hour} <-
            int_var(lookup, "COMMUNITY_UPDATES_PER_HOUR", 60, 1, 1_000_000),
          {:ok, flags_per_hour} <- int_var(lookup, "COMMUNITY_FLAGS_PER_HOUR", 30, 1, 1_000_000),
+         {:ok, uploads_per_minute} <-
+           int_var(lookup, "TELEMETRY_UPLOADS_PER_MINUTE", 1200, 1, 1_000_000),
+         {:ok, auth_per_minute} <-
+           int_var(lookup, "AUTH_REQUESTS_PER_MINUTE", 300, 1, 1_000_000),
+         {:ok, cors_allowed_origins} <-
+           cors_allowed_origins(lookup.("CORS_ALLOWED_ORIGINS")),
          {:ok, trusted_proxy_count} <-
            int_var(lookup, "TRUSTED_PROXY_COUNT", if(production, do: 1, else: 0), 0, 10) do
       {:ok,
@@ -280,6 +303,8 @@ defmodule InternetOfDogs.Config do
            create_update: updates_per_hour,
            flag_report: flags_per_hour
          },
+         request_rate_limits: %{telemetry: uploads_per_minute, auth: auth_per_minute},
+         cors_allowed_origins: cors_allowed_origins,
          trusted_proxy_count: trusted_proxy_count
        }}
     end
@@ -468,18 +493,63 @@ defmodule InternetOfDogs.Config do
   defp admin_emails(:error), do: {:ok, []}
 
   defp admin_emails({:ok, raw}) do
+    comma_separated(raw, fn entry ->
+      with {:error, _} <- Owner.validate_email(entry),
+           do: {:error, "ADMIN_EMAILS contains an invalid email: " <> entry}
+    end)
+  end
+
+  # `CORS_ALLOWED_ORIGINS`: a comma-separated list of web origins, empty by
+  # default. Each is stored exactly as browsers write it in `Origin`, which is
+  # what `InternetOfDogsWeb.Plugs.Cors` compares it with.
+  defp cors_allowed_origins(:error), do: {:ok, []}
+
+  defp cors_allowed_origins({:ok, raw}) do
+    comma_separated(raw, fn entry ->
+      with :error <- web_origin(entry),
+           do:
+             {:error,
+              "CORS_ALLOWED_ORIGINS must list http:// or https:// origins " <>
+                "(scheme://host[:port], without a path or wildcard), got: " <> entry}
+    end)
+  end
+
+  # `scheme://host[:port]`, with the host in lowercase and without the
+  # scheme's default port. A wildcard or a host that is not ASCII is an error:
+  # no browser ever sends one, so it would silently match nothing.
+  defp web_origin(entry) do
+    with {:ok, url} <- base_url(entry),
+         {:ok, %{scheme: scheme, host: host, port: port}} <- Url.parse(url),
+         true <- Regex.match?(~r/\A([A-Za-z0-9._-]+|[0-9A-Fa-f:.]+)\z/, host),
+         true <- port == nil or port in 1..65_535 do
+      host = String.downcase(host, :ascii)
+      host = if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
+      default_port = if scheme == "https", do: 443, else: 80
+
+      if port in [nil, default_port],
+        do: {:ok, scheme <> "://" <> host},
+        else: {:ok, "#{scheme}://#{host}:#{port}"}
+    else
+      _ -> :error
+    end
+  end
+
+  # The entries of a comma-separated list, trimmed, without blanks and
+  # duplicates (the first one stays), each parsed by `parse`; or the first
+  # error.
+  defp comma_separated(raw, parse) do
     raw
     |> String.split(",")
     |> Enum.map(&Validation.trim/1)
     |> Enum.reject(&(&1 == ""))
-    |> Enum.reduce_while({:ok, []}, fn entry, {:ok, emails} ->
-      case Owner.validate_email(entry) do
-        {:ok, email} -> {:cont, {:ok, [email | emails]}}
-        {:error, _} -> {:halt, {:error, "ADMIN_EMAILS contains an invalid email: " <> entry}}
+    |> Enum.reduce_while({:ok, []}, fn entry, {:ok, values} ->
+      case parse.(entry) do
+        {:ok, value} -> {:cont, {:ok, [value | values]}}
+        {:error, _} = error -> {:halt, error}
       end
     end)
     |> case do
-      {:ok, emails} -> {:ok, emails |> Enum.reverse() |> Enum.uniq()}
+      {:ok, values} -> {:ok, values |> Enum.reverse() |> Enum.uniq()}
       error -> error
     end
   end

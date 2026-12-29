@@ -5,6 +5,7 @@ import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultReactActivityDelegate
 import com.swmansion.rnscreens.fragment.restoration.RNScreensFragmentFactory
+import expo.modules.ReactActivityDelegateWrapper
 
 class MainActivity : ReactActivity() {
 
@@ -24,8 +25,9 @@ class MainActivity : ReactActivity() {
   override fun getMainComponentName(): String = "InternetOfDogs"
 
   /**
-   * Returns the instance of the [ReactActivityDelegate].
+   * Returns the instance of the [ReactActivityDelegate], wrapped so that the Expo modules follow the
+   * activity: expo-notifications reads the notification that opened it.
    */
   override fun createReactActivityDelegate(): ReactActivityDelegate =
-      DefaultReactActivityDelegate(this, mainComponentName)
+      ReactActivityDelegateWrapper(this, DefaultReactActivityDelegate(this, mainComponentName))
 }

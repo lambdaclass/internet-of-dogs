@@ -50,7 +50,7 @@ export interface PushAdapter {
   onTap(listener: (data: unknown) => void): () => void;
 }
 
-/** For builds without a native notification library. */
+/** For builds without an `EXPO_PROJECT_ID`, which cannot get a push token. */
 export const unavailablePush: PushAdapter = {
   isAvailable: async () => false,
   createChannel: async () => {},

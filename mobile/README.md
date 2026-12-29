@@ -5,7 +5,7 @@ milestones are in [`docs/mobile-app-plan.md`](../docs/mobile-app-plan.md).
 On top of sign-in and the live WebSocket (M1) and the live map, route history
 and collar management (M2), it has the **M3 and M4** features except safe
 zones: the alerts inbox, the community map, lost reports and sharing
-controls, and push notifications, which still need their native library (see
+controls, and push notifications, which still need their credentials (see
 [Push notifications](#push-notifications)). Creating and editing safe zones
 is not in the app yet. **M5** adds [offline support](#offline), the
 [Maestro end-to-end flows](#end-to-end-tests-maestro) and the native
@@ -13,7 +13,8 @@ configuration for the [stores](#store-release).
 
 | Path | What |
 | --- | --- |
-| `src/config.ts` | `API_BASE_URL`, `WS_BASE_URL`, `GOOGLE_MAPS_API_KEY` and their dev defaults |
+| `src/config.ts` | `API_BASE_URL`, `WS_BASE_URL`, `GOOGLE_MAPS_API_KEY`, `EXPO_PROJECT_ID` and their dev defaults |
+| `src/expoRuntime.ts` | What the `expo` package needs to know without the Expo CLI; `index.js` loads it first |
 | `src/domain/types.ts` | JSON contracts mirrored from `backend/lib/internet_of_dogs/domain/*.ex`, the controllers and `events.ex` (WebSocket frames) |
 | `src/domain/format.ts` | Ages, distances, speeds, battery; when a collar counts as online, low on battery or lost |
 | `src/domain/geo.ts` | Distances, map regions and the bounding boxes they cover, grouping close pins, route statistics, and thinning a route before it is drawn |
@@ -186,17 +187,28 @@ Pressing an alert shows its pet on the live map.
 
 ### Push notifications
 
-The app's side is complete and tested against fakes, but **no build receives
-push notifications yet**: `expo-notifications` is not installed, so Settings
-says that they are not available. The Expo SDK for React Native 0.89 is 59,
-still a pre-release (`expo@next`) in December 2026. To turn them on:
+`expo` 59 and `expo-notifications` 59 are installed and wired
+(`src/services.tsx`, `src/api/expoPushAdapter.ts`). **They are on in builds
+with an `EXPO_PROJECT_ID`** (see [Configuration](#configuration)). Without one
+the app uses `unavailablePush`: it asks for nothing, registers nothing, and
+Settings says that push notifications are not available.
 
-1. Add `expo` 59 and `expo-notifications` 59 with their native setup
-   (`npx install-expo-modules@latest`).
-2. Create an EAS project with FCM and APNs credentials. Android also needs its
-   `google-services.json`, iOS the Push Notifications capability.
-3. In `src/services.tsx`, set `systemPush` to
-   `createExpoPushAdapter(Notifications, { projectId })`.
+No credentials are in the repository. What is still needed:
+
+1. **`EXPO_PROJECT_ID`**: create an EAS project on
+   [expo.dev](https://expo.dev) and set its ID, a UUID, when bundling the app.
+   (`eas init` would write it into `app.json`, which the app does not read.)
+2. **iOS**: turn on Push Notifications for the App ID, create an APNs key
+   (`.p8`) and upload it to the EAS project's credentials. The app has the
+   entitlement already, but only a signed build carries it.
+3. **Android**: create a Firebase project with the package `com.internetofdogs`,
+   put its `google-services.json` in `android/app/`, and upload an FCM v1
+   service account key to the EAS project's credentials. Gradle applies the Google Services
+   plugin only when that file exists, so builds work without it; the app then
+   says in Settings that it could not turn the notifications on.
+
+`google-services.json` and `*.p8` are in `.gitignore`: hand them to the build
+some other way.
 
 What then happens: after signing in, the app creates the Android channels
 `geofence_alerts` and `battery_alerts`, asks for permission once, and
@@ -205,7 +217,15 @@ Signing out deletes the token first, while the session is still valid. A
 session that expires cannot delete it, so that phone keeps getting the
 account's alerts until somebody signs in on it: a token belongs to one account,
 and registering it moves it to the one that is signed in now.
-Tapping a notification opens the pet on the map.
+Tapping a notification opens the pet on the map. One that arrives while the
+app is open is shown too, with a banner and a sound: the default of
+`expo-notifications`, so the app sets no handler of its own.
+
+**Only the native modules of Expo are used, not its CLI**: Metro, Babel and the
+release bundles are still those of the React Native CLI (`npm start`,
+`npm run ios`). `install-expo-modules` would switch them, so do not run it
+again without reading what it changes. The `expo` package also replaces the
+global `fetch` when it loads; `src/expoRuntime.ts` keeps React Native's.
 
 ### Offline
 
@@ -241,7 +261,8 @@ Tapping a notification opens the pet on the map.
 Node.js 22.11 or newer. Running on a simulator also needs the usual React
 Native toolchains ([Set Up Your Environment](https://reactnative.dev/docs/set-up-your-environment)):
 Xcode and CocoaPods for iOS, Android Studio (SDK, emulator, JDK) for
-Android.
+Android. The app runs on iOS 16.4 (what Expo 59 needs) and Android 7.0 or
+newer.
 
 Without Node on the host, the JavaScript checks run in Docker:
 
@@ -253,13 +274,14 @@ docker run --rm -v "$PWD/..":/repo -w /repo/mobile node:22-bookworm-slim \
 ## Configuration
 
 Set at bundle time (Metro reads the environment and Babel inlines only these
-three names, see `babel.config.js`):
+four names, see `babel.config.js`):
 
 | Variable | Default | Notes |
 | --- | --- | --- |
 | `API_BASE_URL` | iOS Simulator: `http://localhost:8080`; Android Emulator: `http://10.0.2.2:8080` | The backend from `backend/docker-compose.yml` on this machine. A physical device needs the machine's LAN address or an HTTPS URL. |
 | `WS_BASE_URL` | `API_BASE_URL` with `http` → `ws`, `https` → `wss` | Only needed when the WebSockets live elsewhere. |
 | `GOOGLE_MAPS_API_KEY` | unset | Needed for the map on Android, where Gradle also writes it into the manifest: set it for the Android build (`npm run android`) as well as for Metro. Without it the Android map stays empty. It ends up in the app like every client key, so restrict it to the app's package and signing certificate. |
+| `EXPO_PROJECT_ID` | unset | The UUID of the EAS project with the push credentials. Without it the app has no push notifications; anything but a UUID stops the app at startup. Not a secret. |
 
 Metro caches transformed files, so restart it with `--reset-cache` after
 changing a variable:
@@ -341,7 +363,7 @@ What a release still needs:
 | --- | --- | --- |
 | **App ID** | Still the template's `org.reactjs.native.example.InternetOfDogs`: set `PRODUCT_BUNDLE_IDENTIFIER` (Debug and Release) to an identifier registered in the Apple Developer account | `applicationId` is `com.internetofdogs`; it cannot change after the first upload |
 | **Signing** | A development team (paid membership: a free one cannot sign the push entitlement) and a distribution profile | `release` is signed with the public `debug.keystore`: create an upload key, keep it and its passwords out of the repository, and use Play App Signing |
-| **Push** | Turn on Push Notifications for the App ID and create an APNs key (`.p8`) | A Firebase project with this package name: `google-services.json` and an FCM v1 service account key |
+| **Push** (and `EXPO_PROJECT_ID`) | Turn on Push Notifications for the App ID and create an APNs key (`.p8`) | A Firebase project with this package name: `google-services.json` and an FCM v1 service account key |
 | **Maps** | Apple Maps, no key | A key for Maps SDK for Android, see below |
 | **Version** | `MARKETING_VERSION`, `CURRENT_PROJECT_VERSION` | `versionName`, `versionCode` (higher for every upload) |
 

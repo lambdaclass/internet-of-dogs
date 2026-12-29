@@ -3,6 +3,18 @@ apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
 
 /**
+ * Firebase, which delivers the push notifications, is configured by the
+ * google-services.json of the Firebase project. It is not in the repository,
+ * and the plugin fails without it, so a build without one leaves the plugin
+ * out: the app works, but cannot get a push token.
+ */
+if (file("google-services.json").exists()) {
+    apply plugin: "com.google.gms.google-services"
+} else {
+    logger.lifecycle("No google-services.json in android/app: this build cannot receive push notifications.")
+}
+
+/**
  * This is the configuration block to customize your React Native Android app.
  * By default you don't need to apply any configuration, just uncomment the lines you need.
  */

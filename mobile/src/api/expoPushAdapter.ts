@@ -1,8 +1,8 @@
 /**
  * The `PushAdapter` over `expo-notifications`, whose tokens the backend
  * expects (`provider: "expo"`). The library is a parameter, described by the
- * part of it that is used, because it is not installed yet: see "Push
- * notifications" in `mobile/README.md` for the steps that turn it on.
+ * part of it that is used, so that tests can pass a fake; `../services.tsx`
+ * passes the real one, which TypeScript checks against `ExpoNotifications`.
  */
 
 import type {

@@ -85,7 +85,12 @@ android/app/build/
 android/app/src/main/assets/index.android.bundle
 *.tsbuildinfo
 
-# Local configuration and secrets (API keys, signing).
+# Files that the Expo tools generate.
+.expo/
+
+# Local configuration and secrets (API keys, signing, push credentials).
+google-services.json
+*.p8
 .env
 .env.*
 !.env.example

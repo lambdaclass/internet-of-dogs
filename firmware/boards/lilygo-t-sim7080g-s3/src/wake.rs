@@ -20,6 +20,15 @@ use crate::pmu::{self, PmuBattery, SharedPmu};
 use crate::rtc_mem::RtcMemory;
 use crate::watchdog::Watchdogs;
 
+/// Longest wait for neighbor cells, once per attach
+/// ([`SessionSettings::ceng_neighbor_wait_ms`]). 30 s covers the 28 s an
+/// indoor bench needed for two. The fleet image does not wait.
+pub const CENG_NEIGHBOR_WAIT_MS: u32 = if cfg!(feature = "ceng-neighbor-wait") {
+    30_000
+} else {
+    0
+};
+
 /// The modem in whichever state it is, shared by the wake's port adapters.
 type BoardModemSlot<'p> = RefCell<ModemSlot<ModemUart<'p>, BoardModemControl<'p>>>;
 
@@ -90,14 +99,15 @@ pub async fn run(
 ) -> Result<u32, ConfigError> {
     let (uart, control) = modem_pins.attach(platform.pmu, platform.watchdogs)?;
     let slot: BoardModemSlot<'_> = RefCell::new(ModemSlot::Off(Modem::new(uart, control)));
-    let session = ModemSession::new(
-        &slot,
-        SessionSettings::new(
+    let settings = SessionSettings {
+        ceng_neighbor_wait_ms: CENG_NEIGHBOR_WAIT_MS,
+        ..SessionSettings::new(
             credentials.device_id(),
             credentials.endpoint(),
             CellularConfig::new(credentials.apn()),
-        ),
-    );
+        )
+    };
+    let session = ModemSession::new(&slot, settings);
     let mut battery = PmuBattery(Some(platform.pmu));
     let wake = Wake {
         session: &session,

@@ -405,6 +405,12 @@ fn log_banner(provisioning: &Provisioning, compact: bool, firmware: &FirmwareInf
              (tokens redacted)"
         );
     }
+    if cfg!(feature = "ceng-neighbor-wait") {
+        info!(
+            "ceng-neighbor-wait: each attach waits up to {} ms for neighbor cells",
+            wake::CENG_NEIGHBOR_WAIT_MS
+        );
+    }
     if !compact {
         log_board();
     }

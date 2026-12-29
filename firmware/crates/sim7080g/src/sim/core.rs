@@ -116,6 +116,8 @@ pub(super) struct SimCore<'a> {
     pub(super) csq_polls: u32,
     /// Engineering mode (`AT+CENG=1,1`).
     pub(super) ceng_on: bool,
+    /// Virtual time at which engineering mode was switched on.
+    pub(super) ceng_since_ms: u64,
     /// `AT+CENG?` queries since the last boot or `AT+CFUN=0`.
     pub(super) ceng_polls: u32,
     /// `AT+CPSI?` queries since the last boot or `AT+CFUN=0`.
@@ -165,6 +167,7 @@ impl<'a> SimCore<'a> {
             cereg_polls: 0,
             csq_polls: 0,
             ceng_on: false,
+            ceng_since_ms: 0,
             ceng_polls: 0,
             cpsi_polls: 0,
             gnss_index: 0,

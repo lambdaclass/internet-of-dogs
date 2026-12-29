@@ -18,6 +18,9 @@ impl SimCore<'_> {
             "AT+CEREG?" => self.cereg(),
             "AT+CSQ" => self.csq(),
             "AT+CENG=1,1" => {
+                if !self.ceng_on {
+                    self.ceng_since_ms = self.now_ms;
+                }
                 self.ceng_on = true;
                 self.ok();
             }
@@ -121,11 +124,18 @@ impl SimCore<'_> {
         self.answer(format_args!("+CSQ: {csq},99"));
     }
 
-    /// `AT+CENG?`: the configured lines, or no service.
+    /// `AT+CENG?`: the configured lines for this moment, or no service.
     fn ceng(&mut self) {
         let known = self.ceng_polls >= self.config.cell_unknown_polls;
         self.ceng_polls = self.ceng_polls.saturating_add(1);
-        match self.config.cell_ceng {
+        let on_ms = self.now_ms.saturating_sub(self.ceng_since_ms);
+        let later = self.config.cell_ceng_later.iter().rev();
+        let lines = later
+            .filter(|(from_ms, _)| on_ms >= u64::from(*from_ms))
+            .map(|(_, lines)| *lines)
+            .next()
+            .or(self.config.cell_ceng);
+        match lines {
             Some(lines) if known && self.ceng_on && self.cfun != 0 => {
                 for line in lines {
                     self.info(format_args!("+CENG: {line}"));

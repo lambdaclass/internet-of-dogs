@@ -577,7 +577,18 @@ fn an_unknown_signal_is_left_out_and_does_not_fail_the_upload() {
 
 // Serving cell ---------------------------------------------------------------------
 
-/// `AT+CENG?` with two neighbors; the identity is synthetic.
+/// `AT+CENG?` with the serving cell alone; the identity is synthetic.
+const CENG_SERVING: &[&str] = &[
+    "1,1,1,LTE CAT-M1",
+    r#"0,"9260,69,-103,-67,-20,-11,12345,1000001,722,07,255""#,
+];
+/// `AT+CENG?` of the same cell with one neighbor.
+const CENG_ONE_NEIGHBOR: &[&str] = &[
+    "1,1,2,LTE CAT-M1",
+    r#"0,"9260,69,-103,-67,-20,-11,12345,1000001,722,07,255""#,
+    r#"1,"9260,70,-108,-72,-22,-14""#,
+];
+/// `AT+CENG?` of the same cell with two neighbors.
 const CENG_TWO_NEIGHBORS: &[&str] = &[
     "1,1,3,LTE CAT-M1",
     r#"0,"9260,69,-103,-67,-20,-11,12345,1000001,722,07,255""#,
@@ -793,6 +804,307 @@ fn a_failing_cell_read_never_fails_the_upload() {
         assert!(!sent_body(&sim).contains("cell"), "{reply:?}");
         assert_eq!(session.stats().hard_resets, 0, "{reply:?}");
     }
+}
+
+/// The commands from the PDP activation on.
+fn since_attach(sim: &SimModem) -> Vec<String> {
+    let log = transcript(sim);
+    let start = log.find("AT+CNACT=0,1").unwrap();
+    log[start..].lines().map(ToString::to_string).collect()
+}
+
+#[test]
+fn without_a_neighbor_wait_the_at_sequence_is_pinned() {
+    // The fleet's sequence, command by command: one attach, two requests.
+    // The neighbors that would come later are not waited for.
+    let sim = SimModem::new(SimConfig {
+        cell_ceng: Some(CENG_SERVING),
+        ..SimConfig::DEFAULT
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings());
+    for _ in 0..2 {
+        block_on((&session).upload(&[fix(1_797_258_600)])).unwrap();
+    }
+    block_on(session.park_idle()).unwrap();
+
+    let request = [
+        "AT+SHDISC",
+        "AT+SHCONF=\"URL\",\"https://api.internet-of-dogs.test\"",
+        "AT+SHCONF=\"BODYLEN\",1024",
+        "AT+SHCONF=\"HEADERLEN\",350",
+        "AT+CSSLCFG=\"sslversion\",1,3",
+        "AT+CSSLCFG=\"sni\",1,\"api.internet-of-dogs.test\"",
+        "AT+SHSSL=1,\"ca.pem\"",
+        "AT+SHCONN",
+        "AT+SHCHEAD",
+        "AT+SHAHEAD=\"Content-Type\",\"application/json\"",
+        "AT+SHAHEAD=\"Authorization\",\"Bearer ptk_0123456789abcdef\"",
+        "AT+SHBOD=377,10000",
+        "AT+SHREQ=\"/api/v1/telemetry/batch\",3",
+        "AT+SHREAD=0,19",
+        "AT+SHDISC",
+    ];
+    let attach = [
+        "AT+CNACT=0,1",
+        "AT+CSQ",
+        "AT+CENG=1,1",
+        "AT+CENG?",
+        "AT+CENG=0",
+    ];
+    let detach = ["AT+SHDISC", "AT+CNACT=0,0"];
+    let expected = [&attach[..], &request, &request, &detach].concat();
+    assert_eq!(since_attach(&sim), expected);
+}
+
+// Waiting for neighbor cells ---------------------------------------------------------
+
+/// [`settings`] with the wait of the board's `ceng-neighbor-wait` feature.
+fn settings_with_neighbor_wait() -> SessionSettings<'static> {
+    SessionSettings {
+        ceng_neighbor_wait_ms: 30_000,
+        ..settings()
+    }
+}
+
+/// The neighbors as an indoor bench saw them, counted from `AT+CENG=1,1`:
+/// none at first, one from 12 s, two from 28 s. Registered at once, so the
+/// virtual clock only moves with the wait.
+const RAMP: SimConfig<'static> = SimConfig {
+    registration_polls: 0,
+    cell_ceng: Some(CENG_SERVING),
+    cell_ceng_later: &[(12_000, CENG_ONE_NEIGHBOR), (28_000, CENG_TWO_NEIGHBORS)],
+    ..SimConfig::DEFAULT
+};
+
+/// [`SimConfig::faults`].
+type Faults = &'static [(&'static str, SimReply<'static>)];
+
+/// How many neighbors the last request body names (`None`: no cell in it).
+fn sent_neighbors(sim: &SimModem) -> Option<usize> {
+    let body = sent_body(sim);
+    let (_, cell) = body.split_once("\"cell\":")?;
+    let neighbors = cell.split_once("\"neighbors\":");
+    Some(neighbors.map_or(0, |(_, list)| list.matches("\"pci\":").count()))
+}
+
+#[test]
+fn a_neighbor_wait_uploads_the_neighbors_that_show_up_late() {
+    let sim = SimModem::new(RAMP);
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings_with_neighbor_wait());
+    let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
+    let before_ms = sim.snapshot().now_ms;
+    let response = block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert_eq!(response.outcome, UploadOutcome::Accepted);
+    assert_eq!(response.fixes_sent, Some(1));
+
+    let member = std::format!(
+        "{SERVING_MEMBER},\"neighbors\":[{{\"earfcn\":9260,\"pci\":70,\"rsrp\":-108,\
+         \"rsrq\":-22,\"rssi\":-72,\"sinr\":-14}},{{\"earfcn\":2175,\"pci\":301}}]}}}}"
+    );
+    let body = sent_body(&sim);
+    assert!(body.ends_with(&member), "{body}");
+    assert_eq!(sent_rssi(&sim), [Some(-73)]);
+    assert_eq!(session.stats().last_cell.unwrap().neighbors, 2);
+    // It ends with the second neighbor, not with the budget.
+    let waited_ms = sim.snapshot().now_ms - before_ms;
+    assert!((28_000..30_000).contains(&waited_ms), "{waited_ms}");
+
+    // Engineering mode is on from the attach to the last poll, across
+    // `AT+SHCONN`, and off before the body is sent.
+    let log = since_attach(&sim);
+    let cell: Vec<&str> = log
+        .iter()
+        .map(String::as_str)
+        .filter(|line| {
+            ["AT+CENG", "AT+CPSI", "AT+SHCONN", "AT+SHBOD"]
+                .iter()
+                .any(|command| line.starts_with(command))
+        })
+        .collect();
+    assert_eq!(cell[..2], ["AT+CENG=1,1", "AT+SHCONN"]);
+    // 0, 2, .. 28 s.
+    assert_eq!(cell[2..17], ["AT+CENG?"; 15]);
+    assert_eq!(cell[17], "AT+CENG=0");
+    assert!(cell[18].starts_with("AT+SHBOD="), "{cell:?}");
+    assert_eq!(cell.len(), 19, "{cell:?}");
+    assert!(!sim.snapshot().engineering_mode);
+
+    // The next request of the attach has them already.
+    let before_ms = sim.snapshot().now_ms;
+    block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert!(sent_body(&sim).ends_with(&member));
+    assert_eq!(sim.snapshot().now_ms, before_ms);
+    // A new attach waits again.
+    block_on(session.park_idle()).unwrap();
+    block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert_eq!(sent_neighbors(&sim), Some(2));
+    assert!(sim.snapshot().now_ms - before_ms >= 28_000);
+}
+
+#[test]
+fn enough_neighbors_at_once_cost_no_wait() {
+    let sim = SimModem::new(SimConfig {
+        cell_ceng: Some(CENG_TWO_NEIGHBORS),
+        cell_ceng_later: &[],
+        ..RAMP
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings_with_neighbor_wait());
+    let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
+    let before_ms = sim.snapshot().now_ms;
+    block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert_eq!(sent_neighbors(&sim), Some(2));
+    assert_eq!(sim.snapshot().now_ms, before_ms);
+}
+
+#[test]
+fn the_neighbor_wait_ends_with_its_budget_and_keeps_the_richest_answer() {
+    // One neighbor, which is gone again from 20 s on.
+    let sim = SimModem::new(SimConfig {
+        cell_ceng_later: &[(12_000, CENG_ONE_NEIGHBOR), (20_000, CENG_SERVING)],
+        ..RAMP
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings_with_neighbor_wait());
+    let gnss_fix = block_on((&session).acquire_fix(30)).unwrap();
+    let before_ms = sim.snapshot().now_ms;
+    block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert_eq!(sent_neighbors(&sim), Some(1));
+    assert_eq!(sim.snapshot().now_ms - before_ms, 30_000);
+    assert_eq!(transcript(&sim).matches("AT+CENG?").count(), 16);
+    assert!(!sim.snapshot().engineering_mode);
+
+    // Too few neighbors is an answer too: the attach is not asked again.
+    block_on((&session).upload(&[gnss_fix])).unwrap();
+    assert_eq!(sent_neighbors(&sim), Some(1));
+    assert_eq!(sim.snapshot().now_ms - before_ms, 30_000);
+}
+
+#[test]
+fn a_wake_with_a_backlog_waits_for_neighbors_once() {
+    // The wake ceiling (300 s) has no room for one wait per request. Neither
+    // a lone serving cell nor no cell at all may bring the wait back.
+    for cell_ceng in [Some(CENG_SERVING), None] {
+        let sim = SimModem::new(SimConfig {
+            cell_ceng,
+            ..SimConfig::DEFAULT
+        });
+        let slot = slot(&sim);
+        let session = ModemSession::new(&slot, settings_with_neighbor_wait());
+        let mut queue = RamQueue::<8>::new();
+        for i in 0..8 {
+            queue.insert(fix(1_797_250_000 + i));
+        }
+        let (mut pending, mut requests) = (queue.fixes().to_vec(), 0);
+        let before_ms = sim.snapshot().now_ms;
+        while !pending.is_empty() {
+            let batch = &pending[..pending.len().min(CYCLE_MAX_BATCH_FIXES)];
+            let response = block_on((&session).upload(batch)).unwrap();
+            pending.drain(..response.fixes_sent.unwrap());
+            requests += 1;
+        }
+        assert!(requests >= 2, "{requests}");
+        assert_eq!(session.stats().attaches, 1);
+        let waited_ms = sim.snapshot().now_ms - before_ms;
+        assert!((30_000..40_000).contains(&waited_ms), "{waited_ms}");
+    }
+}
+
+#[test]
+fn a_failing_cell_read_ends_the_neighbor_wait_not_the_upload() {
+    // (fault, AT+CENG? asked, neighbors sent)
+    let cases: [(Faults, usize, Option<usize>); 4] = [
+        // No engineering mode: the plain read, then `AT+CPSI?`, no wait.
+        (&[("AT+CENG=1,1", SimReply::Error)], 0, Some(0)),
+        // Silent: not asked any further.
+        (&[("AT+CENG?", SimReply::Silent)], 1, None),
+        // Refused or garbled: asked until the budget ends.
+        (&[("AT+CENG?", SimReply::Error)], 16, Some(0)),
+        (&[("AT+CENG?", SimReply::LongLine)], 16, Some(0)),
+    ];
+    for (faults, asked, neighbors) in cases {
+        let sim = SimModem::new(SimConfig {
+            cell_cpsi: Some(CPSI),
+            faults,
+            ..RAMP
+        });
+        let slot = slot(&sim);
+        let session = ModemSession::new(&slot, settings_with_neighbor_wait());
+        let response = block_on((&session).upload(&[fix(1_797_258_600)])).unwrap();
+        assert_eq!(response.outcome, UploadOutcome::Accepted, "{faults:?}");
+        assert_eq!(sent_neighbors(&sim), neighbors, "{faults:?}");
+        let log = transcript(&sim);
+        assert_eq!(log.matches("AT+CENG?").count(), asked, "{log}");
+        assert_eq!(session.stats().hard_resets, 0, "{faults:?}");
+        assert!(!sim.snapshot().engineering_mode, "{faults:?}");
+    }
+}
+
+#[test]
+fn a_lost_session_ends_the_neighbor_wait_at_once() {
+    // The network drops the PDP context, and the body is refused with it; or
+    // the modem switches itself off.
+    let cases: [(Faults, ModemError); 2] = [
+        (
+            &[
+                ("AT+CENG?", SimReply::Answer("+APP PDP: 0,DEACTIVE")),
+                ("AT+SHBOD", SimReply::Error),
+            ],
+            ModemError::PdpDeactivated,
+        ),
+        (
+            &[("AT+CENG?", SimReply::PowerDown)],
+            ModemError::PoweredDown,
+        ),
+    ];
+    for (faults, expected) in cases {
+        let sim = SimModem::new(SimConfig { faults, ..RAMP });
+        let slot = slot(&sim);
+        let session = ModemSession::new(&slot, settings_with_neighbor_wait());
+        let error = block_on((&session).upload(&[fix(1_797_258_600)])).unwrap_err();
+        assert_eq!(error, SessionError::Modem(expected));
+        let log = transcript(&sim);
+        assert_eq!(log.matches("AT+CENG?").count(), 1, "{log}");
+        // The next wake starts over, waits and gets through.
+        sim.configure(|config| config.faults = &[]);
+        assert!(block_on(session.power_off()).unwrap().rails_off);
+        let response = block_on((&session).upload(&[fix(1_797_258_600)])).unwrap();
+        assert_eq!(response.outcome, UploadOutcome::Accepted, "{expected}");
+        assert_eq!(sent_neighbors(&sim), Some(2), "{expected}");
+        assert_eq!(session.stats().attaches, 2, "{expected}");
+        assert!(!sim.snapshot().engineering_mode, "{expected}");
+    }
+}
+
+#[test]
+fn engineering_mode_never_outlives_a_failed_session_or_the_attach() {
+    // The HTTP session does not open: the wait is never reached.
+    let sim = SimModem::new(SimConfig {
+        faults: &[("AT+SHCONN", SimReply::Error)],
+        ..RAMP
+    });
+    let slot = slot(&sim);
+    let session = ModemSession::new(&slot, settings_with_neighbor_wait());
+    let error = block_on((&session).upload(&[fix(1_797_258_600)])).unwrap_err();
+    assert_eq!(error, SessionError::Modem(ModemError::CommandFailed));
+    assert_eq!(state(&slot), Some(StateKind::CellularActive));
+    assert!(!sim.snapshot().engineering_mode);
+    let log = since_attach(&sim);
+    assert!(log.ends_with(&["AT+SHDISC".into(), "AT+CENG=0".into()]));
+    assert!(!log.contains(&"AT+CENG?".into()), "{log:?}");
+
+    // A download reads no cell: the detach switches the mode off.
+    let sim = SimModem::new(RAMP);
+    let slot = self::slot(&sim);
+    let session = ModemSession::new(&slot, settings_with_neighbor_wait());
+    let mut sink = Download::default();
+    block_on(session.http_get_stream(FIRMWARE_PATH, 4_096, &mut sink)).unwrap();
+    assert_eq!(state(&slot), Some(StateKind::Idle));
+    let log = since_attach(&sim);
+    assert_eq!(log.iter().filter(|line| *line == "AT+CENG=0").count(), 1);
+    assert!(!sim.snapshot().engineering_mode);
 }
 
 #[test]

@@ -489,6 +489,7 @@ At boot the pending set is logged and cleared again.
 | --- | --- |
 | *(none)* | The fleet image. Unprovisioned: heartbeat every 10 s, radio off. |
 | `self-test` | **Any build, provisioned or not.** Every full boot also runs the self-tests that need a simulator (drivers, console, CA sync, OTA lifecycle, HTTPS `GET` into a slot) and a dry run of the wake cycle, and the OTA boot gate requires them. For qualification: they add 262 KB to the app image and 36 KB of static RAM, so the fleet image leaves them out (see [what the boot gate proves](#what-the-boot-gate-proves-and-what-changed)). Every `bench-*` feature below turns it on. |
+| `ceng-neighbor-wait` | **Any build; a no-op unprovisioned.** The fleet image for an untethered walk that collects neighbor cells next to GNSS fixes. `AT+CENG=1,1` stays on from the attach; once `AT+SHCONN` is done, `AT+CENG?` is asked every 2 s until it has two neighbors or 30 s have passed, then `AT+CENG=0`, and the batch carries them in its `"cell"`. One wait per attach, however many batches follow. Does not turn `self-test` on. It adds up to 30 s of radio time to every wake that uploads, inside the [300 s wake ceiling](#two-layer-hardware-watchdog). |
 | `bench-deep-sleep` | Each boot: one battery read, `boot_count += 1`, clock `+= 5 s`, then `enter_deep_sleep(5)` with every wake source. Soaks RTC-memory persistence, the reconciliation and the wake pins. |
 | `bench-panic-test` | A press-and-release of the user button panics, so the handler, the RTC record and the breaker can be watched. With `bench-deep-sleep`, a button wake panics once the button is released (GPIO0 is a strapping pin, so the chip never resets while it is held). Three presses within two minutes trip the breaker. Only this feature allows `clippy::panic`, on that one function (`src/bench.rs`). |
 | `bench-wdt-test` (M6) | In bench mode, a press-and-release of the user button hangs the main task in a spin loop that feeds nothing (log: `bench-wdt-test: inducing hang to test hardware watchdog`). The phase watchdog resets the chip within 45 s. The next boot reports a `CoreMwdt0` reset and counts it as `WDT_RESET`, with the `RtcState` intact. The hang starts only after the release (strapping pin); a button held for 10 s cancels it. |
@@ -500,6 +501,7 @@ At boot the pending set is logged and cleared again.
 ```sh
 # inside the toolchain container (see below), from the board directory
 cargo build --release --locked --features self-test
+cargo build --release --locked --features ceng-neighbor-wait
 cargo build --release --locked --features bench-deep-sleep
 cargo build --release --locked --features bench-deep-sleep,bench-panic-test
 cargo build --release --locked --features bench-wdt-test
@@ -581,6 +583,7 @@ cycle's timeouts added up:
 | LTE attach | 180 s |
 | PDP context | 30 s |
 | `AT+SHCONN` | 60 s |
+| Neighbor cells | 30 s, only with `ceng-neighbor-wait` |
 | HTTP request | 60 s |
 
 A wake that hits several of these limits in a row is cut by the RWDT and

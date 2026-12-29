@@ -1581,10 +1581,10 @@ Acceptance criteria:
 Next bench experiments on the dev kit, with no new PCB. Procedures and
 decision rules are fixed in
 [research/hybrid-positioning.md](research/hybrid-positioning.md#7-next-experiments-no-new-pcb)
-(section 7). Results go to `docs/BENCHMARKS.md` with the row metadata above,
-and never include real BSSIDs, SSIDs, cell ids, TACs, or coordinates. B runs
-first (largest modeled saving), A can run alongside it, and C waits for the
-antennas to be bought.
+(section 7). Results go to [docs/BENCHMARKS.md](docs/BENCHMARKS.md) with the row
+metadata above, and never include real BSSIDs, SSIDs, cell ids, TACs, or
+coordinates. B runs first (largest modeled saving), A can run alongside it, and
+C has a first pilot but waits for the helical and flex antennas to be bought.
 
 - **Experiment A (`AT+CENG=1,1`):** measure serving-cell and neighbor-cell
   reporting on Movistar Argentina's LTE Cat-M1 network at 5 or more sites, and
@@ -1667,13 +1667,35 @@ antennas to be bought.
   onto the center pin of the GNSS U.FL connector, so a DC-shorted antenna would
   draw about 330 mA
   ([section 4.2](research/hybrid-positioning.md#42-hazard-the-gnss-connector-carries-33-v)).
-  The result informs the H2 antenna choice.
+  The result informs the H2 antenna choice. A pilot (2026-12-29, 13 forced cold
+  starts at one outdoor urban sidewalk, `bench-modem-test` at `7d5767d`)
+  compared the supplied patch with an external active patch (`1575.42 MHz`). The
+  active patch had a fix in 9 of 9 runs, 3 per placement, with a median TTFF of
+  22.0 s at 0 degrees, 32.0 s at 90 degrees in free space, and 22.0 s at 90
+  degrees against a torso. The supplied patch had a fix in 3 of 3 runs at 0
+  degrees, with a median of 36.0 s, and none in its only run at 90 degrees (0
+  satellites in view in 120 s). Best HPA was 3.5 to 7.1 m, with no clear
+  difference between the antennas. This decides nothing: `n = 3` (`n = 1` for
+  the supplied patch at 90 degrees), the configurations ran as blocks over about
+  half an hour instead of in rotation, and the active patch is not one of the
+  experiment's three antennas
+  ([every run](docs/BENCHMARKS.md#gnss-antenna-pilot-2026-12-29-experiment-c),
+  [summary](research/hybrid-positioning.md#experiment-c-gnss-antenna-ab-test-at-0-90-and-180)).
+  Still to do:
+  - Measure the DC resistance of both antennas, which the pilot skipped.
+  - Repeat the supplied patch at 90 degrees, alternating with 0 degrees and with
+    the active patch, to confirm or discard its one failure.
+  - Run the full matrix: at least 30 cold starts per combination, rotating
+    through the antennas, with the helical and flex antennas and 180 degrees.
+  - Repeat 90 and 180 degrees against a water-filled neck phantom.
+  - Compare with the MAX-M10S (next item).
 - **MAX-M10S and active antenna (extends Experiment C):** a five-day bench plan,
   [research/max-m10s-active-antenna-plan.md](research/max-m10s-active-antenna-plan.md),
   compares a u-blox MAX-M10S breakout and an external active antenna with the
   LILYGO's integrated GNSS: cold starts at 0 and 90 degrees and near a window,
-  hot starts after a supply cut, and AssistNow assistance. Proposed only;
-  nothing has been run. It informs the H2 receiver and antenna choices, and
+  hot starts after a supply cut, and AssistNow assistance. Proposed only: no
+  MAX-M10S has been connected, and the pilot above is only a first SIM7080G
+  baseline for it. It informs the H2 receiver and antenna choices, and
   does not replace the radio decision above.
 - **Cell lookup cost (extends Experiment A, layer 4):** proposed only; nothing
   is built. The 2026-12-28 walk's 60 fixes used only 4 serving cells, so a

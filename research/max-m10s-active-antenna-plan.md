@@ -2,7 +2,7 @@
 
 A five-day bench plan that compares a dedicated u-blox MAX-M10S receiver and an external active antenna with the GNSS built into the LILYGO T-SIM7080G-S3. It covers which breakout to buy, how to configure the RF path, how to wire it to a PC and to the dev kit, what to measure each day, and which H2 decision each result feeds.
 
-> **Status:** `[Proposed]`. Nothing here has been run, and no MAX-M10S has been connected to this project's hardware. Every expected value is a datasheet figure or an estimate, never a result. Repository statements were read at `781db2f`; external sources were checked on 2026-12-28 (see [Sources](#sources)).
+> **Status:** `[Proposed]`. No step of this plan has been run, and no MAX-M10S has been connected to this project's hardware. A separate SIM7080G pilot on 2026-12-29 compared the stock patch with the active antenna ([§6](#6-recording-results)). Every expected value is a datasheet figure or an estimate, never a result. Repository statements were read at `781db2f`; external sources were checked on 2026-12-28 (see [Sources](#sources)).
 >
 > **Provenance tags:**
 >
@@ -342,7 +342,9 @@ All steps and thresholds in this section are `[Proposed]`. Decision rules are fi
 
 ## 6. Recording results
 
-- Results go to `docs/BENCHMARKS.md`. It does not exist yet, and the first measured row creates it.
+- Results go to [docs/BENCHMARKS.md](../docs/BENCHMARKS.md).
+- **The SIM7080G baseline there is a pilot.** On 2026-12-29 the LILYGO ran the stock patch (0° and 90°) and the external active patch (0°, 90° in free space, and 90° against a torso): the antennas of configurations 1 and 2 of [Day 3](#day-3-side-by-side-with-the-lilygo). See the [results](../docs/BENCHMARKS.md#gnss-antenna-pilot-2026-12-29-experiment-c).
+- **It does not replace Day 1 or Day 3.** It has 3 cold starts per configuration, and 1 for the stock patch at 90°, run in blocks instead of a rotation. It measured no DC resistance or bias voltage, used no phantom, and logged the raw TTFF only. Run configurations 1 and 2 again next to configuration 3.
 - **Every row records** what [ROADMAP.md](../ROADMAP.md) H1 asks for: firmware commit, instrument, sample rate, SIM and operator, location class, and date. Add the MAX-M10S firmware version, LNA mode, signal set, antenna model, placement, and number of starts.
 - **Publish every run,** including failures and any case where the LILYGO wins.
 - **Redact** as in the [field walk](../docs/hardware-field-walk.md#privacy-redactions): no coordinates, route, or place names. Raw `.ubx` and NMEA logs contain exact positions, so they stay out of the repository. So does the AssistNow token.

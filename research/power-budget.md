@@ -7,7 +7,7 @@ A first-order energy model for the `internet-of-dogs` collar. It follows `tracke
 > - **`[Code]`**: constants and state-machine behavior read from `firmware/` on `main` (`9379c1d`).
 > - **`[Datasheet]`**: typical electrical figures from official component datasheets (see [Sources](#sources)).
 > - **`[Vendor ref]`**: a vendor's board-level reference figure, for example LilyGO's ~360 µA for `MinimalDeepSleepExample`. This project has not reproduced it.
-> - **`[Estimate]`**: unmeasured engineering assumptions, such as active-phase durations, board leakage, and bytes on the wire. Each one is replaced by a measurement in `docs/BENCHMARKS.md` (not created yet) during M4 and H1 (§7).
+> - **`[Estimate]`**: unmeasured engineering assumptions, such as active-phase durations, board leakage, and bytes on the wire. Each one is replaced by a measurement in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md) during M4 and H1 (§7). None has been replaced yet: that file holds only a small GNSS antenna pilot so far.
 > - **`internet-of-dogs` has zero physical hardware measurements.** Every runtime below is a first-order engineering projection, not a measured battery life. The rev 1 boards (Paths A and B) have not been designed, built, or measured. The LoRaWAN board is an off-grid reference that is outside rev 1 scope ([COMPARISONS.md](COMPARISONS.md#35-garmin-vhf-buys-off-grid-range-with-weight-price-and-lock-in)).
 >
 > **Related documents:**

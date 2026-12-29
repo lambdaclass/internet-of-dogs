@@ -119,6 +119,8 @@ AirTag beats every other product on cost ($29), weight (11 g), and battery life 
 
 It is a reasonable $29 secondary backup tag. It is not adequate for escape alerting or for rural or LATAM recovery.
 
+The `internet-of-dogs` collar cannot use this kind of network as a data source. Apple Find My and Google Find Hub are end-to-end encrypted, and we found no documented API that gives their positions to a third-party backend or app. A separate certified BLE chip could still act as a backup on a future PCB revision. See [hybrid-positioning.md §2.3](hybrid-positioning.md#23-can-the-collar-join-apple-find-my-or-google-find-hub).
+
 ### 3.5 Garmin VHF buys off-grid range with weight, price, and lock-in
 
 The Alpha T 20 works where no cellular network exists. It offers up to 9 mi (14.5 km) line-of-sight range, 2.5 s updates, and no subscription. The costs:

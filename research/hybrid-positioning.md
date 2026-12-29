@@ -2,7 +2,7 @@
 
 How the `internet-of-dogs` collar should find itself when a sky-facing GNSS antenna is not enough. This document covers a four-layer cascade (BLE proximity, Wi-Fi BSSID scanning, orientation-tolerant GNSS, and cellular positioning), what each layer costs on the dev kit and on rev 1, what it changes in the protocol, the backend and the privacy model, and three experiments that need no new PCB.
 
-> **Status:** working research document. Of §3 to §6, only cell capture is implemented (2026-12-23): the firmware reads the serving cell and its neighbors with `AT+CENG?` (or `AT+CPSI?`) and sends them as `cell` on telemetry uploads ([protocol §3.3](../protocol/README.md#33-serving-cell-and-neighbors-cell)), and the backend stores them in the private table `cell_observations`. The Wi-Fi scan and the geolocation lookup are not: the firmware does not use the ESP32-S3 radio, the backend calls no geolocation service, and a wake without a fix still uploads no cell. Other repository statements were read at `3435cb8`; external sources were checked on 2026-12-22 (see [Sources](#sources)).
+> **Status:** working research document. Of §3 to §6, only cell capture is implemented (2026-12-23): the firmware reads the serving cell and its neighbors with `AT+CENG?` (or `AT+CPSI?`) and sends them as `cell` on telemetry uploads ([protocol §3.3](../protocol/README.md#33-serving-cell-and-neighbors-cell)), and the backend stores them in the private table `cell_observations`. The Wi-Fi scan and the geolocation lookup are not: the firmware does not use the ESP32-S3 radio, the backend calls no geolocation service, and a wake without a fix still uploads no cell. Other repository statements were read at `3435cb8`; external sources were checked on 2026-12-22, and those of §2.3 on 2026-12-28 (see [Sources](#sources)).
 >
 > **Provenance tags:**
 >
@@ -101,6 +101,43 @@ None of these four products relies on GNSS alone. **The full four-layer cascade 
 - **Invoxia publishes the priority order this document adopts:** Bluetooth, then Wi-Fi, then GPS.
 - **Antennas and GNSS chips are mostly undisclosed.** An interview with Fi's engineers describes three custom antennas (BLE, GPS, cellular) made of copper traces on plastic carriers, modelled on phone antennas. That is one data point for a non-patch design. No public source was found that names a helical antenna or a u-blox M10 in any of these products, so treat both as common industry options rather than as facts about these trackers.
 - **The battery claims depend on layers 1 and 2.** Fi claims up to 3 months at home and about 2 days in Lost Dog Mode ([COMPARISONS.md §3.1](COMPARISONS.md#31-multi-week-battery-comes-from-keeping-gnss-and-cellular-off)).
+
+### 2.3 Can the collar join Apple Find My or Google Find Hub?
+
+**Not as a position source for our app.** Either network could act as a separate backup that the owner checks in Apple's or Google's own app, but neither can feed our backend.
+
+**Why the positions cannot reach us** `[Vendor claim]`. The Apple Find My Network Accessory program (FMNA) and the Google Find Hub network (formerly Find My Device Network, FMDN, an extension of Fast Pair) work alike. A passerby's phone detects the BLE beacon, encrypts its own location on the phone, and uploads it only to Apple or Google.
+
+- **End-to-end encryption.** Only the owner, and people the owner shares the item with, can decrypt the position, in Apple's Find My or Google's Find Hub app. Apple and Google cannot read it.
+- **No API for third parties.** We found no documented server or app API that returns these positions, so they cannot feed our map, safe zones, history or alerts. The one documented exception is a link that the owner creates and shares by hand; Apple's expires after seven days.
+- **The conflict is already on record.** [location-privacy.md §6](location-privacy.md#6-out-of-scope-threats-and-future-defense-layers) notes that Find My-style encryption is incompatible with PostGIS geofencing on the server.
+
+**What joining requires:**
+
+| | Apple Find My | Google Find Hub |
+| --- | --- | --- |
+| **Agreements** | MFi Program enrollment, open to companies and organizations only `[Vendor claim]`; Find My supplementary agreement under NDA (†) | Device proposal, NDA, terms of service, and a registered Model ID `[Vendor claim]` |
+| **Certification** | Approved BLE stack and verification by an Apple Certified Test Lab, ACTL (†) | Tests at a designated third-party lab. Google advises starting Fast Pair certification around the Product Verification Testing (PVT) stage `[Vendor claim]` |
+| **BLE chips with vendor support** `[Vendor claim]` | Nordic nRF52 and nRF54L, TI CC2340R5, Telink | Certified list includes Nordic nRF52832, nRF52833, nRF5340 and nRF54L15, Realtek RTL8762EMF, and Telink AP2T21F40 |
+| **ESP32-S3** | No Espressif SDK found, only unofficial firmware | Not on the certified list; only unofficial firmware found |
+
+(†) Supplied by the project team. Apple shows these terms only to MFi licensees, so they were not checked.
+
+**Unwanted-tracking alerts apply on both networks** `[Vendor claim]`. iPhones and Android phones warn a person when a tag separated from its owner keeps moving with them. On a collar, that would also alert a dog walker or sitter, and tell a thief that the dog is tracked.
+
+**Options for this product** `[Proposed]`:
+
+1. **Primary path, unchanged: our own Wi-Fi, GNSS and LTE Cat-M1 stack.** It reports directly to our backend, with full support for safe zones, history and alerts.
+2. **Out-of-band backup, on a future PCB revision.** A separate certified BLE SoC sits beside the main tracker, for when the main battery dies or there is no cellular coverage. The owner sees it in Apple's or Google's app, not in ours.
+   - It needs its own cell or a reserved charge, or it dies with the main battery.
+   - Expect one network at a time: Chipolo says its dual-network tags cannot use both at once `[Vendor claim]`.
+   - Path B's nRF52840 is on Nordic's Apple list, but not on Google's certified list.
+   - Until then, an off-the-shelf tag on the collar gives the same backup ([COMPARISONS.md §3.4](COMPARISONS.md#34-airtag-is-a-non-gps-baseline)).
+3. **Our own community BLE relay.** Our mobile app scans for the beacon of a lost collar and relays each sighting to our backend. It needs no Apple or Google network certification, but coverage depends on how many people nearby run our app. Neither the app nor the firmware has BLE code today, and sightings are entered by hand `[Code]`. To solve first:
+   - **Background scanning is limited.** iOS requires a service UUID filter and scans less often in the background.
+   - **The beacon needs a local trigger.** The collar learns its tracking mode from the LTE downlink `[Code]`, so without coverage it cannot be told that it is lost.
+   - **The beacon identifier must rotate.** With a fixed one, anyone could follow the collar.
+   - **On the ESP32-S3,** BLE needs the heap of §3.5, and the radio is off in deep sleep.
 
 ## 3. Layers 1 and 2: BLE and Wi-Fi on the ESP32-S3
 
@@ -573,6 +610,13 @@ What the lookup shows:
   - Fi: <https://blog.tryfi.com/how-does-the-fi-collar-gps-lte-m-tracking-work>; Built In interview on its antennas: <https://builtin.com/hardware/desigining-wearable-battery-life-dogs>; home detection from a review (read through search excerpts only): <https://www.inverse.com/input/reviews/fi-smart-dog-collar-review-gps-wi-fi-cellular-tracker>
   - Whistle (read through search excerpts only): <https://www.engadget.com/2019-08-07-whistle-go-explore-review.html>. The "assisted GPS" wording comes from Whistle's own `how-whistle-works` page, which now returns 404.
   - Invoxia: <https://www.invoxia.com/blog/gpstrackers/how-mini-gps-tracker-works-long-battery-life-vs-high-accuracy/>, <https://www.invoxia.com/pet-app-blog/en-US/to-know-about-geolocalisation>
+- **Crowdsourced BLE networks (checked on 2026-12-28):**
+  - Apple: Find My network for accessory makers, <https://developer.apple.com/find-my/>; MFi Program, <https://mfi.apple.com/en/how-it-works> and <https://mfi.apple.com/faqs>; Find My security, <https://support.apple.com/guide/security/find-my-security-sec6cbc80fd0/web>; shared item links, <https://support.apple.com/en-us/121488>; unwanted-tracking alerts, <https://support.apple.com/en-us/119874>
+  - Google: Find Hub partner guide, <https://developers.google.com/nearby/fast-pair/landing-page-find-hub>; accessory specification, <https://developers.google.com/nearby/fast-pair/specifications/extensions/fmdn>; certified chipsets, <https://developers.google.com/nearby/fast-pair/specifications/devicefeaturerequirement/devicefeaturerequirement_locatortags>; Fast Pair certification process, <https://developers.google.com/nearby/fast-pair/certification-process>; encryption and unknown tracker alerts, <https://security.googleblog.com/2024/04/find-my-device-network-security-privacy-protections.html>; item sharing, <https://support.google.com/android/answer/14796936>
+  - Chips with Apple Find My support: Nordic (read through search excerpts only), <https://www.nordicsemi.com/Products/Technologies/Apple-Find-My-network>; TI CC2340R5 (read through search excerpts only), <https://www.ti.com/lit/SWRT027>; Telink, <https://telink-semi.com/applications/location-service/apple-find-my-device>
+  - Unofficial ESP32 firmware (read through search excerpts only): Macless Haystack for Apple, <https://github.com/dchristl/macless-haystack>; Leon Böttger's firmware for Google, <https://www.hackster.io/news/leon-bottger-s-experimental-firmware-turns-any-espressif-esp32-into-a-google-find-my-device-tag-0cb0ea9c08c1>
+  - Chipolo POP (one network at a time): <https://chipolo.net/products/chipolo-pop>
+  - Core Bluetooth background scanning: <https://developer.apple.com/documentation/corebluetooth/cbcentralmanager/scanforperipherals(withservices:options:)>, <https://developer.apple.com/library/archive/documentation/NetworkingInternetWeb/Conceptual/CoreBluetooth_concepts/CoreBluetoothBackgroundProcessingForIOSApps/PerformingTasksWhileYourAppIsInTheBackground.html>
 - **Literature (abstracts read, not the full papers):**
   - Erik Rye and Dave Levin. *Surveilling the Masses with Wi-Fi-Based Positioning Systems.* IEEE S&P 2024. <https://arxiv.org/abs/2405.14975>
   - Paul A. Zandbergen. *Accuracy of iPhone Locations: A Comparison of Assisted GPS, WiFi and Cellular Positioning.* Transactions in GIS 13(s1), 2009, pp. 5–25. <https://doi.org/10.1111/j.1467-9671.2009.01152.x>

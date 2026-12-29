@@ -3,6 +3,7 @@ import {
   formatCustody,
   formatReportKind,
   isLostItem,
+  linkCandidates,
   matchesReportsFilter,
   mergeCommunityReports,
   reportChanges,
@@ -69,6 +70,27 @@ it('tells the lost ones, pets or reports', () => {
     true,
   );
   expect(isLostItem(communityPet('toby', 'Toby'))).toBe(false);
+});
+
+it('finds what a report can be linked with, the nearest first', () => {
+  const at = (id: string, latitude: number, overrides = {}) =>
+    communityReport(id, { kind: 'found', latitude, ...overrides });
+  const reports = [
+    at('north', -34.4),
+    at('here', lost.latitude),
+    at('expired', lost.latitude, { status: 'expired' }),
+    at('south', -34.7),
+    at('lost-too', lost.latitude, { kind: 'lost' }),
+  ];
+  const ids = (report: typeof lost) =>
+    linkCandidates(report, reports).map(candidate => candidate.report.id);
+  expect(ids(lost)).toEqual(['here', 'south', 'north']);
+  expect(ids(found)).toEqual(['lost-too']);
+  expect(
+    linkCandidates(lost, reports).map(({ distanceM }) => Math.round(distanceM)),
+  ).toEqual([0, 11_120, 22_239]);
+  // The caller's list keeps its order.
+  expect(reports[0]?.id).toBe('north');
 });
 
 describe('reportChanges', () => {

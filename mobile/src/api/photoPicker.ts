@@ -7,6 +7,7 @@
  * library (`react-native-image-picker`) and tests pass a fake.
  */
 
+import { NativeModules, Platform } from 'react-native';
 import {
   launchCamera,
   launchImageLibrary,
@@ -108,6 +109,36 @@ function readAsset({ uri, base64 }: Asset): PickedPhoto | PhotoProblem {
   return { uri, payload: { content_type: type, data_base64: base64 } };
 }
 
+/** `PhotoOrientationModule.kt`, in the Android app only. */
+interface PhotoOrientationModule {
+  /**
+   * A copy of the photo with its pixels turned as its EXIF orientation says,
+   * and without EXIF; `null` when they are upright already.
+   */
+  normalize(uri: string): Promise<{ uri: string; base64: string } | null>;
+}
+
+/**
+ * On Android the library resizes the pixels as the camera saved them and only
+ * copies the EXIF orientation, which the backend drops (`Photo.strip/2`): the
+ * photo would be shown sideways. iOS turns the pixels itself. A photo that
+ * cannot be turned is sent as it is.
+ */
+async function uprightAsset(asset: Asset): Promise<Asset> {
+  const native: PhotoOrientationModule | null | undefined =
+    NativeModules.PhotoOrientation;
+  if (Platform.OS !== 'android' || !native || !asset.uri) {
+    return asset;
+  }
+  try {
+    const upright = await native.normalize(asset.uri);
+    return upright === null ? asset : { ...asset, ...upright };
+  } catch (error) {
+    console.warn('Could not turn a photo upright', error);
+    return asset;
+  }
+}
+
 /** The adapter over `react-native-image-picker`. */
 export function createPhotoPickerAdapter(): PhotoPickerAdapter {
   return {
@@ -134,7 +165,10 @@ export function createPhotoPickerAdapter(): PhotoPickerAdapter {
         // Android's older pickers let the person choose more than `limit`.
         let problem: PhotoProblem | null =
           assets.length > limit ? 'too_many' : null;
-        for (const asset of assets.slice(0, limit)) {
+        const chosen = await Promise.all(
+          assets.slice(0, limit).map(uprightAsset),
+        );
+        for (const asset of chosen) {
           const photo = readAsset(asset);
           if (typeof photo === 'string') {
             problem = photo;

@@ -711,7 +711,7 @@ export type CommunityReportPatch = Partial<
 
 /**
  * `POST /api/v1/community/reports/:id/updates` with a session. The bounds are
- * in `limits.ts`. Not offered by the app yet: `match_link`.
+ * in `limits.ts`.
  */
 export type CommunityReportUpdatePayload = {
   body: string;
@@ -725,6 +725,11 @@ export type CommunityReportUpdatePayload = {
       longitude: number;
       /** Now without it; within the last year, and not in the future. */
       observed_at?: Rfc3339 | null;
+    }
+  | {
+      kind: 'match_link';
+      /** An active report of the other kind, which may be the same dog. */
+      linked_report_id: Uuid;
     }
 );
 

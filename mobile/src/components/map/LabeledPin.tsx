@@ -1,10 +1,34 @@
 import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { Platform, StyleSheet, Text, View } from 'react-native';
 
 import { usePalette } from '../../ui/theme';
 
-/** Where a `LabeledPin` touches the map: the `anchor` of its `<Marker>`. */
+/**
+ * Where a `LabeledPin` touches the map: the `anchor` of its `<Marker>`, for
+ * Google's map. Apple's ignores it: see `pinCenterOffset`.
+ */
 export const PIN_TIP = { x: 0.5, y: 1 };
+
+/** Round, or square around a symbol. */
+export type PinShape = 'round' | 'square';
+
+/**
+ * How high a pin is on iOS: the label (20, with its margin), the head (22 or
+ * 28) and what the tip adds below it (6).
+ */
+const PIN_HEIGHT: Record<PinShape, number> = { round: 48, square: 54 };
+
+const CENTER_OFFSET = {
+  round: { x: 0, y: -PIN_HEIGHT.round / 2 },
+  square: { x: 0, y: -PIN_HEIGHT.square / 2 },
+};
+
+/**
+ * The `centerOffset` of the `<Marker>` of a `LabeledPin`. Apple's map puts the
+ * middle of the view on the coordinate: half its height up, the tip is there.
+ */
+export const pinCenterOffset = (shape: PinShape) =>
+  Platform.OS === 'ios' ? CENTER_OFFSET[shape] : undefined;
 
 /**
  * A map pin with a label above it: a round one, or a square one around a
@@ -23,10 +47,19 @@ export function LabeledPin({
   symbol?: string;
 }) {
   const colors = usePalette();
+  const shape: PinShape = symbol === undefined ? 'round' : 'square';
   return (
     // Not collapsed: on iOS the marker is as big as its only child, and without
     // this view that would be the label alone, so the pin could not be pressed.
-    <View collapsable={false} style={styles.pin}>
+    <View
+      collapsable={false}
+      style={[
+        styles.pin,
+        // Known before it is laid out, for `pinCenterOffset`. A larger text
+        // size makes the label grow above it, and the tip stays at the bottom.
+        Platform.OS === 'ios' ? { height: PIN_HEIGHT[shape] } : null,
+      ]}
+    >
       <Text
         numberOfLines={1}
         style={[
@@ -43,7 +76,7 @@ export function LabeledPin({
       <View
         style={[
           styles.head,
-          symbol === undefined ? null : styles.square,
+          shape === 'square' ? styles.square : null,
           { backgroundColor: color },
         ]}
       >
@@ -61,6 +94,7 @@ const styles = StyleSheet.create({
   pin: {
     width: 140,
     alignItems: 'center',
+    justifyContent: 'flex-end',
   },
   label: {
     maxWidth: 140,

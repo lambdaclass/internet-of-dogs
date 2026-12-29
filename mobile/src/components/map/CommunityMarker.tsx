@@ -3,7 +3,7 @@ import { Circle, Marker } from 'react-native-maps';
 
 import type { CommunityPet } from '../../domain/types';
 import { usePalette } from '../../ui/theme';
-import { LabeledPin, PIN_TIP } from './LabeledPin';
+import { LabeledPin, PIN_TIP, pinCenterOffset } from './LabeledPin';
 import { useTracksViewChanges } from './useTracksViewChanges';
 
 /** Readable on both Apple's and Google's map, light or dark. */
@@ -54,6 +54,7 @@ export const CommunityMarker = memo(function CommunityMarkerView({
           pet.is_lost ? 'lost pet' : 'community pet'
         }`}
         anchor={PIN_TIP}
+        centerOffset={pinCenterOffset('round')}
         coordinate={coordinate}
         description={[
           pet.owner_handle === null ? null : `Owned by ${pet.owner_handle}`,

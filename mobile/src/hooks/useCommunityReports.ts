@@ -17,12 +17,16 @@ import { ApiError } from '../api/client';
 import { communityReportQuery, communityReportsQuery } from '../api/queries';
 import { queryKeys } from '../api/queryKeys';
 import { setCommunityReport, syncReportsCache } from '../api/wsCacheSync';
+import { oppositeKind } from '../domain/community';
+import { boundingBoxesForRegion } from '../domain/geo';
 import type {
   CommunityBoundingBox,
+  CommunityReport,
   CommunityReportCreatePayload,
   CommunityReportDetail,
   CommunityReportPatch,
   CommunityReportUpdate,
+  CommunityReportUpdateKind,
   CommunityReportUpdatePayload,
   Uuid,
 } from '../domain/types';
@@ -46,10 +50,52 @@ export function useCommunityReports(
   });
 }
 
-/** One report, with its contact details and updates. */
-export function useCommunityReport(reportId: Uuid) {
+/** One report, with its contact details and updates; `null`: none, for now. */
+export function useCommunityReport(reportId: Uuid | null) {
   const { api } = useServices();
-  return useQuery(communityReportQuery(api, reportId));
+  const query = communityReportQuery(api, reportId ?? '');
+  return useQuery({
+    ...query,
+    queryFn: reportId === null ? skipToken : query.queryFn,
+  });
+}
+
+const WORLD: CommunityBoundingBox = {
+  min_lat: -90,
+  max_lat: 90,
+  min_lng: -180,
+  max_lng: 180,
+};
+/** Degrees: about 55 km to each side of the report. */
+const NEARBY_DELTA = 1;
+
+/**
+ * The active reports of the other kind, for a link with `report`, while
+ * `enabled`. Not those on the map: `Lost only` leaves some out, and the
+ * keyboard of the form shrinks the map, so the chosen one could disappear. They
+ * may be anywhere, like in the web app, but a reply only has the latest ones:
+ * those around the report are asked for too.
+ */
+export function useLinkableReports(
+  { kind, latitude, longitude }: CommunityReport,
+  enabled: boolean,
+) {
+  const { api } = useServices();
+  return useQuery({
+    ...communityReportsQuery(api, {
+      kind: oppositeKind(kind),
+      areas: [
+        ...boundingBoxesForRegion({
+          latitude,
+          longitude,
+          latitudeDelta: NEARBY_DELTA,
+          longitudeDelta: NEARBY_DELTA,
+        }),
+        WORLD,
+      ],
+    }),
+    enabled,
+  });
 }
 
 /**
@@ -166,16 +212,30 @@ export function useUpdateCommunityReport() {
   });
 }
 
-/** Add a comment or a sighting to a report. */
+const POST_FAILURES: Record<CommunityReportUpdateKind, string> = {
+  comment: 'Could not post your comment',
+  sighting: 'Could not post your sighting',
+  match_link: 'Could not link the reports',
+};
+
+/** Add a comment or a sighting to a report, or link it with another one. */
 export function useAddCommunityReportUpdate(reportId: Uuid) {
   const { api } = useServices();
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (payload: CommunityReportUpdatePayload) =>
       api.addCommunityReportUpdate(reportId, payload),
-    onSuccess: ({ update }) => applyUpdate(queryClient, reportId, update),
+    onSuccess: ({ update }, payload) => {
+      applyUpdate(queryClient, reportId, update);
+      if (payload.kind === 'match_link') {
+        // It shows the link too, from its own side.
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.communityReport(payload.linked_report_id),
+        });
+      }
+    },
     onError: (error, { kind }) => {
-      alertFailure(`Could not post your ${kind}`, error, describePostError);
+      alertFailure(POST_FAILURES[kind], error, describePostError);
       dropIfOver(queryClient, reportId, error);
     },
   });

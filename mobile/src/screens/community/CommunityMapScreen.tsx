@@ -57,6 +57,7 @@ import type {
 import { useCenterOnMe } from '../../hooks/useCenterOnMe';
 import { useCommunityPets } from '../../hooks/useCommunityPets';
 import {
+  useCommunityReport,
   useCommunityReports,
   useReportsFeed,
 } from '../../hooks/useCommunityReports';
@@ -88,6 +89,11 @@ interface Selection {
    * to pin a sighting, or the keyboard over it, may take it out of the list.
    */
   writing: { report: CommunityReport; draft: UpdateDraft } | null;
+  /**
+   * Opened from a link in another report, so it is asked for on its own: it may
+   * be far away, over, or left out by `Lost only`.
+   */
+  linked: boolean;
 }
 
 const NO_DEVICES: Device[] = [];
@@ -104,7 +110,7 @@ export function CommunityMapScreen() {
   const selectReport = useCallback(
     (id: Uuid) =>
       setSelection(current =>
-        current?.id === id ? current : { id, writing: null },
+        current?.id === id ? current : { id, writing: null, linked: false },
       ),
     [],
   );
@@ -149,15 +155,26 @@ export function CommunityMapScreen() {
     [allReports, lostOnly],
   );
   const selectedId = selection?.id;
+  const linkedId = selection?.linked ? selection.id : null;
+  const linked = linkedId !== null;
+  const linkedQuery = useCommunityReport(linkedId);
+  const linkedReport = linkedQuery.data;
   const { clusters, singles } = useMemo(
     () =>
       clusterMapItems<MapItem>(
-        [...pets, ...reports],
+        [
+          ...pets,
+          ...reports,
+          ...(linkedReport === undefined ||
+          reports.some(({ id }) => id === linkedReport.id)
+            ? []
+            : [linkedReport]),
+        ],
         region,
         // The report whose card is open keeps its pin.
         item => 'id' in item && item.id === selectedId,
       ),
-    [pets, reports, region, selectedId],
+    [pets, reports, linkedReport, region, selectedId],
   );
   const zoomIn = useCallback((cluster: MapCluster<MapItem>) => {
     const bounds = boundsForCoordinates(cluster.items);
@@ -168,13 +185,29 @@ export function CommunityMapScreen() {
   }, []);
   const lost = pets.filter(pet => pet.is_lost).length;
   const selected =
-    reports.find(({ id }) => id === selectedId) ?? selection?.writing?.report;
+    reports.find(({ id }) => id === selectedId) ??
+    selection?.writing?.report ??
+    linkedReport;
+  /** The linked report that the map still has to go to, once it has loaded. */
+  const goingTo = useRef<Uuid | null>(null);
+  const openLinkedReport = (id: Uuid) => {
+    goingTo.current = id;
+    setSelection({ id, writing: null, linked: true });
+  };
+  useEffect(() => {
+    if (linked && selected?.id === goingTo.current) {
+      goingTo.current = null;
+      positioned.current = true;
+      mapRef.current?.animateToRegion(neighborhoodOf(selected), CAMERA_MS);
+    }
+  }, [linked, selected]);
   const draft = selection?.writing?.draft ?? null;
   const setDraft = (next: UpdateDraft | null) => {
     if (selected !== undefined) {
       setSelection({
         id: selected.id,
         writing: next && { report: selected, draft: next },
+        linked,
       });
     }
   };
@@ -287,8 +320,30 @@ export function CommunityMapScreen() {
             draft={draft}
             onDraftChange={setDraft}
             onEdit={edit}
+            onSelectReport={openLinkedReport}
             onClose={() => setSelection(null)}
           />
+        ) : linked ? (
+          <>
+            {linkedQuery.isError || !online ? (
+              <ErrorState
+                title="Could not load the linked report"
+                reason={describeError(linkedQuery.error)}
+                retrying={linkedQuery.isFetching}
+                onRetry={linkedQuery.refetch}
+                testID="linked-report-error"
+              />
+            ) : (
+              <ActivityIndicator accessibilityLabel="Loading the linked report" />
+            )}
+            <Button
+              label="Close"
+              accessibilityLabel="Close the report"
+              variant="secondary"
+              onPress={() => setSelection(null)}
+              testID="close-report"
+            />
+          </>
         ) : (
           <>
             {failed.length === 0 ? null : (

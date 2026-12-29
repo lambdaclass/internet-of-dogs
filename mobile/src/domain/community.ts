@@ -5,7 +5,12 @@
  * or a report belongs in a list. Pure.
  */
 
-import { boxContains, normalizeCoordinate, type Coordinate } from './geo';
+import {
+  boxContains,
+  distanceMeters,
+  normalizeCoordinate,
+  type Coordinate,
+} from './geo';
 import type {
   CollarAnswer,
   CommunityBoundingBox,
@@ -88,6 +93,29 @@ export function mergeCommunityReports(
   lists: readonly (readonly CommunityReport[])[],
 ): CommunityReport[] {
   return [...new Map(lists.flat().map(report => [report.id, report])).values()];
+}
+
+/** What a report can be linked with: somebody misses the dog, somebody has it. */
+export const oppositeKind = (kind: CommunityReportKind): CommunityReportKind =>
+  kind === 'lost' ? 'found' : 'lost';
+
+export interface LinkCandidate {
+  report: CommunityReport;
+  distanceM: number;
+}
+
+/**
+ * The reports that may be of the same dog as `report`, as the server takes
+ * them: active, and of the other kind. The nearest one first.
+ */
+export function linkCandidates(
+  report: Pick<CommunityReport, 'kind' | 'latitude' | 'longitude'>,
+  reports: readonly CommunityReport[],
+): LinkCandidate[] {
+  return reports
+    .filter(other => other.status === 'active' && other.kind !== report.kind)
+    .map(other => ({ report: other, distanceM: distanceMeters(report, other) }))
+    .sort((a, b) => a.distanceM - b.distanceM);
 }
 
 /** What the form of a report edits, as the API takes it. */

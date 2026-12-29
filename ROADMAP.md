@@ -1604,16 +1604,29 @@ antennas to be bought.
   with a median upload latency of about 39.5 s, against 23.0 s when 2 neighbors
   came early
   ([results](research/hybrid-positioning.md#experiment-a-atceng11-neighbor-cells-on-movistar-ar)).
+  The walk's cells were then looked up in HERE Network Positioning v2
+  (2026-12-28), leaving out points within 100 m of the start for privacy: 16
+  paired fixes, 5 of them with at least 1 neighbor, over 4 serving cells in one
+  neighborhood. With `lteCatM` and the serving cell alone, 16 of 16 resolved,
+  with an error against GNSS of 148.7 m median, 1,604.1 m p90, and 1,760.8 m
+  maximum. With `lte`, 14 of 16 resolved, to the same coordinates, and the 2
+  points about 1.6 to 1.76 km off returned HTTP 404. Adding `nmr` changed no
+  result (0 of 5 with `lteCatM`, 0 of 4 with `lte`). So layer 4 works as a
+  neighborhood-level fallback on this walk, far coarser than Wi-Fi, and a blind
+  30 s neighbor wait is not justified for HERE alone.
   Still to do:
   - Run `bench-ceng-survey` at the 4 remaining sites: window, street, park, and
-    low-density city edge.
-  - Look the cells up in HERE (`lteCatM`, serving cell alone versus serving
-    cell plus `nmr`) and Unwired Labs (`lte`), and measure match rate and error
-    in metres against GNSS. The walk's 60 paired fixes are ready for this.
-  - Decide from the result whether `ModemSession` should wait and read
-    `AT+CENG?` again later in the cellular session (about 15 to 30 s) when GNSS
-    fails or the serving RSRP is weak. Avoid a blind 30 s wait on every wake:
-    it wastes radio time when the serving cell is strong (above -78 dBm).
+    low-density city edge. Look their cells up in HERE (`lteCatM`) as well, to
+    test coverage and error outside the walk's neighborhood.
+  - Look the cells up in Unwired Labs (`lte`), and measure match rate and error
+    in metres against GNSS. Its documentation drops cells without a `cid`,
+    which `AT+CENG` does not give for neighbors, so it may use only the serving
+    cell.
+  - Reconsider a second `AT+CENG?` read later in the cellular session (about 15
+    to 30 s), when GNSS fails or the serving RSRP is weak, only if one of those
+    lookups shows that neighbors reduce the error.
+    Avoid a blind 30 s wait on every wake: it wastes radio time when the serving
+    cell is strong (above -78 dBm), and gained nothing on HERE.
 - **Experiment B (ESP32-S3 passive Wi-Fi BSSID scan):** measure BSSID count,
   scan duration, and current draw, indoors and outdoors, for channels 1/6/11
   (0.9 s at 300 ms per channel) versus a full 13-channel sweep (3.9 s at the

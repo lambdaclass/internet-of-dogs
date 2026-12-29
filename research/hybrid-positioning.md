@@ -479,11 +479,28 @@ What the walk shows:
 - **The wait is expensive when it fails.** 50 of 60 wakes (83 %) used the full 30 s. Their median upload latency was about 39.5 s, against 23.0 s when 2 neighbors came early.
 - **For production** `[Proposed]`. Capturing neighbors on battery is feasible, but a blind 30 s wait wastes radio time and energy when the serving RSRP is strong (above -78 dBm). If the wait is adopted, make it conditional on a weak serving RSRP or a GNSS failure. The walk cannot say how many neighbors a wake without a fix would list, because such a wake uploads no cell.
 
-**Next steps.** The decision above is not made: there is still only one survey site of the 3 that the `nmr` rule needs. The walk does not count as one, because it kept moving and stopped polling at 2 neighbors; its median was 1. The protocol carries neighbors anyway, as an optional field.
+**Provider result (2026-12-28, HERE Network Positioning v2, battery-walk cells)** `[Bench, no log]`. Each point's serving cell went to `POST https://positioning.hereapi.com/v2/locate`, alone and, where the wake listed a neighbor, again with `nmr`. The error is the distance to the paired GNSS fix. Points within 100 m of the walk's start were left out for privacy. That leaves 16 of the 60 pairs, 5 of them with at least 1 neighbor. They cover all 4 of the walk's serving cells, but 11 of the 16 share one cell.
 
-1. Run `bench-ceng-survey` at the 4 remaining sites: window, street, park, and low-density city edge.
-2. Send the cells to HERE Network Positioning v2 (`POST https://positioning.hereapi.com/v2/locate?apiKey=...`, `lteCatM`), serving cell alone versus serving cell plus `nmr`, and to Unwired Labs (`lte`). Measure match rate and error in metres against GNSS. The walk's 60 paired fixes are ready for this. Send only the cells, and leave out any pair taken near a home, as the procedure asks.
-3. Use the result to decide whether production's `ModemSession` should wait and read `AT+CENG?` again later in the cellular session (about 15–30 s) when GNSS fails or the serving RSRP is weak, rather than blindly on every wake.
+| Input, serving cell only | Resolved | Error, min | Error, median | Error, p90 (nearest rank) | Error, max |
+| --- | --- | --- | --- | --- | --- |
+| `lteCatM` | 16 of 16 (100 %) | 43.4 m | 148.7 m | 1,604.1 m | 1,760.8 m |
+| `lte` | 14 of 16 (87.5 %) | 43.4 m | 137.3 m | 201.5 m | 385.0 m |
+
+- **Reported accuracy.** With `lteCatM`, HERE's own `accuracy` had a median of 1,361 m and a range of 1,079–2,498 m.
+- **`lte` is not more accurate, it only misses the worst points.** On the 14 points it resolved, it returned the same coordinates as `lteCatM`. The other 2, both on one macro cell and about 1.6 and 1.76 km off with `lteCatM`, returned HTTP 404 (`E606404`).
+- **`nmr` changed nothing.** Coordinates and accuracy were identical to the metre with and without it: 0 of 5 points improved with `lteCatM` (median 143.3 m both ways), and 0 of the 4 that `lte` resolved (median 123.8 m both ways).
+- **Schema.** `lteCatM[0]` accepted `mcc`, `mnc`, `cid`, `rsrp` and `nmr` (`earfcn`, `pci`, optional `rsrp` and `rsrq`). Adding `tac`, `earfcn`, `pci` or `rsrq` to the serving cell returned HTTP 400 (`additionalProperties`). HERE's published schema, read the same day, agrees on `earfcn` and `pci`, which it puts inside a `localId` object, but lists `tac` and `rsrq` as optional. Retest those two one at a time before the backend relies on either reading.
+
+What the lookup shows:
+
+- **Layer 4 works as a single-cell fallback on Movistar AR.** On this walk, HERE `lteCatM` reliably placed every point, with a median error of about 149 m. That is usable for neighborhood-level recovery when GNSS fails, though far coarser than Wi-Fi. It is one neighborhood and 4 cells, and one of them was more than 1.6 km off, so keep planning with the ranges of §5.2.
+- **Neighbors bought no accuracy.** This reinforces that a blind 30 s neighbor wait on battery is not justified for HERE alone. The sample is small: 5 points, 4 of them with a single neighbor.
+
+**Next steps.** The `nmr` decision above is not made: there is still only one survey site of the 3 that its rule needs. The walk does not count as one, because it kept moving and stopped polling at 2 neighbors; its median was 1. The protocol carries neighbors anyway, as an optional field. Nothing so far points to dropping layer 4, since HERE resolved every serving cell of the walk.
+
+1. Run `bench-ceng-survey` at the 4 remaining sites: window, street, park, and low-density city edge. Send their cells to HERE (`lteCatM`) too, with and without `nmr`, to see how coverage and error behave outside this neighborhood.
+2. Send the walk's eligible cells and each new site's to Unwired Labs (`lte`), and measure match rate and error in metres against GNSS. This is still pending, and is the only way to learn whether that provider gains anything from neighbors. Its documentation says that a cell without a `cid` is dropped, and `AT+CENG` gives none for neighbors (§5.3), so expect only the serving cell to count. Send only the cells, and leave out any pair taken near a home, as the procedure asks.
+3. Do not add a blind neighbor wait for HERE. Reconsider a second `AT+CENG?` read later in the cellular session (about 15–30 s), limited to a GNSS failure or a weak serving RSRP, only if step 1 or 2 shows that neighbors reduce the error `[Proposed]`.
 
 ### Experiment B: passive Wi-Fi scan on the ESP32-S3
 

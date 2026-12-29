@@ -6,7 +6,7 @@ How the `internet-of-dogs` collar compares with commercial pet trackers on hardw
 >
 > - **Commercial figures are vendor-claimed.** They come from product listings, plan pages, and support articles checked in December 2026 (see [Sources](#sources)). Prices are US retail estimates before tax and change often with promotions and bundles. Battery claims reflect each vendor's own test conditions. None of them were measured by this project.
 > - **The Whistle shutdown is a documented market event,** not a vendor claim: the Whistle platform went offline on August 31, 2025, and Whistle trackers stopped working.
-> - **`internet-of-dogs` has zero physical hardware and zero field measurements.** Dev-kit figures are vendor datasheet or listing values. Rev 1 figures are targets and first-order estimates from [hardware-research.md](hardware-research.md); that board has not been designed, built, or measured. The firmware's on-target flow has not been tested on hardware yet ([firmware/README.md](../firmware/README.md)). Measured results will be published in `docs/BENCHMARKS.md` (not created yet), and this document will be updated to match them.
+> - **`internet-of-dogs` has zero physical hardware and zero field measurements.** Dev-kit figures are vendor datasheet or listing values. Rev 1 figures are targets and first-order estimates from [hardware-research.md](hardware-research.md); that board has not been designed, built, or measured. The firmware's on-target flow has not been tested on hardware yet ([firmware/README.md](../firmware/README.md)). Measured results are published in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md), which has no comparison with a commercial tracker yet, and this document will be updated to match them.
 
 ## 1. Comparison matrix
 

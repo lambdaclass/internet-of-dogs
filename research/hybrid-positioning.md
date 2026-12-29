@@ -64,7 +64,7 @@ All rows are the same board: LILYGO T-SIM7080G-S3, modem `SIMCOM_SIM7080`, `Revi
 - **A collar does not stay upright.** It rotates around the neck, tilts when the dog lowers its head, and can end up underneath, where the neck and fur shield it. At 90° of tilt, about half of the antenna's main hemisphere points at the ground or the dog. At 180°, nearly all of it does.
 - **The body absorbs and detunes.** See the notes in [hardware-research.md §5](hardware-research.md#5-antennas-charging-and-enclosure-notes).
 
-The conclusion that a sky-facing patch is too fragile as the *only* position source follows from the geometry and the indoor failures. The size of the tilt penalty **has not been measured**; Experiment C measures it.
+The conclusion that a sky-facing patch is too fragile as the *only* position source follows from the geometry and the indoor failures. The size of the tilt penalty **has not been measured**; Experiment C measures it, and its [first pilot](#experiment-c-gnss-antenna-ab-test-at-0-90-and-180) is too small to settle it.
 
 ### 1.3 Receiver limits on `1951B17SIM7080`
 
@@ -483,7 +483,7 @@ A BSSID is a location. Rye and Levin (IEEE S&P 2024) used Apple's Wi-Fi position
 
 ## 7. Next experiments (no new PCB)
 
-Results go to `docs/BENCHMARKS.md` (not created yet), with the firmware commit, instrument, SIM and location class of every row, as ROADMAP H1 requires. Decision rules are fixed here, before any data exists. **Never commit real BSSIDs, SSIDs, cell ids, TACs or coordinates;** follow the redactions of the [field walk](../docs/hardware-field-walk.md#privacy-redactions).
+Results go to [docs/BENCHMARKS.md](../docs/BENCHMARKS.md), with the firmware commit, instrument, SIM and location class of every row, as ROADMAP H1 requires. Decision rules are fixed here, before any data exists. **Never commit real BSSIDs, SSIDs, cell ids, TACs or coordinates;** follow the redactions of the [field walk](../docs/hardware-field-walk.md#privacy-redactions).
 
 ### Experiment A: `AT+CENG=1,1` neighbor cells on Movistar AR
 
@@ -632,7 +632,31 @@ What the lookup shows:
   - All fail at 180°: expected. It confirms the need for layers 2 and 4.
 - **Extension:** [max-m10s-active-antenna-plan.md](max-m10s-active-antenna-plan.md#5-five-day-plan) adds a u-blox MAX-M10S and an external active antenna to this test, at 0°, 90° and near a window.
 
-**Order.** B first, because home detection gives the largest modeled saving. A can run alongside it, since it shares no code. C needs antennas to be bought. None of the three depends on another.
+**Bench pilot (2026-12-29, `bench-modem-test`)** `[Bench, no log]`. The stock patch against an external active patch (`1575.42 MHz`, 3–5 V), on the LILYGO T-SIM7080G-S3 at one outdoor urban sidewalk, `19:18Z` to `19:51Z`. All 13 runs were forced cold starts (`AT+CGNSCOLD`) with a 120 s timeout. Every run, the provenance and the limits are in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#gnss-antenna-pilot-2026-12-29-experiment-c):
+
+| Antenna | Placement | Fixes | TTFF, range | TTFF, median | Satellites in view, highest per run | Best HPA per run |
+| --- | --- | --- | --- | --- | --- | --- |
+| Active | 0° | 3 of 3 | 18.0–24.0 s | 22.0 s | 8–11 | 3.5–7.1 m |
+| Active | 90°, free space | 3 of 3 | 22.0–34.0 s | 32.0 s | 12 | 3.5 m |
+| Active | 90°, against a torso | 3 of 3 | 22.0–28.0 s | 22.0 s | 13 | 3.5–3.7 m |
+| Stock | 0° | 3 of 3 | 34.0–38.0 s | 36.0 s | 8–12 | 3.5–4.0 m |
+| Stock | 90° | **0 of 1** | No fix in 120 s | n/a | 0 | n/a |
+
+- **It decides nothing.** With `n = 3`, and `n = 1` for the stock patch at 90°, it is far from the 30 starts per cell above. The external active patch is not one of this experiment's three antennas, so only the 4 stock starts touch the 9-cell matrix.
+- **Time is mixed up with the antenna.** The configurations ran as blocks over about half an hour, not in rotation. The active patch did better against the torso than in free space, which a body cannot explain, so the sky or chance matters at least as much as the placement here.
+- **The stock patch's failure at 90° is the result to repeat first.** It fits the premise of §1.2, but it is one run, the last of the session, with no return to 0° to rule out a disturbed connector.
+- **The safety check above was skipped.** No DC resistance was measured on either antenna.
+
+**Still open:**
+
+- at least 30 cold starts per cell, rotating through the antennas;
+- 180° of tilt;
+- the water-filled neck phantom, since the pilot used the operator's torso;
+- the DC resistance of every antenna;
+- the helical and flex antennas;
+- the comparison with the MAX-M10S.
+
+**Order.** B first, because home detection gives the largest modeled saving. A can run alongside it, since it shares no code. C has a first pilot, and still needs the helical and flex antennas to be bought. None of the three depends on another.
 
 ## 8. Open questions
 

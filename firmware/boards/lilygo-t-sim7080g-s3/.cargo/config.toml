@@ -20,4 +20,6 @@ ESP_LOG = "info"
 
 [unstable]
 # No prebuilt standard library exists for Xtensa: build `core` from source.
-build-std = ["core"]
+# `alloc` is for `bench-wifi-scan` (esp-radio). Only that feature has a global
+# allocator, so any other build that pulled `alloc` in would fail to compile.
+build-std = ["core", "alloc"]

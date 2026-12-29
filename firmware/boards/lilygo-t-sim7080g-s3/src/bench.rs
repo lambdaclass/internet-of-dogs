@@ -13,8 +13,8 @@
 //!   panics, or hangs, once the button is released.
 //! - `bench-ota-rollback-test` ([`fail_ota_gate`]): the OTA boot gate always
 //!   fails.
-//! - `bench-modem-test` is `modem_diag`; `bench-at-trace` is in
-//!   [`crate::modem_hw`].
+//! - `bench-modem-test` is `modem_diag`; `bench-wifi-scan` is `wifi_bench`;
+//!   `bench-at-trace` is in [`crate::modem_hw`].
 
 use axp2101::BatteryStatus;
 use embassy_time::{Duration, Instant, Timer};

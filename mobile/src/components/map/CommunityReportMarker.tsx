@@ -4,7 +4,7 @@ import { Marker } from 'react-native-maps';
 import { formatReportKind } from '../../domain/community';
 import type { CommunityReport, Uuid } from '../../domain/types';
 import { usePalette } from '../../ui/theme';
-import { LabeledPin, PIN_TIP } from './LabeledPin';
+import { LabeledPin, PIN_TIP, pinCenterOffset } from './LabeledPin';
 import { useTracksViewChanges } from './useTracksViewChanges';
 
 /** Neither is a color of `CommunityMarker`: no collar says where these dogs are. */
@@ -47,6 +47,7 @@ export const CommunityReportMarker = memo(function CommunityReportMarkerView({
       }
       accessibilityState={{ selected }}
       anchor={PIN_TIP}
+      centerOffset={pinCenterOffset('square')}
       coordinate={{ latitude, longitude }}
       identifier={id}
       onPress={() => onSelect(id)}

@@ -19,11 +19,15 @@ import { formatAgo } from '../../domain/format';
 import type {
   CommunityReport,
   CommunityReportDetail,
+  CommunityReportStatus,
+  CommunityReportUpdate,
   CommunityReportUpdateKind,
+  Uuid,
 } from '../../domain/types';
 import {
   useCommunityReport,
   useFlagCommunityReport,
+  useLinkableReports,
   useResolveCommunityReport,
 } from '../../hooks/useCommunityReports';
 import { useIsOnline } from '../../hooks/useConnectivity';
@@ -36,8 +40,9 @@ import { ReportUpdateForm, type UpdateDraft } from './ReportUpdateForm';
 /**
  * The report chosen on the community map. What the map does not know (how to
  * reach who reported it, and what others added) is asked for here. Anyone can
- * add a comment or a sighting. Its reporter can edit it, or say that the dog is
- * back home, and others can flag the report, the last two after a confirmation.
+ * add a comment or a sighting, or link it with a report of the other kind that
+ * may be of the same dog. Its reporter can edit it, or say that the dog is back
+ * home, and others can flag the report, the last two after a confirmation.
  */
 export function CommunityReportCard({
   report,
@@ -45,15 +50,18 @@ export function CommunityReportCard({
   draft,
   onDraftChange,
   onEdit,
+  onSelectReport,
   onClose,
 }: {
   report: CommunityReport;
   now: number;
-  /** The comment or sighting being written, instead of the details. */
+  /** What is being added to it, shown instead of the details. */
   draft: UpdateDraft | null;
   onDraftChange: (draft: UpdateDraft | null) => void;
   /** Open the form with this report, which is the person's own. */
   onEdit: (report: CommunityReportDetail) => void;
+  /** Show the report at the other end of a link, which may be off the map. */
+  onSelectReport: (reportId: Uuid) => void;
   onClose: () => void;
 }) {
   const { client } = useServices();
@@ -62,6 +70,7 @@ export function CommunityReportCard({
   const detailQuery = useCommunityReport(report.id);
   const resolve = useResolveCommunityReport(report.id);
   const flag = useFlagCommunityReport(report.id);
+  const linkable = useLinkableReports(report, draft?.kind === 'match_link');
   const detail = detailQuery.data;
   const active = detail?.status === 'active';
   // An edit brings back a report that expired, but not one that was resolved.
@@ -118,7 +127,9 @@ export function CommunityReportCard({
         >
           {title}
           <ReportUpdateForm
-            reportId={report.id}
+            report={report}
+            reports={linkable.data?.reports}
+            reportsFailed={linkable.isError || !online}
             draft={draft}
             onDraftChange={onDraftChange}
           />
@@ -134,6 +145,9 @@ export function CommunityReportCard({
     >
       <ScrollView style={styles.texts} contentContainerStyle={styles.content}>
         {title}
+        {detail === undefined || ENDINGS[detail.status] === null ? null : (
+          <Text style={text}>{ENDINGS[detail.status]}</Text>
+        )}
         <Text style={text}>
           {kind === 'lost' ? 'Last seen' : 'Found'}{' '}
           {formatAgo(report.observed_at, now)}
@@ -158,7 +172,7 @@ export function CommunityReportCard({
           </View>
         )}
         {detail !== undefined ? (
-          <Details detail={detail} now={now} />
+          <Details detail={detail} now={now} onSelectReport={onSelectReport} />
         ) : detailQuery.isError || !online ? (
           <ErrorState
             title="Could not load the contact details"
@@ -176,7 +190,7 @@ export function CommunityReportCard({
         </Text>
       </ScrollView>
       <View style={shared.cardActions}>
-        {detail?.can_manage ? (
+        {detail?.can_manage && detail.status !== 'reunited' ? (
           <View style={shared.cardAction}>
             <Button
               label="Mark as reunited"
@@ -243,6 +257,14 @@ export function CommunityReportCard({
   );
 }
 
+/** A report may be over: one opened from a link, or that has just expired. */
+const ENDINGS: Record<CommunityReportStatus, string | null> = {
+  active: null,
+  reunited: 'This dog is back home.',
+  expired: 'This report has expired.',
+  removed: 'This report was removed.',
+};
+
 const UPDATE_VERBS: Record<CommunityReportUpdateKind, string> = {
   comment: 'commented',
   sighting: 'saw the dog',
@@ -253,9 +275,11 @@ const UPDATE_VERBS: Record<CommunityReportUpdateKind, string> = {
 function Details({
   detail,
   now,
+  onSelectReport,
 }: {
   detail: CommunityReportDetail;
   now: number;
+  onSelectReport: (reportId: Uuid) => void;
 }) {
   const colors = usePalette();
   const contact = [detail.contact_name, detail.contact_info].filter(
@@ -275,9 +299,46 @@ function Details({
             {formatAgo(update.observed_at ?? update.created_at, now)}
           </Text>
           <Text style={{ color: colors.text }}>{update.body}</Text>
+          {update.kind === 'match_link' ? (
+            <LinkedReport
+              linked={update.linked_report}
+              onSelect={onSelectReport}
+            />
+          ) : null}
         </View>
       ))}
     </>
+  );
+}
+
+/** The other end of a link: pressing it shows that report. */
+function LinkedReport({
+  linked,
+  onSelect,
+}: {
+  linked: CommunityReportUpdate['linked_report'];
+  onSelect: (reportId: Uuid) => void;
+}) {
+  const colors = usePalette();
+  if (linked === null || linked.status === 'removed') {
+    return (
+      <Text style={[shared.small, { color: colors.muted }]}>
+        The linked report was removed.
+      </Text>
+    );
+  }
+  const lost = linked.kind === 'lost';
+  return (
+    <View style={styles.linked}>
+      <Button
+        label={linked.pet_name ?? 'Could be the same dog'}
+        variant="secondary"
+        compact
+        badge={{ text: lost ? 'Lost' : 'Found', urgent: lost }}
+        onPress={() => onSelect(linked.id)}
+        testID={`linked-report-${linked.id}`}
+      />
+    </View>
   );
 }
 
@@ -304,6 +365,10 @@ const styles = StyleSheet.create({
   photos: {
     flexDirection: 'row',
     gap: 8,
+  },
+  linked: {
+    alignItems: 'flex-start',
+    marginTop: 4,
   },
   photo: {
     width: 88,

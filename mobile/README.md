@@ -149,6 +149,13 @@ Pressing an alert shows its pet on the live map.
   the map), how long ago, and what the dog was doing. The server requires the
   place and the text. The name is optional: without one it is signed with the
   owner's community handle, or `Member`. The report shows it at once.
+- **Same dog**, in the same form, links the report with one of the other kind
+  (a lost dog with a found one). It offers the active ones, the nearest first,
+  wherever they are: not only those on the map, which `Lost only` or the
+  keyboard may leave out. The API answers with the latest ones, so those within
+  about 55 km of the report are asked for as well. Both reports show the link,
+  and pressing it opens the other one and takes the map there, even if that one
+  is over by now.
 - **Flag**, on other people's active reports, asks the platform admins to look
   at one, after a confirmation. The API takes no reason, and does not say that
   somebody had flagged it already: it answers the same and counts one flag a
@@ -167,11 +174,13 @@ Pressing an alert shows its pet on the live map.
   with its camera (`react-native-image-picker`). They are resized to at most
   900 pixels and encoded again as JPEG (a PNG stays one), which leaves the
   place where they were taken behind; the server accepts up to 2 MiB each.
-- **Known limit**: on Android the resized photo keeps the camera's orientation
-  as metadata instead of turned pixels, and the server drops all metadata, so
-  a photo from a camera that saves them that way is posted sideways.
-- Only in the [web app](../backend/README.md#community-lost--found) so far:
-  linking two reports.
+- On Android the library keeps the camera's orientation as metadata instead of
+  turning the pixels, and the server drops all metadata. A native module of the
+  app (`PhotoOrientation*.kt`) turns them first; if it cannot, the photo is sent
+  as it is.
+- Apple's map ignores the `anchor` of a pin and puts the middle of its view on
+  the place, so there the pins have a fixed height and a `centerOffset`
+  (`src/components/map/LabeledPin.tsx`).
 - The dashed outline of an approximate position is drawn on iOS only: Google
   Maps on Android shows the same circle with a solid one.
 

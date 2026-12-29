@@ -1,23 +1,26 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { StyleSheet, Text, TextInput, View } from 'react-native';
 
 import {
   formatHoursAgo,
   HOURS_AGO,
   hoursAgoToTimestamp,
+  linkCandidates,
+  oppositeKind,
 } from '../../domain/community';
 import { normalizeCoordinate, type Coordinate } from '../../domain/geo';
 import {
   REPORT_AUTHOR_NAME_MAX_LENGTH,
   REPORT_UPDATE_BODY_MAX_LENGTH,
 } from '../../domain/limits';
-import type { Uuid } from '../../domain/types';
+import type { CommunityReport, Uuid } from '../../domain/types';
 import { useAddCommunityReportUpdate } from '../../hooks/useCommunityReports';
 import { Button } from '../../ui/Button';
 import { SegmentedControl } from '../../ui/SegmentedControl';
 import { shared, usePalette } from '../../ui/theme';
+import { LinkPicker } from './LinkPicker';
 
-const KINDS = ['comment', 'sighting'] as const;
+const KINDS = ['comment', 'sighting', 'match_link'] as const;
 
 /** What is being written, kept by the screen, whose map says the place. */
 export interface UpdateDraft {
@@ -26,15 +29,33 @@ export interface UpdateDraft {
   place: Coordinate | null;
 }
 
-const KIND_LABELS = { comment: 'Comment', sighting: 'I saw it' } as const;
+const KIND_LABELS = {
+  comment: 'Comment',
+  sighting: 'I saw it',
+  match_link: 'Same dog',
+} as const;
 
-/** Adds a comment or a sighting to a report, for everyone to read. */
+const POST_LABELS = {
+  comment: 'Post comment',
+  sighting: 'Post sighting',
+  match_link: 'Link reports',
+} as const;
+
+/**
+ * Adds a comment or a sighting to a report, for everyone to read, or links it
+ * with a report of the other kind that may be of the same dog.
+ */
 export function ReportUpdateForm({
-  reportId,
+  report,
+  reports,
+  reportsFailed,
   draft,
   onDraftChange,
 }: {
-  reportId: Uuid;
+  report: Pick<CommunityReport, 'id' | 'kind' | 'latitude' | 'longitude'>;
+  /** Those to choose from for a link; `undefined` until they load. */
+  reports: readonly CommunityReport[] | undefined;
+  reportsFailed: boolean;
   draft: UpdateDraft;
   /** `null`: posted, or given up. */
   onDraftChange: (draft: UpdateDraft | null) => void;
@@ -43,16 +64,37 @@ export function ReportUpdateForm({
   const [body, setBody] = useState('');
   const [author, setAuthor] = useState('');
   const [hoursAgo, setHoursAgo] = useState<number>(0);
-  const add = useAddCommunityReportUpdate(reportId);
+  const [chosenId, setChosenId] = useState<Uuid | null>(null);
+  const add = useAddCommunityReportUpdate(report.id);
   const busy = add.isPending;
   const { kind, place } = draft;
   const sighting = kind === 'sighting';
+  const linking = kind === 'match_link';
+  const candidates = useMemo(
+    () => reports && linkCandidates(report, reports),
+    [report, reports],
+  );
+  // The chosen one may be over since: then another one has to be chosen.
+  const linkedId =
+    candidates?.find(candidate => candidate.report.id === chosenId)?.report
+      .id ?? null;
+  const incomplete =
+    body.trim() === '' ||
+    (sighting && place === null) ||
+    (linking && linkedId === null);
   const close = () => onDraftChange(null);
 
   const post = () => {
     const text = { body: body.trim(), author_name: author.trim() || null };
     if (kind === 'comment') {
       add.mutate({ kind, ...text }, { onSuccess: close });
+    } else if (kind === 'match_link') {
+      if (linkedId !== null) {
+        add.mutate(
+          { kind, ...text, linked_report_id: linkedId },
+          { onSuccess: close },
+        );
+      }
     } else if (place !== null) {
       add.mutate(
         {
@@ -104,6 +146,22 @@ export function ReportUpdateForm({
           />
         </>
       ) : null}
+      {linking ? (
+        <>
+          <Text style={{ color: colors.text }}>
+            Is this the same dog as a {oppositeKind(report.kind)} report? Link
+            them so both people see it.
+          </Text>
+          <LinkPicker
+            kind={oppositeKind(report.kind)}
+            candidates={candidates}
+            failed={reportsFailed}
+            value={linkedId}
+            onChange={setChosenId}
+            disabled={busy}
+          />
+        </>
+      ) : null}
       <TextInput
         accessibilityLabel="Message"
         editable={!busy}
@@ -139,10 +197,10 @@ export function ReportUpdateForm({
       <View style={shared.cardActions}>
         <View style={shared.cardAction}>
           <Button
-            label={sighting ? 'Post sighting' : 'Post comment'}
+            label={busy && linking ? 'Linking...' : POST_LABELS[kind]}
             compact
             busy={busy}
-            disabled={body.trim() === '' || (sighting && place === null)}
+            disabled={incomplete}
             onPress={post}
             testID="post-update"
           />

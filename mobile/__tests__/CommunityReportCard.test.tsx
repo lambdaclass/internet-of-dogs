@@ -1,16 +1,24 @@
-/** What can be done with a report: edit or resolve one's own, answer one, flag one. */
+/** What can be done with a report: edit or resolve one's own, answer, link or flag one. */
 
 import React, { useState } from 'react';
-import { act, screen, userEvent, waitFor } from '@testing-library/react-native';
+import {
+  act,
+  screen,
+  userEvent,
+  waitFor,
+  within,
+} from '@testing-library/react-native';
 
 import { CommunityReportCard } from '../src/components/map/CommunityReportCard';
 import type { UpdateDraft } from '../src/components/map/ReportUpdateForm';
 import type {
+  CommunityReport,
   CommunityReportDetail,
   CommunityReportUpdate,
 } from '../src/domain/types';
 import type { FetchResponse } from '../src/api/client';
 import { queryKeys } from '../src/api/queryKeys';
+import { applyWsEvent } from '../src/api/wsCacheSync';
 import { reply, type Reply } from '../test-utils/fetch';
 import {
   communityReport,
@@ -18,7 +26,7 @@ import {
   reportDetail,
 } from '../test-utils/fixtures';
 import { spyOnAlert } from '../test-utils/navigation';
-import { renderWithServices } from '../test-utils/render';
+import { applyToCache, renderWithServices } from '../test-utils/render';
 import { createTestServices } from '../test-utils/services';
 
 const REPORT = communityReport('bobby');
@@ -47,7 +55,8 @@ const update = (
 });
 
 const onEdit = jest.fn();
-beforeEach(() => onEdit.mockClear());
+const onSelectReport = jest.fn();
+beforeEach(() => jest.clearAllMocks());
 
 /** The card with the part of the map screen that keeps the draft. */
 function Card({ place }: { place: typeof PLACE | null }) {
@@ -59,6 +68,7 @@ function Card({ place }: { place: typeof PLACE | null }) {
       draft={draft && { ...draft, place }}
       onDraftChange={setDraft}
       onEdit={onEdit}
+      onSelectReport={onSelectReport}
       onClose={() => {}}
     />
   );
@@ -352,6 +362,277 @@ describe('a sighting', () => {
     expect(
       Math.round((Date.now() - Date.parse(sent.observed_at)) / 60_000),
     ).toBe(360);
+  });
+});
+
+describe('a link with another report', () => {
+  const LIST = 'GET /api/v1/community/reports';
+  const found = (id: string, overrides: Partial<CommunityReport> = {}) =>
+    communityReport(id, { kind: 'found', ...overrides });
+  // `REPORT` is a lost dog at -34.6. A hundredth of a degree is 1.11 km.
+  const FAR = found('far', { latitude: -34.7 });
+  const NEAR = found('near', { latitude: -34.601 });
+  const NAMED = found('named', { latitude: -34.61, pet_name: 'Bobby?' });
+  const answer = (...reports: CommunityReport[]) =>
+    reply(200, { reports, lost_pets: [] });
+  const LINK = update('new', {
+    kind: 'match_link',
+    linked_report: {
+      id: 'near',
+      kind: 'found',
+      status: 'active',
+      pet_name: null,
+    },
+  });
+
+  async function startLink(routes: Record<string, Reply | Reply[]> = {}) {
+    const context = await start(THEIRS, {
+      [LIST]: answer(FAR, NEAR, NAMED),
+      ...routes,
+    });
+    await context.user.press(await screen.findByTestId('write-update'));
+    await context.user.press(
+      screen.getByRole('radio', { name: 'What to add: Same dog' }),
+    );
+    return context;
+  }
+  const options = () =>
+    within(screen.getByLabelText('Matching found report')).getAllByRole(
+      'radio',
+    );
+
+  it('offers the active reports of the other kind, the nearest first', async () => {
+    const { fetch } = await startLink({
+      [LIST]: answer(
+        FAR,
+        communityReport('another-lost', { latitude: -34.6001 }),
+        NEAR,
+        found('over', { latitude: -34.6001, status: 'reunited' }),
+        NAMED,
+      ),
+    });
+    expect(await screen.findByTestId('link-near')).toBeOnTheScreen();
+    expect(options()).toHaveLength(3);
+    [
+      'Found dog · 111 m away',
+      'Bobby? · 1.11 km away',
+      'Found dog · 11.1 km away',
+    ].forEach((text, index) =>
+      expect(options()[index]).toHaveTextContent(text),
+    );
+    // Those around the report, and the latest ones anywhere.
+    const asked = fetch
+      .requests(LIST)
+      .map(({ url }) => decodeURIComponent(url.split('?')[1] ?? ''));
+    expect(asked).toEqual([
+      expect.stringMatching(/kind=found.*min_lat=-35\.1.*max_lat=-34\.1/),
+      expect.stringMatching(/kind=found.*min_lat=-90.*max_lat=90/),
+    ]);
+  });
+
+  it('asks for them only once they are needed', async () => {
+    const { user, fetch } = await start(THEIRS, { [LIST]: answer(NEAR) });
+    await user.press(await screen.findByTestId('write-update'));
+    await user.press(screen.getByTestId('update-kind-sighting'));
+    expect(fetch.requests(LIST)).toHaveLength(0);
+  });
+
+  it('needs a report and a message, then shows the link at once', async () => {
+    const { user, fetch, services } = await startLink({
+      [ADD]: reply(201, { update: LINK }),
+    });
+    services.queryClient.setQueryData(
+      queryKeys.communityReport('near'),
+      reportDetail(NEAR),
+    );
+    const submit = () => screen.getByRole('button', { name: 'Link reports' });
+    await user.press(await screen.findByTestId('link-far'));
+    expect(screen.getByTestId('link-far')).toBeChecked();
+    expect(submit()).toBeDisabled();
+    await user.press(screen.getByTestId('link-near'));
+    expect(screen.getByTestId('link-near')).toBeChecked();
+    expect(screen.getByTestId('link-far')).not.toBeChecked();
+    await user.type(screen.getByTestId('update-body'), '  ');
+    expect(submit()).toBeDisabled();
+    await user.type(screen.getByTestId('update-body'), 'Same scarf ');
+    await user.type(screen.getByTestId('update-author'), 'Ana');
+    await user.press(submit());
+
+    expect(await screen.findByTestId('report-update-new')).toHaveTextContent(
+      /^Member linked another report/,
+    );
+    expect(screen.queryByTestId('report-update-form')).toBeNull();
+    expect(fetch.requests(ADD).map(({ json }) => json)).toEqual([
+      {
+        kind: 'match_link',
+        body: 'Same scarf',
+        author_name: 'Ana',
+        linked_report_id: 'near',
+      },
+    ]);
+    // The other report shows the link too: what is known of it is out of date.
+    const stale = (id: string) =>
+      services.queryClient.getQueryState(queryKeys.communityReport(id))
+        ?.isInvalidated;
+    expect(stale('near')).toBe(true);
+    expect(stale('bobby')).toBe(false);
+  });
+
+  it('cannot be sent without choosing a report', async () => {
+    const { user } = await startLink();
+    await screen.findByTestId('link-near');
+    await user.type(screen.getByTestId('update-body'), 'Same scarf');
+    expect(post()).toBeDisabled();
+  });
+
+  it('is sent once, and cannot be changed on its way', async () => {
+    let respond: (response: FetchResponse) => void = () => {};
+    const { user, fetch } = await startLink({
+      [ADD]: () =>
+        new Promise<FetchResponse>(resolve => {
+          respond = resolve;
+        }),
+    });
+    await user.press(await screen.findByTestId('link-near'));
+    await user.type(screen.getByTestId('update-body'), 'Same scarf');
+    await user.press(post());
+    expect(post()).toBeBusy();
+    expect(post()).toHaveTextContent('Linking...');
+    expect(screen.getByTestId('link-far')).toBeDisabled();
+    await user.press(post());
+    expect(fetch.requests(ADD)).toHaveLength(1);
+
+    await act(async () => respond(reply(201, { update: LINK })));
+    expect(await screen.findByTestId('report-update-new')).toBeOnTheScreen();
+  });
+
+  it('needs another report when the chosen one is over', async () => {
+    const { user, services } = await startLink();
+    await user.press(await screen.findByTestId('link-near'));
+    await user.type(screen.getByTestId('update-body'), 'Same scarf');
+    expect(post()).toBeEnabled();
+
+    await applyToCache(() =>
+      applyWsEvent(services.queryClient, {
+        type: 'community_report_resolved',
+        report_id: 'near',
+        status: 'reunited',
+      }),
+    );
+    expect(screen.queryByTestId('link-near')).toBeNull();
+    expect(post()).toBeDisabled();
+    await user.press(screen.getByTestId('link-named'));
+    expect(post()).toBeEnabled();
+  });
+
+  it('says why it failed, and asks for the reports again', async () => {
+    const { user, alerts } = await startLink({
+      [LIST]: [answer(NEAR, FAR), answer(NEAR, FAR), answer(FAR)],
+      [ADD]: reply(404, { error: 'Linked report not found' }),
+    });
+    await user.press(await screen.findByTestId('link-near'));
+    await user.type(screen.getByTestId('update-body'), 'Same scarf');
+    await user.press(post());
+    await waitFor(() =>
+      expect(alerts.alert).toHaveBeenCalledWith(
+        'Could not link the reports',
+        'Linked report not found',
+      ),
+    );
+    await waitFor(() => expect(screen.queryByTestId('link-near')).toBeNull());
+    expect(screen.getByTestId('link-far')).not.toBeChecked();
+    expect(screen.getByTestId('update-body')).toHaveProp('value', 'Same scarf');
+  });
+
+  it('says when there are none', async () => {
+    const { user } = await startLink({
+      [LIST]: answer(communityReport('another-lost')),
+    });
+    expect(
+      await screen.findByText('There are no found reports'),
+    ).toBeOnTheScreen();
+    await user.type(screen.getByTestId('update-body'), 'Same scarf');
+    expect(post()).toBeDisabled();
+  });
+
+  it('does not say so when they could not be loaded', async () => {
+    await startLink({ [LIST]: reply(400, { error: 'Bad area' }) });
+    expect(
+      await screen.findByText('Could not load the found reports.'),
+    ).toBeOnTheScreen();
+    expect(screen.queryByText('There are no found reports')).toBeNull();
+  });
+
+  describe('that somebody added', () => {
+    const linked = (
+      id: string,
+      overrides: Partial<NonNullable<CommunityReportUpdate['linked_report']>>,
+    ) =>
+      update(id, {
+        kind: 'match_link',
+        linked_report: {
+          id: `other-${id}`,
+          kind: 'found',
+          status: 'active',
+          pet_name: null,
+          ...overrides,
+        },
+      });
+
+    it('opens the other report', async () => {
+      const { user } = await start(
+        reportDetail(REPORT, {
+          updates: [
+            linked('one', {}),
+            linked('two', {
+              kind: 'lost',
+              pet_name: 'Rocky',
+              status: 'reunited',
+            }),
+          ],
+        }),
+      );
+      await user.press(
+        await screen.findByRole('button', {
+          name: 'Could be the same dog, Found',
+        }),
+      );
+      expect(onSelectReport.mock.calls).toEqual([['other-one']]);
+      await user.press(screen.getByRole('button', { name: 'Rocky, Lost' }));
+      expect(onSelectReport).toHaveBeenLastCalledWith('other-two');
+    });
+
+    it('says that the other report was removed', async () => {
+      await start(
+        reportDetail(REPORT, {
+          updates: [
+            { ...linked('gone', {}), linked_report: null },
+            linked('removed', { status: 'removed' }),
+            update('comment'),
+          ],
+        }),
+      );
+      expect(await screen.findByTestId('report-update-gone')).toHaveTextContent(
+        /The linked report was removed\.$/,
+      );
+      expect(
+        screen.getAllByText('The linked report was removed.'),
+      ).toHaveLength(2);
+      expect(screen.queryByTestId(/^linked-report-/)).toBeNull();
+    });
+  });
+});
+
+describe('one that is over', () => {
+  it.each([
+    ['reunited', 'This dog is back home.', false],
+    ['expired', 'This report has expired.', true],
+  ] as const)('says so: %s', async (status, text, resolvable) => {
+    await start({ ...MINE, status });
+    expect(await screen.findByText(text)).toBeOnTheScreen();
+    expect(screen.queryAllByTestId('resolve-report')).toHaveLength(
+      resolvable ? 1 : 0,
+    );
   });
 });
 

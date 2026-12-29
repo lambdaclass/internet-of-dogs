@@ -1,12 +1,12 @@
 /**
  * Build-time configuration.
  *
- * `API_BASE_URL`, `WS_BASE_URL` and `GOOGLE_MAPS_API_KEY` are read from the
- * environment of the Metro bundler (or Jest) and inlined into the bundle by
- * `babel-plugin-transform-inline-environment-variables` (allow-listed in
- * `babel.config.js`, so no other variable can leak into the app). Metro
- * caches transformed files: restart it with `npm start -- --reset-cache`
- * after changing them.
+ * `API_BASE_URL`, `WS_BASE_URL`, `GOOGLE_MAPS_API_KEY` and `EXPO_PROJECT_ID`
+ * are read from the environment of the Metro bundler (or Jest) and inlined
+ * into the bundle by `babel-plugin-transform-inline-environment-variables`
+ * (allow-listed in `babel.config.js`, so no other variable can leak into the
+ * app). Metro caches transformed files: restart it with
+ * `npm start -- --reset-cache` after changing them.
  *
  * Without `API_BASE_URL`, debug builds talk to a backend on the developer's
  * machine (`docker compose up` in `backend/`, port 8080):
@@ -31,6 +31,7 @@ export interface ConfigEnv {
   API_BASE_URL?: string;
   WS_BASE_URL?: string;
   GOOGLE_MAPS_API_KEY?: string;
+  EXPO_PROJECT_ID?: string;
 }
 
 export interface AppConfig {
@@ -40,6 +41,11 @@ export interface AppConfig {
   wsBaseUrl: string;
   /** Optional Google Maps key (Android maps; iOS uses Apple Maps). `null` when unset. */
   googleMapsApiKey: string | null;
+  /**
+   * The EAS project that holds the push credentials, a UUID. `null` when
+   * unset: the build has no push notifications.
+   */
+  expoProjectId: string | null;
   /** Whether `apiBaseUrl` came from `API_BASE_URL` or the per-platform dev default. */
   apiBaseUrlSource: 'env' | 'default';
 }
@@ -87,6 +93,22 @@ function normalizeBaseUrl(
   return url;
 }
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The id of an EAS project. Throws on anything else, such as the project's
+ * name: Expo would refuse it only when the phone asks for its push token.
+ */
+function checkExpoProjectId(raw: string): string {
+  if (!UUID_PATTERN.test(raw)) {
+    throw new Error(
+      `EXPO_PROJECT_ID must be the UUID of an EAS project, got "${raw}"`,
+    );
+  }
+  return raw;
+}
+
 /** Resolve the configuration for `os` (`Platform.OS`) from `env`. */
 export function resolveConfig(env: ConfigEnv, os: string): AppConfig {
   const apiFromEnv = blankToUndefined(env.API_BASE_URL);
@@ -101,10 +123,14 @@ export function resolveConfig(env: ConfigEnv, os: string): AppConfig {
       ? toWsBaseUrl(apiBaseUrl)
       : normalizeBaseUrl(wsFromEnv, 'WS_BASE_URL', ['ws', 'wss']);
 
+  const expoProjectId = blankToUndefined(env.EXPO_PROJECT_ID);
+
   return {
     apiBaseUrl,
     wsBaseUrl,
     googleMapsApiKey: blankToUndefined(env.GOOGLE_MAPS_API_KEY) ?? null,
+    expoProjectId:
+      expoProjectId === undefined ? null : checkExpoProjectId(expoProjectId),
     apiBaseUrlSource: apiFromEnv === undefined ? 'default' : 'env',
   };
 }
@@ -119,6 +145,7 @@ export const config: AppConfig = resolveConfig(
     API_BASE_URL: process.env.API_BASE_URL,
     WS_BASE_URL: process.env.WS_BASE_URL,
     GOOGLE_MAPS_API_KEY: process.env.GOOGLE_MAPS_API_KEY,
+    EXPO_PROJECT_ID: process.env.EXPO_PROJECT_ID,
   },
   Platform.OS,
 );

@@ -27,6 +27,84 @@ PODS:
     - ReactNativeDependencies
   - DoubleConversion (1.1.6):
     - ReactNativeDependencies
+  - EXConstants (59.0.1):
+    - ExpoModulesCore
+  - Expo (59.0.7):
+    - ExpoModulesCore
+    - ExpoModulesJSI
+    - hermes-engine
+    - RCTRequired
+    - RCTTypeSafety
+    - React-bridging
+    - React-Core
+    - React-Core-prebuilt
+    - React-cxxstableapi
+    - React-debug
+    - React-Fabric
+    - React-FabricImage
+    - React-featureflags
+    - React-graphics
+    - React-ImageManager
+    - React-jsi
+    - React-NativeModulesApple
+    - React-RCTAppDelegate
+    - React-RCTFabric
+    - React-renderercss
+    - React-rendererdebug
+    - React-utils
+    - ReactAppDependencyProvider
+    - ReactCodegen
+    - ReactCommon/turbomodule/core
+    - ReactNativeDependencies
+    - Yoga
+  - ExpoApplication (59.0.0):
+    - ExpoModulesCore
+  - ExpoAsset (59.0.2):
+    - ExpoModulesCore
+  - ExpoDomWebView (59.0.0):
+    - ExpoModulesCore
+  - ExpoFileSystem (59.0.3):
+    - ExpoModulesCore
+  - ExpoFont (59.0.1):
+    - ExpoModulesCore
+  - ExpoKeepAwake (59.0.0):
+    - ExpoModulesCore
+  - ExpoLogBox (59.0.3):
+    - React-Core
+  - ExpoModulesCore (59.0.6):
+    - ExpoModulesJSI
+    - hermes-engine
+    - RCTRequired
+    - RCTTypeSafety
+    - React-bridging
+    - React-Core
+    - React-Core-prebuilt
+    - React-cxxstableapi
+    - React-debug
+    - React-Fabric
+    - React-FabricImage
+    - React-featureflags
+    - React-graphics
+    - React-ImageManager
+    - React-jsi
+    - React-jsinspector
+    - React-NativeModulesApple
+    - React-RCTFabric
+    - React-renderercss
+    - React-rendererdebug
+    - React-utils
+    - ReactCodegen
+    - ReactCommon/turbomodule/core
+    - ReactNativeDependencies
+    - Yoga
+  - ExpoModulesJSI (59.0.4):
+    - React-Core
+    - ReactCommon
+  - ExpoModulesWorklets (59.0.6):
+    - ExpoModulesCore
+    - ExpoModulesJSI
+  - ExpoNotifications (59.0.3):
+    - ExpoModulesCore
   - fast_float (8.0.0):
     - ReactNativeDependencies
   - FBLazyVector (0.89.1):
@@ -2397,6 +2475,19 @@ DEPENDENCIES:
   - "AsyncStorage (from `../node_modules/@react-native-async-storage/async-storage`)"
   - boost (from `build/rndeps-facades/boost`)
   - DoubleConversion (from `build/rndeps-facades/DoubleConversion`)
+  - EXConstants (from `../node_modules/expo-constants/ios`)
+  - Expo (from `../node_modules/expo`)
+  - ExpoApplication (from `../node_modules/expo-application/ios`)
+  - ExpoAsset (from `../node_modules/expo/node_modules/expo-asset/ios`)
+  - "ExpoDomWebView (from `../node_modules/@expo/dom-webview/ios`)"
+  - ExpoFileSystem (from `../node_modules/expo/node_modules/expo-file-system/ios`)
+  - ExpoFont (from `../node_modules/expo-font/ios`)
+  - ExpoKeepAwake (from `../node_modules/expo/node_modules/expo-keep-awake/ios`)
+  - "ExpoLogBox (from `../node_modules/@expo/log-box`)"
+  - ExpoModulesCore (from `../node_modules/expo-modules-core`)
+  - ExpoModulesJSI (from `../node_modules/expo-modules-jsi/apple`)
+  - ExpoModulesWorklets (from `../node_modules/expo-modules-core`)
+  - ExpoNotifications (from `../node_modules/expo-notifications/ios`)
   - fast_float (from `build/rndeps-facades/fast_float`)
   - FBLazyVector (from `build/rncore-facades/FBLazyVector`)
   - fmt (from `build/rndeps-facades/fmt`)
@@ -2501,6 +2592,32 @@ EXTERNAL SOURCES:
     :path: build/rndeps-facades/boost
   DoubleConversion:
     :path: build/rndeps-facades/DoubleConversion
+  EXConstants:
+    :path: "../node_modules/expo-constants/ios"
+  Expo:
+    :path: "../node_modules/expo"
+  ExpoApplication:
+    :path: "../node_modules/expo-application/ios"
+  ExpoAsset:
+    :path: "../node_modules/expo/node_modules/expo-asset/ios"
+  ExpoDomWebView:
+    :path: "../node_modules/@expo/dom-webview/ios"
+  ExpoFileSystem:
+    :path: "../node_modules/expo/node_modules/expo-file-system/ios"
+  ExpoFont:
+    :path: "../node_modules/expo-font/ios"
+  ExpoKeepAwake:
+    :path: "../node_modules/expo/node_modules/expo-keep-awake/ios"
+  ExpoLogBox:
+    :path: "../node_modules/@expo/log-box"
+  ExpoModulesCore:
+    :path: "../node_modules/expo-modules-core"
+  ExpoModulesJSI:
+    :path: "../node_modules/expo-modules-jsi/apple"
+  ExpoModulesWorklets:
+    :path: "../node_modules/expo-modules-core"
+  ExpoNotifications:
+    :path: "../node_modules/expo-notifications/ios"
   fast_float:
     :path: build/rndeps-facades/fast_float
   FBLazyVector:
@@ -2697,6 +2814,19 @@ SPEC CHECKSUMS:
   AsyncStorage: 01b9c53f4161af375b37cc6fbdaebd744f235d8f
   boost: 2a9d6e1d9873337543f08d9dbc007b288f4e113b
   DoubleConversion: e85e4faac763226bfd1cc4c6a98d8355149b27a5
+  EXConstants: 85f0dd93ee9d1253aa17518a558de5e9c52900e1
+  Expo: e9afaddd306bde85ff698709ce3909025b0f61bd
+  ExpoApplication: b1bbf03f50123bb5f772a562d990a1b0f9d54a19
+  ExpoAsset: 8bcff5883433115144750af83c843ac74a72a0b6
+  ExpoDomWebView: 71cf8be6582202eaff1088425af1d903e3abc37b
+  ExpoFileSystem: 31755af81878265326827d02bfc9dc2d4bf3262d
+  ExpoFont: ad3b43f36574ad21905754bd754670d4937037f2
+  ExpoKeepAwake: 7a2f361cdad8a707528f746c94d181eecac924d1
+  ExpoLogBox: 9b5d24e19dcd46dd12bcc17b935dc6a4ce24d08d
+  ExpoModulesCore: ad21a0c44ae39ed84f060764948b2f8777a17e1b
+  ExpoModulesJSI: 33581c6dc192b1184360a8f8a174f50c0a09409f
+  ExpoModulesWorklets: 5a453e51a7ad504a31b09ca067545c3ab7ad604a
+  ExpoNotifications: b9f113e3a067f44e765870734a1e9cf2ea7217e9
   fast_float: 908e5ee35999f3d91af4b962ac951acac591866c
   FBLazyVector: 7b28c5ea26c4340c470888f3392f82a07efb92f1
   fmt: c7776a2a4b1d7ce88b809a1e4d1f7add0f2369df
@@ -2793,6 +2923,6 @@ SPEC CHECKSUMS:
   SocketRocket: d57b1af80c029e12a75cd9b218287c67381e4593
   Yoga: 58b502c52b14ad3c4468805d461fc37d275c2a42
 
-PODFILE CHECKSUM: 4c8d1b999e3108a9d295107146e7faa7d0d622ed
+PODFILE CHECKSUM: 2f4895cb8ad1da2519d95cbf522f8fcb31e3c789
 
 COCOAPODS: 1.15.2

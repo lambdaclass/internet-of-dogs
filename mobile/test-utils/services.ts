@@ -15,10 +15,11 @@ import type {
   PhotoPickerResult,
   PhotoSource,
 } from '../src/api/photoPicker';
-import type {
-  PushAdapter,
-  PushChannel,
-  PushPermission,
+import {
+  unavailablePush,
+  type PushAdapter,
+  type PushChannel,
+  type PushPermission,
 } from '../src/api/pushNotifications';
 import type { SessionStorage } from '../src/api/sessionStorage';
 import { LiveSocketClient } from '../src/api/ws';
@@ -279,7 +280,8 @@ export function createTestServices(options: TestServiceOptions = {}) {
     storage,
     cacheStorage,
     browser,
-    pushAdapter: options.pushAdapter,
+    // Whatever `EXPO_PROJECT_ID` Jest was started with.
+    pushAdapter: options.pushAdapter ?? unavailablePush,
     location,
     photoPicker,
     liveSocket,

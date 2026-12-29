@@ -6,6 +6,7 @@
  * fakes (`createAppServices`) and pass them to `<App services={...} />`.
  */
 
+import * as Notifications from 'expo-notifications';
 import React, { createContext, useContext, type ReactNode } from 'react';
 import { AppState, Platform } from 'react-native';
 import InAppBrowser from 'react-native-inappbrowser-reborn';
@@ -20,6 +21,7 @@ import {
   type ConnectivityAdapter,
 } from './api/connectivity';
 import { createApi, type Api } from './api/endpoints';
+import { createExpoPushAdapter } from './api/expoPushAdapter';
 import { createGeolocationAdapter, type LocationAdapter } from './api/location';
 import {
   createPhotoPickerAdapter,
@@ -36,6 +38,7 @@ import {
   type SessionStorage,
 } from './api/sessionStorage';
 import { LiveSocketClient, reportsFeedUrl, type AppStateLike } from './api/ws';
+import { config } from './config';
 import { PUSH_DEVICE_LABEL_MAX_LENGTH } from './domain/limits';
 import {
   createAuthStore,
@@ -99,12 +102,16 @@ const systemBrowser: AuthBrowser = {
 };
 
 /**
- * The phone's push notifications. No native library is installed yet, so
- * this build has none. With `expo-notifications` it becomes
- * `createExpoPushAdapter(Notifications, { projectId })`
- * (`./api/expoPushAdapter.ts`), and nothing else changes.
+ * The phone's push notifications, in builds with an `EXPO_PROJECT_ID`.
+ *
+ * `setNotificationHandler` is not called on purpose: by default
+ * `expo-notifications` also shows the ones that arrive while the app is open,
+ * with a banner and a sound, as an alert about a pet should be.
  */
-const systemPush: PushAdapter = unavailablePush;
+const systemPush: PushAdapter =
+  config.expoProjectId === null
+    ? unavailablePush
+    : createExpoPushAdapter(Notifications, { projectId: config.expoProjectId });
 
 /** `Google Pixel 9`, `iPhone`: which phone a push token belongs to. */
 function deviceLabel(): string {

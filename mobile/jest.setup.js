@@ -99,6 +99,32 @@ jest.mock('react-native-image-picker', () => ({
   launchImageLibrary: jest.fn(async () => ({ didCancel: true })),
 }));
 
+// The phone's notifications: nobody was asked for the permission yet, and who
+// is asked allows them. Only what `src/api/expoPushAdapter.ts` uses.
+jest.mock('expo-notifications', () => {
+  const permission = status => ({
+    status,
+    granted: status === 'granted',
+    canAskAgain: true,
+    expires: 'never',
+  });
+  return {
+    __esModule: true,
+    setNotificationChannelAsync: jest.fn(async () => null),
+    getPermissionsAsync: jest.fn(async () => permission('undetermined')),
+    requestPermissionsAsync: jest.fn(async () => permission('granted')),
+    getExpoPushTokenAsync: jest.fn(async () => ({
+      type: 'expo',
+      data: 'ExponentPushToken[jest]',
+    })),
+    getLastNotificationResponse: jest.fn(() => null),
+    clearLastNotificationResponse: jest.fn(),
+    addNotificationResponseReceivedListener: jest.fn(() => ({
+      remove: jest.fn(),
+    })),
+  };
+});
+
 // Vector drawings: plain views with the props they were given.
 jest.mock('react-native-svg', () => {
   const { createElement } = require('react');

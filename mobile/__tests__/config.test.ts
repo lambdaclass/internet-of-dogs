@@ -17,6 +17,7 @@ describe('resolveConfig defaults', () => {
       apiBaseUrl: 'http://localhost:8080',
       wsBaseUrl: 'ws://localhost:8080',
       googleMapsApiKey: null,
+      expoProjectId: null,
       apiBaseUrlSource: 'default',
     });
   });
@@ -26,6 +27,7 @@ describe('resolveConfig defaults', () => {
       apiBaseUrl: 'http://10.0.2.2:8080',
       wsBaseUrl: 'ws://10.0.2.2:8080',
       googleMapsApiKey: null,
+      expoProjectId: null,
       apiBaseUrlSource: 'default',
     });
   });
@@ -33,7 +35,12 @@ describe('resolveConfig defaults', () => {
   it('treats blank variables as unset', () => {
     expect(
       resolveConfig(
-        { API_BASE_URL: '  ', WS_BASE_URL: '', GOOGLE_MAPS_API_KEY: ' ' },
+        {
+          API_BASE_URL: '  ',
+          WS_BASE_URL: '',
+          GOOGLE_MAPS_API_KEY: ' ',
+          EXPO_PROJECT_ID: ' ',
+        },
         'android',
       ),
     ).toEqual(resolveConfig({}, 'android'));
@@ -86,6 +93,15 @@ describe('resolveConfig overrides', () => {
     ).toBe('AIzaTestKey');
   });
 
+  it('takes EXPO_PROJECT_ID, trimmed', () => {
+    expect(
+      resolveConfig(
+        { EXPO_PROJECT_ID: ' 3f2504e0-4f89-41d3-9a0c-0305e82c3301\n' },
+        'ios',
+      ).expoProjectId,
+    ).toBe('3f2504e0-4f89-41d3-9a0c-0305e82c3301');
+  });
+
   it.each([
     ['API_BASE_URL', { API_BASE_URL: 'api.example.com' }],
     ['API_BASE_URL', { API_BASE_URL: 'ftp://api.example.com' }],
@@ -93,6 +109,8 @@ describe('resolveConfig overrides', () => {
     ['API_BASE_URL', { API_BASE_URL: 'https://api.example.com/?x=1' }],
     ['API_BASE_URL', { API_BASE_URL: 'https://' }],
     ['WS_BASE_URL', { WS_BASE_URL: 'https://api.example.com' }],
+    ['EXPO_PROJECT_ID', { EXPO_PROJECT_ID: '@owner/internet-of-dogs' }],
+    ['EXPO_PROJECT_ID', { EXPO_PROJECT_ID: '3f2504e0-4f89-41d3-9a0c' }],
   ])('rejects an invalid %s (%j)', (name, env) => {
     expect(() => resolveConfig(env, 'ios')).toThrow(name);
   });
@@ -117,6 +135,7 @@ describe('config', () => {
           API_BASE_URL: process.env.API_BASE_URL,
           WS_BASE_URL: process.env.WS_BASE_URL,
           GOOGLE_MAPS_API_KEY: process.env.GOOGLE_MAPS_API_KEY,
+          EXPO_PROJECT_ID: process.env.EXPO_PROJECT_ID,
         },
         Platform.OS,
       ),

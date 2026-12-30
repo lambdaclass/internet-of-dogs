@@ -570,7 +570,7 @@ What the lookup shows:
 
 - **Question:** how many access points does the collar see, how fast, and at what charge?
 - **Needs:** a bench feature with `esp-radio`, and a power profiler at the battery terminals.
-- **Procedure:** the four phases below. All of it is `[Proposed]`: nothing has been built or run yet.
+- **Procedure:** the four phases below. Phase 1 is built (open PR [#123](https://github.com/lambdaclass/internet-of-dogs/pull/123), not on `main` yet) and has run on hardware. Phase 2 has 2 of its 4 sites, both indoors (partial result below). The rest is `[Proposed]`.
 - **Record:** access points per scan before and after filtering, RSSI range, home detection rate, time from boot to result, charge per scan including radio start-up, peak current, heap use, and image size. From Phase 3, match rate and error in metres.
 - **Decision:**
   - Home seen in at least 95 % of scans at 100 mC or less: adopt the three-channel check. Otherwise, use learned channels or a longer dwell.
@@ -613,6 +613,36 @@ What the lookup shows:
 1. Apply the decision rules above as written. Their thresholds do not change once data exists.
 2. Record the redacted results in `docs/BENCHMARKS.md`, in this section and in [ROADMAP.md](../ROADMAP.md) (H1). Never commit real BSSIDs, SSIDs or coordinates.
 3. A pass does not settle the heap. Whether the scan can become a product feature is still question 1 of §8.
+
+**Partial result (2026-12-29 and 2026-12-30, `bench-wifi-scan`)** `[Bench, no log]`. Phase 1 on hardware, and 2 of the 4 sites of Phase 2, both indoors, on the LILYGO T-SIM7080G-S3. The firmware is in open PR [#123](https://github.com/lambdaclass/internet-of-dogs/pull/123) (`feat/bench-wifi-scan`), **not on `main` yet**. Each site ran 60 rounds of the 5 settings, 300 scans. Provenance, counts before the filter and limits are in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#passive-wi-fi-scan-2026-12-29-and-2026-12-30-experiment-b).
+
+Access points per scan after the privacy filter, as min / median / max, and the share of scans with two or more:
+
+| Setting | Site 1, home | Two or more | Site 2, café | Two or more | Scan time, median (site 1 / site 2) |
+| --- | --- | --- | --- | --- | --- |
+| 1/6/11, 100 ms | 0 / 4.0 / 9 | 58 of 60 (96.7 %) | 4 / 12.5 / 20 | 60 of 60 (100 %) | 314 / 315 ms |
+| 1/6/11, 200 ms | 2 / 7.0 / 14 | 60 of 60 (100 %) | 6 / 17.0 / 24 | 60 of 60 (100 %) | 616 / 617 ms |
+| 1/6/11, 300 ms | 5 / 9.0 / 14 | 60 of 60 (100 %) | 10 / 20.0 / 27 | 60 of 60 (100 %) | 917 / 918 ms |
+| 1/6/11, 360 ms | 4 / 9.0 / 15 | 60 of 60 (100 %) | 12 / 21.0 / 26 | 60 of 60 (100 %) | 1,097 / 1,099 ms |
+| 1–13, 300 ms | 4 / 11.5 / 17 | 60 of 60 (100 %) | 13 / 25.0 / 34 | 60 of 60 (100 %) | 3,914 / 3,917 ms |
+
+- **The driver is stable.** 0 of 600 scans failed. It accepted `AR` and channels 12 and 13. No access point was heard on those two channels, but the 1–13 sweep took the 3.9 s of 13 channels, not the 3.3 s of 11, so they are scanned (inferred).
+- **Start-up is short.** The radio takes 41 ms to start cold, which is what a wake from deep sleep pays, and 11 ms warm. The first result came 1,130–1,132 ms after boot, self-tests included. This is the start-up time that §3.2 leaves out; its charge is still unknown.
+- **Heap.** 46,940 B in use with the radio on, the same in all 60 rounds, and 8,976 B after shutdown. The peak was 53,252 B at site 1 and 54,252 B at site 2, of the 102,400 B reserved. This informs question 1 of §8, and does not settle it.
+- **Image size.** 1,098,560 B with `bench-wifi-scan`, against 727,888 B for `self-test` (+370,672 B), and 1,160,400 B with `bench-modem-test` added.
+- **Dwell.** The median grows up to 300 ms per channel, and 360 ms adds 0 at site 1 and 1.0 at site 2. The full sweep adds 2.5 and 5.0 over 1/6/11 at 300 ms, for 4.3 times the scan time.
+- **Home detection was not tested.** Home was seen in 0 of 60 rounds because `BENCH_HOME_BSSIDS` did not match the local 2.4 GHz radio (the address of another band or interface). That is a configuration error, not a detection rate.
+- **Scan the learned home channel first.** A separate single round with `bench-wifi-raw-bssid`, whose log stays private, heard a strong nearby access point (-73 dBm) on channel 5, which is not one of 1/6/11. It is one round, but it supports the order of §3.3: learned channels first, then 1/6/11.
+
+**Decision rules so far.** Neither can be applied. The home rule has no valid detection rate and no charge. For the lookup rule, both indoor sites are above 80 % with every setting, but the street has not been run.
+
+**Still open:**
+
+- site 1 again, with the verified 2.4 GHz address in `BENCH_HOME_BSSIDS`, to measure the 95 % home rule;
+- site 3 (urban street) and site 4 (park);
+- the winning setting in the enclosure, against a body or a neck phantom;
+- current and charge at the battery, if a power profiler is available;
+- Phase 3: GNSS fixes paired with BSSIDs and RSSI on the street and in the park, looked up in HERE with `wlan` and with `wlan` plus `lteCatM`.
 
 ### Experiment C: GNSS antenna A/B test at 0°, 90° and 180°
 

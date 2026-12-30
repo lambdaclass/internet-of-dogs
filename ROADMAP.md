@@ -1635,9 +1635,10 @@ C has a first pilot but waits for the helical and flex antennas to be bought.
   decision is no allocation. That trade-off
   ([section 3.5](research/hybrid-positioning.md#35-firmware-cost-this-breaks-the-no-heap-rule))
   does not block the experiment, but has to be settled before the scan becomes
-  a product feature. Nothing has been built or run yet. The
+  a product feature. Phase 1 is built and has run on hardware, and Phase 2 has
+  2 of its 4 sites; its firmware is in open PR [#123], not on `main` yet. The
   [plan](research/hybrid-positioning.md#experiment-b-passive-wi-fi-scan-on-the-esp32-s3)
-  has four phases:
+  has four phases, followed here by the results so far:
   - **Phase 1, bench firmware:** an opt-in `bench-wifi-scan` feature in the
     board crate, with a radio-only heap and the regulatory domain set to `AR`
     (channels 1 to 13). It drops locally administered MACs and `_nomap` SSIDs
@@ -1659,6 +1660,28 @@ C has a first pilot but waits for the helical and flex antennas to be bought.
     usable access points in at least 80% of street and indoor scans justifies
     the Wi-Fi lookup, subject to the Phase 3 accuracy check. Only redacted
     results are committed.
+  - **Results so far, partial** (2026-12-29 at home and 2026-12-30 in another
+    building, both indoors, 60 scans per setting and site): 0 of 600 scans
+    failed, and the driver accepted `AR` and channels 12 and 13. Two or more
+    usable access points were seen in 58 of 60 scans (96.7%) at home with
+    channels 1/6/11 at 100 ms, and in 60 of 60 in the other 9 combinations of
+    site and setting. With 1/6/11 at 300 ms, the median was 9 usable access
+    points at home and 20 in the other building, in about 0.92 s; the
+    13-channel sweep gave 11.5 and 25 in about 3.9 s. The radio starts in 41 ms
+    cold and 11 ms warm. The heap in use stayed at 46,940 B, with a peak of
+    54,252 B of 102,400 B. The image grows by 370,672 B over `self-test`. Home
+    detection was not tested: the configured BSSID did not match the 2.4 GHz
+    radio, so its 0 of 60 is not a detection rate. Neither decision rule can be
+    applied yet
+    ([every setting](docs/BENCHMARKS.md#passive-wi-fi-scan-2026-12-29-and-2026-12-30-experiment-b),
+    [summary](research/hybrid-positioning.md#experiment-b-passive-wi-fi-scan-on-the-esp32-s3)).
+  - **Still to do:** repeat the home site with the verified 2.4 GHz BSSID, for
+    the 95% home rule, scanning the learned home channel first (one private
+    check heard a strong access point on channel 5, outside 1/6/11). Run the
+    urban street and the park, then the winning setting in the enclosure against
+    a body or neck phantom, and measure charge if a power profiler is available.
+    Then run Phase 3, the HERE lookups with `wlan` and with `wlan` plus
+    `lteCatM`.
 - **Experiment C (GNSS antenna tilt A/B):** compare the fix rate and TTFF of an
   orientation-tolerant U.FL antenna (helical or flex; chip optional) with the
   supplied 18x18 mm ceramic patch at 0, 90, and 180 degrees of tilt, with at
@@ -1890,3 +1913,4 @@ Sequencing, in order:
 [#57]: https://github.com/lambdaclass/internet-of-dogs/pull/57
 [#61]: https://github.com/lambdaclass/internet-of-dogs/pull/61
 [#80]: https://github.com/lambdaclass/internet-of-dogs/pull/80
+[#123]: https://github.com/lambdaclass/internet-of-dogs/pull/123

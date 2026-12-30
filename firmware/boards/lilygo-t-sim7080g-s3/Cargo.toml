@@ -61,6 +61,13 @@ log = "0.4.27"
 # (`src/rtc_mem.rs`) are arrays of `portable_atomic::AtomicU8`, so they need no
 # `static mut` (the version esp-hal 1.2.3 already uses).
 portable-atomic = { version = "1.15.0", default-features = false }
+# `bench-wifi-scan` only: the Wi-Fi driver, and the heap it cannot do without
+# (`src/wifi_bench.rs`). Nothing else in the firmware allocates.
+# esp-radio: the last release for esp-hal 1.2 and Rust 1.95 that is not yanked
+# (beta.2 is; rc.0 needs esp-hal 1.3 and Rust 1.100). `unstable`: the
+# regulatory domain. `esp-alloc` is the version esp-radio uses.
+esp-radio = { version = "=1.0.0-beta.1", features = ["esp32s3", "wifi", "unstable", "log-04"], optional = true }
+esp-alloc = { version = "0.11.0", features = ["esp32s3", "internal-heap-stats"], optional = true }
 
 [features]
 # The self-tests that run the drivers, the console, the OTA lifecycle and a
@@ -101,6 +108,23 @@ bench-modem-test = ["self-test"]
 # neighbor cells the network lets the modem see. Its log names the serving
 # cell, a coarse position: redact it before publishing. Never ship it.
 bench-ceng-survey = ["bench-modem-test"]
+# Any build, provisioned or not: Experiment B of
+# `research/hybrid-positioning.md` (`src/wifi_bench.rs`). Passive Wi-Fi scans
+# in five settings, 60 rounds per boot, then the radio off and bench mode; no
+# wake, no deep sleep. With `bench-modem-test`, one round and then the modem
+# diagnostic. The only features with a heap, which only the radio uses. The log
+# has counts and signal strengths, never a BSSID or an SSID. Never ship it.
+bench-wifi-scan = [
+    "self-test",
+    "dep:esp-radio",
+    "dep:esp-alloc",
+    "esp-rtos/esp-radio",
+    "esp-rtos/esp-alloc",
+]
+# `bench-wifi-scan`, plus the BSSID, channel and RSSI of every access point
+# that passes the privacy filter. PRIVATE LOG: it locates whoever took it.
+# Never commit or publish it, and never ship the image.
+bench-wifi-raw-bssid = ["bench-wifi-scan"]
 # Any build: logs timestamped AT> / AT< lines on the real ModemSession UART
 # (`src/modem_hw.rs`), redacting Authorization / Bearer / ptk_ tokens.
 # Never ship it.
@@ -115,6 +139,11 @@ codegen-units = 1
 debug = 2 # Kept in the ELF for backtraces and size analysis; not flashed.
 lto = "fat"
 opt-level = "s"
+
+# `bench-wifi-scan`: the radio blobs need esp-radio at level 2 or 3, says its
+# documentation. No effect on a build without it.
+[profile.release.package.esp-radio]
+opt-level = 3
 
 # Same embedded robustness policy as the portable workspace.
 [lints.rust]

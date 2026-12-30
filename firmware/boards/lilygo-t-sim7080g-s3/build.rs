@@ -38,7 +38,7 @@ fn explain_link_error(kind: &str, symbol: &str) -> ExitCode {
             Some("esp-rtos is not started: call `esp_rtos::start(..)` before using it")
         }
         "malloc" | "free" | "calloc" | "realloc" => {
-            Some("heap symbols requested, but this firmware is allocation-free by design")
+            Some("heap symbols requested, but only `bench-wifi-scan` has a heap")
         }
         _ => None,
     };

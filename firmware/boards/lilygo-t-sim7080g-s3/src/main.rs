@@ -53,6 +53,8 @@ mod sleep;
 mod stack;
 mod wake;
 mod watchdog;
+#[cfg(feature = "bench-wifi-scan")]
+mod wifi_bench;
 
 use core::cell::RefCell;
 
@@ -144,6 +146,10 @@ impl<'a, 'f, 'd> BootMode<'a, 'f, 'd> {
         match pmu {
             Some(pmu) => return Self::ModemDiagnostic { pmu },
             None => error!("bench-modem-test: no AXP2101: the diagnostic cannot power the modem"),
+        }
+        if cfg!(feature = "bench-wifi-scan") {
+            info!("bench-wifi-scan: bench mode, whatever the provisioning");
+            return Self::Bench;
         }
         let missing = match (provisioning, pmu.filter(|_| pmu_ready), stores) {
             (Provisioning::Provisioned(credentials), Some(pmu), Some(stores)) => {
@@ -283,6 +289,14 @@ async fn main(_spawner: Spawner) -> ! {
     );
     let mut console = ConsoleIo::new(peripherals.USB_DEVICE);
     let firmware = firmware.as_str();
+
+    // Before anything powers the modem. The radio is off again afterwards.
+    #[cfg(feature = "bench-wifi-scan")]
+    wifi_bench::run(
+        peripherals.WIFI,
+        &mut AttendedWatchdogs::new(watchdogs, &mut control.rtc.rwdt),
+    )
+    .await;
 
     // The deep sleep this boot ends in, or `None` for bench mode.
     let sleep_s = match BootMode::choose(&provisioning, pmu.as_ref(), pmu_ready, stores.as_mut()) {

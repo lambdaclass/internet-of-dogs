@@ -13,6 +13,7 @@
 //! | [`wake`]         | one provisioned wake: CA sync, the warm Live chain, off  | [`wake::WakePlatform`]                     |
 //! | [`ota`]          | download, verify and activate an update                  | [`ota::OtaSink`] ([`ota::OtaInstaller`])   |
 //! | [`self_test`]    | the checks an OTA image must pass before it is confirmed | [`Progress`]                               |
+//! | [`wifi_scan`]    | what may be kept and logged of a Wi-Fi scan              | the access points its radio heard          |
 //!
 //! Feature `self-test` adds the self-tests that run the drivers over their
 //! simulators. The fleet image leaves it off.
@@ -29,6 +30,7 @@ pub mod provisioning;
 pub mod rtc_image;
 pub mod self_test;
 pub mod wake;
+pub mod wifi_scan;
 
 /// Proof of progress: on the board, feeds the phase watchdog.
 ///

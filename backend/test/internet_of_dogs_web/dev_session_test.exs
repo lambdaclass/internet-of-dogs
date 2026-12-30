@@ -17,7 +17,7 @@ defmodule InternetOfDogsWeb.DevSessionTest do
   import Phoenix.ConnTest
   import Plug.Conn
 
-  alias InternetOfDogs.{Config, Context}
+  alias InternetOfDogs.{Config, Context, RateLimiter}
 
   @endpoint InternetOfDogsWeb.Endpoint
   @json "application/json; charset=utf-8"
@@ -32,7 +32,8 @@ defmodule InternetOfDogsWeb.DevSessionTest do
 
   setup do
     put_context(%{"DEV_AUTH_ENABLED" => "true", "DEMO_MODE" => "true"})
-    :ok
+    # Every request here comes from one address.
+    RateLimiter.reset()
   end
 
   # `Config.from_lookup/1` does not run the production checks, so a context

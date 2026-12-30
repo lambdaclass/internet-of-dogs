@@ -333,17 +333,7 @@ defmodule InternetOfDogsWeb.CommunityReportsController do
 
   defp check_rate(conn, action, session) do
     limit = Map.fetch!(Context.get().community_rate_limits, action)
-
-    case RateLimiter.hit({action, client(conn, session)}, limit, @hour_ms) do
-      :ok ->
-        :ok
-
-      {:limited, seconds} ->
-        {:halt,
-         conn
-         |> put_resp_header("retry-after", Integer.to_string(seconds))
-         |> Responses.error(429, "Too many requests, try again later")}
-    end
+    Guards.rate_limit(conn, {action, client(conn, session)}, limit, @hour_ms)
   end
 
   defp client(conn, nil), do: {:address, ClientIp.key(conn, Context.get().trusted_proxy_count)}

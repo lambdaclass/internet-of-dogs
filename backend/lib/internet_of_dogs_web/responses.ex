@@ -40,6 +40,18 @@ defmodule InternetOfDogsWeb.Responses do
   end
 
   @doc """
+  `429` with `retry-after`, for a client over a rate limit for another
+  `seconds`. Never cacheable (RFC 6585): it is about this client only.
+  """
+  @spec too_many_requests(Plug.Conn.t(), pos_integer()) :: Plug.Conn.t()
+  def too_many_requests(conn, seconds) do
+    conn
+    |> put_resp_header("retry-after", Integer.to_string(seconds))
+    |> no_store()
+    |> error(429, "Too many requests, try again later")
+  end
+
+  @doc """
   Mark a response that carries a secret (a collar or session token, or the
   account) as not cacheable: `cache-control: no-store`. Call before sending.
   """

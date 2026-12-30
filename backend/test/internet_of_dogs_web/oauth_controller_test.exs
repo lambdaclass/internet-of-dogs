@@ -14,7 +14,7 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
   import Phoenix.ConnTest
   import Plug.Conn
 
-  alias InternetOfDogs.{Config, Context}
+  alias InternetOfDogs.{Config, Context, RateLimiter}
   alias InternetOfDogs.OAuth.Pkce
 
   @endpoint InternetOfDogsWeb.Endpoint
@@ -50,7 +50,8 @@ defmodule InternetOfDogsWeb.OAuthControllerTest do
 
   setup do
     configure(%{})
-    :ok
+    # Every request here comes from one address.
+    RateLimiter.reset()
   end
 
   defp error_message(conn) do

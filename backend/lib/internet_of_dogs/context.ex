@@ -25,6 +25,8 @@ defmodule InternetOfDogs.Context do
     :apple_oauth,
     :dev_auth_enabled,
     :community_rate_limits,
+    :request_rate_limits,
+    :cors_allowed_origins,
     :trusted_proxy_count
   ]
   defstruct @enforce_keys
@@ -44,8 +46,10 @@ defmodule InternetOfDogs.Context do
   on; `google_oauth` and `apple_oauth` are the configured sign-in
   providers (`nil` when off); `dev_auth_enabled` mirrors
   `DEV_AUTH_ENABLED`. `community_rate_limits` are the hourly limits of
-  public Lost & Found writes and `trusted_proxy_count` how many reverse
-  proxies stand in front of the API.
+  public Lost & Found writes, `request_rate_limits` the per-minute limits of
+  collar uploads and of the sign-in and account routes, and
+  `trusted_proxy_count` how many reverse proxies stand in front of the API.
+  `cors_allowed_origins` are the web origins whose pages may read responses.
   """
   @type t :: %__MODULE__{
           static_dir: String.t(),
@@ -63,6 +67,8 @@ defmodule InternetOfDogs.Context do
           apple_oauth: Config.apple_oauth() | nil,
           dev_auth_enabled: boolean(),
           community_rate_limits: Config.community_rate_limits(),
+          request_rate_limits: Config.request_rate_limits(),
+          cors_allowed_origins: [String.t()],
           trusted_proxy_count: non_neg_integer()
         }
 
@@ -84,6 +90,8 @@ defmodule InternetOfDogs.Context do
       apple_oauth: config.apple_oauth,
       dev_auth_enabled: config.dev_auth_enabled,
       community_rate_limits: config.community_rate_limits,
+      request_rate_limits: config.request_rate_limits,
+      cors_allowed_origins: config.cors_allowed_origins,
       trusted_proxy_count: config.trusted_proxy_count
     }
   end

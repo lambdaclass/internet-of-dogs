@@ -1146,8 +1146,27 @@ table yet.
   (Google Cloud and Apple Developer setup, settings, production checks,
   troubleshooting).
 
+**Backend, Milestone B2 hardening** (details in [backend/README.md](backend/README.md#rate-limits))
+
+- Rate limits, `429` with `Retry-After`: `TELEMETRY_UPLOADS_PER_MINUTE`
+  (default 1200) per collar token on both upload routes, or per named device
+  for a request without a token; `AUTH_REQUESTS_PER_MINUTE` (default 300) per
+  client address on the sign-in routes and per owner on `/api/v1/auth/me`.
+  `protocol/vectors/status_outcomes.json` lists `429` among the statuses of
+  the upload routes; the firmware already treated it as transient.
+- `CORS_ALLOWED_ORIGINS`: an explicit CORS allowlist, empty by default and
+  without wildcards. The same-origin checks on cookie writes, public writes
+  and WebSocket handshakes are unchanged.
+- The route authentication tests classify every route of the router's table as
+  public, a collar upload or an owner route, and check each class.
+
 ### Changed
 
+- **Breaking for collars registered before migration `003`:** a device without
+  a stored collar token can no longer upload. Both telemetry routes answer
+  `401` with `WWW-Authenticate: Bearer` until its token is rotated, with no
+  grace period. [backend/README.md](backend/README.md#token-less-legacy-collars)
+  has the query that lists the affected devices and how to recover them.
 - The project and repository were renamed from `pet-tracker` to
   `internet-of-dogs` (GitHub redirects the old URLs). The code follows:
   the Elixir application, release, and modules (`:internet_of_dogs`,
@@ -2086,10 +2105,7 @@ are kept as they were run):
     subscribes to Web Push (ROADMAP F2, paused for later);
   - Web Push delivery through a real push service (only fake receivers);
   - a filter against private, loopback, or link-local delivery URLs
-    (ROADMAP B3);
-  - rate limiting (no endpoint returns `429`), an explicit CORS allowlist,
-    and a cutoff for token-less legacy collars, which still upload without
-    a collar token until it is rotated (ROADMAP gap 8, milestone B2).
+    (ROADMAP B3).
 
 [Unreleased]: https://github.com/lambdaclass/internet-of-dogs/commits/main
 [#1]: https://github.com/lambdaclass/internet-of-dogs/pull/1

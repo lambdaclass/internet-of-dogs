@@ -108,6 +108,13 @@ services:
       COMMUNITY_REPORTS_PER_HOUR: ${COMMUNITY_REPORTS_PER_HOUR:-}
       COMMUNITY_UPDATES_PER_HOUR: ${COMMUNITY_UPDATES_PER_HOUR:-}
       COMMUNITY_FLAGS_PER_HOUR: ${COMMUNITY_FLAGS_PER_HOUR:-}
+      # Per minute: uploads per collar token (default 1200), and sign-in
+      # requests per address or account requests per owner (default 300).
+      TELEMETRY_UPLOADS_PER_MINUTE: ${TELEMETRY_UPLOADS_PER_MINUTE:-}
+      AUTH_REQUESTS_PER_MINUTE: ${AUTH_REQUESTS_PER_MINUTE:-}
+      # Comma-separated origins whose pages may read the API's responses, for
+      # example https://app.example.com. Empty means none (never a wildcard).
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
       TRUSTED_PROXY_COUNT: ${TRUSTED_PROXY_COUNT:-}
     # Lets the API reach receivers on the Docker host (for example
     # scripts/verify_deliveries.py's fake receiver) as host.docker.internal,

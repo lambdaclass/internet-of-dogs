@@ -124,7 +124,6 @@ pending = [
   "Una segunda caminata para medir tres correcciones hechas después de la primera: un tiempo de espera GNSS en caliente más largo, una cadencia más rápida en modo Live y la intensidad de señal en cada subida.",
   "Una actualización OTA y un rollback en silicio.",
   "La medición del consumo en sueño profundo, y las pruebas de resistencia en hardware de 1000 despertares y de 72 h.",
-  "El resto del hito B2 del backend: limitación de tasa, una lista de orígenes permitidos para CORS y una fecha de corte para los collares antiguos sin token.",
   "Las fases de privacidad de ubicación P1 (zonas de privacidad alrededor de casa) y P2 (anti-scraping).",
   "Una PCB propia y una caja de producción IP67 (H2).",
   "Pruebas de campo (H3).",

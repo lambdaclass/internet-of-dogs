@@ -32,9 +32,11 @@ defmodule InternetOfDogs.Domain.DeviceTokenTest do
     assert lowercase_hex?(hashed)
   end
 
-  test "legacy devices accept any request" do
-    assert DeviceToken.authorize(nil, nil) == :authorized
-    assert DeviceToken.authorize(nil, "anything") == :authorized
+  test "a device without a stored token never authorizes an upload" do
+    # There is nothing to compare with, so no token helps either.
+    for provided <- [nil, "", "anything", DeviceToken.generate()] do
+      assert DeviceToken.authorize(nil, provided) == :missing_token, inspect(provided)
+    end
   end
 
   test "authorize" do

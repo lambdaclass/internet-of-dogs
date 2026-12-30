@@ -16,7 +16,7 @@ defmodule InternetOfDogsWeb.DemoLoginTest do
   import Phoenix.ConnTest
   import Plug.Conn
 
-  alias InternetOfDogs.{Config, Context}
+  alias InternetOfDogs.{Config, Context, RateLimiter}
 
   @endpoint InternetOfDogsWeb.Endpoint
   @json "application/json; charset=utf-8"
@@ -32,7 +32,8 @@ defmodule InternetOfDogsWeb.DemoLoginTest do
   setup do
     {:ok, config} = Config.from_lookup(&Map.fetch(%{"DEMO_MODE" => "true"}, &1))
     Context.put(Context.new(config, "key", nil))
-    :ok
+    # Every request here comes from one address.
+    RateLimiter.reset()
   end
 
   # A JSON POST with these headers. `put_req_header/3` refuses `host`

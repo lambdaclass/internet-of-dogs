@@ -18,7 +18,7 @@ An audit of how the `internet-of-dogs` community pet map exposes owners' home lo
 >
 > - [backend-and-database.md](backend-and-database.md): why the stack is Elixir, PostGIS, and TimescaleDB.
 > - [power-budget.md](power-budget.md#25-home-offload-rev-1): the home-offload radio scans that §6 reuses.
-> - [ROADMAP.md](../ROADMAP.md): B5 (this rollout), B2 (rate limiting, still open), B4 (retention), V3 (fail-closed mutants), and the "Enforced by construction" column of the trust model.
+> - [ROADMAP.md](../ROADMAP.md): B5 (this rollout), B2 (rate limits on uploads and sign-in; those on community reads are part of this rollout), B4 (retention), V3 (fail-closed mutants), and the "Enforced by construction" column of the trust model.
 > - [backend/README.md](../backend/README.md): `SECRET_KEY_BASE` and the community map demo.
 
 ## Executive summary

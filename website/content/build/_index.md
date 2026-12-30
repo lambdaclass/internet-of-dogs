@@ -124,7 +124,6 @@ pending = [
   "A second walk to measure three fixes made after the first one: a longer warm GNSS timeout, a faster Live cadence, and signal strength on every upload.",
   "An OTA update and rollback on silicon.",
   "Deep-sleep power profiling, and the 1,000-wake and 72 h hardware soaks.",
-  "The rest of backend milestone B2: rate limiting, a CORS allowlist, and a cutoff for token-less legacy collars.",
   "Location-privacy phases P1 (home privacy zones) and P2 (anti-scraping).",
   "A custom PCB and a production IP67 enclosure (H2).",
   "Field trials (H3).",

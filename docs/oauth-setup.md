@@ -471,6 +471,9 @@ reverse proxy (Caddy, nginx, a cloud load balancer) in front of it that:
   `/app`, unless the proxy serves the [website](../website/README.md) there);
 - passes the original `Host` header through (cookie-authenticated writes
   and WebSocket upgrades compare the browser's `Origin` with `Host`);
+- appends the client's address to `X-Forwarded-For`: sign-in is rate limited
+  by address. With more than one proxy, set `TRUSTED_PROXY_COUNT` to how many
+  append to it (`1` by default in production);
 - allows `POST` bodies of at least 64 KiB on the Apple callback and
   WebSocket upgrades on `/api/v1/ws` and `/api/v1/devices/:id/ws`.
 
@@ -603,6 +606,7 @@ docstring has the exact commands, and CI runs it on every pull request.
 | `400 {"error": "return_to must be /app, /admin or mobile"}` | `/start` only returns to the dashboard, the admin console, or the mobile app. |
 | `400 {"error": "code_challenge must be 43 base64url characters, with code_challenge_method=S256"}` or `"code_challenge is only for return_to=mobile"` | A client sent a malformed PKCE challenge to `/start`, or sent one for a web sign-in. See [PKCE between the app and the API](#pkce-between-the-app-and-the-api). |
 | The mobile app says "Invalid or expired sign-in code" (`401` from `mobile-exchange`) | The code was already exchanged or is older than 120 seconds: start the sign-in again. If the API log says `Mobile sign-in code refused: missing or wrong code_verifier`, the code came from a sign-in that this app did not start. |
+| `429 {"error": "Too many requests, try again later"}` when signing in | One address sent more than `AUTH_REQUESTS_PER_MINUTE` (300) sign-in requests in a minute: wait `Retry-After` seconds and reload. If every user gets it, the API sees one address for all of them: make the proxy append to `X-Forwarded-For`, and check `TRUSTED_PROXY_COUNT`. |
 | Signed in, but the page shows the sign-in screen again | The browser did not keep the `pt_session` cookie: `COOKIE_SECURE=true` on a plain-HTTP origin (use HTTPS, or `COOKIE_SECURE=false` for local HTTP), or the page is opened on another host than `PUBLIC_BASE_URL`. |
 | `403 {"error": "Cross-origin request rejected"}` on every change behind a proxy or tunnel | The proxy rewrites the `Host` header. Forward the original `Host` (nginx: `proxy_set_header Host $host;`). |
 | The API exits with `Invalid configuration: At least one OAuth provider (Google or Apple) must be configured when APP_ENV=production` | Configure Google, Apple, or both. Production has no other sign-in. |

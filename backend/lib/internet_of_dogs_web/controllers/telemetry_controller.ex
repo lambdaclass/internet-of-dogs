@@ -7,6 +7,11 @@ defmodule InternetOfDogsWeb.TelemetryController do
 
   The cell of an upload is stored privately: only `cells/2` (and the admin
   API) returns it, never the answer to the upload or a live event.
+
+  Uploads are rate limited (`429` with `retry-after`, a transient failure to
+  the collar, which keeps its points): by collar token before the body is
+  read, or, for a request without one, by the device its body names. Every
+  upload counts, also one that is refused.
   """
 
   use Phoenix.Controller, formats: [:json]
@@ -31,10 +36,14 @@ defmodule InternetOfDogsWeb.TelemetryController do
 
   @doc "`POST /api/v1/telemetry`"
   def create(conn, _params) do
-    with {:ok, conn, payload} <- JsonBody.read(conn, &Telemetry.decode_request/1),
+    token = DeviceToken.from_headers(conn.req_headers)
+
+    with :ok <- limit_token(conn, token),
+         {:ok, conn, payload} <- JsonBody.read(conn, &Telemetry.decode_request/1),
          now = Time.now(),
          {:ok, point} <- validate(conn, Telemetry.validate(payload, now)),
-         {:ok, outcome} <- ingest(conn, point.device_id, [point], point.cell, now) do
+         :ok <- limit_device(conn, token, point.device_id),
+         {:ok, outcome} <- ingest(conn, token, point.device_id, [point], point.cell, now) do
       config = {"config", DeviceConfig.to_json(outcome.config)}
 
       case outcome.accepted do
@@ -60,11 +69,15 @@ defmodule InternetOfDogsWeb.TelemetryController do
 
   @doc "`POST /api/v1/telemetry/batch`"
   def create_batch(conn, _params) do
-    with {:ok, conn, payload} <- JsonBody.read(conn, &TelemetryBatch.decode_request/1),
+    token = DeviceToken.from_headers(conn.req_headers)
+
+    with :ok <- limit_token(conn, token),
+         {:ok, conn, payload} <- JsonBody.read(conn, &TelemetryBatch.decode_request/1),
          now = Time.now(),
          {:ok, batch} <- validate(conn, TelemetryBatch.validate(payload, now)),
+         :ok <- limit_device(conn, token, batch.device_id),
          points = TelemetryBatch.in_chronological_order(batch.points, now),
-         {:ok, outcome} <- ingest(conn, batch.device_id, points, batch.cell, now) do
+         {:ok, outcome} <- ingest(conn, token, batch.device_id, points, batch.cell, now) do
       counts = [
         {"accepted", length(outcome.accepted)},
         {"duplicates", outcome.duplicates}
@@ -134,11 +147,18 @@ defmodule InternetOfDogsWeb.TelemetryController do
   defp validate(_conn, {:ok, value}), do: {:ok, value}
   defp validate(conn, {:error, message}), do: {:halt, Responses.bad_request(conn, message)}
 
-  defp ingest(conn, device_id, points, cell, now) do
+  # The limiter keeps the digest of a token, never the token.
+  defp limit_token(_conn, nil), do: :ok
+  defp limit_token(conn, token), do: Guards.limit_uploads(conn, {:token, DeviceToken.hash(token)})
+
+  defp limit_device(conn, nil, device_id), do: Guards.limit_uploads(conn, {:device, device_id})
+  defp limit_device(_conn, _token, _device_id), do: :ok
+
+  defp ingest(conn, token, device_id, points, cell, now) do
     context = Context.get()
 
     result =
-      Ingest.ingest(device_id, points, DeviceToken.from_headers(conn.req_headers),
+      Ingest.ingest(device_id, points, token,
         secret_key_base: context.secret_key_base,
         now: now,
         delivery_max_attempts: context.delivery_max_attempts,

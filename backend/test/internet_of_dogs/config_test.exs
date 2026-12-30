@@ -69,6 +69,8 @@ defmodule InternetOfDogs.ConfigTest do
                   create_update: 60,
                   flag_report: 30
                 },
+                request_rate_limits: %{telemetry: 1200, auth: 300},
+                cors_allowed_origins: [],
                 trusted_proxy_count: 0
               }}
   end
@@ -750,6 +752,83 @@ defmodule InternetOfDogs.ConfigTest do
     # header would let a client choose its address.
     assert production([]).trusted_proxy_count == 1
     assert production([{"TRUSTED_PROXY_COUNT", "0"}]).trusted_proxy_count == 0
+  end
+
+  test "the per-minute limits of uploads and sign-in" do
+    {:ok, config} =
+      from([{"TELEMETRY_UPLOADS_PER_MINUTE", "5"}, {"AUTH_REQUESTS_PER_MINUTE", "7"}])
+
+    assert config.request_rate_limits == %{telemetry: 5, auth: 7}
+    context = InternetOfDogs.Context.new(config, @strong_secret, nil)
+    assert context.request_rate_limits == config.request_rate_limits
+
+    # A limit cannot be turned off by accident.
+    for name <- ["TELEMETRY_UPLOADS_PER_MINUTE", "AUTH_REQUESTS_PER_MINUTE"],
+        value <- ["0", "-1", "many"] do
+      assert from([{name, value}]) ==
+               {:error, "#{name} must be an integer between 1 and 1000000, got: #{value}"}
+    end
+  end
+
+  test "CORS_ALLOWED_ORIGINS is a list of origins, stored as browsers write them" do
+    {:ok, config} =
+      from([
+        {"CORS_ALLOWED_ORIGINS",
+         " https://App.Example.com , http://localhost:5173,, https://a.example:8443," <>
+           "https://b.example:443/,http://c.example:80,https://[::1]:3000,https://app.example.com"}
+      ])
+
+    origins = [
+      "https://app.example.com",
+      "http://localhost:5173",
+      "https://a.example:8443",
+      "https://b.example",
+      "http://c.example",
+      "https://[::1]:3000"
+    ]
+
+    assert config.cors_allowed_origins == origins
+    context = InternetOfDogs.Context.new(config, @strong_secret, nil)
+    assert context.cors_allowed_origins == origins
+  end
+
+  test "CORS_ALLOWED_ORIGINS denies everyone by default, in production too" do
+    for value <- [nil, "", " ", " , ,"] do
+      pairs = if value, do: [{"CORS_ALLOWED_ORIGINS", value}], else: []
+      assert {:ok, %Config{cors_allowed_origins: []}} = from(pairs)
+      assert production(pairs).cors_allowed_origins == []
+    end
+  end
+
+  test "CORS_ALLOWED_ORIGINS refuses wildcards and anything that is not an origin" do
+    for entry <- [
+          "*",
+          "null",
+          "https://*",
+          "https://*.example.com",
+          "app.example.com",
+          "//app.example.com",
+          "ftp://app.example.com",
+          "file:///index.html",
+          "https://",
+          "https://app.example.com/path",
+          "https://app.example.com?x=1",
+          "https://app.example.com#x",
+          "https://user@app.example.com",
+          "https://app.example.com:0",
+          "https://app.example.com:65536",
+          "https://app.example.com:http",
+          "https://app example.com",
+          "https://münchen.example"
+        ] do
+      assert {:error, message} =
+               from([{"CORS_ALLOWED_ORIGINS", "https://ok.example, " <> entry}]),
+             entry
+
+      assert message ==
+               "CORS_ALLOWED_ORIGINS must list http:// or https:// origins " <>
+                 "(scheme://host[:port], without a path or wildcard), got: " <> entry
+    end
   end
 
   test "the Expo settings reach the delivery worker" do

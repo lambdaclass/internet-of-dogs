@@ -329,6 +329,51 @@ jobs:
           python3 scripts/simulate_collar.py --interval 0 --verify-ws \
             --owner-email "$SIM_OWNER_EMAIL"
 
+      # A device registered before migration 003 has no token_hash. The API
+      # cannot create one any more, so this one loses its digest in SQL. It is
+      # deleted at the end: the other checks never see it.
+      - name: A collar without a stored token is refused until it is rotated
+        run: |
+          q() { docker compose exec -T db psql -U internet_of_dogs -d internet_of_dogs -tAX -v ON_ERROR_STOP=1 -c "$1"; }
+          api=http://localhost:8080/api/v1
+          field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+          session="$(curl -fsS -H 'Content-Type: application/json' -d '{"email":"ci-legacy@example.com"}' "$api/auth/dev-session" | field session_token)"
+          created="$(curl -fsS -H "Authorization: Bearer $session" -H 'Content-Type: application/json' \
+            -d '{"name":"Legacy","hardware_id":"ci-legacy-collar"}' "$api/devices")"
+          device="$(field id <<< "$created")"
+          old_token="$(field device_token <<< "$created")"
+          q "UPDATE devices SET token_hash = NULL WHERE id = '$device'"
+
+          point='"latitude":-34.6,"longitude":-58.4'
+          # upload <path> <body> <expected status> [curl options]
+          upload() {
+            local path="$1" body="$2" expected="$3" status
+            shift 3
+            status="$(curl -s -o /tmp/legacy.json -D /tmp/legacy.headers -w '%{http_code}' \
+              -H 'Content-Type: application/json' "$@" -d "$body" "$api/$path")"
+            if [ "$status" != "$expected" ]; then
+              echo "::error::POST /$path answered $status, expected $expected: $(cat /tmp/legacy.json)"
+              exit 1
+            fi
+          }
+          for request in "telemetry|{\"device_id\":\"$device\",$point}" \
+            "telemetry/batch|{\"device_id\":\"$device\",\"points\":[{$point}]}"; do
+            path="${request%%|*}"
+            body="${request#*|}"
+            upload "$path" "$body" 401
+            grep -qi '^www-authenticate: Bearer' /tmp/legacy.headers \
+              || { echo "::error::the 401 of /$path has no WWW-Authenticate: Bearer"; exit 1; }
+            upload "$path" "$body" 401 -H "Authorization: Bearer $old_token"
+          done
+          stored="$(q "SELECT count(*) FROM telemetry WHERE device_id = '$device'")"
+          [ "$stored" = 0 ] || { echo "::error::$stored point(s) of a token-less collar were stored"; exit 1; }
+          echo "ok: a token-less collar gets 401 (single and batch) and stores nothing"
+
+          token="$(curl -fsS -X POST -H "Authorization: Bearer $session" "$api/devices/$device/rotate-token" | field device_token)"
+          upload telemetry "{\"device_id\":\"$device\",$point}" 201 -H "Authorization: Bearer $token"
+          echo "ok: after rotating its token it uploads again"
+          curl -fsS -X DELETE -H "Authorization: Bearer $session" "$api/devices/$device"
+
       # Five demo owners and ten pets: tenant isolation, community visibility
       # rules, ~150 m approximation and the Lost Pet transition.
       - name: Run the multi-user community simulator

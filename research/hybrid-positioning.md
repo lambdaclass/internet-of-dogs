@@ -570,7 +570,7 @@ What the lookup shows:
 
 - **Question:** how many access points does the collar see, how fast, and at what charge?
 - **Needs:** a bench feature with `esp-radio`, and a power profiler at the battery terminals.
-- **Procedure:** the four phases below. Phase 1 is built (open PR [#123](https://github.com/lambdaclass/internet-of-dogs/pull/123), not on `main` yet) and has run on hardware. Phase 2 has 2 of its 4 sites, both indoors (partial result below). The rest is `[Proposed]`.
+- **Procedure:** the four phases below. Phase 1 is on `main` (PR [#123](https://github.com/lambdaclass/internet-of-dogs/pull/123), merged on 2026-12-30) and has run on hardware. Phase 2 has full runs at 2 of its 4 sites, both indoors, and short samples at the other 2, a park and a street (partial result below). The rest is `[Proposed]`.
 - **Record:** access points per scan before and after filtering, RSSI range, home detection rate, time from boot to result, charge per scan including radio start-up, peak current, heap use, and image size. From Phase 3, match rate and error in metres.
 - **Decision:**
   - Home seen in at least 95 % of scans at 100 mC or less: adopt the three-channel check. Otherwise, use learned channels or a longer dwell.
@@ -614,9 +614,9 @@ What the lookup shows:
 2. Record the redacted results in `docs/BENCHMARKS.md`, in this section and in [ROADMAP.md](../ROADMAP.md) (H1). Never commit real BSSIDs, SSIDs or coordinates.
 3. A pass does not settle the heap. Whether the scan can become a product feature is still question 1 of §8.
 
-**Partial result (2026-12-29 and 2026-12-30, `bench-wifi-scan`)** `[Bench, no log]`. Phase 1 on hardware, and 2 of the 4 sites of Phase 2, both indoors, on the LILYGO T-SIM7080G-S3. The firmware is in open PR [#123](https://github.com/lambdaclass/internet-of-dogs/pull/123) (`feat/bench-wifi-scan`), **not on `main` yet**. Each site ran 60 rounds of the 5 settings, 300 scans. Provenance, counts before the filter and limits are in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#passive-wi-fi-scan-2026-12-29-and-2026-12-30-experiment-b).
+**Partial result (2026-12-29 and 2026-12-30, `bench-wifi-scan`)** `[Bench, no log]`. Phase 1 on hardware, and part of Phase 2, on the LILYGO T-SIM7080G-S3. The same firmware ran at every site, and is on `main` since 2026-12-30 (PR [#123](https://github.com/lambdaclass/internet-of-dogs/pull/123)). The two indoor sites ran 60 rounds of the 5 settings each, 300 scans per site. The two outdoor sites (2026-12-30) are **short samples, below the 60-scan minimum**: 63 scans in a park and 16 on a street. Provenance, counts before the filter and limits are in [docs/BENCHMARKS.md](../docs/BENCHMARKS.md#passive-wi-fi-scan-2026-12-29-and-2026-12-30-experiment-b).
 
-Access points per scan after the privacy filter, as min / median / max, and the share of scans with two or more:
+Access points per scan after the privacy filter, as min / median / max, and the share of scans with two or more. Full runs, indoors:
 
 | Setting | Site 1, home | Two or more | Site 2, café | Two or more | Scan time, median (site 1 / site 2) |
 | --- | --- | --- | --- | --- | --- |
@@ -626,23 +626,34 @@ Access points per scan after the privacy filter, as min / median / max, and the 
 | 1/6/11, 360 ms | 4 / 9.0 / 15 | 60 of 60 (100 %) | 12 / 21.0 / 26 | 60 of 60 (100 %) | 1,097 / 1,099 ms |
 | 1–13, 300 ms | 4 / 11.5 / 17 | 60 of 60 (100 %) | 13 / 25.0 / 34 | 60 of 60 (100 %) | 3,914 / 3,917 ms |
 
-- **The driver is stable.** 0 of 600 scans failed. It accepted `AR` and channels 12 and 13. No access point was heard on those two channels, but the 1–13 sweep took the 3.9 s of 13 channels, not the 3.3 s of 11, so they are scanned (inferred).
+Short samples, outdoors. Site 3 is a one-block urban park (about 7,400 m²), measured near its center, about 40–50 m from the surrounding buildings. Site 4 is an urban street:
+
+| Setting | Site 3, park | Two or more | Site 4, street | Two or more | Scan time, median (site 3 / site 4) |
+| --- | --- | --- | --- | --- | --- |
+| 1/6/11, 100 ms | 8 / 11.0 / 15 | 13 of 13 (100 %) | 8 / 13.0 / 13 | 3 of 3 (100 %) | 316 / 314 ms |
+| 1/6/11, 200 ms | 12 / 15.0 / 21 | 13 of 13 (100 %) | 19 / 20.0 / 20 | 3 of 3 (100 %) | 618 / 618 ms |
+| 1/6/11, 300 ms | 14 / 17.0 / 22 | 12 of 12 (100 %) | 19 / 22.0 / 22 | 3 of 3 (100 %) | 919 / 918 ms |
+| 1/6/11, 360 ms | 16 / 20.0 / 21 | 12 of 12 (100 %) | 20 / 22.5 / 28 | 4 of 4 (100 %) | 1,100 / 1,100 ms |
+| 1–13, 300 ms | 17 / 23.0 / 29 | 13 of 13 (100 %) | 20 / 26.0 / 26 | 3 of 3 (100 %) | 3,917 / 3,917 ms |
+
+- **Outdoors, a first look.** All 79 scans had at least 8 usable access points. The samples are too short for a rate, and the park is small and surrounded by buildings, so it does not stand for a large park or a low-density area.
+- **The driver is stable.** 0 of the 600 indoor scans failed. It accepted `AR` and channels 12 and 13. No access point was heard on those two channels at any of the 4 sites, but the 1–13 sweep took the 3.9 s of 13 channels, not the 3.3 s of 11, so they are scanned (inferred).
 - **Start-up is short.** The radio takes 41 ms to start cold, which is what a wake from deep sleep pays, and 11 ms warm. The first result came 1,130–1,132 ms after boot, self-tests included. This is the start-up time that §3.2 leaves out; its charge is still unknown.
 - **Heap.** 46,940 B in use with the radio on, the same in all 60 rounds, and 8,976 B after shutdown. The peak was 53,252 B at site 1 and 54,252 B at site 2, of the 102,400 B reserved. This informs question 1 of §8, and does not settle it.
 - **Image size.** 1,098,560 B with `bench-wifi-scan`, against 727,888 B for `self-test` (+370,672 B), and 1,160,400 B with `bench-modem-test` added.
-- **Dwell.** The median grows up to 300 ms per channel, and 360 ms adds 0 at site 1 and 1.0 at site 2. The full sweep adds 2.5 and 5.0 over 1/6/11 at 300 ms, for 4.3 times the scan time.
+- **Dwell.** The median grows up to 300 ms per channel, and 360 ms adds 0 at site 1 and 1.0 at site 2. The full sweep adds 2.5 and 5.0 over 1/6/11 at 300 ms, for 4.3 times the scan time. In the short samples, 360 ms adds 3.0 in the park and 0.5 on the street, and the full sweep adds 6.0 and 4.0.
 - **Home detection was not tested.** Home was seen in 0 of 60 rounds because `BENCH_HOME_BSSIDS` did not match the local 2.4 GHz radio (the address of another band or interface). That is a configuration error, not a detection rate.
 - **Scan the learned home channel first.** A separate single round with `bench-wifi-raw-bssid`, whose log stays private, heard a strong nearby access point (-73 dBm) on channel 5, which is not one of 1/6/11. It is one round, but it supports the order of §3.3: learned channels first, then 1/6/11.
 
-**Decision rules so far.** Neither can be applied. The home rule has no valid detection rate and no charge. For the lookup rule, both indoor sites are above 80 % with every setting, but the street has not been run.
+**Decision rules so far.** Neither can be applied. The home rule has no valid detection rate and no charge. For the lookup rule, both indoor sites are above 80 % with every setting. The street sample points the same way (16 of 16 scans over the 5 settings), but it has 3–4 scans per setting instead of 60, so the rule stays open. The park does not count for this rule.
 
 **Still open:**
 
-- site 1 again, with the verified 2.4 GHz address in `BENCH_HOME_BSSIDS`, to measure the 95 % home rule;
-- site 3 (urban street) and site 4 (park);
-- the winning setting in the enclosure, against a body or a neck phantom;
-- current and charge at the battery, if a power profiler is available;
-- Phase 3: GNSS fixes paired with BSSIDs and RSSI on the street and in the park, looked up in HERE with `wlan` and with `wlan` plus `lteCatM`.
+- **Full street and park runs:** 60 rounds at each. The samples so far have 3–4 rounds on the street and 12–13 in the park.
+- **Home detection:** site 1 again, with the verified 2.4 GHz address in `BENCH_HOME_BSSIDS`, to settle the 95 % half of the home rule.
+- **Enclosure:** the winning setting in the enclosure, against a body or a water-filled neck phantom.
+- **Charge:** current and charge at the battery terminals, for the 100 mC half of the home rule. This needs a power profiler.
+- **Phase 3:** paired samples on the street and in the park (GNSS fix, filtered BSSIDs with RSSI, and serving cell), looked up in HERE with `wlan` and with `wlan` plus `lteCatM`, to measure the real match rate and the error in metres in Argentina.
 
 ### Experiment C: GNSS antenna A/B test at 0°, 90° and 180°
 
